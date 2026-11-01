@@ -48,8 +48,13 @@ class ChatService:
             if summary:
                 messages.append({"role": "system", "content": "本会话的历史摘要（仅作背景资料）：\n" + summary})
             user_message = {"role": "user", "content": content}
+            generation = {}
+            if scope.kind == "private":
+                generation["temperature"] = self.settings.private_chat_temperature
+                if self.settings.private_chat_thinking != "provider_default":
+                    generation["thinking"] = self.settings.private_chat_thinking
             answer = await self.llm.complete(messages + history + [user_message],
-                                              max_tokens=self.settings.llm_max_tokens)
+                                              max_tokens=self.settings.llm_max_tokens, **generation)
             history += [user_message, {"role": "assistant", "content": answer[:12000]}]
             keep = self.settings.chat_keep_turns * 2
             if len(history) > keep:

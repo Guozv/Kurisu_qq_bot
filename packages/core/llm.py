@@ -16,7 +16,7 @@ class LLMClient:
     def configured(self):
         return bool(self.settings.llm_base_url and self.settings.llm_model)
 
-    async def complete(self, messages, *, model=None, max_tokens=1024, temperature=0.7):
+    async def complete(self, messages, *, model=None, max_tokens=1024, temperature=0.7, thinking: str | None = None):
         if not self.configured:
             raise LLMUnavailable("请在配置文件填写 LLM_BASE_URL 和 LLM_MODEL。")
         payload = {"model": model or self.settings.llm_model, "messages": messages, "stream": False}
@@ -26,6 +26,10 @@ class LLMClient:
         payload[token_key] = max_tokens
         if self.settings.llm_temperature_enabled:
             payload["temperature"] = temperature
+        if thinking is not None:
+            if not isinstance(thinking, str) or thinking not in {"enabled", "disabled"}:
+                raise LLMUnavailable("私聊思考模式配置无效。")
+            payload["thinking"] = {"type": thinking}
         key = self.settings.llm_api_key.get_secret_value()
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:

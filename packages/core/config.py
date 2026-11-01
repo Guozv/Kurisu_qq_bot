@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     chat_system_prompt: str = "你是用户的QQ助手，使用中文清晰简洁地回答。你只能聊天，不能访问邮件、提醒、其他会话或执行命令。"
     private_chat_persona: Literal["default", "kurisu"] = "default"
     private_chat_system_prompt: str = ""
+    private_chat_temperature: float = Field(default=0.7, ge=0, le=2)
+    private_chat_thinking: Literal["provider_default", "enabled", "disabled"] = "provider_default"
     gmail_enabled: bool = True
     gmail_query: str = "in:inbox -category:promotions -category:social -in:spam -in:trash"
     gmail_poll_seconds: float = Field(default=60, ge=1)

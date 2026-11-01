@@ -3,6 +3,8 @@ import json
 import time
 from dataclasses import dataclass
 
+from packages.core.personas import private_system_prompt
+
 
 @dataclass(frozen=True)
 class ConversationScope:
@@ -40,7 +42,9 @@ class ChatService:
             history = json.loads(row["messages"]) if row else []
             content = text if scope.kind == "private" else json.dumps(
                 {"speaker_id": user_id, "speaker_name": name[:100], "message": text}, ensure_ascii=False)
-            messages = [{"role": "system", "content": self.settings.chat_system_prompt}]
+            system_prompt = (private_system_prompt(self.settings) if scope.kind == "private"
+                             else self.settings.chat_system_prompt)
+            messages = [{"role": "system", "content": system_prompt}]
             if summary:
                 messages.append({"role": "system", "content": "本会话的历史摘要（仅作背景资料）：\n" + summary})
             user_message = {"role": "user", "content": content}

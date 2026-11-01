@@ -2,8 +2,11 @@ import asyncio
 import time
 
 import nonebot
+from nonebot.adapters import Bot as BaseBot, Event as BaseEvent
 from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent, Message, MessageEvent, MessageSegment
 from nonebot.log import logger
+from nonebot.message import event_preprocessor
+from nonebot.exception import IgnoredException
 
 from apps.qqbot.router import Request, Router
 from apps.qqbot.background import run_plugin_task
@@ -11,6 +14,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.napcat import NapCatClient
 from packages.core.notifications import Dispatcher
+from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
 
 
 def main():
@@ -49,22 +53,54 @@ def main():
 
     matcher = nonebot.on_message(priority=20, block=True)
 
+    @event_preprocessor
+    async def diagnostics(bot: BaseBot, event: BaseEvent):
+        try:
+            observe_event(db, settings, event)
+        except Exception as exc:
+            logger.warning("QQ diagnostics error: {}", type(exc).__name__)
+        if getattr(event, "post_type", None) == "message" and not isinstance(event, MessageEvent):
+            # The typed handler cannot process a generic fallback event. Stop
+            # before framework command parsing can log its private raw payload.
+            raise IgnoredException("Malformed OneBot message event")
+
     @matcher.handle()
     async def message(bot: Bot, event: MessageEvent):
-        group = isinstance(event, GroupMessageEvent)
-        req = Request(bot_id=int(event.self_id), user_id=event.user_id,
-                      kind="group" if group else "private", target_id=event.group_id if group else event.user_id,
-                      text=event.get_plaintext(), addressed=event.is_tome(),
-                      nickname=event.sender.card or event.sender.nickname or str(event.user_id),
-                      message_id=event.message_id)
+        handler_error = None
         try:
+            owner_phase(db, settings, event, "received")
+            group = isinstance(event, GroupMessageEvent)
+            req = Request(bot_id=int(event.self_id), user_id=event.user_id,
+                          kind="group" if group else "private", target_id=event.group_id if group else event.user_id,
+                          text=event.get_plaintext(), addressed=event.is_tome(),
+                          nickname=event.sender.card or event.sender.nickname or str(event.user_id),
+                          message_id=event.message_id)
             answer = await router.handle(req)
         except Exception as exc:
-            logger.warning("Message handler error: {}", type(exc).__name__)
-            answer = "处理失败，请稍后重试。" if req.kind == "private" and req.user_id == settings.owner_qq else None
-        if answer:
+            handler_error = type(exc).__name__
+            logger.warning("Message handler error: {}", handler_error)
+            owner_phase(db, settings, event, "handler_failed", error_type=handler_error)
+            answer = ("处理失败，请稍后重试。" if is_owner(settings, event)
+                      and getattr(event, "message_type", None) == "private" else None)
+        if not answer:
+            owner_phase(db, settings, event, "no_reply", error_type=handler_error)
+            return
+        owner_phase(db, settings, event, "routed", error_type=handler_error)
+        parts_sent = 0
+        parts_total = (len(answer) + 3499) // 3500
+        try:
             for i in range(0, len(answer), 3500):
                 await bot.send(event, Message(MessageSegment.text(answer[i:i + 3500])))
+                parts_sent += 1
+        except Exception as exc:
+            # No blind retry: the API response might have been lost after delivery.
+            error_type = type(exc).__name__
+            logger.warning("QQ reply send failed: {}", error_type)
+            owner_phase(db, settings, event, "send_failed", error_type=error_type,
+                        parts_sent=parts_sent, parts_total=parts_total)
+            return
+        owner_phase(db, settings, event, "sent", error_type=handler_error,
+                    parts_sent=parts_sent, parts_total=parts_total)
 
     app = driver.server_app
 

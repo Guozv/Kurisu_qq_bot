@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -46,18 +47,20 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             async with connect(url, additional_headers={"X-Self-ID": "100"}):
                 pass
         async with connect(url, additional_headers={"X-Self-ID": "100", "Authorization": f"Bearer {token}"}) as ws:
-            async def event(text, group=False, at=False):
+            async def event(text, group=False, at=False, sender=200, missing_font=False):
                 segments = ([{"type": "at", "data": {"qq": "100"}}] if at else [])
                 segments.append({"type": "text", "data": {"text": text}})
                 data = {"time": int(time.time()), "self_id": 100, "post_type": "message",
                         "message_type": "group" if group else "private", "sub_type": "normal" if group else "friend",
-                        "message_id": int(time.time() * 1000), "user_id": 200, "message": segments,
-                        "raw_message": text, "font": 0, "sender": {"user_id": 200, "nickname": "test"}}
+                        "message_id": int(time.time() * 1000), "user_id": sender, "message": segments,
+                        "raw_message": text, "font": 0, "sender": {"user_id": sender, "nickname": "test"}}
+                if missing_font:
+                    data.pop("font")
                 if group:
                     data["group_id"] = 300
                 await ws.send(json.dumps(data))
 
-            async def reply():
+            async def reply(reject_send=False):
                 while True:
                     packet = json.loads(await asyncio.wait_for(ws.recv(), 3))
                     action = packet.get("action")
@@ -67,17 +70,60 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
                         data = {"online": True, "good": True}
                     else:
                         data = {"message_id": 900}
-                    await ws.send(json.dumps({"status": "ok", "retcode": 0, "data": data, "echo": packet.get("echo")}))
+                    rejected = reject_send and action in {"send_private_msg", "send_group_msg", "send_msg"}
+                    await ws.send(json.dumps({"status": "failed" if rejected else "ok", "retcode": 1200 if rejected else 0,
+                                              "data": data, "echo": packet.get("echo")}))
                     if action in {"send_private_msg", "send_group_msg", "send_msg"}:
                         return "".join(s["data"].get("text", "") for s in packet["params"]["message"])
 
             await event("/help")
             assert "/ddl" in await reply()
+            async def diagnostic_stage(expected):
+                for _ in range(100):
+                    with sqlite3.connect(tmp_path / "bot.sqlite3") as db:
+                        row = db.execute("SELECT value FROM state WHERE namespace='diagnostics' AND key='last_owner_message'").fetchone()
+                    result = json.loads(row[0]) if row else {}
+                    if result.get("stage") == expected:
+                        return result
+                    await asyncio.sleep(0.01)
+                pytest.fail("Owner diagnostic stage was not recorded")
+
+            meta = await diagnostic_stage("sent")
+            assert meta["command"] == "help"
+            assert meta["event_class"] == "PrivateMessageEvent"
+            assert meta["owner_id"] == 200 and meta["bot_id"] == 100
+            assert "raw_message" not in meta and "nickname" not in meta
             await event("/ddl list")
             assert "DDL" in await reply()
             await event("/ping", group=True, at=True)
             assert "pong" in await reply()
             await event("/ping", group=True)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), 0.2)
+            await diagnostic_stage("no_reply")
+
+            await event("nonowner-sensitive-content", sender=7654321)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), 0.2)
+            with sqlite3.connect(tmp_path / "bot.sqlite3") as db:
+                diagnostic_rows = db.execute("SELECT value FROM state WHERE namespace='diagnostics'").fetchall()
+            encoded = json.dumps(diagnostic_rows)
+            assert "7654321" not in encoded and "nonowner-sensitive-content" not in encoded
+
+            await event("/help owner-private-malformed-content", missing_font=True)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), 0.2)
+            meta = await diagnostic_stage("received")
+            assert meta["event_class"] == "Event"
+            assert {"loc": ["font"], "type": "missing"} in meta["validation_errors"]
+            assert "owner-private-malformed-content" not in json.dumps(meta)
+            assert "font" not in meta["present_fields"]
+
+            await event("/ping")
+            assert "pong" in await reply(reject_send=True)
+            meta = await diagnostic_stage("send_failed")
+            assert meta["error_type"] == "ActionFailed" and meta["parts_sent"] == 0
+            # Known send rejection is retained for diagnosis; never blindly resend.
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(ws.recv(), 0.2)
     finally:

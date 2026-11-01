@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+data/
+secrets/
+.venv/
+.tools/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+*.db*
+dist/
+*.tar.gz

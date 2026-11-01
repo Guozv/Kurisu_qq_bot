@@ -1,0 +1,387 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from packages.core.config import Settings
+from packages.core.db import Database
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS steam_prices (
+    game_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    popularity INTEGER NOT NULL,
+    country TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    regular INTEGER NOT NULL,
+    discount INTEGER NOT NULL,
+    historical_low INTEGER,
+    status TEXT NOT NULL,
+    url TEXT NOT NULL,
+    expiry REAL,
+    checked_at REAL NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS steam_price_changes (
+    id INTEGER PRIMARY KEY,
+    game_id TEXT NOT NULL,
+    country TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    historical_low INTEGER,
+    observed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS steam_alerts (
+    game_id TEXT NOT NULL,
+    country TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    observed_at REAL NOT NULL,
+    PRIMARY KEY (game_id, country, currency, price)
+);
+CREATE TABLE IF NOT EXISTS steam_subscriptions (
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('private', 'group')),
+    target_id INTEGER NOT NULL CHECK (target_id > 0),
+    PRIMARY KEY (target_kind, target_id)
+);
+CREATE TABLE IF NOT EXISTS steam_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+def price_cents(value: Any, currency: str = "CNY") -> int | None:
+    """Keep exact integer minor units; reject unexpected currency or corrupt amounts."""
+    if not isinstance(value, dict) or value.get("currency") != currency:
+        return None
+    amount_int = value.get("amountInt")
+    if isinstance(amount_int, bool) or not isinstance(amount_int, int) or amount_int < 0:
+        return None
+    try:
+        if Decimal(str(value["amount"])) * 100 != amount_int:
+            return None
+    except (KeyError, InvalidOperation, ValueError):
+        return None
+    return amount_int
+
+
+def classify_price(
+    price: int,
+    previous_low: int | None,
+    provider_low: int | None,
+    *,
+    bootstrap: bool = False,
+) -> tuple[str, int | None]:
+    """The previous snapshot is the only evidence of a newly broken record.
+
+    The provider's latest store low often ALREADY includes this observation.
+    Its all-shop `historyLow`/flag fields are deliberately never used here.
+    """
+    known_lows = [p for p in (previous_low, provider_low) if p is not None]
+    if not known_lows:
+        return "unknown", None
+    trusted_low = min(known_lows)
+    if not bootstrap and previous_low is not None and price < previous_low:
+        if provider_low is None or price <= provider_low:
+            return "new_low", min(price, trusted_low)
+    if price <= trusted_low:
+        # On initial observation, a record is merely established, not broken.
+        return "historical_low", min(price, trusted_low)
+    return "discount", trusted_low
+
+
+def money(cents: int | None) -> str:
+    return "未知" if cents is None else f"¥{Decimal(cents) / 100:.2f}"
+
+
+def format_deal(row: dict[str, Any]) -> str:
+    label = {
+        "new_low": "新史低",
+        "historical_low": "史低",
+        "unknown": "历史数据不足",
+        "discount": "折扣",
+    }[row["status"]]
+    return (
+        f"{row['title']}｜{label}\n"
+        f"{money(row['price'])}（原价 {money(row['regular'])}，优惠 {row['discount']}%）\n"
+        f"Steam 国区历史低价：{money(row['historical_low'])}\n"
+        f"{row['url']}"
+    )
+
+
+class SteamService:
+    def __init__(self, settings: Settings, db: Database, client: httpx.AsyncClient | None = None):
+        self.settings = settings
+        self.db = db
+        self.client = client
+        self.db.execute_script(SCHEMA)
+
+    def _key(self) -> str:
+        key = self.settings.itad_api_key
+        return key.get_secret_value() if hasattr(key, "get_secret_value") else str(key or "")
+
+    async def _request(self, client: httpx.AsyncClient, method: str, path: str, **kwargs):
+        response = await client.request(
+            method,
+            f"https://api.isthereanydeal.com{path}",
+            headers={
+                "ITAD-API-Key": self._key(),
+                "User-Agent": "myllm-qqbot/0.1",
+                "Accept": "application/json",
+            },
+            **kwargs,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, list):
+            raise ValueError("Invalid ITAD list response")
+        return data
+
+    async def tick(self, now: datetime | None = None) -> str:
+        if not self.db.get_state("features", "steam", self.settings.steam_enabled):
+            return "disabled"
+        if not self.settings.owner_qq or not self._key():
+            return "awaiting_configuration"
+        if self.settings.steam_country != "CN" or self.settings.steam_currency != "CNY":
+            raise ValueError("Steam monitor requires country CN and currency CNY")
+        now = now or datetime.now(UTC)
+        if now.tzinfo is None:
+            raise ValueError("Steam monitoring clock must be timezone-aware")
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT value FROM steam_meta WHERE key='last_refresh'").fetchone()
+        last_refresh = float(row["value"]) if row else None
+        refresh_due = (
+            last_refresh is None
+            or now.timestamp() < last_refresh
+            or now.timestamp() - last_refresh >= self.settings.steam_poll_seconds
+        )
+        if refresh_due:
+            try:
+                if self.client is not None:
+                    await self._refresh(self.client, now)
+                else:
+                    async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
+                        await self._refresh(client, now)
+            except Exception:
+                # A failed hourly refresh must not postpone the scheduled digest
+                # if a still-fresh, previously validated snapshot is available.
+                # Reraise so the worker continues to report the actual failure.
+                with self.db.transaction() as conn:
+                    self._daily_digest(conn, now)
+                raise
+        else:
+            with self.db.transaction() as conn:
+                self._daily_digest(conn, now)
+        return "ok"
+
+    async def _refresh(self, client: httpx.AsyncClient, now: datetime):
+        ranked = await self._request(
+            client,
+            "GET",
+            "/stats/most-popular/v1",
+            params={"limit": min(self.settings.steam_popular_limit, 500), "offset": 0},
+        )
+        games = {
+            game["id"]: game
+            for game in ranked
+            if isinstance(game, dict)
+            and game.get("type") == "game"
+            and isinstance(game.get("id"), str)
+            and isinstance(game.get("title"), str)
+        }
+        # Successful emptiness is valid and invalidates old cache, but never
+        # manufacture a digest or a historical comparison from missing records.
+        records: dict[str, tuple[dict, int | None]] = {}
+        ids = list(games)
+        for offset in range(0, len(ids), 200):
+            batch = ids[offset : offset + 200]
+            params = {"country": "CN", "shops": "61"}
+            prices = await self._request(
+                client,
+                "POST",
+                "/games/prices/v3",
+                params={**params, "vouchers": "false", "deals": "false"},
+                json=batch,
+            )
+            lows = await self._request(
+                client, "POST", "/games/storelow/v2", params=params, json=batch
+            )
+            low_map: dict[str, int | None] = {}
+            for entry in lows:
+                if not isinstance(entry, dict) or entry.get("id") not in games:
+                    continue
+                values = [
+                    value
+                    for low in entry.get("lows", [])
+                    if low.get("shop", {}).get("id") == 61
+                    and (value := price_cents(low.get("price"))) is not None
+                ]
+                low_map[entry["id"]] = min(values) if values else None
+            for entry in prices:
+                if not isinstance(entry, dict) or entry.get("id") not in games:
+                    continue
+                offers = []
+                for deal in entry.get("deals", []):
+                    if deal.get("shop", {}).get("id") != 61 or deal.get("voucher"):
+                        continue
+                    price = price_cents(deal.get("price"))
+                    regular = price_cents(deal.get("regular"))
+                    if price is None or regular is None or regular < price:
+                        continue
+                    url = deal.get("url", "")
+                    parsed = urlparse(url)
+                    if parsed.scheme != "https" or not parsed.netloc:
+                        continue
+                    expiry = None
+                    if deal.get("expiry"):
+                        try:
+                            expiry = datetime.fromisoformat(deal["expiry"]).timestamp()
+                        except (TypeError, ValueError):
+                            continue
+                        if expiry <= now.timestamp():
+                            continue
+                    discount = deal.get("cut", 0)
+                    if isinstance(discount, bool) or not isinstance(discount, int) or not 0 <= discount <= 100:
+                        continue
+                    offers.append(
+                        {"price": price, "regular": regular, "discount": discount, "url": url, "expiry": expiry}
+                    )
+                if offers:
+                    records[entry["id"]] = (min(offers, key=lambda x: x["price"]), low_map.get(entry["id"]))
+        self._save(games, records, now)
+
+    def _save(self, games: dict, records: dict, now: datetime):
+        ts = now.timestamp()
+        new_records = []
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE steam_prices SET active=0")
+            for game_id, (offer, provider_low) in records.items():
+                old = conn.execute("SELECT * FROM steam_prices WHERE game_id=?", (game_id,)).fetchone()
+                prior = dict(old) if old else None
+                same_region = prior and prior["country"] == "CN" and prior["currency"] == "CNY"
+                previous_low = prior["historical_low"] if same_region else None
+                status, low = classify_price(offer["price"], previous_low, provider_low, bootstrap=not same_region)
+                if same_region and prior["status"] == "new_low" and prior["price"] == offer["price"] and status == "historical_low":
+                    status = "new_low"
+                row = {
+                    **offer,
+                    "game_id": game_id,
+                    "title": games[game_id]["title"],
+                    "slug": games[game_id].get("slug", ""),
+                    "popularity": int(games[game_id].get("position", 999999)),
+                    "country": "CN",
+                    "currency": "CNY",
+                    "historical_low": low,
+                    "status": status,
+                    "checked_at": ts,
+                }
+                if not same_region or prior["price"] != offer["price"] or previous_low != low:
+                    conn.execute(
+                        "INSERT INTO steam_price_changes(game_id,country,currency,price,historical_low,observed_at) VALUES(?,?,?,?,?,?)",
+                        (game_id, "CN", "CNY", row["price"], low, ts),
+                    )
+                conn.execute(
+                    """INSERT INTO steam_prices(game_id,title,slug,popularity,country,currency,price,regular,discount,historical_low,status,url,expiry,checked_at,active)
+                    VALUES(:game_id,:title,:slug,:popularity,:country,:currency,:price,:regular,:discount,:historical_low,:status,:url,:expiry,:checked_at,1)
+                    ON CONFLICT(game_id) DO UPDATE SET title=excluded.title,slug=excluded.slug,popularity=excluded.popularity,
+                    country=excluded.country,currency=excluded.currency,price=excluded.price,regular=excluded.regular,
+                    discount=excluded.discount,historical_low=excluded.historical_low,status=excluded.status,url=excluded.url,
+                    expiry=excluded.expiry,checked_at=excluded.checked_at,active=1""",
+                    row,
+                )
+                if status == "new_low" and row["discount"] > 0:
+                    inserted = conn.execute(
+                        "INSERT OR IGNORE INTO steam_alerts VALUES(?,?,?,?,?)",
+                        (game_id, "CN", "CNY", row["price"], ts),
+                    ).rowcount
+                    if inserted:
+                        new_records.append(row)
+            targets = self._targets(conn)
+            if new_records:
+                new_records.sort(key=lambda x: (x["popularity"], -x["discount"]))
+                body = "Steam 国区新史低\n\n" + "\n\n".join(format_deal(row) for row in new_records)
+                body += "\n\n数据来源：IsThereAnyDeal https://isthereanydeal.com/"
+                digest = hashlib.sha256(
+                    json.dumps(sorted((r["game_id"], r["price"]) for r in new_records)).encode()
+                ).hexdigest()[:24]
+                for kind, target_id in targets:
+                    self.db.enqueue(f"steam:new:{digest}:{kind}:{target_id}", kind, target_id, body, expires_at=ts + 86400, conn=conn)
+            conn.execute(
+                "INSERT INTO steam_meta VALUES('last_refresh',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(ts),),
+            )
+            self._daily_digest(conn, now)
+
+    def _daily_digest(self, conn, now: datetime):
+        local = now.astimezone(ZoneInfo(self.settings.timezone))
+        day = local.date().isoformat()
+        sent = conn.execute("SELECT value FROM steam_meta WHERE key='digest_day'").fetchone()
+        if local.hour < self.settings.steam_digest_hour or (sent and sent["value"] == day):
+            return
+        selected = self._cached(conn, now, self.settings.steam_digest_limit)
+        if not selected:
+            return
+        body = f"Steam 国区折扣精选 {day}\n\n" + "\n\n".join(format_deal(row) for row in selected)
+        body += "\n\n数据来源：IsThereAnyDeal https://isthereanydeal.com/"
+        for kind, target_id in self._targets(conn):
+            self.db.enqueue(
+                f"steam:digest:{day}:{kind}:{target_id}", kind, target_id, body,
+                expires_at=now.timestamp() + 86400, conn=conn,
+            )
+        conn.execute(
+            "INSERT INTO steam_meta VALUES('digest_day',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (day,),
+        )
+
+    def _targets(self, conn) -> list[tuple[str, int]]:
+        targets = {(row["target_kind"], row["target_id"]) for row in conn.execute("SELECT * FROM steam_subscriptions")}
+        if self.settings.owner_qq:
+            targets.add(("private", self.settings.owner_qq))
+        return sorted(targets)
+
+    def subscriptions(self) -> list[dict]:
+        with self.db.transaction() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM steam_subscriptions ORDER BY target_kind,target_id")]
+
+    def subscribe(self, target_kind: str, target_id: int):
+        if target_kind not in {"private", "group"} or target_id <= 0:
+            raise ValueError("Invalid QQ notification target")
+        if target_kind == "private" and target_id != self.settings.owner_qq:
+            raise ValueError("Private subscription is restricted to the owner")
+        with self.db.transaction() as conn:
+            conn.execute("INSERT OR IGNORE INTO steam_subscriptions VALUES(?,?)", (target_kind, target_id))
+
+    def unsubscribe(self, target_kind: str, target_id: int):
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM steam_subscriptions WHERE target_kind=? AND target_id=?", (target_kind, target_id))
+
+    def _cached(self, conn, now: datetime, limit: int, query: str = "") -> list[dict]:
+        rows = conn.execute(
+            """SELECT * FROM steam_prices WHERE active=1 AND country='CN' AND currency='CNY'
+            AND checked_at>=? AND (expiry IS NULL OR expiry>?) AND discount>=?
+            ORDER BY CASE status WHEN 'new_low' THEN 0 WHEN 'historical_low' THEN 1 ELSE 2 END,
+            discount DESC,popularity ASC""",
+            (now.timestamp() - max(7200, self.settings.steam_poll_seconds * 2), now.timestamp(), self.settings.steam_min_discount),
+        )
+        folded = query.casefold().strip()
+        return [dict(row) for row in rows if not folded or folded in row["title"].casefold() or folded == row["game_id"]][:limit]
+
+    def cached(self, limit: int = 10, query: str = "", now: datetime | None = None) -> list[dict]:
+        with self.db.transaction() as conn:
+            return self._cached(conn, now or datetime.now(UTC), limit, query)
+
+    def query_text(self, query: str = "") -> str:
+        rows = self.cached(query=query)
+        if not rows:
+            return "暂无符合条件的最新折扣数据。请检查 Steam 功能配置或稍后再试。"
+        return "\n\n".join(format_deal(row) for row in rows) + "\n\n数据来源：IsThereAnyDeal https://isthereanydeal.com/"

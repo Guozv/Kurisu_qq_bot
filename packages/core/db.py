@@ -1,0 +1,93 @@
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS state (
+ namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+ PRIMARY KEY(namespace,key)
+);
+CREATE TABLE IF NOT EXISTS outbox (
+ id INTEGER PRIMARY KEY, dedupe_key TEXT NOT NULL UNIQUE,
+ target_kind TEXT NOT NULL CHECK(target_kind IN ('private','group')),
+ target_id INTEGER NOT NULL, body TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL,
+ expires_at REAL, next_attempt REAL NOT NULL DEFAULT 0,
+ attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS outbox_ready ON outbox(status,next_attempt,id);
+CREATE TABLE IF NOT EXISTS conversations (
+ scope TEXT PRIMARY KEY, summary TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]',
+ updated_at REAL NOT NULL
+);
+"""
+
+
+class Database:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = self.connect()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA)
+        finally:
+            conn.close()
+
+    def connect(self):
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    @contextmanager
+    def transaction(self):
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def execute_script(self, sql):
+        conn = self.connect()
+        try:
+            conn.executescript(sql)
+        finally:
+            conn.close()
+
+    def get_state(self, namespace, key, default=None):
+        conn = self.connect()
+        try:
+            row = conn.execute("SELECT value FROM state WHERE namespace=? AND key=?", (namespace, key)).fetchone()
+            return json.loads(row[0]) if row else default
+        finally:
+            conn.close()
+
+    def set_state(self, namespace, key, value):
+        with self.transaction() as conn:
+            conn.execute("INSERT INTO state VALUES (?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                         (namespace, key, json.dumps(value, ensure_ascii=False)))
+
+    def enqueue(self, key, target_kind, target_id, body, expires_at=None, conn=None):
+        if target_kind not in {"private", "group"} or target_id <= 0:
+            raise ValueError("Invalid notification target")
+        if conn is None:
+            with self.transaction() as tx:
+                return self.enqueue(key, target_kind, target_id, body, expires_at, conn=tx)
+        parts = [body[i:i + 3500] for i in range(0, len(body), 3500)] or [""]
+        inserted = False
+        for i, part in enumerate(parts):
+            part_key = key if len(parts) == 1 else f"{key}:part:{i}"
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO outbox(dedupe_key,target_kind,target_id,body,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+                (part_key, target_kind, target_id, part, time.time(), expires_at))
+            inserted |= cur.rowcount > 0
+        return inserted

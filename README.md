@@ -1,0 +1,135 @@
+# MyLLM QQ 助手
+
+独立的 NoneBot2 + NapCatQQ 项目：Gmail 私聊通知、DDL 提醒、按群隔离的模型聊天、Steam 国区折扣和历史最低价监控。
+
+机器人 QQ：`3772656164`；主人 QQ：`1602427689`。其他私聊默认不响应，群聊需主人加入允许名单。
+
+## 首次启用
+
+服务器目录：`/home/stickv/myllm`。先由管理员给 `stickv` 开通 Docker 权限，再重新建立 SSH 连接。当前账号不能自行完成这一步。不要为了本项目重启服务器或其他项目。
+
+进入项目目录，填写 `.env` 中的 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`，以及 `ITAD_API_KEY`。`LLM_BASE_URL` 通常以 `/v1` 结尾，不要包含 `/chat/completions`。支持无需密钥的私有模型服务。
+
+```bash
+cd /home/stickv/myllm
+.venv/bin/python -m scripts.manage check
+bash deploy/start.sh
+```
+
+启动脚本生成独立随机 OneBot/WebUI 令牌，锁定 NapCat 和 Python 镜像摘要，备份数据库，构建并启动本项目容器。生成配置只填缺失文件，不覆盖既有配置。聊天、邮件和 Steam 缺少凭据时会显示等待配置，DDL 的明确命令仍可工作。
+
+代码通过 uv.lock 固定依赖。如果需要重建服务器 Python 环境：
+
+```bash
+.tools/uv sync --frozen --python /usr/bin/python3
+.venv/bin/python -m scripts.manage prepare
+```
+
+在自己电脑保持以下 SSH 转发，然后访问 `http://127.0.0.1:16099/webui`：
+
+```bash
+ssh -N -L 16099:127.0.0.1:16099 -L 18080:127.0.0.1:18080 stickv@10.126.126.3
+```
+
+WebUI 登录令牌在服务器 `.env` 的 `NAPCAT_WEBUI_TOKEN`。扫码登录机器人 QQ，并在 WebUI 核实登录账号。已生成带令牌的 HTTP 接口与到 `ws://qqbot:8080/onebot/v11/ws` 的反向连接，均仅供项目内部访问。现有 6099 端口实例与本项目独立。
+
+修改 `.env` 后执行 `docker compose up -d --no-build --force-recreate`，使环境变量生效；通过 QQ 命令修改的运行开关和群名单保存在数据库，会覆盖对应环境默认值。
+
+## 连接 Gmail
+
+在 Google Cloud 项目启用 Gmail API，创建 **Desktop app** 类型 OAuth 客户端，把下载的 JSON 放到服务器 `secrets/gmail-client.json`，权限设为 600。仅申请 `gmail.readonly`。Google 外部应用若停留在 Testing，Gmail 刷新令牌通常七天到期；个人长期使用需正确配置发布状态及授权。
+
+保持上面的 18080 SSH 转发，在服务器运行：
+
+```bash
+cd /home/stickv/myllm
+.venv/bin/python -m services.gmail_notifier.auth --no-browser
+```
+
+在自己电脑浏览器打开终端给出的 Google 授权地址。回调成功后令牌保存到 `secrets/gmail-token.json`。执行 `docker compose restart gmail`。首次运行只建立基线，不推送历史积压邮件。授权撤销时会暂停收信并私聊提示重新授权。
+
+默认筛选为收件箱，排除促销、社交、垃圾邮件和回收站。修改 `GMAIL_QUERY` 可使用 Gmail 原生筛选语法，例如增加 `from:example.com`、`subject:作业` 或 `label:通知`。长正文超过 1,200 字符时发送给你配置的模型做中文摘要；附件不下载，摘要失败发送正文预览。
+
+## Steam 价格
+
+在 [IsThereAnyDeal](https://isthereanydeal.com/apps/) 创建 API Key，写入 `ITAD_API_KEY`。只使用 `country=CN`、Steam 商店 ID 61 和 CNY 价格。热门范围来自 ITAD 收藏及愿望单热度榜前 500，过滤 DLC 和合集；它是选品指标，不是 Steam 官方销量榜。
+
+每小时更新价格；每日北京时间 19:00 之后的首个调度分钟发送最多 10 项精选。普通精选默认至少降价 30%。符合条件的新史低每小时合并提醒，首次运行不把当前价格误判成新史低。历史不足时如实显示；其他商店的历史最低价不会参与比较。接口故障时不发送过期缓存。
+
+## QQ 命令
+
+| 命令 | 用途 |
+|---|---|
+| `/help` | 根据当前权限显示所有模块命令 |
+| `/ping` | 检查示例扩展 |
+| `/reset` | 清空当前私聊或当前群的记忆 |
+| `/status` | 主人私聊查看服务和通知状态 |
+| `/feature chat on` | 主人开启聊天；同样支持 gmail、ddl、steam 和插件名；off 关闭 |
+| `/group allow 群号` | 主人允许该群使用机器人 |
+| `/group remove 群号` | 撤销该群使用权、折扣订阅及排队通知 |
+| `/group list` | 查看允许的群 |
+| `/steam` 或 `/steam 游戏名` | 查询当前热门池中最新折扣缓存 |
+| `/steam subscribe 群号` | 主人私聊为允许的群开启折扣订阅 |
+| `/steam unsubscribe 群号` | 主人私聊关闭群订阅 |
+
+私聊直接聊天；群内仅在 @机器人或回复机器人消息时响应，只记录与机器人的对话。群上下文由群成员共享，各群及主人私聊互相隔离。允许的群内成员可以清空本群共享记忆。模型不具备邮件、提醒查询或服务器执行工具。
+
+DDL 仅供主人在私聊使用：
+
+```text
+/ddl add 2026-11-05 20:00 | 提交报告 | 1440,60,0
+/ddl 下周五晚上八点交报告，提前一天提醒
+/ddl list
+/ddl edit 1 2026-11-06 21:00 | 提交修改后的报告 | 60,0
+/ddl done 1
+/ddl delete 1
+/ddl confirm 草稿号
+/ddl cancel 草稿号
+```
+
+提前量单位为分钟，省略时使用 1440、60、0。明确命令直接保存，无需模型；自然语言必须确认草稿才保存，草稿 30 分钟过期。缺少钟点或日期有歧义时会追问。可直接说“下周五晚上八点交报告，提前一天提醒我”。停机期间错过的多个提醒合并补发；完成、删除或修改会取消尚未发送的旧提醒。已经提交给 QQ 的发送请求无法撤回。
+
+## 扩展功能
+
+`apps/qqbot/plugins` 中每个模块导出 `PLUGIN: PluginSpec`，声明名称、命令说明、处理函数、权限、配置键及可选后台任务；自动发现并进入统一帮助。参考 `example.py` 的命令与定时任务。
+
+处理函数接收当前请求上下文；后台任务接收应用上下文。插件开关使用数据库 `features` 命名空间，可由主人通过 `/feature 插件名 on|off` 管理。注册命令名必须唯一，配置字段加到 `Settings` 中。开发或安装插件属于可信代码操作，QQ/LLM 不提供远程执行任意代码功能。
+
+独立采集任务放在 `services` 下，复用 `Database.enqueue()` 和 `run_worker()`，在 Compose 中注册自己的入口、健康检查及重启策略。通知必须指定目标、稳定去重键和可选过期时间；Gmail、DDL 仅允许主人私聊，群通知当前仅允许 Steam。新增群通知功能时需同时更新统一发送器的权限规则。
+
+只修改插件时，重新发布并重建 qqbot；修改独立服务时，只重建、重启该服务。共享库变更需重建所有使用它的应用服务。
+
+## 维护、备份与回滚
+
+```bash
+docker compose ps
+docker compose exec qqbot python -m scripts.manage check
+docker compose exec qqbot python -m scripts.manage doctor
+docker compose logs --tail 100 qqbot gmail ddl steam maintenance
+.venv/bin/python -m scripts.manage backup
+bash deploy/release.sh
+bash deploy/rollback.sh 版本号
+```
+
+`check` 只报告凭据是否存在，不输出值。`doctor` 检查真实 QQ 登录、模型接口、Gmail 同步及 Steam 价格；会产生正常的同步/通知队列写入，但不会主动发测试邮件。健康检查表示进程及时完成调度，等待授权不等于真实业务已验收。
+
+每日首次维护调度通过 SQLite 在线备份保存一致数据库快照，保留最近七份，位于 `data/backups`。备份包含私人会话和邮件通知预览，目录权限为 700；需要异机备份时自行选择受控存储。
+
+发布脚本保存无凭据的代码归档及独立应用镜像标签。回滚脚本选择已保留的应用镜像，保留当前数据与 NapCat 会话。跨数据库结构版本回滚前必须评估迁移兼容性；必要时在停止本项目后用发布前快照恢复。恢复时同时移走旧数据库的 `-wal`、`-shm`，避免混用日志。
+
+通知提交成功后标记 sent；OneBot 明确拒绝会有限重试，网络超时或发送中断标记 uncertain，避免盲目重复。`/status` 可查看 uncertain/failed 数量，需人工核实后再处理。容器日志每份最多 10 MB、保留三份。维护脚本不运行全局 Docker 清理。
+
+WSL、Docker Desktop 和 Windows 宿主机必须保持运行。`restart: unless-stopped` 负责 Docker 恢复后的容器重启；Windows 开机启动和休眠策略仍需宿主机管理员配置并在维护窗口验证。
+
+## 验证
+
+```bash
+.venv/bin/pytest -q
+.venv/bin/ruff check .
+.tools/uv lock --check
+docker compose config --quiet
+```
+
+测试覆盖邮件基线/筛选/历史游标恢复/去重/摘要降级，DDL 确认/取消/重启/补发，私聊与两群隔离和权限，史低与新史低边界，通知取消/过期/不确定发送，SQLite 并发与备份，以及实际 NoneBot 反向 WebSocket 的鉴权、命令和群触发流程。外部服务使用模拟响应，真实 QQ、OAuth、模型和带密钥价格请求需在配置后另行验收。
+
+参考：[NapCat 接入](https://doc.napneko.icu/use/integration)、[Gmail 同步](https://developers.google.com/workspace/gmail/api/guides/sync)、[Google OAuth](https://developers.google.com/identity/protocols/oauth2)、[ITAD API](https://docs.isthereanydeal.com/)、[OpenAI 兼容 Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)。

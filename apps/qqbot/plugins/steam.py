@@ -1,0 +1,23 @@
+from apps.qqbot.registry import PluginSpec
+
+
+async def handle(ctx, command, argument):
+    parts = argument.split()
+    if parts and parts[0] in {"subscribe", "unsubscribe", "订阅", "退订"}:
+        if ctx.kind != "private" or ctx.user_id != ctx.settings.owner_qq:
+            return "请由主人在私聊中管理订阅。"
+        if len(parts) != 2 or not parts[1].isdigit():
+            return "用法：/steam subscribe 群号 或 /steam unsubscribe 群号"
+        group = int(parts[1])
+        if parts[0] in {"subscribe", "订阅"}:
+            if group not in ctx.allowed_groups:
+                return "请先用 /group allow 群号 将该群加入允许名单。"
+            ctx.steam.subscribe("group", group)
+            return "已开启该群的Steam提醒。"
+        ctx.steam.unsubscribe("group", group)
+        return "已关闭该群的Steam提醒。"
+    return ctx.steam.query_text(argument)
+
+
+PLUGIN = PluginSpec("steam", "Steam国区折扣", {"steam": "查询折扣；主人可管理群订阅"}, handle,
+                    config_keys=("ITAD_API_KEY", "STEAM_MIN_DISCOUNT", "STEAM_DIGEST_HOUR"))

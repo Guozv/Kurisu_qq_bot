@@ -1,0 +1,216 @@
+"""Gmail history -> filtered personal notifications, committed atomically."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+import time
+from email.header import decode_header, make_header
+from typing import Any
+
+from bs4 import BeautifulSoup
+
+from .client import AuthorizationRequired, GmailClient, GmailError, HistoryExpired
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS gmail_sync (
+    account TEXT PRIMARY KEY,
+    history_id TEXT NOT NULL,
+    synced_at REAL NOT NULL,
+    baseline_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gmail_seen (
+    account TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    processed_at REAL NOT NULL,
+    PRIMARY KEY(account, message_id)
+);
+"""
+
+
+def header(payload: dict, name: str) -> str:
+    for item in payload.get("headers", []):
+        if item.get("name", "").lower() == name.lower():
+            try:
+                value = str(make_header(decode_header(item.get("value", ""))))
+            except (LookupError, UnicodeError, ValueError):
+                value = item.get("value", "")
+            return re.sub(r"[\r\n\x00-\x08\x0b-\x1f]+", " ", value).strip()
+    return ""
+
+
+def clean_body(payload: dict) -> str:
+    """Extract text without downloading attachments or following remote URLs."""
+    if payload.get("filename"):
+        return ""
+    mime = payload.get("mimeType", "").lower()
+    parts = payload.get("parts", [])
+    if parts:
+        if mime == "multipart/alternative":
+            preferred = next((part for part in parts if part.get("mimeType") == "text/plain"), None)
+            if preferred is not None:
+                text = clean_body(preferred)
+                if text:
+                    return text
+            preferred = next((part for part in parts if part.get("mimeType") == "text/html"), None)
+            if preferred is not None:
+                return clean_body(preferred)
+        return "\n".join(filter(None, (clean_body(part) for part in parts)))[:200_000]
+    if mime not in {"text/plain", "text/html"}:
+        return ""
+    encoded = payload.get("body", {}).get("data", "")
+    if not encoded:
+        return ""
+    try:
+        raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))[:200_000]
+    except (ValueError, TypeError):
+        return ""
+    charset = re.search(r'charset\s*=\s*["\']?([^\s;"\']+)', header(payload, "Content-Type"), re.I)
+    try:
+        text = raw.decode(charset.group(1) if charset else "utf-8", errors="replace")
+    except LookupError:
+        text = raw.decode("utf-8", errors="replace")
+    if mime == "text/html":
+        soup = BeautifulSoup(text, "html.parser")
+        for element in soup(["script", "style", "noscript", "head"]):
+            element.decompose()
+        text = soup.get_text("\n", strip=True)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+    return re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", text).strip()
+
+
+class GmailNotifier:
+    def __init__(self, settings: Any, db: Any, llm: Any, api: Any = None, clock=time.time):
+        self.settings = settings
+        self.db = db
+        self.llm = llm
+        self.api = api or GmailClient(settings.gmail_token_file)
+        self.clock = clock
+        self.account: str | None = None
+        self.db.execute_script(SCHEMA)
+
+    def _state(self, account: str) -> dict | None:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM gmail_sync WHERE account=?", (account,)).fetchone()
+            return dict(row) if row else None
+
+    def _seen(self, account: str, message_id: str) -> bool:
+        with self.db.transaction() as conn:
+            return conn.execute("SELECT 1 FROM gmail_seen WHERE account=? AND message_id=?", (account, message_id)).fetchone() is not None
+
+    async def tick(self) -> str:
+        if not self.db.get_state("features", "gmail", self.settings.gmail_enabled):
+            return "disabled"
+        if not self.settings.owner_qq or not self.api.configured():
+            return "awaiting_configuration"
+        try:
+            return await self.sync()
+        except AuthorizationRequired:
+            self.db.enqueue(
+                f"gmail:authorization:{int(self.clock() // 86400)}", "private", self.settings.owner_qq,
+                "Gmail 授权已失效，收信提醒已暂停。请在服务器重新运行 Gmail 授权命令。",
+                expires_at=self.clock() + 86400,
+            )
+            return "authorization_required"
+
+    async def sync(self) -> str:
+        sync_started = self.clock()
+        if self.account is None:
+            profile = await self.api.profile()
+            address = profile.get("emailAddress", "").strip().lower()
+            if not address or not profile.get("historyId"):
+                raise GmailError("Gmail incomplete profile")
+            self.account = hashlib.sha256(address.encode()).hexdigest()[:24]
+            if self._state(self.account) is None:
+                # Profile's history cursor is the boundary. We never fetch a
+                # recent-mail list here, which could swallow post-cursor mail.
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO gmail_sync VALUES (?,?,?,?)",
+                        (self.account, str(profile["historyId"]), sync_started, sync_started),
+                    )
+                return "baselined"
+        account = self.account
+        state = self._state(account)
+        if state is None:
+            raise GmailError("Gmail checkpoint unavailable")
+        recovering = False
+        try:
+            candidate_ids, next_history = await self.api.history(state["history_id"])
+        except HistoryExpired:
+            recovering = True
+            # Capture the cursor BEFORE listing: arrivals during recovery will
+            # be replayed by history on the next pass and safely deduplicated.
+            profile = await self.api.profile()
+            next_history = str(profile["historyId"])
+            candidate_ids = sorted(await self.api.matching_ids(
+                self.settings.gmail_query, max(state["baseline_at"], state["synced_at"] - 120),
+            ))
+        messages: list[dict] = []
+        processed: list[str] = []
+        for message_id in dict.fromkeys(candidate_ids):
+            if self._seen(account, message_id):
+                continue
+            message = await self.api.message(message_id)
+            processed.append(message_id)
+            if not message:
+                continue  # Deleted between history retrieval and messages.get.
+            if recovering and int(message.get("internalDate", "0")) / 1000 < state["baseline_at"]:
+                continue
+            messages.append(message)
+        if messages and not recovering:
+            # One filtered list query for the whole batch honors arbitrary
+            # Gmail queries, including delayed mail with an old internalDate.
+            oldest = min(int(item.get("internalDate", str(int(sync_started * 1000)))) / 1000 for item in messages)
+            matching = await self.api.matching_ids(self.settings.gmail_query, oldest - 1)
+            messages = [message for message in messages if message["id"] in matching]
+        messages.sort(key=lambda message: int(message.get("internalDate", "0")))
+        notifications: list[tuple[str, str]] = []
+        for message in messages:
+            # Hard privacy boundary: regardless of filter, spam/trash never
+            # generates a notification, and every target is the owner private.
+            if set(message.get("labelIds", [])) & {"SPAM", "TRASH"}:
+                continue
+            notifications.append((message["id"], await self.render(message)))
+        committed_at = self.clock()
+        with self.db.transaction() as conn:
+            # Guard against two accidental workers advancing the same cursor.
+            current = conn.execute("SELECT history_id FROM gmail_sync WHERE account=?", (account,)).fetchone()
+            if current["history_id"] != state["history_id"]:
+                return "checkpoint_changed"
+            for message_id, body in notifications:
+                self.db.enqueue(
+                    f"gmail:{account}:{message_id}:{self.settings.owner_qq}", "private", self.settings.owner_qq,
+                    body, expires_at=committed_at + 7 * 86400, conn=conn,
+                )
+            conn.executemany(
+                "INSERT OR IGNORE INTO gmail_seen VALUES (?,?,?)",
+                [(account, message_id, committed_at) for message_id in processed],
+            )
+            conn.execute("UPDATE gmail_sync SET history_id=?,synced_at=? WHERE account=?",
+                         (next_history, sync_started, account))
+        return "ok"
+
+    async def render(self, message: dict) -> str:
+        payload = message.get("payload", {})
+        sender = header(payload, "From")[:300] or "未知发件人"
+        subject = header(payload, "Subject")[:400] or "（无标题）"
+        text = clean_body(payload) or message.get("snippet", "") or "（无正文；附件请在 Gmail 中查看）"
+        label = "正文"
+        if len(text) > self.settings.gmail_summary_threshold:
+            try:
+                excerpt = text[:20_000]
+                summary = (await self.llm.summarize(excerpt)).strip()
+                if not summary:
+                    raise ValueError("empty summary")
+                text = summary[:2200]
+                label = "中文摘要（AI 生成）"
+                if len(excerpt) < len(clean_body(payload)):
+                    label += "，原文较长，仅摘要前 20,000 字符"
+            except Exception:
+                text = text[:500] + "\n（摘要暂不可用，以上为正文预览）"
+                label = "预览"
+        else:
+            text = text[:1200]
+        message_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(message["id"]))
+        return f"📧 Gmail\n发件人：{sender}\n标题：{subject}\n\n{label}：\n{text}\n\nhttps://mail.google.com/mail/u/0/#all/{message_id}"

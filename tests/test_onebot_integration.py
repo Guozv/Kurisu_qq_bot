@@ -1,0 +1,89 @@
+"""Actual NoneBot server and OneBot reverse WS; no real QQ account or network service."""
+import asyncio
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus
+
+
+async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    token = secrets.token_urlsafe(24)
+    env = {**os.environ, "BOT_BIND_HOST": "127.0.0.1", "BOT_PORT": str(port),
+           "BOT_QQ": "100", "OWNER_QQ": "200", "DATA_DIR": str(tmp_path),
+           "ONEBOT_ACCESS_TOKEN": token, "ALLOWED_GROUPS": "300", "LLM_BASE_URL": "", "LLM_MODEL": "",
+           "NAPCAT_HTTP_URL": "http://127.0.0.1:9"}
+    root = Path(__file__).resolve().parents[1]
+    process = subprocess.Popen([sys.executable, "-m", "apps.qqbot"], cwd=root, env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        async with httpx.AsyncClient() as client:
+            for _ in range(100):
+                if process.poll() is not None:
+                    pytest.fail("NoneBot startup failed")
+                try:
+                    response = await client.get(f"http://127.0.0.1:{port}/healthz", timeout=0.2)
+                    if response.status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.05)
+            else:
+                pytest.fail("NoneBot did not become ready")
+        url = f"ws://127.0.0.1:{port}/onebot/v11/ws"
+        with pytest.raises(InvalidStatus):
+            async with connect(url, additional_headers={"X-Self-ID": "100"}):
+                pass
+        async with connect(url, additional_headers={"X-Self-ID": "100", "Authorization": f"Bearer {token}"}) as ws:
+            async def event(text, group=False, at=False):
+                segments = ([{"type": "at", "data": {"qq": "100"}}] if at else [])
+                segments.append({"type": "text", "data": {"text": text}})
+                data = {"time": int(time.time()), "self_id": 100, "post_type": "message",
+                        "message_type": "group" if group else "private", "sub_type": "normal" if group else "friend",
+                        "message_id": int(time.time() * 1000), "user_id": 200, "message": segments,
+                        "raw_message": text, "font": 0, "sender": {"user_id": 200, "nickname": "test"}}
+                if group:
+                    data["group_id"] = 300
+                await ws.send(json.dumps(data))
+
+            async def reply():
+                while True:
+                    packet = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                    action = packet.get("action")
+                    if action == "get_login_info":
+                        data = {"user_id": 100, "nickname": "testbot"}
+                    elif action == "get_status":
+                        data = {"online": True, "good": True}
+                    else:
+                        data = {"message_id": 900}
+                    await ws.send(json.dumps({"status": "ok", "retcode": 0, "data": data, "echo": packet.get("echo")}))
+                    if action in {"send_private_msg", "send_group_msg", "send_msg"}:
+                        return "".join(s["data"].get("text", "") for s in packet["params"]["message"])
+
+            await event("/help")
+            assert "/ddl" in await reply()
+            await event("/ddl list")
+            assert "DDL" in await reply()
+            await event("/ping", group=True, at=True)
+            assert "pong" in await reply()
+            await event("/ping", group=True)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), 0.2)
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()

@@ -1,0 +1,89 @@
+name: myllm-qqbot
+
+x-runtime: &runtime
+  image: myllm-qqbot:${RELEASE_TAG:-local}
+  build:
+    context: .
+    args:
+      PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+  user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+  restart: unless-stopped
+  init: true
+  env_file: .env
+  volumes:
+    - ./data:/app/data
+    - ./secrets:/app/secrets
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+  security_opt:
+    - no-new-privileges:true
+  stop_grace_period: 30s
+
+services:
+  napcat:
+    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
+    restart: unless-stopped
+    environment:
+      ACCOUNT: ${BOT_QQ:?Run prepare first}
+      MODE: reverse_ws
+      ONEBOT_URL: ws://qqbot:8080/onebot/v11/ws
+      WEBUI_TOKEN: ${NAPCAT_WEBUI_TOKEN:?Run prepare first}
+      NAPCAT_UID: ${HOST_UID:-1001}
+      NAPCAT_GID: ${HOST_GID:-100}
+    ports:
+      - 127.0.0.1:16099:6099
+    volumes:
+      - ./data/napcat/qq:/app/.config/QQ
+      - ./data/napcat/config:/app/napcat/config
+      - ./data/napcat/plugins:/app/napcat/plugins
+    logging: *logging
+
+  qqbot:
+    <<: *runtime
+    command: [python, -m, apps.qqbot]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, qqbot, "60"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  gmail:
+    <<: *runtime
+    command: [python, -m, services.gmail_notifier]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, gmail, "300"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+
+  ddl:
+    <<: *runtime
+    command: [python, -m, services.ddl_reminder]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, ddl, "90"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  steam:
+    <<: *runtime
+    command: [python, -m, services.steam_notifier]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, steam, "7500"]
+      interval: 60s
+      timeout: 5s
+      start_period: 120s
+      retries: 3
+
+  maintenance:
+    <<: *runtime
+    command: [python, -m, packages.core.maintenance]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, maintenance, "900"]
+      interval: 60s
+      timeout: 5s
+      retries: 3

@@ -13,7 +13,7 @@ tar --exclude=./data --exclude=./secrets --exclude=./.env --exclude=./.venv --ex
     -czf "data/releases/$release_tag/source.tar.gz" .
 previous_tag=$("$PYTHON_BIN" -c 'from dotenv import dotenv_values; print(dotenv_values(".env").get("RELEASE_TAG","local"))')
 "$PYTHON_BIN" -c 'import sys; from dotenv import set_key; set_key(".env","RELEASE_TAG",sys.argv[1],quote_mode="never")' "$release_tag"
-if docker compose build qqbot && docker compose up -d --no-build --wait --wait-timeout 180; then
+if docker compose build qqbot chatgpt-web && docker compose up -d --no-build --wait --wait-timeout 240; then
     echo "Release ready: $release_tag"
 else
     "$PYTHON_BIN" -c 'import sys; from dotenv import set_key; set_key(".env","RELEASE_TAG",sys.argv[1],quote_mode="never")' "$previous_tag"

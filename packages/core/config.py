@@ -44,6 +44,14 @@ class Settings(BaseSettings):
     steam_digest_limit: int = Field(default=10, ge=1, le=30)
     steam_poll_seconds: float = Field(default=3600, ge=60)
     notification_interval: float = Field(default=2, ge=0.5)
+    chatgpt_web_enabled: bool = False
+    chatgpt_web_url: str = "http://chatgpt-web:8090"
+    chatgpt_web_token: SecretStr = SecretStr("")
+    chatgpt_web_profile_dir: Path = Path("data/chatgpt-web/profile")
+    chatgpt_web_timeout_seconds: float = Field(default=180, ge=10, le=600)
+    chatgpt_web_headless: bool = False
+    chatgpt_web_base_url: str = "https://chatgpt.com"
+    chatgpt_web_vnc_password: SecretStr = SecretStr("")
 
     @property
     def database_path(self) -> Path:

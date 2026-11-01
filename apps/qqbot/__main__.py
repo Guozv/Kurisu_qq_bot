@@ -55,7 +55,8 @@ def main():
         req = Request(bot_id=int(event.self_id), user_id=event.user_id,
                       kind="group" if group else "private", target_id=event.group_id if group else event.user_id,
                       text=event.get_plaintext(), addressed=event.is_tome(),
-                      nickname=event.sender.card or event.sender.nickname or str(event.user_id))
+                      nickname=event.sender.card or event.sender.nickname or str(event.user_id),
+                      message_id=event.message_id)
         try:
             answer = await router.handle(req)
         except Exception as exc:

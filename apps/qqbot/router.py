@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from packages.core.chat import ChatService, ConversationScope
 from packages.core.llm import LLMClient, LLMUnavailable
+from packages.core.webchat import WebChatClient
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
@@ -19,6 +20,7 @@ class Request:
     text: str
     addressed: bool = True
     nickname: str = ""
+    message_id: int | str | None = None
 
 
 @dataclass
@@ -29,9 +31,10 @@ class Context:
     db: object = field(init=False)
     reminders: object = field(init=False)
     steam: object = field(init=False)
+    web: object = field(init=False)
 
     def __post_init__(self):
-        for name in ("settings", "db", "reminders", "steam"):
+        for name in ("settings", "db", "reminders", "steam", "web"):
             setattr(self, name, getattr(self.router, name))
 
     @property
@@ -45,12 +48,13 @@ class Context:
 
 
 class Router:
-    def __init__(self, settings, db, llm=None):
+    def __init__(self, settings, db, llm=None, web=None):
         self.settings, self.db = settings, db
         self.llm = llm or LLMClient(settings)
         self.chat = ChatService(settings, db, self.llm)
         self.reminders = ReminderService(settings, db, self.llm)
         self.steam = SteamService(settings, db)
+        self.web = web or WebChatClient(settings, db)
         self.plugins = load_plugins()
 
     @property
@@ -79,8 +83,9 @@ class Router:
         command, _, argument = text.lstrip("/").partition(" ")
         command = {"帮助": "help", "状态": "status", "清空记忆": "reset"}.get(command, command)
         private_owner = owner and req.kind == "private"
+        web_private = private_owner and self.web.enabled
         if command in {"help", "帮助"}:
-            lines = ["QQ助手命令：", "/reset — 清空当前会话记忆"]
+            lines = ["QQ助手命令：", "/reset — 查看网页会话重置方式" if web_private else "/reset — 清空当前会话记忆"]
             for plugin in self.plugins:
                 if plugin.owner_only and not owner or plugin.private_only and req.kind != "private":
                     continue
@@ -89,9 +94,12 @@ class Router:
             if private_owner:
                 lines += ["/status — 查看服务状态", "/feature 功能名 on|off — 功能开关（chat/gmail/ddl/steam/插件名）",
                           "/group allow|remove 群号 — 管理允许名单", "/group list — 查看允许名单",
+                          "网页模式请用 /web new 开始新对话，DDL 请显式使用 /ddl 命令。" if web_private else
                           "也可以直接说：下周五晚上八点交报告，提前一天提醒我。"]
             return "\n".join(lines)
         if command in {"reset", "memory"} and (command == "reset" or argument == "reset"):
+            if web_private:
+                return "当前使用 ChatGPT 网页会话；发送 /web new 开始新对话，原网页对话会保留。"
             await self.chat.clear(scope)
             return "已清空当前会话记忆。"
         if command in {"status", "feature", "group"}:
@@ -138,13 +146,15 @@ class Router:
         natural_ddl = ("提醒我" in text or "ddl" in text.lower() or
                        (re.search(r"明天|后天|下周|本周|周[一二三四五六日天]|\d+[月日号]", text)
                         and re.search(r"交|提交|完成|截止|提醒", text)))
-        if private_owner and natural_ddl and self.db.get_state("features", "ddl", self.settings.ddl_enabled):
+        if private_owner and not web_private and natural_ddl and self.db.get_state("features", "ddl", self.settings.ddl_enabled):
             try:
                 return await self.reminders.handle(req.user_id, text)
             except LLMUnavailable as exc:
                 return str(exc)
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
             return "聊天功能已关闭，可以使用 /help 查看其他功能。"
+        if web_private:
+            return await self.web.reply(text, bot_id=req.bot_id, message_id=req.message_id)
         try:
             return await self.chat.reply(scope, req.user_id, req.nickname, text)
         except LLMUnavailable as exc:
@@ -153,10 +163,11 @@ class Router:
     def status(self):
         lines = ["服务状态："]
         now = time.time()
-        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "maintenance"):
+        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "maintenance", "chatgpt_web"):
             row = self.db.get_state("health", name)
             lines.append(f"{name}: {row.get('status', 'unknown')}（{int(now - row['at'])}秒前）" if row else f"{name}: 尚未启动")
         with self.db.transaction() as conn:
             counts = conn.execute("SELECT status,count(*) n FROM outbox GROUP BY status").fetchall()
         lines.append("通知队列：" + ", ".join(f"{r['status']}={r['n']}" for r in counts))
+        lines.append("私聊通道：" + ("ChatGPT 网页" if self.web.enabled else "模型 API"))
         return "\n".join(lines)

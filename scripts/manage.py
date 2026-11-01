@@ -16,6 +16,21 @@ from packages.core.db import Database
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def runtime_ids():
+    """Rootless container UID 0 maps to the unprivileged host account."""
+    try:
+        result = subprocess.run(
+            ["docker", "info", "--format", "{{json .SecurityOptions}}"],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        options = json.loads(result.stdout)
+        if "name=rootless" in options:
+            return 0, 0
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        pass
+    return os.getuid(), os.getgid()
+
+
 def prepare():
     env = ROOT / ".env"
     if not env.exists():
@@ -25,8 +40,9 @@ def prepare():
     for key in ("ONEBOT_ACCESS_TOKEN", "NAPCAT_WEBUI_TOKEN"):
         if not values.get(key):
             set_key(env, key, secrets.token_urlsafe(36), quote_mode="always")
-    set_key(env, "HOST_UID", str(os.getuid()), quote_mode="never")
-    set_key(env, "HOST_GID", str(os.getgid()), quote_mode="never")
+    uid, gid = runtime_ids()
+    set_key(env, "HOST_UID", str(uid), quote_mode="never")
+    set_key(env, "HOST_GID", str(gid), quote_mode="never")
     settings = Settings()
     if not settings.bot_qq or not settings.owner_qq:
         raise SystemExit("Fill BOT_QQ and OWNER_QQ first")

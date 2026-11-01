@@ -18,6 +18,8 @@ bash deploy/start.sh
 
 启动脚本生成独立随机 OneBot/WebUI 令牌，锁定 NapCat 和 Python 镜像摘要，备份数据库，构建并启动本项目容器。生成配置只填缺失文件，不覆盖既有配置。聊天、邮件和 Steam 缺少凭据时会显示等待配置，DDL 的明确命令仍可工作。
 
+准备脚本自动识别 Rootless Docker：在该模式下使用容器 UID/GID 0，它映射到宿主机的普通用户；常规 Docker 则使用宿主机账号编号，确保 700 权限的数据目录可以被访问。
+
 代码通过 uv.lock 固定依赖。如果需要重建服务器 Python 环境：
 
 ```bash

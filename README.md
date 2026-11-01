@@ -78,6 +78,8 @@ cd /home/stickv/myllm
 
 API 私聊可通过 `.env` 的 `PRIVATE_CHAT_PERSONA=kurisu` 启用牧濑红莉栖人格：保留科学思维，加强可爱、害羞和嘴硬心软的傲娇感，日常使用短句，减少说教、客服话术和主动解释扮演设定。`default` 使用原助手设定。需要自定义时填写 `PRIVATE_CHAT_SYSTEM_PROMPT`，它优先于预设；群聊仍使用 `CHAT_SYSTEM_PROMPT`，邮件摘要与 DDL 解析使用各自的专用提示词。修改后重建 QQ 服务使配置生效，原有聊天历史会保留。网页桥接使用其网页对话自身的人设，不受这些 API 提示词配置影响。
 
+完整角色卡位于 [kurisu_persona.txt](packages/core/kurisu_persona.txt)，涵盖人物心理、关系距离、语言节奏和多轮对话。私聊每轮使用完整角色卡，并通过 `PRIVATE_CHAT_ROLE_REMINDER=true` 在保留的历史之后、最新用户发言之前加入一小段角色提醒；该提醒不写入聊天记忆或摘要。设为 `false` 可关闭近轮提醒。自定义提示词、默认人格和群聊不会收到这段预设提醒。角色卡更长能增加角色描述在请求中的份量，但长度比例不是模型风格的保证，仍需用连续对话评估。
+
 私聊生成方式也可单独设置：`PRIVATE_CHAT_TEMPERATURE` 调整采样温度，`PRIVATE_CHAT_THINKING` 的默认值 `provider_default` 不发送额外参数。DeepSeek 可使用 `disabled` 进入直接聊天模式，或 `enabled` 开启思考；只有支持 `thinking` 字段的接口才应选择这两项。部署中的角色聊天使用直接模式及 `0.95` 温度，提示词偏重具体接话、好奇心和独立判断，减少固定安慰与傲娇套句。群聊、邮件摘要、历史摘要和 DDL 解析使用原来的生成方式。换服务商时可先恢复 `provider_default`。[DeepSeek 思考模式说明](https://api-docs.deepseek.com/guides/thinking_mode/)
 
 DDL 仅供主人在私聊使用：

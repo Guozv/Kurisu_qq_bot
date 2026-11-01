@@ -3,7 +3,7 @@ import json
 import time
 from dataclasses import dataclass
 
-from packages.core.personas import private_system_prompt
+from packages.core.personas import private_role_reminder, private_system_prompt
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,13 @@ class ChatService:
                 generation["temperature"] = self.settings.private_chat_temperature
                 if self.settings.private_chat_thinking != "provider_default":
                     generation["thinking"] = self.settings.private_chat_thinking
-            answer = await self.llm.complete(messages + history + [user_message],
+            request_messages = messages + history
+            if scope.kind == "private":
+                reminder = private_role_reminder(self.settings)
+                if reminder:
+                    request_messages.append({"role": "system", "content": reminder})
+            request_messages.append(user_message)
+            answer = await self.llm.complete(request_messages,
                                               max_tokens=self.settings.llm_max_tokens, **generation)
             history += [user_message, {"role": "assistant", "content": answer[:12000]}]
             keep = self.settings.chat_keep_turns * 2

@@ -66,9 +66,11 @@ async def test_same_nickname_different_ids_keep_current_speaker_and_reply_target
 
     messages, _ = llm.calls[-1]
     assert identity_context(messages)["current_speaker"] == {"speaker_id": 901, "speaker_name": "同名成员"}
-    previous_replies = [json.loads(message["content"]) for message in messages if message["role"] == "assistant"]
-    assert [reply["reply_to_speaker_id"] for reply in previous_replies] == [901, 902]
-    assert all(reply["speaker_id"] == 800 for reply in previous_replies)
+    previous_replies = [message["content"] for message in messages if message["role"] == "assistant"]
+    assert previous_replies == ["这一轮的模型答复。", "这一轮的模型答复。"]
+    targets = identity_context(messages)["history_reply_targets"]
+    assert [target["assistant_reply_number"] for target in targets] == [1, 2]
+    assert [target["reply_to_speaker_id"] for target in targets] == [901, 902]
     assert "alpha-prefers-tea" in json.dumps(messages)
     assert "beta-prefers-coffee" in json.dumps(messages)
     _, stored = read_conversation(db, scope)
@@ -84,8 +86,9 @@ async def test_same_id_after_rename_and_body_identity_claim_do_not_change_platfo
     messages, _ = llm.calls[-1]
     assert identity_context(messages)["current_speaker"] == {"speaker_id": 901, "speaker_name": "新昵称"}
     assert json.loads(messages[-1]["content"])["speaker_id"] == 901
-    previous_reply = next(json.loads(message["content"]) for message in messages if message["role"] == "assistant")
-    assert previous_reply["reply_to_speaker_id"] == 901
+    previous_reply = next(message["content"] for message in messages if message["role"] == "assistant")
+    assert previous_reply == "这一轮的模型答复。"
+    assert identity_context(messages)["history_reply_targets"][0]["reply_to_speaker_id"] == 901
     assert "my-own-history" in json.dumps(messages)
 
 
@@ -101,9 +104,9 @@ async def test_old_plain_assistant_history_is_associated_with_preceding_group_me
     await chat.reply(scope, 902, "乙", "new-beta")
 
     messages, _ = llm.calls[-1]
-    historical_reply = next(json.loads(message["content"]) for message in messages if message["role"] == "assistant")
-    assert historical_reply["reply_to_speaker_id"] == 901
-    assert historical_reply["message"] == "legacy-alpha-answer"
+    historical_reply = next(message["content"] for message in messages if message["role"] == "assistant")
+    assert historical_reply == "legacy-alpha-answer"
+    assert identity_context(messages)["history_reply_targets"][0]["reply_to_speaker_id"] == 901
     assert identity_context(messages)["current_speaker"]["speaker_id"] == 902
     _, stored = read_conversation(db, scope)
     assert stored[:2] == history
@@ -122,11 +125,11 @@ async def test_group_summary_calls_receive_only_the_same_members_history_and_pre
         member_id = source["speaker"]["speaker_id"]
         assert member_id in {901, 902}
         for message in source["messages"]:
-            body = json.loads(message["content"])
             if message["role"] == "user":
+                body = json.loads(message["content"])
                 assert body["speaker_id"] == member_id
             else:
-                assert body["reply_to_speaker_id"] == member_id
+                assert message["content"] == "这一轮的模型答复。"
         forbidden = "beta-" if member_id == 901 else "alpha-"
         assert forbidden not in json.dumps(source)
     summary, _ = read_conversation(db, scope)

@@ -76,9 +76,11 @@ async def test_enabling_group_persona_keeps_prior_group_messages_and_summary(tmp
     assert messages[0]["content"] == KURISU_SYSTEM_PROMPT
     assert "earlier-group-summary" in messages[1]["content"]
     assert messages[2] == history[0]
-    previous_reply = json.loads(messages[3]["content"])
-    assert previous_reply["reply_to_speaker_id"] == 901
-    assert previous_reply["message"] == history[1]["content"]
+    assert messages[3]["content"] == history[1]["content"]
+    context = next(message["content"] for message in messages if message["role"] == "system"
+                   and "current_speaker" in message["content"])
+    identity = json.loads(context[context.index("{"):])
+    assert identity["history_reply_targets"][0]["reply_to_speaker_id"] == 901
     assert messages[-2]["content"] == group_role_reminder(settings)
     with db.transaction() as conn:
         row = conn.execute("SELECT summary,messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()

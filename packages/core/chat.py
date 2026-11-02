@@ -7,6 +7,7 @@ from packages.core.group_context import (
     compact_group_summary,
     group_identity_context,
     group_summary_context,
+    normalize_group_reply,
     render_group_history,
 )
 from packages.core.personas import (
@@ -80,6 +81,8 @@ class ChatService:
             request_messages.append(user_message)
             answer = await self.llm.complete(request_messages,
                                               max_tokens=self.settings.llm_max_tokens, **generation)
+            if scope.kind == "group":
+                answer = normalize_group_reply(answer, scope.bot_id, user_id)
             assistant_message = {"role": "assistant", "content": answer[:12000]}
             if scope.kind == "group":
                 assistant_message.update(reply_to_speaker_id=user_id, reply_to_speaker_name=name[:100])

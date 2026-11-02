@@ -1,0 +1,18 @@
+[Unit]
+Description=Kurisu QQ login and transport supervisor
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/stickv/myllm
+ExecStart=/home/stickv/myllm/.venv/bin/python -m services.qq_supervisor
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

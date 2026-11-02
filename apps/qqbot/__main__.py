@@ -7,6 +7,7 @@ from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent, Message
 from nonebot.log import logger
 from nonebot.message import event_preprocessor
 from nonebot.exception import IgnoredException
+from starlette.responses import JSONResponse
 
 from apps.qqbot.router import Request, Router
 from apps.qqbot.background import run_plugin_task
@@ -15,6 +16,7 @@ from packages.core.db import Database
 from packages.core.napcat import NapCatClient
 from packages.core.notifications import Dispatcher
 from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
+from packages.core.qq_probe import probe
 
 
 def main():
@@ -31,6 +33,7 @@ def main():
 
     @driver.on_startup
     async def startup():
+        db.set_state("diagnostics", "onebot_connection", {"connected": False, "at": time.time()})
         async def background():
             while True:
                 try:
@@ -44,6 +47,16 @@ def main():
         for plugin in router.plugins:
             for task in plugin.background_tasks:
                 tasks.append(asyncio.create_task(run_plugin_task(router, plugin, task)))
+
+    @driver.on_bot_connect
+    async def qq_connected(bot: BaseBot):
+        if str(bot.self_id) == str(settings.bot_qq):
+            db.set_state("diagnostics", "onebot_connection", {"connected": True, "at": time.time()})
+
+    @driver.on_bot_disconnect
+    async def qq_disconnected(bot: BaseBot):
+        if str(bot.self_id) == str(settings.bot_qq):
+            db.set_state("diagnostics", "onebot_connection", {"connected": False, "at": time.time()})
 
     @driver.on_shutdown
     async def shutdown():
@@ -109,6 +122,11 @@ def main():
     @app.get("/healthz")
     async def health():
         return {"status": "running", "qq_configured": bool(settings.bot_qq and settings.owner_qq)}
+
+    @app.get("/readyz")
+    async def readiness():
+        result = await probe(settings, db)
+        return JSONResponse(result, status_code=200 if result["ready"] else 503)
 
     nonebot.run()
 

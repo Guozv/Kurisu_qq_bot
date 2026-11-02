@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from packages.core.chat import ChatService, ConversationScope
 from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.webchat import WebChatClient
+from packages.core.qq_probe import supervisor_status
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
@@ -170,4 +171,32 @@ class Router:
             counts = conn.execute("SELECT status,count(*) n FROM outbox GROUP BY status").fetchall()
         lines.append("通知队列：" + ", ".join(f"{r['status']}={r['n']}" for r in counts))
         lines.append("私聊通道：" + ("ChatGPT 网页" if self.web.enabled else "模型 API"))
+        supervisor = supervisor_status(self.db)
+        labels = {"online": "在线", "reconnecting": "恢复中", "transport_down": "消息连接异常",
+                  "reauth_required": "需要重新扫码", "core_unhealthy": "QQ 核心异常",
+                  "wrong_account": "登录账号不符", "unknown": "原因待确认", "maintenance": "维护中",
+                  "not_started": "未运行"}
+        lines.append("QQ 监管：" + labels.get(supervisor.get("status"), "状态待确认"))
+        reason = supervisor.get("reason")
+        if isinstance(reason, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", reason):
+            lines.append("最近状态原因：" + reason)
+        since = supervisor.get("since")
+        if isinstance(since, (int, float)) and since > 0:
+            lines.append(f"该状态已持续 {max(0, int(now - since))} 秒")
+        recovered = supervisor.get("last_recovered_at")
+        if isinstance(recovered, (int, float)) and recovered > 0:
+            lines.append(f"最近恢复：{max(0, int(now - recovered))} 秒前")
+        mail = supervisor.get("mail_status", "unconfigured")
+        if isinstance(mail, dict):
+            mail = mail.get("status", "unconfigured")
+        mail_labels = {"unconfigured": "未配置", "config_error": "配置错误", "idle": "已配置",
+                       "ready": "已配置", "sent": "已发送", "pending": "待发送", "retry": "等待重试",
+                       "uncertain": "发送结果待核实", "failed": "发送失败"}
+        lines.append("邮件告警：" + mail_labels.get(mail, "状态待确认"))
+        counts = supervisor.get("recovery_counts")
+        if isinstance(counts, dict):
+            values = [f"{name}={counts[name]}" for name in ("qqbot", "napcat")
+                      if isinstance(counts.get(name), int) and counts[name] >= 0]
+            if values:
+                lines.append("自动恢复次数：" + ", ".join(values))
         return "\n".join(lines)

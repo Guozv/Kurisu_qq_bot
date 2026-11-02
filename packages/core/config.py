@@ -38,8 +38,8 @@ class Settings(BaseSettings):
     gmail_query: str = "in:inbox -category:promotions -category:social -in:spam -in:trash"
     gmail_poll_seconds: float = Field(default=60, ge=1)
     gmail_summary_threshold: int = Field(default=1200, ge=100)
-    gmail_client_file: Path = Path("secrets/gmail-client.json")
-    gmail_token_file: Path = Path("secrets/gmail-token.json")
+    gmail_client_file: Path = Path("secrets/gmail/gmail-client.json")
+    gmail_token_file: Path = Path("secrets/gmail/gmail-token.json")
     ddl_enabled: bool = True
     ddl_poll_seconds: float = Field(default=15, ge=1)
     steam_enabled: bool = True

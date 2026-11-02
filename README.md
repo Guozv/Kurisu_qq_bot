@@ -39,7 +39,7 @@ WebUI 登录令牌在服务器 `.env` 的 `NAPCAT_WEBUI_TOKEN`。扫码登录机
 
 ## 连接 Gmail
 
-在 Google Cloud 项目启用 Gmail API，创建 **Desktop app** 类型 OAuth 客户端，把下载的 JSON 放到服务器 `secrets/gmail-client.json`，权限设为 600。仅申请 `gmail.readonly`。Google 外部应用若停留在 Testing，Gmail 刷新令牌通常七天到期；个人长期使用需正确配置发布状态及授权。
+在 Google Cloud 项目启用 Gmail API，创建 **Desktop app** 类型 OAuth 客户端，把下载的 JSON 放到服务器 `secrets/gmail/gmail-client.json`，权限设为 600。仅申请 `gmail.readonly`。Google 外部应用若停留在 Testing，Gmail 刷新令牌通常七天到期；个人长期使用需正确配置发布状态及授权。
 
 保持上面的 18080 SSH 转发，在服务器运行：
 
@@ -48,7 +48,7 @@ cd /home/stickv/myllm
 .venv/bin/python -m services.gmail_notifier.auth --no-browser
 ```
 
-在自己电脑浏览器打开终端给出的 Google 授权地址。回调成功后令牌保存到 `secrets/gmail-token.json`。执行 `docker compose restart gmail`。首次运行只建立基线，不推送历史积压邮件。授权撤销时会暂停收信并私聊提示重新授权。
+在自己电脑浏览器打开终端给出的 Google 授权地址。回调成功后令牌保存到 `secrets/gmail/gmail-token.json`。执行 `docker compose restart gmail`。首次运行只建立基线，不推送历史积压邮件。授权撤销时会暂停收信并私聊提示重新授权。旧版默认凭据路径由 `scripts.manage prepare` 安全复制到新目录并更新配置，保留旧文件、不覆盖新文件；自定义路径需位于容器可见的专用目录。
 
 默认筛选为收件箱，排除促销、社交、垃圾邮件和回收站。修改 `GMAIL_QUERY` 可使用 Gmail 原生筛选语法，例如增加 `from:example.com`、`subject:作业` 或 `label:通知`。长正文超过 1,200 字符时发送给你配置的模型做中文摘要；附件不下载，摘要失败发送正文预览。
 
@@ -147,6 +147,29 @@ docker compose up -d --no-build --force-recreate qqbot chatgpt-web
 只修改插件时，重新发布并重建 qqbot；修改独立服务时，只重建、重启该服务。共享库变更需重建所有使用它的应用服务。
 
 ## 维护、备份与回滚
+
+### QQ 在线监管与邮件告警
+
+QQ 监管独立运行在宿主机 `stickv` 的用户服务中，每 15 秒核对 QQ 账号、真实在线状态、OneBot 连接及容器状态。`/healthz` 表示进程存活，`/readyz` 仅在 QQ 账号正确且消息连接正常时返回 200；QQ 掉线时返回 503。主人私聊 `/status` 或在服务器执行 `.venv/bin/python -m scripts.manage qq-status` 可查看真实状态、最近恢复记录与邮件配置情况。
+
+```bash
+bash deploy/install-supervisor.sh
+systemctl --user status kurisu-qq-supervisor.service
+.venv/bin/python -m services.qq_supervisor --report
+```
+
+连续三次异常确认故障；从首次离线起，先给 NapCat 内置恢复 90 秒。连接问题只恢复 qqbot，确认 QQ 核心异常才恢复 NapCat，每组件 30 分钟内最多自动重启一次。原生重连期间等待其完成，授权失效会保持“需要扫码”，不会循环登录或清空缓存。QQ 已重新认证但消息连接未恢复时，会单独继续修复消息连接。未知错误记录为未知，不推断重复登录或账号风控。普通应用发布和回滚默认只操作应用服务，通过维护租约和部署锁抑制监管恢复操作，保留 NapCat 会话。
+
+SMTP 配置仅在宿主机 `secrets/qq-alert-mail.env` 中，权限须为 600，发件人为 `3772656164@qq.com`，收件人为 `1602427689@qq.com`。安装脚本只生成空授权码模板，不覆盖已有配置。在机器人 QQ 邮箱开启 SMTP 后填写 `SMTP_AUTH_CODE`（邮箱授权码），监管会自动重载，无需重启 QQ。普通应用容器只挂载 Gmail 专用凭据目录，不挂载该 SMTP 文件。[QQ 邮箱授权说明](https://help.mail.qq.com/detail/106/985)
+
+```bash
+# 填好授权码后，显式排队一封测试邮件；实际发送结果通过 qq-status 查看。
+.venv/bin/python -m services.qq_supervisor --mail-test
+```
+
+需要扫码或离线超过两分钟时，邮件队列独立发送告警；同一故障去重，恢复后在此前告警已发送或结果不确定时发一封恢复通知。缺授权码明确显示 `unconfigured`，不消耗发送次数；已确认未提交的失败最多尝试三次，提交后确认丢失标记 `uncertain`，避免盲目重发。恢复时取消过时的待发告警。邮件只包含故障时间、原因分类和本机授权入口说明，不含聊天、密码或登录二维码。
+
+观测记录保留七天，报告中的无探测时间段计为未知，不计作在线。部署后先持续观察 48 小时，邮件送达及真实 QQ 收发需分别验收。服务端撤销登录授权时仍可能需要手机扫码；记录失效证据，不承诺永久免扫码。停止监管可执行 `systemctl --user stop kurisu-qq-supervisor.service`，QQ 和后台任务继续独立运行。
 
 ```bash
 docker compose ps

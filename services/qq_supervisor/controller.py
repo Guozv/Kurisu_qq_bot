@@ -5,6 +5,7 @@ import math
 import re
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from .models import Probe, SupervisorPolicy
 
@@ -114,14 +115,13 @@ class RecoveryController:
     def _alert(self, kind, reason, now):
         incident = self.engine["incident_id"]
         elapsed = max(0, int(now - self.engine["first_failure_at"]))
-        text = (f"Kurisu QQ Bot：{kind}\n"
-                f"故障编号：{incident}\n原因分类：{safe_code(reason)}\n已持续：{elapsed} 秒。\n")
+        fault_time = datetime.fromtimestamp(self.engine["first_failure_at"], timezone(timedelta(hours=8)))
+        text = ("Kurisu QQ Bot 登录与连接提醒\n机器人 QQ：3772656164\n"
+                f"故障时间：{fault_time:%Y-%m-%d %H:%M:%S} UTC+8\n已持续：{elapsed} 秒。\n")
         if kind == "reauth_required":
-            text += ("需要在手机 QQ 确认登录。保持 SSH 转发后访问服务器本机 NapCat 管理页查看登录入口。\n"
-                     "ssh -N -L 16099:127.0.0.1:16099 stickv@10.126.126.3\n"
-                     "浏览器地址：http://127.0.0.1:16099/webui\n")
+            text += "当前登录需要重新确认。请用机器人 QQ 扫描邮件中的二维码，再在手机上确认登录。\n"
         else:
-            text += "监管服务正在监测连接与有限恢复，请查看服务器 qq-status。\n"
+            text += "QQ 连接暂时异常，监管服务正在检查并尝试有限恢复；恢复后会另发通知。\n"
         self.mail.enqueue(incident, kind, text)
 
     async def _drain_action(self, now):

@@ -91,12 +91,14 @@ async def run(root, *, once=False, observe_only=False):
     # Construct the mail dispatcher only after obtaining process ownership.
     lock = acquire_lock(root)
     from .mail import MailDispatcher
+    from .login_qr import LoginQRProvider
     from .probes import HostProbe
 
     settings = Settings()
     db = Database(settings.database_path)
     adapter = HostProbe(root, db, settings)
-    mail = MailDispatcher(db, root / "secrets" / "qq-alert-mail.env")
+    mail = MailDispatcher(db, root / "secrets" / "qq-alert-mail.env",
+                          qr_provider=LoginQRProvider(root, db, settings))
     controller = RecoveryController(db, adapter, mail, recovery_enabled=not (observe_only or once))
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -121,6 +123,10 @@ async def run(root, *, once=False, observe_only=False):
                 if request.get("id") and request["id"] != db.get_state("qq_supervisor", "last_mail_test_id"):
                     mail.enqueue(request["id"], "test", "Kurisu QQ Bot 独立邮件告警测试。此邮件不依赖 QQ 登录状态。")
                     db.set_state("qq_supervisor", "last_mail_test_id", request["id"])
+                qr_request = db.get_state("qq_supervisor", "qr_mail_request", {})
+                if qr_request.get("id") and qr_request["id"] != db.get_state("qq_supervisor", "last_qr_mail_request_id"):
+                    mail.enqueue(qr_request["id"], "reauth_required", "请用机器人 QQ 扫描邮件中的登录二维码并在手机确认。")
+                    db.set_state("qq_supervisor", "last_qr_mail_request_id", qr_request["id"])
                 result = await mail.tick()
                 db.set_state("qq_supervisor", "mail", {"at": time.time(), **mail.status(), "last_tick": result})
             except Exception as exc:
@@ -162,6 +168,7 @@ def main():
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--report", action="store_true")
     parser.add_argument("--mail-test", action="store_true")
+    parser.add_argument("--login-qr-mail", action="store_true", help="Queue a fresh login QR email when QQ needs authorization")
     args = parser.parse_args()
     root = args.root.resolve()
     os.chdir(root)
@@ -169,9 +176,12 @@ def main():
     if args.prepare_mail:
         prepare_mail(root)
         return
-    if args.status or args.report or args.mail_test:
+    if args.status or args.report or args.mail_test or args.login_qr_mail:
         db = Database(Settings().database_path)
-        if args.mail_test:
+        if args.login_qr_mail:
+            db.set_state("qq_supervisor", "qr_mail_request", {"id": "qr-" + uuid.uuid4().hex, "at": time.time()})
+            print("Login QR email queued; it will be cancelled if QQ is already online.")
+        elif args.mail_test:
             db.set_state("qq_supervisor", "mail_test_request", {"id": "test-" + uuid.uuid4().hex, "at": time.time()})
             print("Mail test queued; inspect qq-status for the actual result.")
         elif args.report:

@@ -16,7 +16,7 @@ from services.qq_supervisor.probes import CommandResult, HostProbe
 
 
 class Mail:
-    def __init__(self, *args):
+    def __init__(self, *args, **kwargs):
         self.queued = {}
         self.sends = 0
 
@@ -150,7 +150,7 @@ async def test_runtime_diagnostic_modes_never_restart_or_send_mail_and_release_l
             return True
 
     class FakeMail(Mail):
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             super().__init__()
             instances.append(self)
 

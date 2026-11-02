@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import inspect
 import io
+import math
 import os
 import re
 import smtplib
@@ -13,6 +15,7 @@ import stat
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.policy import SMTP
 from email.utils import formatdate
@@ -38,6 +41,7 @@ CREATE TABLE IF NOT EXISTS qq_mail_outbox (
    CHECK(status IN ('pending','sending','sent','cancelled','failed','uncertain')),
  created_at REAL NOT NULL, updated_at REAL NOT NULL,
  attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL DEFAULT 0,
+ qr_failures INTEGER NOT NULL DEFAULT 0,
  last_error TEXT,
  UNIQUE(incident_id,kind)
 );
@@ -53,6 +57,30 @@ class SMTPConfig:
     auth_code: str = field(default="", repr=False)
     from_address: str = SENDER
     to_address: str = RECIPIENT
+
+
+@dataclass(frozen=True)
+class LoginQR:
+    png: bytes = field(repr=False)
+    generated_at: float
+
+    def __post_init__(self):
+        if (not isinstance(self.png, bytes) or not self.png.startswith(b"\x89PNG\r\n\x1a\n")
+                or not 24 <= len(self.png) <= 512 * 1024):
+            raise ValueError("Invalid QQ login PNG")
+        if (not isinstance(self.generated_at, (int, float)) or isinstance(self.generated_at, bool)
+                or not math.isfinite(self.generated_at) or not 0 < self.generated_at < 253402300799):
+            raise ValueError("Invalid QQ login generation time")
+
+
+QR_REASONS = {"already_online", "qr_unavailable", "qr_refresh_failed", "qr_read_failed",
+              "qr_invalid", "qr_stale", "qr_timeout", "qr_wrong_account", "qr_unauthorized"}
+
+
+class QrUnavailable(Exception):
+    def __init__(self, reason="qr_unavailable"):
+        self.reason = reason if reason in QR_REASONS else "qr_unavailable"
+        super().__init__(self.reason)
 
 
 class MailKnownFailure(Exception):
@@ -111,12 +139,52 @@ def _load_config(path):
     return config
 
 
-def _send_smtp(config, subject, body, message_id):
+def _qr_contents(body, login_qr):
+    stamp = datetime.fromtimestamp(login_qr.generated_at, timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S UTC+8")
+    # The old alert body contained internal routes/commands. Only a human-readable
+    # event timestamp is reused; the primary email is a complete scanning flow.
+    event_time = None
+    for line in body.splitlines():
+        if re.match(r"^(?:故障时间|发生时间|检测时间|开始时间)[：:]", line.strip()):
+            match = re.search(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d)?(?: UTC\+8)?", line)
+            if match:
+                event_time = match.group(0)
+                break
+    event = f"故障时间：{event_time}\n" if event_time else ""
+    text = ("QQ 机器人 3772656164 需要重新扫码登录。\n"
+            "请使用机器人账号 3772656164 的手机 QQ 扫描邮件里的二维码，并在手机确认。\n"
+            f"{event}二维码生成时间：{stamp}\n"
+            "二维码短时有效。看不到正文图片时，请打开附件 qq-login-qr.png。\n"
+            "如果二维码已过期，请回到当前助手对话里说“刷新二维码”，获取新的图片。\n")
+    cid = "qq-login-qr-" + hashlib.sha256(login_qr.png).hexdigest()[:20] + "@kurisu.local"
+    event_html = f"<p>故障时间：{html.escape(event_time)}</p>" if event_time else ""
+    markup = ("<!doctype html><html><body>"
+              "<p><strong>QQ 机器人 3772656164 需要重新扫码登录。</strong></p>"
+              "<p>请使用机器人账号 <strong>3772656164</strong> 的手机 QQ 扫描下面的二维码，并在手机确认。</p>"
+              f"{event_html}<p><img src=\"cid:{cid}\" alt=\"QQ 登录二维码\" width=\"260\" height=\"260\"></p>"
+              f"<p>二维码生成时间：{html.escape(stamp)}</p>"
+              "<p>二维码短时有效。看不到正文图片时，请打开附件 <strong>qq-login-qr.png</strong>。</p>"
+              "<p>如果二维码已过期，请回到当前助手对话里说“刷新二维码”，获取新的图片。</p>"
+              "</body></html>")
+    return text, markup, cid
+
+
+def _send_smtp(config, subject, body, message_id, *, login_qr=None):
     message = EmailMessage()
     message["From"], message["To"] = config.from_address, config.to_address
     message["Subject"], message["Message-ID"] = subject, message_id
     message["Date"] = formatdate(usegmt=True)
-    message.set_content(body, charset="utf-8", cte="base64")
+    if login_qr is None:
+        message.set_content(body, charset="utf-8", cte="base64")
+    else:
+        if not isinstance(login_qr, LoginQR):
+            raise MailKnownFailure("invalid_login_qr")
+        text, markup, cid = _qr_contents(body, login_qr)
+        message.set_content(text, charset="utf-8", cte="base64")
+        message.add_alternative(markup, subtype="html", charset="utf-8", cte="base64")
+        message.get_payload()[-1].add_related(login_qr.png, maintype="image", subtype="png",
+                                             cid="<" + cid + ">", disposition="inline")
+        message.add_attachment(login_qr.png, maintype="image", subtype="png", filename="qq-login-qr.png")
     raw = message.as_bytes(policy=SMTP)
     raw = re.sub(br"(?m)^\.", b"..", raw)
     if not raw.endswith(b"\r\n"):
@@ -166,13 +234,17 @@ def _send_smtp(config, subject, body, message_id):
 
 
 class MailDispatcher:
-    def __init__(self, db, config_file, *, clock=time.time, sender=None):
+    def __init__(self, db, config_file, *, clock=time.time, sender=None, qr_provider=None):
         self.db, self.config_file, self.clock = db, Path(config_file), clock
         self.sender = sender or _send_smtp
+        self.qr_provider = qr_provider
         self._lock = asyncio.Lock()
         db.execute_script(SCHEMA)
         # The supervisor acquires its process lock before constructing us.
         with db.transaction() as conn:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(qq_mail_outbox)")}
+            if "qr_failures" not in columns:
+                conn.execute("ALTER TABLE qq_mail_outbox ADD COLUMN qr_failures INTEGER NOT NULL DEFAULT 0")
             conn.execute("UPDATE qq_mail_outbox SET status='uncertain',last_error='interrupted_send',updated_at=? "
                          "WHERE status='sending'", (clock(),))
 
@@ -237,6 +309,40 @@ class MailDispatcher:
                 "queue_counts": {state: counts[state] for state in sorted(STATES)},
                 "last_error": error or health.get("last_error")}
 
+    async def _fresh_qr(self):
+        try:
+            value = self.qr_provider()
+            qr = await asyncio.wait_for(value, timeout=15) if inspect.isawaitable(value) else value
+            if not isinstance(qr, LoginQR):
+                raise QrUnavailable("qr_invalid")
+            age = self.clock() - qr.generated_at
+            if age < -5 or age > 90:
+                raise QrUnavailable("qr_stale")
+            return qr
+        except QrUnavailable:
+            raise
+        except TimeoutError:
+            raise QrUnavailable("qr_timeout") from None
+        except Exception:
+            raise QrUnavailable("qr_unavailable") from None
+
+    def _qr_failed(self, row, reason):
+        now = self.clock()
+        with self.db.transaction() as conn:
+            current = conn.execute("SELECT status,qr_failures FROM qq_mail_outbox WHERE id=?", (row["id"],)).fetchone()
+            if current is None or current["status"] != "pending":
+                status, reason = "cancelled", "incident_recovered"
+            else:
+                failures = current["qr_failures"] + (reason != "already_online")
+                if reason == "already_online":
+                    status, next_attempt = "cancelled", 0
+                else:
+                    status = "failed" if failures >= 3 else "pending"
+                    next_attempt = now + (15 if failures == 1 else 30)
+                conn.execute("UPDATE qq_mail_outbox SET status=?,qr_failures=?,next_attempt=?,last_error=?,updated_at=? WHERE id=?",
+                             (status, failures, next_attempt, reason, now, row["id"]))
+        return self._record("qr_retrying" if status == "pending" else status, reason)
+
     async def tick(self):
         async with self._lock:
             config, status, error = self._configuration()
@@ -257,14 +363,25 @@ class MailDispatcher:
                     "WHERE prior.incident_id=ready.incident_id AND prior.kind IN ('offline','reauth_required') "
                     "AND prior.status IN ('sent','uncertain'))) ORDER BY ready.created_at,ready.id LIMIT 1", (now,),
                 ).fetchone()
-                if row is not None:
-                    conn.execute("UPDATE qq_mail_outbox SET status='sending',attempts=attempts+1,updated_at=? WHERE id=?",
-                                 (now, row["id"]))
             if row is None:
                 return self._record("idle")
+            login_qr = None
+            if row["kind"] == "reauth_required" and self.qr_provider is not None:
+                try:
+                    login_qr = await self._fresh_qr()
+                except QrUnavailable as exc:
+                    return self._qr_failed(row, exc.reason)
+            # Recovery may have arrived while fetching a QR; never send a stale
+            # login prompt after the pending notification has been cancelled.
+            with self.db.transaction() as conn:
+                changed = conn.execute("UPDATE qq_mail_outbox SET status='sending',attempts=attempts+1,updated_at=? "
+                                       "WHERE id=? AND status='pending'", (now, row["id"])).rowcount
+            if not changed:
+                return self._record("cancelled", "incident_recovered")
             status, error, next_attempt = "sent", None, 0
             try:
-                result = await asyncio.to_thread(self.sender, config, row["subject"], row["body"], row["message_id"])
+                options = {"login_qr": login_qr} if login_qr is not None else {}
+                result = await asyncio.to_thread(self.sender, config, row["subject"], row["body"], row["message_id"], **options)
                 if inspect.isawaitable(result):
                     await result
             except MailKnownFailure as exc:

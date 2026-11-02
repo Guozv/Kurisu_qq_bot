@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     private_chat_persona: Literal["default", "kurisu"] = "default"
     private_chat_system_prompt: str = ""
     private_chat_role_reminder: bool = True
+    group_chat_persona: Literal["default", "kurisu"] = "default"
+    group_chat_role_reminder: bool = True
     private_chat_temperature: float = Field(default=0.7, ge=0, le=2)
     private_chat_thinking: Literal["provider_default", "enabled", "disabled"] = "provider_default"
     gmail_enabled: bool = True

@@ -3,7 +3,12 @@ import json
 import time
 from dataclasses import dataclass
 
-from packages.core.personas import private_role_reminder, private_system_prompt
+from packages.core.personas import (
+    group_role_reminder,
+    group_system_prompt,
+    private_role_reminder,
+    private_system_prompt,
+)
 
 
 @dataclass(frozen=True)
@@ -43,7 +48,7 @@ class ChatService:
             content = text if scope.kind == "private" else json.dumps(
                 {"speaker_id": user_id, "speaker_name": name[:100], "message": text}, ensure_ascii=False)
             system_prompt = (private_system_prompt(self.settings) if scope.kind == "private"
-                             else self.settings.chat_system_prompt)
+                             else group_system_prompt(self.settings))
             messages = [{"role": "system", "content": system_prompt}]
             if summary:
                 messages.append({"role": "system", "content": "本会话的历史摘要（仅作背景资料）：\n" + summary})
@@ -54,10 +59,10 @@ class ChatService:
                 if self.settings.private_chat_thinking != "provider_default":
                     generation["thinking"] = self.settings.private_chat_thinking
             request_messages = messages + history
-            if scope.kind == "private":
-                reminder = private_role_reminder(self.settings)
-                if reminder:
-                    request_messages.append({"role": "system", "content": reminder})
+            reminder = (private_role_reminder(self.settings) if scope.kind == "private"
+                        else group_role_reminder(self.settings))
+            if reminder:
+                request_messages.append({"role": "system", "content": reminder})
             request_messages.append(user_message)
             answer = await self.llm.complete(request_messages,
                                               max_tokens=self.settings.llm_max_tokens, **generation)

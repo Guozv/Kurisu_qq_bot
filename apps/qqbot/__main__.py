@@ -90,7 +90,9 @@ def main():
         parts_total = (len(answer) + 3499) // 3500
         try:
             for i in range(0, len(answer), 3500):
-                await bot.send(event, Message(MessageSegment.text(answer[i:i + 3500])))
+                first_group_part = isinstance(event, GroupMessageEvent) and i == 0
+                await bot.send(event, Message(MessageSegment.text(answer[i:i + 3500])),
+                               reply_message=first_group_part, at_sender=first_group_part)
                 parts_sent += 1
         except Exception as exc:
             # No blind retry: the API response might have been lost after delivery.

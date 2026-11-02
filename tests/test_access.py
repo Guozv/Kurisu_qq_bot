@@ -80,7 +80,11 @@ async def test_owner_private_and_two_groups_keep_distinct_history(router):
     assert "alpha-secret" in prompt
     assert "private-secret" not in prompt
     assert "beta-secret" not in prompt
-    assert len(router.llm.calls[-1]) == 4  # system, first user/answer, new user
+    current = router.llm.calls[-1]
+    assert [message["role"] for message in current] == ["system", "user", "assistant", "system", "user"]
+    previous_reply = json.loads(current[2]["content"])
+    assert previous_reply["reply_to_speaker_id"] == 901
+    assert previous_reply["message"] == "模型答复"
 
 
 @pytest.mark.parametrize("command", ["/status", "/feature gmail off", "/group allow 300", "/ddl list", "/steam subscribe 100"])

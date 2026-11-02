@@ -75,7 +75,10 @@ async def test_enabling_group_persona_keeps_prior_group_messages_and_summary(tmp
     messages, _ = llm.calls[-1]
     assert messages[0]["content"] == KURISU_SYSTEM_PROMPT
     assert "earlier-group-summary" in messages[1]["content"]
-    assert messages[2:4] == history
+    assert messages[2] == history[0]
+    previous_reply = json.loads(messages[3]["content"])
+    assert previous_reply["reply_to_speaker_id"] == 901
+    assert previous_reply["message"] == history[1]["content"]
     assert messages[-2]["content"] == group_role_reminder(settings)
     with db.transaction() as conn:
         row = conn.execute("SELECT summary,messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()
@@ -113,7 +116,9 @@ async def test_default_group_and_disabled_reminder_have_no_extra_role_message(tm
     assert group_system_prompt(settings) == expected
     assert group_role_reminder(settings) == ""
     assert messages[0] == {"role": "system", "content": expected}
-    assert len(messages) == 2
+    assert len(messages) == 3
+    assert messages[-2]["role"] == "system"
+    assert "current_speaker" in messages[-2]["content"]
 
 
 async def test_group_role_context_is_not_persisted_or_sent_to_summary(tmp_path):

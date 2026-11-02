@@ -76,7 +76,8 @@ async def test_two_group_contexts_never_receive_private_role_reminder(tmp_path):
     await chat.reply(ConversationScope(800, "group", 100), 901, "甲", "甲群内容")
     await chat.reply(ConversationScope(800, "group", 200), 902, "乙", "乙群内容")
     for messages, _ in llm.calls:
-        assert len(messages) == 2
+        assert [message["role"] for message in messages] == ["system", "system", "user"]
+        assert "current_speaker" in messages[-2]["content"]
         assert messages[0] == {"role": "system", "content": settings.chat_system_prompt}
         assert reminder not in json.dumps(messages, ensure_ascii=False)
         assert "牧濑红莉栖" not in json.dumps(messages, ensure_ascii=False)

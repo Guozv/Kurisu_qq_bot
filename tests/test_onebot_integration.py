@@ -47,20 +47,25 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             async with connect(url, additional_headers={"X-Self-ID": "100"}):
                 pass
         async with connect(url, additional_headers={"X-Self-ID": "100", "Authorization": f"Bearer {token}"}) as ws:
+            message_serial = int(time.time() * 1000)
+
             async def event(text, group=False, at=False, sender=200, missing_font=False):
+                nonlocal message_serial
+                message_serial += 1
                 segments = ([{"type": "at", "data": {"qq": "100"}}] if at else [])
                 segments.append({"type": "text", "data": {"text": text}})
                 data = {"time": int(time.time()), "self_id": 100, "post_type": "message",
                         "message_type": "group" if group else "private", "sub_type": "normal" if group else "friend",
-                        "message_id": int(time.time() * 1000), "user_id": sender, "message": segments,
+                        "message_id": message_serial, "user_id": sender, "message": segments,
                         "raw_message": text, "font": 0, "sender": {"user_id": sender, "nickname": "test"}}
                 if missing_font:
                     data.pop("font")
                 if group:
                     data["group_id"] = 300
                 await ws.send(json.dumps(data))
+                return data["message_id"]
 
-            async def reply(reject_send=False):
+            async def reply(reject_send=False, return_segments=False):
                 while True:
                     packet = json.loads(await asyncio.wait_for(ws.recv(), 3))
                     action = packet.get("action")
@@ -74,10 +79,13 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
                     await ws.send(json.dumps({"status": "failed" if rejected else "ok", "retcode": 1200 if rejected else 0,
                                               "data": data, "echo": packet.get("echo")}))
                     if action in {"send_private_msg", "send_group_msg", "send_msg"}:
-                        return "".join(s["data"].get("text", "") for s in packet["params"]["message"])
+                        segments = packet["params"]["message"]
+                        return segments if return_segments else "".join(s["data"].get("text", "") for s in segments)
 
             await event("/help")
-            assert "/ddl" in await reply()
+            segments = await reply(return_segments=True)
+            assert "/ddl" in "".join(s["data"].get("text", "") for s in segments)
+            assert not any(s["type"] in {"reply", "at"} for s in segments)
             async def diagnostic_stage(expected):
                 for _ in range(100):
                     with sqlite3.connect(tmp_path / "bot.sqlite3") as db:
@@ -95,8 +103,26 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             assert "raw_message" not in meta and "nickname" not in meta
             await event("/ddl list")
             assert "DDL" in await reply()
-            await event("/ping", group=True, at=True)
-            assert "pong" in await reply()
+            group_message = await event("/ping", group=True, at=True)
+            segments = await reply(return_segments=True)
+            assert "pong" in "".join(s["data"].get("text", "") for s in segments)
+            assert [s for s in segments if s["type"] == "reply"] == [
+                {"type": "reply", "data": {"id": str(group_message)}},
+            ]
+            assert [s for s in segments if s["type"] == "at"] == [
+                {"type": "at", "data": {"qq": "200"}},
+            ]
+            # Two queued members' replies must reference their own triggering events.
+            expected = {
+                str(await event("/ping", group=True, at=True, sender=201)): "201",
+                str(await event("/ping", group=True, at=True, sender=202)): "202",
+            }
+            for _ in range(2):
+                segments = await reply(return_segments=True)
+                quote = [s["data"]["id"] for s in segments if s["type"] == "reply"]
+                mention = [s["data"]["qq"] for s in segments if s["type"] == "at"]
+                assert len(quote) == 1 and mention == [expected.pop(quote[0])]
+            assert not expected
             await event("/ping", group=True)
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(ws.recv(), 0.2)

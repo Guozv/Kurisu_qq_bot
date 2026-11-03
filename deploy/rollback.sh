@@ -15,7 +15,7 @@ if [ "${#targets[@]}" -eq 0 ]; then
 fi
 for service in "${targets[@]}"; do
     case "$service" in
-        qqbot|gmail|ddl|steam|maintenance|chatgpt-web) ;;
+        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech) ;;
         *) echo "Unsupported application service: $service" >&2; exit 2 ;;
     esac
 done

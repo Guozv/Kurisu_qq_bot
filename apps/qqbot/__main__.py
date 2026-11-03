@@ -16,6 +16,7 @@ from packages.core.db import Database
 from packages.core.napcat import NapCatClient
 from packages.core.notifications import Dispatcher
 from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
+from packages.core.media import extract_media
 from packages.core.qq_probe import probe
 
 
@@ -87,7 +88,7 @@ def main():
                           kind="group" if group else "private", target_id=event.group_id if group else event.user_id,
                           text=event.get_plaintext(), addressed=event.is_tome(),
                           nickname=event.sender.card or event.sender.nickname or str(event.user_id),
-                          message_id=event.message_id)
+                          message_id=event.message_id, attachments=extract_media(event.message))
             answer = await router.handle(req)
         except Exception as exc:
             handler_error = type(exc).__name__

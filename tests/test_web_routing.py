@@ -108,7 +108,8 @@ async def test_web_commands_never_available_in_group(app, command, user_id):
 async def test_web_management_and_help_stay_private(app):
     router, bridge = app
     assert "/web" in await router.handle(req("/help"))
-    assert "/web" not in await router.handle(req("/help", kind="group", target_id=100))
+    group_help = await router.handle(req("/help", kind="group", target_id=100))
+    assert not any(line.startswith("/web ") for line in group_help.splitlines())
     assert "网页" in await router.handle(req("/status"))
     assert "已就绪" in await router.handle(req("/web status"))
     assert "已绑定" in await router.handle(req(f"/web bind {URL}"))

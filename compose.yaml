@@ -88,6 +88,38 @@ services:
       timeout: 5s
       retries: 3
 
+  speech:
+    image: kurisu-speech:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.speech
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+    restart: unless-stopped
+    init: true
+    mem_limit: 2g
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      SPEECH_ACCESS_TOKEN: ${SPEECH_ACCESS_TOKEN:?Run prepare first}
+      SPEECH_MODEL_DIR: /app/models
+      SPEECH_THREADS: ${SPEECH_THREADS:-2}
+      SPEECH_MAX_AUDIO_BYTES: ${SPEECH_MAX_AUDIO_BYTES:-10485760}
+      SPEECH_TIMEOUT_SECONDS: ${SPEECH_TIMEOUT_SECONDS:-60}
+    volumes:
+      - ./data/speech-model:/app/models:ro
+    tmpfs:
+      - /tmp:size=268435456,mode=1777
+    logging: *logging
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      start_period: 60s
+      retries: 3
+
   chatgpt-web:
     image: kurisu-chatgpt-web:${RELEASE_TAG:-local}
     build:

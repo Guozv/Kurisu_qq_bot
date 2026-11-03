@@ -1,11 +1,14 @@
 import re
 import time
+import asyncio
 from dataclasses import dataclass, field
 
 from packages.core.chat import ChatService, ConversationScope
 from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.webchat import WebChatClient
 from packages.core.qq_probe import supervisor_status
+from packages.core.media import MediaRef, MediaUnavailable
+from packages.core.websearch import SearchUnavailable, should_search
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
@@ -22,6 +25,7 @@ class Request:
     addressed: bool = True
     nickname: str = ""
     message_id: int | str | None = None
+    attachments: tuple[MediaRef, ...] = field(default=(), repr=False)
 
 
 @dataclass
@@ -57,26 +61,36 @@ class Router:
         self.steam = SteamService(settings, db)
         self.web = web or WebChatClient(settings, db)
         self.plugins = load_plugins()
+        self.request_locks = {}
 
     @property
     def groups(self):
         return self.db.get_state("access", "groups", self.settings.group_ids)
 
-    async def handle(self, req: Request):
+    def _permitted(self, req):
         if req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id:
-            return None
+            return False
         owner = req.user_id == self.settings.owner_qq
         if req.kind == "private":
-            if not owner:
-                return None
-        elif req.kind == "group":
-            if req.target_id not in self.groups or not req.addressed:
-                return None
-        else:
+            return owner
+        return req.kind == "group" and req.target_id in self.groups and req.addressed
+
+    async def handle(self, req: Request):
+        if not self._permitted(req):
             return None
+        scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+        lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
+        async with lock:
+            # An owner can revoke group access while a slow voice request is queued.
+            if not self._permitted(req):
+                return None
+            return await self._handle_authorized(req)
+
+    async def _handle_authorized(self, req):
+        owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
-        if not text:
-            return "请发送文字消息。"
+        if not text and not req.attachments:
+            return "请发送文字、图片或语音。"
         if len(text) > 6000:
             return "消息过长，请控制在 6,000 字符以内。"
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
@@ -85,6 +99,10 @@ class Router:
         command = {"帮助": "help", "状态": "status", "清空记忆": "reset"}.get(command, command)
         private_owner = owner and req.kind == "private"
         web_private = private_owner and self.web.enabled
+        if req.attachments and not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
+            return "图片和语音聊天功能已关闭。"
+        if req.attachments and web_private:
+            return "图片和语音目前通过模型 API 处理，请先发送 /web off 切换聊天通道。"
         if command in {"help", "帮助"}:
             lines = ["QQ助手命令：", "/reset — 查看网页会话重置方式" if web_private else "/reset — 清空当前会话记忆"]
             for plugin in self.plugins:
@@ -144,12 +162,23 @@ class Router:
                 return "参数不正确，请查看 /help。"
             except LLMUnavailable as exc:
                 return str(exc)
-        natural_ddl = ("提醒我" in text or "ddl" in text.lower() or
-                       (re.search(r"明天|后天|下周|本周|周[一二三四五六日天]|\d+[月日号]", text)
-                        and re.search(r"交|提交|完成|截止|提醒", text)))
+        prepared = None
+        intent_text = text
+        if req.attachments:
+            try:
+                prepared = await self.chat.media.prepare(scope, req.attachments)
+            except MediaUnavailable as exc:
+                return str(exc)
+            if prepared.transcript:
+                intent_text = (text + "\n\n语音转写：" + prepared.transcript) if text else prepared.transcript
+        personal_ddl = re.search(r"(?:我的|我们|咱们).{0,12}(?:DDL|截止日期|待办|提醒)", intent_text, re.I)
+        network_intent = should_search(intent_text) and not personal_ddl
+        natural_ddl = not network_intent and ("提醒我" in intent_text or "ddl" in intent_text.lower() or
+                       (re.search(r"明天|后天|下周|本周|周[一二三四五六日天]|\d+[月日号]", intent_text)
+                        and re.search(r"交|提交|完成|截止|提醒", intent_text)))
         if private_owner and not web_private and natural_ddl and self.db.get_state("features", "ddl", self.settings.ddl_enabled):
             try:
-                return await self.reminders.handle(req.user_id, text)
+                return await self.reminders.handle(req.user_id, intent_text)
             except LLMUnavailable as exc:
                 return str(exc)
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
@@ -157,8 +186,23 @@ class Router:
         if web_private:
             return await self.web.reply(text, bot_id=req.bot_id, message_id=req.message_id)
         try:
-            return await self.chat.reply(scope, req.user_id, req.nickname, text)
-        except LLMUnavailable as exc:
+            kwargs = {"attachments": req.attachments} if req.attachments else {}
+            if prepared is not None:
+                kwargs["prepared_media"] = prepared
+            return await self.chat.reply(scope, req.user_id, req.nickname, text, **kwargs)
+        except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
+            return str(exc)
+
+    async def search_chat(self, req, query):
+        if req.kind == "private" and self.web.enabled:
+            return "联网搜索聊天目前通过模型 API 处理，请先发送 /web off 切换聊天通道。"
+        if not query.strip():
+            return "用法：/search 搜索词，例如 /search Python 最新版本"
+        try:
+            scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+            return await self.chat.reply(scope, req.user_id, req.nickname, query,
+                                         attachments=req.attachments, search_query=query)
+        except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             return str(exc)
 
     def status(self):

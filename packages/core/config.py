@@ -32,6 +32,27 @@ class Settings(BaseSettings):
     private_chat_role_reminder: bool = True
     group_chat_persona: Literal["default", "kurisu"] = "default"
     group_chat_role_reminder: bool = True
+    multimodal_enabled: bool = True
+    vision_enabled: bool = True
+    vision_model: str = ""
+    media_max_images: int = Field(default=4, ge=1, le=4)
+    media_max_image_bytes: int = Field(default=8 * 1024 * 1024, ge=1024, le=8 * 1024 * 1024)
+    media_max_audio_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=10 * 1024 * 1024)
+    media_timeout_seconds: float = Field(default=15, gt=0, le=60)
+    network_fake_ip_ranges: str = Field(default="", max_length=256)
+    speech_enabled: bool = True
+    speech_url: str = "http://speech:8091"
+    speech_access_token: SecretStr = SecretStr("")
+    speech_timeout_seconds: float = Field(default=60, gt=0, le=120)
+    speech_max_audio_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=10 * 1024 * 1024)
+    speech_model_dir: Path = Path("data/speech-model")
+    speech_threads: int = Field(default=2, ge=1, le=4)
+    websearch_enabled: bool = True
+    websearch_auto: bool = True
+    websearch_api_url: str = "https://api.deepseek.com/v1/tools/search"
+    websearch_api_key: SecretStr = SecretStr("")
+    websearch_timeout_seconds: float = Field(default=20, gt=0, le=60)
+    websearch_max_results: int = Field(default=5, ge=1, le=5)
     private_chat_temperature: float = Field(default=0.7, ge=0, le=2)
     private_chat_thinking: Literal["provider_default", "enabled", "disabled"] = "provider_default"
     gmail_enabled: bool = True

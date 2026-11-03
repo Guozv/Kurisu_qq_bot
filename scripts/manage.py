@@ -117,7 +117,7 @@ def prepare():
     os.chmod(env, 0o600)
     values = dotenv_values(env)
     _prepare_gmail_secrets(env, values)
-    for key in ("ONEBOT_ACCESS_TOKEN", "NAPCAT_WEBUI_TOKEN", "CHATGPT_WEB_TOKEN"):
+    for key in ("ONEBOT_ACCESS_TOKEN", "NAPCAT_WEBUI_TOKEN", "CHATGPT_WEB_TOKEN", "SPEECH_ACCESS_TOKEN"):
         if not values.get(key):
             set_key(env, key, secrets.token_urlsafe(36), quote_mode="always")
     if not values.get("CHATGPT_WEB_VNC_PASSWORD"):
@@ -132,7 +132,7 @@ def prepare():
     settings = Settings()
     if not settings.bot_qq or not settings.owner_qq:
         raise SystemExit("Fill BOT_QQ and OWNER_QQ first")
-    for name in ("data", "secrets", "secrets/gmail", "data/napcat/qq", "data/napcat/config", "data/napcat/plugins", "data/chatgpt-web"):
+    for name in ("data", "secrets", "secrets/gmail", "data/napcat/qq", "data/napcat/config", "data/napcat/plugins", "data/chatgpt-web", "data/speech-model"):
         path = ROOT / name
         path.mkdir(parents=True, exist_ok=True)
         path.chmod(0o700)

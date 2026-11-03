@@ -1,0 +1,17 @@
+[Unit]
+Description=Kurisu QQ login management website
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/stickv/myllm
+ExecStart=/home/stickv/myllm/.venv/bin/python -m services.admin_web
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

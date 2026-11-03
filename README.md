@@ -58,6 +58,27 @@ cd /home/stickv/myllm
 
 每小时更新价格；每日北京时间 19:00 之后的首个调度分钟发送最多 10 项精选。普通精选默认至少降价 30%。符合条件的新史低每小时合并提醒，首次运行不把当前价格误判成新史低。历史不足时如实显示；其他商店的历史最低价不会参与比较。接口故障时不发送过期缓存。
 
+## 网页管理与扫码恢复
+
+管理页提供独立密码登录、真实在线状态、最近掉线记录与二维码刷新，支持手机访问。网页服务以用户服务运行，监听 `127.0.0.1:16100`，QQ 离线期间仍可访问。二维码需要手动刷新，扫码后在手机确认；状态每 15 秒更新。
+
+当前入口为 `https://kurisu.stickv.cc`，通过 Cloudflare Tunnel 接入。隧道配置及 DNS 新增前的备份位于 `data/admin-cloudflare-before.json`。网页更新后重启 `kurisu-qq-admin.service`；停用时移除对应域名路由与 DNS 记录，再停止网页服务。
+
+先为管理页准备可用的 HTTPS 内网穿透地址，再安装网页服务：
+
+```bash
+bash deploy/install-admin.sh https://your-admin-domain
+```
+
+管理地址及随机密码保存在 `secrets/qq-admin-access.json`，密码摘要保存在 `secrets/qq-admin.env`，权限均为 `600`。配置独立于模型、SMTP 和 NapCat 凭据。需要更换密码时运行以下命令，重启网页服务后生效：
+
+```bash
+.venv/bin/python -m scripts.admin_web --public-url https://your-admin-domain --reset-password
+systemctl --user restart kurisu-qq-admin.service
+```
+
+内网穿透的上游指向 `127.0.0.1:16100`。公网使用 HTTPS，管理会话使用 Secure、HttpOnly 和 SameSite Cookie，修改请求校验 Origin 与 CSRF。页面展示连接诊断及功能状态，二维码在服务内存中短时保留。
+
 ## QQ 命令
 
 当前部署启用图片理解和联网搜索；语音实现与模型已准备，服务保持停止，待后续启用。

@@ -1,0 +1,388 @@
+"use strict";
+
+const element = (id) => document.getElementById(id);
+let csrfToken = "";
+let authenticated = false;
+let statusPending = false;
+let lastStatus = null;
+let qrRequestPending = false;
+let qrExpiryTimer = null;
+
+const states = {
+  online: "在线",
+  reauth_required: "需要扫码",
+  session_invalidated: "需要扫码",
+  reconnecting: "重连中",
+  transport_down: "消息连接中断",
+  transport_stale: "消息连接异常",
+  onebot_unreachable: "消息连接中断",
+  core_unhealthy: "QQ 服务异常",
+  wrong_account: "登录账号不匹配",
+  suspect: "正在确认状态",
+  recovering: "恢复中",
+  maintenance: "维护中",
+  unknown: "状态待确认",
+};
+
+const reasons = {
+  session_invalidated: "QQ 登录已失效，请扫码恢复",
+  quick_login_rejected: "快捷登录未成功，请扫码恢复",
+  kicked_offline: "QQ 服务端通知账号离线",
+  onebot_connection_failed: "机器人消息连接暂不可用",
+  onebot_unreachable: "机器人消息连接暂不可用",
+  transport_stale: "消息心跳已超时",
+  heartbeat_stale: "机器人心跳已超时",
+  webui_unreachable: "正在确认 QQ 服务状态",
+  webui_unauthorized: "管理服务连接需要检查",
+  wrong_account: "请使用页面显示的机器人账号登录",
+  account_mismatch: "请使用页面显示的机器人账号登录",
+  online: "QQ 与机器人消息连接正常",
+  ready: "QQ 与机器人消息连接正常",
+  not_configured: "服务配置待完成",
+};
+
+function showMessage(id, message) {
+  const target = element(id);
+  target.textContent = message || "";
+  target.hidden = !message;
+}
+
+function clearQr() {
+  if (qrExpiryTimer) window.clearTimeout(qrExpiryTimer);
+  qrExpiryTimer = null;
+  element("qr-container").hidden = true;
+  element("qr-image").removeAttribute("src");
+  element("qr-placeholder").hidden = false;
+}
+
+function showLogin() {
+  authenticated = false;
+  csrfToken = "";
+  lastStatus = null;
+  clearQr();
+  element("dashboard").hidden = true;
+  element("logout").hidden = true;
+  element("loading").hidden = true;
+  element("login-view").hidden = false;
+}
+
+function showDashboard() {
+  authenticated = true;
+  element("login-view").hidden = true;
+  element("loading").hidden = true;
+  element("dashboard").hidden = false;
+  element("logout").hidden = false;
+  element("password").value = "";
+  showMessage("login-error", "");
+}
+
+async function request(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (options.method && options.method !== "GET" && path !== "/api/login") {
+    headers.set("X-CSRF-Token", csrfToken);
+  }
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(path, {
+      ...options,
+      headers,
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (response.status === 401) {
+      showLogin();
+      throw new Error(
+        path === "/api/login"
+          ? "管理密码有误，请重新输入。"
+          : "登录已过期，请重新登录。",
+      );
+    }
+    if (!response.ok) {
+      if (response.status === 429) throw new Error("操作较频繁，请稍后再试。");
+      if (response.status === 403)
+        throw new Error("操作验证已过期，请重新登录管理页。");
+      if (path.startsWith("/api/login-qr")) {
+        const failure = await response.json().catch(() => ({}));
+        const message =
+          typeof failure.detail === "string" && failure.detail.length <= 200
+            ? failure.detail
+            : "暂时无法获取二维码，请稍后刷新并查看连接状态。";
+        throw new Error(message);
+      }
+      throw new Error("管理服务暂时不可用，请稍后重试。");
+    }
+    return response;
+  } catch (error) {
+    if (error.name === "AbortError") throw new Error("连接超时，请稍后重试。");
+    if (error instanceof TypeError)
+      throw new Error("连接中断，请检查网络后重试。");
+    throw error;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+function dateTime(value, compact = false) {
+  if (!value) return "—";
+  const date = new Date(typeof value === "number" ? value * 1000 : value);
+  if (!Number.isFinite(date.getTime())) return "—";
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    ...(compact ? {} : { second: "2-digit" }),
+    hour12: false,
+  }).format(date);
+}
+
+function heartbeatText(seconds) {
+  if (
+    seconds === null ||
+    seconds === undefined ||
+    !Number.isFinite(Number(seconds))
+  )
+    return "等待心跳";
+  if (seconds < 60) return `${Math.max(0, Math.floor(seconds))} 秒前`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
+  return `${Math.floor(seconds / 3600)} 小时前`;
+}
+
+function renderIncidents(incidents) {
+  const list = element("incidents-list");
+  list.replaceChildren();
+  const records = Array.isArray(incidents) ? incidents.slice(0, 8) : [];
+  element("incidents-empty").hidden = records.length > 0;
+  for (const incident of records) {
+    const recovered =
+      incident.status === "recovered" || Boolean(incident.closed_at);
+    const item = document.createElement("li");
+    const dot = document.createElement("span");
+    dot.className = recovered ? "event-dot recovered" : "event-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const copy = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "event-title";
+    title.textContent = recovered
+      ? "连接已恢复"
+      : states[incident.status] || "连接异常记录";
+    const detail = document.createElement("div");
+    detail.className = "event-detail";
+    detail.textContent = recovered
+      ? incident.reason === "session_invalidated"
+        ? "QQ 登录失效后已重新连接"
+        : "本次连接异常已恢复"
+      : reasons[incident.reason] || "监管服务已记录本次状态变化";
+    copy.append(title, detail);
+    const time = document.createElement("span");
+    time.className = "event-time";
+    time.textContent = dateTime(incident.started_at, true);
+    if (recovered)
+      time.textContent += ` → ${dateTime(incident.closed_at, true)}`;
+    item.append(dot, copy, time);
+    list.append(item);
+  }
+}
+
+function renderStatus(data) {
+  lastStatus = data;
+  const supervisor = data.supervisor || {};
+  const status = data.ready
+    ? "online"
+    : data.status || supervisor.status || "unknown";
+  const needsLogin =
+    status === "reauth_required" || status === "session_invalidated";
+  const online = data.ready === true;
+  const qqLoggedIn = online || status === "online";
+  const warning = [
+    "reconnecting",
+    "suspect",
+    "recovering",
+    "maintenance",
+  ].includes(status);
+  element("connection-status").textContent = states[status] || "状态待确认";
+  element("status-indicator").className =
+    `status-indicator ${online ? "online" : warning ? "warning" : "offline"}`;
+  element("bot-account").textContent = data.bot_qq ? String(data.bot_qq) : "—";
+  element("business-ready").textContent = online
+    ? "可收发消息"
+    : "等待连接恢复";
+  element("heartbeat").textContent = heartbeatText(data.heartbeat_age_seconds);
+  element("updated-at").textContent =
+    `更新于 ${dateTime(data.updated_at || Date.now() / 1000)}`;
+  element("supervisor-status").textContent =
+    states[supervisor.status] || "状态待确认";
+  element("supervisor-reason").textContent =
+    reasons[supervisor.reason] ||
+    (online ? "QQ 与机器人消息连接正常" : "正在检查连接，请稍候");
+  element("last-recovered").textContent = dateTime(
+    supervisor.last_recovered_at,
+  );
+  const badge = element("login-badge");
+  badge.textContent = qqLoggedIn
+    ? "已连接"
+    : needsLogin
+      ? "需要手机确认"
+      : "检查连接中";
+  badge.className = `badge ${qqLoggedIn ? "online" : warning ? "warning" : ""}`;
+  element("login-description").textContent = online
+    ? "QQ 已登录，聊天与后台通知可继续收发。"
+    : qqLoggedIn
+      ? "QQ 已登录，正在等待机器人消息连接恢复。"
+      : needsLogin
+        ? `请用机器人 QQ ${data.bot_qq || ""} 扫描下方二维码，并在手机确认登录。`
+        : "请留意连接状态。需要重新授权时，可在此获取登录二维码。";
+  element("qr-placeholder-text").textContent = qqLoggedIn
+    ? "QQ 已登录"
+    : "需要登录时，点击下方按钮获取二维码";
+  element("refresh-qr").disabled = qqLoggedIn || qrRequestPending;
+  element("refresh-qr").textContent = qqLoggedIn
+    ? "QQ 已登录"
+    : qrRequestPending
+      ? "正在获取二维码…"
+      : "获取 / 刷新登录二维码";
+  if (qqLoggedIn) {
+    clearQr();
+    showMessage("qr-message", "");
+  }
+  const features = data.features || {};
+  for (const name of ["vision", "websearch", "speech"]) {
+    const target = element(`feature-${name}`);
+    target.textContent = features[name]
+      ? "已启用"
+      : name === "speech"
+        ? "稍后启用"
+        : "已关闭";
+    target.className = `feature-state ${features[name] ? "enabled" : ""}`;
+  }
+  renderIncidents(data.incidents);
+}
+
+async function refreshStatus() {
+  if (!authenticated || statusPending || document.hidden) return;
+  statusPending = true;
+  try {
+    const response = await request("/api/status");
+    const data = await response.json();
+    if (!authenticated) return;
+    renderStatus(data);
+    showMessage("dashboard-error", "");
+  } catch (error) {
+    if (authenticated)
+      showMessage(
+        "dashboard-error",
+        `${error.message} 上方状态为最近一次获取的结果。`,
+      );
+  } finally {
+    statusPending = false;
+  }
+}
+
+element("login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = element("login-button");
+  button.disabled = true;
+  button.textContent = "正在验证…";
+  showMessage("login-error", "");
+  try {
+    const response = await request("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: element("password").value }),
+    });
+    const data = await response.json();
+    csrfToken = data.csrf_token || "";
+    showDashboard();
+    await refreshStatus();
+  } catch (error) {
+    showMessage("login-error", error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "进入管理页 →";
+  }
+});
+
+element("logout").addEventListener("click", async () => {
+  element("logout").disabled = true;
+  try {
+    await request("/api/logout", { method: "POST" });
+    showLogin();
+  } catch (error) {
+    if (authenticated) showMessage("dashboard-error", error.message);
+  } finally {
+    element("logout").disabled = false;
+  }
+});
+
+element("refresh-qr").addEventListener("click", async () => {
+  if (qrRequestPending || !authenticated) return;
+  qrRequestPending = true;
+  element("refresh-qr").disabled = true;
+  element("refresh-qr").textContent = "正在获取二维码…";
+  showMessage("qr-message", "");
+  clearQr();
+  try {
+    const response = await request("/api/login-qr", { method: "POST" });
+    const data = await response.json();
+    const imageResponse = await request(`/api/login-qr.png?t=${Date.now()}`);
+    const blob = await imageResponse.blob();
+    const imageData = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () =>
+        reject(new Error("二维码图片读取失败，请重新获取。"));
+      reader.readAsDataURL(blob);
+    });
+    if (!authenticated || lastStatus?.ready || lastStatus?.status === "online")
+      return;
+    element("qr-image").src = imageData;
+    element("qr-placeholder").hidden = true;
+    element("qr-container").hidden = false;
+    element("qr-created").textContent =
+      `生成于 ${dateTime(data.generated_at || Date.now() / 1000)} · 请及时扫码`;
+    showMessage(
+      "qr-message",
+      "请用机器人账号扫码，并在手机确认。登录成功后页面会自动更新。",
+    );
+    qrExpiryTimer = window.setTimeout(() => {
+      clearQr();
+      showMessage("qr-message", "二维码已过期，请点击上方按钮重新获取。");
+    }, 120000);
+  } catch (error) {
+    if (authenticated) showMessage("qr-message", error.message);
+  } finally {
+    qrRequestPending = false;
+    const qqLoggedIn = lastStatus?.ready || lastStatus?.status === "online";
+    element("refresh-qr").disabled = Boolean(qqLoggedIn);
+    element("refresh-qr").textContent = qqLoggedIn
+      ? "QQ 已登录"
+      : "获取 / 刷新登录二维码";
+    await refreshStatus();
+  }
+});
+
+async function initialize() {
+  try {
+    const response = await request("/api/session");
+    const data = await response.json();
+    if (!data.authenticated) {
+      showLogin();
+      return;
+    }
+    csrfToken = data.csrf_token || "";
+    showDashboard();
+    await refreshStatus();
+  } catch (error) {
+    showLogin();
+    showMessage("login-error", error.message);
+  }
+}
+
+window.setInterval(refreshStatus, 15000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshStatus();
+});
+initialize();

@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Kurisu · QQ 管理</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <div class="ambient" aria-hidden="true"></div>
+    <main class="shell">
+      <header class="site-header">
+        <a class="brand" href="/" aria-label="Kurisu QQ 管理首页"
+          ><span class="brand-mark" aria-hidden="true">K</span
+          ><span
+            >Kurisu<span class="brand-caption">QQ BOT CONSOLE</span></span
+          ></a
+        >
+        <span class="header-note">你的机器人，随时在这里</span>
+        <button id="logout" class="button button-quiet" type="button" hidden>
+          退出登录
+        </button>
+      </header>
+
+      <section id="loading" class="loading-state" role="status">
+        正在连接管理服务…
+      </section>
+
+      <section id="login-view" class="login-layout" hidden>
+        <div class="intro">
+          <span class="eyebrow">KURISU / CONTROL ROOM</span>
+          <h1>让对话<br />重新连接。</h1>
+          <p>
+            查看机器人在线状态，获取新的 QQ
+            登录二维码。手机确认后，聊天与提醒继续运行。
+          </p>
+          <div class="intro-footnote">
+            <span class="small-dot" aria-hidden="true"></span>独立管理入口 ·
+            登录保护
+          </div>
+        </div>
+        <div class="panel login-panel">
+          <div class="panel-kicker">管理员入口</div>
+          <h2>欢迎回来</h2>
+          <p class="muted">输入管理密码，查看 Kurisu 的运行状态。</p>
+          <form id="login-form">
+            <label for="password">管理密码</label>
+            <input
+              id="password"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+              maxlength="256"
+              placeholder="输入管理密码"
+            />
+            <button
+              id="login-button"
+              class="button button-primary button-full"
+              type="submit"
+            >
+              进入管理页 <span aria-hidden="true">→</span>
+            </button>
+          </form>
+          <p id="login-error" class="error-message" role="alert" hidden></p>
+          <p class="login-hint">
+            网页登录仅用于管理，QQ 登录仍需手机扫码确认。
+          </p>
+        </div>
+      </section>
+
+      <section id="dashboard" hidden>
+        <div class="dashboard-heading">
+          <div>
+            <span class="eyebrow">OVERVIEW</span>
+            <h1>运行概览</h1>
+            <p class="muted">在这里查看状态，完成登录恢复。</p>
+          </div>
+          <div class="update-note">
+            <span class="small-dot" aria-hidden="true"></span
+            ><span id="updated-at">正在获取状态</span>
+          </div>
+        </div>
+        <p id="dashboard-error" class="error-banner" role="alert" hidden></p>
+
+        <section class="status-strip" aria-label="机器人状态">
+          <div class="status-primary">
+            <span
+              id="status-indicator"
+              class="status-indicator"
+              aria-hidden="true"
+            ></span>
+            <div>
+              <span class="metric-label">QQ 连接状态</span
+              ><strong id="connection-status">检查中</strong>
+            </div>
+          </div>
+          <div>
+            <span class="metric-label">机器人账号</span
+            ><strong id="bot-account">—</strong>
+          </div>
+          <div>
+            <span class="metric-label">业务可用性</span
+            ><strong id="business-ready">检查中</strong>
+          </div>
+          <div>
+            <span class="metric-label">最近心跳</span
+            ><strong id="heartbeat">—</strong>
+          </div>
+        </section>
+
+        <div class="dashboard-grid">
+          <section class="panel qr-panel" aria-labelledby="qr-title">
+            <div class="panel-heading">
+              <div>
+                <div class="panel-kicker">LOGIN RECOVERY</div>
+                <h2 id="qr-title">QQ 登录与重连</h2>
+              </div>
+              <span id="login-badge" class="badge">等待状态</span>
+            </div>
+            <p id="login-description" class="muted">登录状态将在这里更新。</p>
+            <div id="qr-placeholder" class="qr-placeholder">
+              <div class="qr-symbol" aria-hidden="true">
+                <span></span><span></span><span></span><span></span>
+              </div>
+              <span id="qr-placeholder-text"
+                >需要登录时，点击下方按钮获取二维码</span
+              >
+            </div>
+            <div id="qr-container" class="qr-container" hidden>
+              <img
+                id="qr-image"
+                width="256"
+                height="256"
+                alt="机器人 QQ 登录二维码"
+              />
+              <p id="qr-created" class="muted"></p>
+            </div>
+            <button
+              id="refresh-qr"
+              class="button button-primary button-full"
+              type="button"
+            >
+              获取登录二维码
+            </button>
+            <p id="qr-message" class="qr-message" role="status" hidden></p>
+            <ol class="scan-steps">
+              <li>获取二维码</li>
+              <li>用机器人 QQ 扫码</li>
+              <li>手机确认登录</li>
+            </ol>
+            <p class="help-note">
+              二维码短时有效，过期后可手动刷新。状态每 15 秒自动更新。
+            </p>
+          </section>
+
+          <div class="side-stack">
+            <section class="panel" aria-labelledby="service-title">
+              <div class="panel-kicker">SUPERVISOR</div>
+              <h2 id="service-title">连接监管</h2>
+              <dl class="detail-list">
+                <div>
+                  <dt>当前状态</dt>
+                  <dd id="supervisor-status">—</dd>
+                </div>
+                <div>
+                  <dt>状态说明</dt>
+                  <dd id="supervisor-reason">—</dd>
+                </div>
+                <div>
+                  <dt>最近恢复</dt>
+                  <dd id="last-recovered">—</dd>
+                </div>
+              </dl>
+              <p class="help-note">需要重新授权时，在此扫码并完成手机确认。</p>
+            </section>
+            <section class="panel" aria-labelledby="features-title">
+              <div class="panel-kicker">CAPABILITIES</div>
+              <h2 id="features-title">聊天功能</h2>
+              <ul class="feature-list">
+                <li>
+                  <span
+                    ><span class="feature-icon" aria-hidden="true">▧</span
+                    >图片理解</span
+                  ><span id="feature-vision" class="feature-state">检查中</span>
+                </li>
+                <li>
+                  <span
+                    ><span class="feature-icon" aria-hidden="true">◎</span
+                    >联网搜索</span
+                  ><span id="feature-websearch" class="feature-state"
+                    >检查中</span
+                  >
+                </li>
+                <li>
+                  <span
+                    ><span class="feature-icon" aria-hidden="true">♫</span
+                    >语音识别</span
+                  ><span id="feature-speech" class="feature-state"
+                    >稍后启用</span
+                  >
+                </li>
+              </ul>
+            </section>
+          </div>
+        </div>
+
+        <section
+          class="panel incidents-panel"
+          aria-labelledby="incidents-title"
+        >
+          <div class="panel-heading">
+            <div>
+              <div class="panel-kicker">RECENT ACTIVITY</div>
+              <h2 id="incidents-title">最近连接记录</h2>
+            </div>
+            <span class="muted">北京时间</span>
+          </div>
+          <p id="incidents-empty" class="empty-state">暂无连接异常记录。</p>
+          <ul
+            id="incidents-list"
+            class="incidents-list"
+            aria-label="最近连接记录"
+          ></ul>
+        </section>
+      </section>
+      <footer class="site-footer">
+        <span>Kurisu QQ Bot</span><span>管理页独立于 QQ 消息连接</span>
+      </footer>
+    </main>
+  </body>
+</html>

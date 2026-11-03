@@ -1,0 +1,242 @@
+"""Loopback-only management API with independent authentication and CSRF checks."""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import os
+import sqlite3
+import stat
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from dotenv import dotenv_values
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from packages.core.config import Settings
+from packages.core.db import Database
+from packages.core.qq_probe import supervisor_status
+from services.qq_supervisor.controller import safe_code
+from services.qq_supervisor.login_qr import LoginQRProvider
+from services.qq_supervisor.mail import QrUnavailable
+from services.qq_supervisor.probes import HostProbe
+
+from .auth import SESSION_SECONDS, BrowserSessions, LoginBudget, valid_password_hash, verify_password
+
+COOKIE_NAME = "__Host-kurisu_admin"
+STATIC = Path(__file__).with_name("static")
+
+
+@dataclass(frozen=True)
+class AdminConfig:
+    public_url: str
+    password_hash: str = field(repr=False)
+    port: int = 16100
+
+    def __post_init__(self):
+        parsed = urlsplit(self.public_url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+                or self.public_url.rstrip("/") != f"https://{parsed.netloc}"
+                or not valid_password_hash(self.password_hash) or not 1024 <= self.port <= 65535):
+            raise ValueError("Invalid admin configuration")
+
+
+def load_config(path):
+    path = Path(path).absolute()
+    if any(part.is_symlink() for part in (path, *path.parents)):
+        raise ValueError("Unsafe admin configuration path")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > 16384):
+            raise ValueError("Unsafe admin configuration permissions")
+        with os.fdopen(descriptor, encoding="utf-8") as stream:
+            descriptor = None
+            values = dotenv_values(stream=stream, interpolate=False)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    return AdminConfig(values.get("ADMIN_PUBLIC_URL", ""), values.get("ADMIN_PASSWORD_HASH", ""),
+                       int(values.get("ADMIN_PORT", "16100")))
+
+
+class LoginBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: SecretStr = Field(min_length=1, max_length=256)
+
+
+class AdminBackend:
+    def __init__(self, root, settings, db, *, probe=None, qr_provider=None, clock=time.time):
+        self.root, self.settings, self.db, self.clock = Path(root), settings, db, clock
+        self.probe = probe or HostProbe(self.root, db, settings)
+        self.qr_provider = qr_provider or LoginQRProvider(self.root, db, settings)
+        self.status_lock, self.qr_lock = asyncio.Lock(), asyncio.Lock()
+        self.cached_status, self.checked_at = None, 0
+        self.qr, self.last_qr_attempt = None, 0
+
+    async def status(self):
+        async with self.status_lock:
+            now = self.clock()
+            if self.cached_status and 0 <= now - self.checked_at < 5:
+                return self.cached_status
+            sample = await self.probe.sample()
+            sup = supervisor_status(self.db)
+            if now - sup.get("at", 0) > 60:
+                sup = {"status": "stale", "reason": "supervisor_stale", "at": sup.get("at")}
+            conn = self.db.connect()
+            try:
+                rows = conn.execute("SELECT started_at,closed_at,status,reason FROM qq_incidents "
+                                    "ORDER BY started_at DESC LIMIT 8").fetchall()
+                incidents = [{**dict(row), "status": safe_code(row["status"]), "reason": safe_code(row["reason"])}
+                             for row in rows]
+            except sqlite3.OperationalError:
+                incidents = []
+            finally:
+                conn.close()
+            self.cached_status = {
+                "status": sample.kind, "reason": safe_code(sample.reason), "ready": sample.kind == "online",
+                "bot_qq": self.settings.bot_qq, "updated_at": now,
+                "heartbeat_age_seconds": sample.details.get("heartbeat_age_seconds"),
+                "supervisor": sup, "incidents": incidents,
+                "features": {"vision": self.settings.multimodal_enabled and self.settings.vision_enabled
+                             and self.db.get_state("features", "multimodal", True),
+                             "websearch": self.db.get_state("features", "websearch", self.settings.websearch_enabled),
+                             "speech": self.settings.speech_enabled},
+            }
+            self.checked_at = now
+            if sample.kind == "online":
+                self.qr = None
+            return self.cached_status
+
+    async def refresh_qr(self):
+        async with self.qr_lock:
+            now = self.clock()
+            if now - self.last_qr_attempt < 10:
+                raise HTTPException(429, "请稍等十秒再刷新二维码。")
+            self.last_qr_attempt = now
+            self.qr = None
+            try:
+                self.qr = await self.qr_provider()
+            except QrUnavailable as exc:
+                messages = {"already_online": "机器人已登录，正在更新连接状态。",
+                            "qr_wrong_account": "当前 QQ 账号与机器人账号不符，请检查服务器配置。",
+                            "qr_stale": "登录状态已变化，请稍后重新刷新。",
+                            "qr_unauthorized": "登录管理连接失败，请检查服务器配置。"}
+                raise HTTPException(409, messages.get(exc.reason, "暂时无法获取二维码，请稍后刷新。")) from None
+            return {"ok": True, "generated_at": self.qr.generated_at, "expires_at": self.qr.generated_at + 120}
+
+    def qr_image(self):
+        if self.qr is None or not 0 <= self.clock() - self.qr.generated_at < 120:
+            self.qr = None
+            raise HTTPException(404, "请先刷新登录二维码。")
+        return self.qr.png
+
+
+def create_app(root, config, *, settings=None, backend=None, clock=time.time):
+    settings = settings or Settings()
+    backend = backend or AdminBackend(root, settings, Database(settings.database_path))
+    sessions, budget = BrowserSessions(clock=clock), LoginBudget()
+    origin = config.public_url.rstrip("/")
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=[urlsplit(origin).hostname, "127.0.0.1", "localhost"])
+    app.state.sessions, app.state.backend = sessions, backend
+
+    @app.middleware("http")
+    async def protect(request, call_next):
+        if request.method == "POST" and request.headers.get("origin") != origin:
+            return JSONResponse({"detail": "请求来源校验失败，请从管理页重新操作。"}, 403)
+        try:
+            length = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            return JSONResponse({"detail": "请求格式错误。"}, 400)
+        if length < 0 or length > 4096:
+            return JSONResponse({"detail": "请求内容过长。"}, 413)
+        response = await call_next(request)
+        response.headers.update({
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer", "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; "
+                                       "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+                                       "base-uri 'none'; form-action 'self'",
+            "Strict-Transport-Security": "max-age=31536000",
+        })
+        return response
+
+    def authenticated(request: Request):
+        session = sessions.get(request.cookies.get(COOKIE_NAME))
+        if session is None:
+            raise HTTPException(401, "请先登录管理页。")
+        if request.method == "POST":
+            csrf = request.headers.get("x-csrf-token", "")
+            if not csrf.isascii() or not hmac.compare_digest(csrf, session.csrf_token):
+                raise HTTPException(403, "页面验证已失效，请重新登录。")
+        return session
+
+    @app.get("/healthz")
+    async def health():
+        return {"ok": True}
+
+    @app.get("/")
+    async def index():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/session")
+    async def session_info(request: Request):
+        session = sessions.get(request.cookies.get(COOKIE_NAME))
+        return ({"authenticated": True, "csrf_token": session.csrf_token} if session
+                else {"authenticated": False})
+
+    @app.post("/api/login")
+    async def login(request: Request):
+        if not budget.take():
+            raise HTTPException(429, "尝试次数较多，请一分钟后再登录。")
+        payload = bytearray()
+        try:
+            async with asyncio.timeout(5):
+                async for chunk in request.stream():
+                    payload.extend(chunk)
+                    if len(payload) > 4096:
+                        raise HTTPException(413, "请求内容过长。")
+            body = LoginBody.model_validate_json(payload)
+        except TimeoutError:
+            raise HTTPException(408, "请求超时，请重试。") from None
+        except ValidationError:
+            raise HTTPException(422, "请提供有效的管理密码。") from None
+        valid = await asyncio.to_thread(verify_password, body.password.get_secret_value(), config.password_hash)
+        if not valid:
+            raise HTTPException(401, "管理密码不正确。")
+        sessions.revoke(request.cookies.get(COOKIE_NAME))
+        token, session = sessions.create()
+        response = JSONResponse({"authenticated": True, "csrf_token": session.csrf_token})
+        response.set_cookie(COOKIE_NAME, token, max_age=SESSION_SECONDS, secure=True, httponly=True,
+                            samesite="strict", path="/")
+        return response
+
+    @app.post("/api/logout", dependencies=[Depends(authenticated)])
+    async def logout(request: Request):
+        sessions.revoke(request.cookies.get(COOKIE_NAME))
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(COOKIE_NAME, path="/", secure=True, httponly=True, samesite="strict")
+        return response
+
+    @app.get("/api/status", dependencies=[Depends(authenticated)])
+    async def status():
+        return await backend.status()
+
+    @app.post("/api/login-qr", dependencies=[Depends(authenticated)])
+    async def login_qr():
+        return await backend.refresh_qr()
+
+    @app.get("/api/login-qr.png", dependencies=[Depends(authenticated)])
+    async def login_qr_image():
+        return Response(backend.qr_image(), media_type="image/png")
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    return app

@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -150,6 +150,11 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
 
     @app.middleware("http")
     async def protect(request, call_next):
+        if request.headers.get("x-forwarded-proto") == "http":
+            target = origin + request.url.path
+            if request.url.query:
+                target += "?" + request.url.query
+            return RedirectResponse(target, status_code=308, headers={"Cache-Control": "no-store"})
         if request.method == "POST" and request.headers.get("origin") != origin:
             return JSONResponse({"detail": "请求来源校验失败，请从管理页重新操作。"}, 403)
         try:

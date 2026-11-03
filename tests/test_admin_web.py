@@ -143,6 +143,18 @@ async def test_login_rejects_missing_or_foreign_origin(web, origin):
         assert COOKIE_NAME not in client.cookies
 
 
+async def test_tunnel_http_redirects_to_configured_https_origin_before_showing_login(web):
+    app, backend, _ = web
+    async with client_for(app) as client:
+        response = await client.get("/?from=phone", headers={"X-Forwarded-Proto": "http"})
+        assert response.status_code == 308
+        assert response.headers["location"] == ORIGIN + "/?from=phone"
+        assert response.headers["cache-control"] == "no-store"
+        assert COOKIE_NAME not in response.cookies
+        assert (await client.get("/", headers={"X-Forwarded-Proto": "https"})).status_code == 200
+    assert backend.status_calls == backend.qr_calls == 0
+
+
 async def test_login_cookie_security_csrf_and_authenticated_endpoints(web):
     app, backend, _ = web
     async with client_for(app) as client:

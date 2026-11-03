@@ -91,7 +91,7 @@ def main():
                           text=event.get_plaintext(), addressed=event.is_tome(),
                           nickname=event.sender.card or event.sender.nickname or str(event.user_id),
                           message_id=event.message_id, attachments=extract_media(event.message),
-                          reply_message_id=reply_id, forward_ids=forward_ids)
+                          reply_message_id=reply_id, forward_ids=forward_ids, message_time=event.time)
             answer = await router.handle(req)
         except Exception as exc:
             handler_error = type(exc).__name__

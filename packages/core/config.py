@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     private_chat_role_reminder: bool = True
     group_chat_persona: Literal["default", "kurisu"] = "default"
     group_chat_role_reminder: bool = True
+    group_context_enabled: bool = True
+    group_context_messages: int = Field(default=40, ge=1, le=100)
+    group_context_max_chars: int = Field(default=12000, ge=1000, le=30000)
     multimodal_enabled: bool = True
     vision_enabled: bool = True
     vision_model: str = ""

@@ -9,6 +9,7 @@ from packages.core.chat import ChatService, ConversationScope
 from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.llm import LLMUnavailable
+from packages.core.group_history import GroupContext
 from packages.core.message_images import MessageImageResolver
 from packages.core.search_query import needs_search_context, query_from_context
 from packages.core.websearch import SearchBundle, SearchResult, should_search
@@ -112,16 +113,21 @@ async def test_screenshot_followup_searches_game_topic_instead_of_the_retort(tmp
         assert generated_input["web_search_results"]["query"] == QUERY
 
 
-async def test_group_resolution_uses_only_the_current_speakers_thread(tmp_path):
+async def test_group_resolution_keeps_other_members_with_distinct_attribution(tmp_path):
     _, db, model, search, chat = setup(tmp_path)
     scope = ConversationScope(800, "group", 100)
     seed(db, scope, [
         user("我想了解无畏契约基础教学"), assistant("先练基础操作。"),
-        user("OTHER-SPEAKER-SECRET 给我查火星新闻", 902), assistant("OTHER-SPEAKER-ANSWER", 902),
+        user("另一位成员也在谈无畏契约的新手操作", 902), assistant("也可以先练习基础操作。", 902),
     ])
     await chat.reply(scope, 901, "当前人", "你不会自己上网搜吗？")
     payload = json.dumps(model.calls[0][0], ensure_ascii=False)
-    assert "OTHER-SPEAKER" not in payload and TOPIC in payload
+    assert "另一位成员" in payload and TOPIC in payload
+    conversation = json.loads(model.calls[0][0][-1]["content"])["conversation"]
+    assert conversation[0]["speaker"] == "current_member"
+    assert conversation[1]["reply_to"] == "current_member"
+    assert conversation[2]["speaker"] == "member_1"
+    assert conversation[3]["reply_to"] == "member_1"
     assert search.calls == [(scope.key, QUERY)]
 
 
@@ -134,12 +140,15 @@ async def test_unrelated_private_and_other_group_threads_are_never_read(tmp_path
     assert model.calls == [] and search.calls == []
 
 
-async def test_another_group_members_topic_without_a_quote_requires_clarification(tmp_path):
+async def test_new_group_member_can_continue_another_members_shared_topic(tmp_path):
     _, db, model, search, chat = setup(tmp_path)
     scope = ConversationScope(800, "group", 100)
     seed(db, scope, [user("无畏契约基础教学", 902), assistant("基础知识。", 902)])
     answer = await chat.reply(scope, 901, "当前人", "你不会自己上网搜吗？")
-    assert "主题" in answer and model.calls == search.calls == []
+    assert "来源：" in answer and search.calls == [(scope.key, QUERY)]
+    payload = json.loads(model.calls[0][0][-1]["content"])
+    assert payload["current_speaker"] == "current_member"
+    assert payload["conversation"][0]["speaker"] == "member_1"
 
 
 async def test_same_scope_quoted_text_can_supply_the_topic_from_another_member(tmp_path):
@@ -218,3 +227,31 @@ async def test_query_model_failure_is_reported_without_searching_the_raw_followu
     with pytest.raises(LLMUnavailable, match="模型暂不可用"):
         await query_from_context(model, settings, "你不会自己上网搜吗", [user("无畏契约基础教学")], kind="group", user_id=901)
     assert search.calls == []
+
+
+async def test_live_group_topic_takes_priority_over_old_single_member_context(tmp_path):
+    settings, _, model, _, _ = setup(tmp_path)
+    live = GroupContext("800:group:100", ({"role": "user", "speaker_id": 902, "time": 1000,
+                                         "text": "大家在聊无畏契约的新手基础教学"},))
+    query = await query_from_context(model, settings, "你不会自己上网搜吗？",
+                                    [user("OLD-OWN-TOPIC Python版本")], kind="group", user_id=901,
+                                    group_context=live)
+    assert query == QUERY
+    payload = json.loads(model.calls[0][0][-1]["content"])
+    assert payload["conversation"] == []
+    assert payload["recent_group_discussion"][0]["speaker"] == "member_1"
+    assert "OLD-OWN-TOPIC" not in json.dumps(payload)
+
+
+async def test_explicit_reference_to_own_earlier_question_keeps_its_attributed_history(tmp_path):
+    model = Model(json.dumps({"topic": "Python", "query": "Python 当前版本", "needs_clarification": False}))
+    settings, _, _, _, _ = setup(tmp_path, model=model)
+    live = GroupContext("800:group:100", ({"role": "user", "speaker_id": 902, "time": 1000,
+                                         "text": "别人正在聊无畏契约"},))
+    query = await query_from_context(model, settings, "查一下我之前提到的软件当前版本",
+                                    [user("我想了解Python的发行版本")], kind="group", user_id=901,
+                                    group_context=live)
+    assert query == "Python 当前版本"
+    payload = json.loads(model.calls[0][0][-1]["content"])
+    assert payload["conversation"][0]["speaker"] == "current_member"
+    assert payload["recent_group_discussion"][0]["speaker"] == "member_1"

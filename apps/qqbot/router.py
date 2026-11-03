@@ -10,6 +10,7 @@ from packages.core.webchat import WebChatClient
 from packages.core.qq_probe import supervisor_status
 from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
 from packages.core.message_images import MessageImageResolver
+from packages.core.group_history import GroupHistoryClient
 from packages.core.websearch import SearchUnavailable, should_search
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
@@ -30,6 +31,7 @@ class Request:
     attachments: tuple[MediaRef, ...] = field(default=(), repr=False)
     reply_message_id: int | str | None = None
     forward_ids: tuple[str, ...] = field(default=(), repr=False)
+    message_time: int | float | None = None
 
 
 @dataclass
@@ -67,6 +69,7 @@ class Router:
         self.plugins = load_plugins()
         self.request_locks = {}
         self.message_images = MessageImageResolver(settings)
+        self.group_history = GroupHistoryClient(settings, db)
 
     @property
     def groups(self):
@@ -125,7 +128,7 @@ class Router:
             if web_private:
                 return "当前使用 ChatGPT 网页会话；发送 /web new 开始新对话，原网页对话会保留。"
             try:
-                await self.chat.clear(scope)
+                await self.chat.clear(scope, message_id=req.message_id)
             except MediaUnavailable as exc:
                 return str(exc)
             return "已清空当前会话记忆。"
@@ -195,6 +198,12 @@ class Router:
             return await self.web.reply(text, bot_id=req.bot_id, message_id=req.message_id)
         try:
             kwargs = {"attachments": req.attachments} if req.attachments else {}
+            if req.kind == "group" and self.group_history.configured:
+                kwargs["group_context"] = await self.group_history.fetch(
+                    scope, message_id=req.message_id, message_time=req.message_time,
+                )
+                if not self._permitted(req):
+                    return None
             if prepared is not None:
                 kwargs["prepared_media"] = prepared
             if attachment_context:
@@ -249,9 +258,15 @@ class Router:
             prepared, context = (await self.prepare_request_media(req, scope)
                                  if req.attachments or req.reply_message_id is not None or req.forward_ids
                                  else (None, ""))
+            group_context = None
+            if req.kind == "group" and self.group_history.configured:
+                group_context = await self.group_history.fetch(scope, message_id=req.message_id,
+                                                               message_time=req.message_time)
+                if not self._permitted(req):
+                    return None
             return await self.chat.reply(scope, req.user_id, req.nickname, query,
                                          attachments=req.attachments, search_query=query, prepared_media=prepared,
-                                         attachment_context=context, message_id=req.message_id)
+                                         attachment_context=context, message_id=req.message_id, group_context=group_context)
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             return str(exc)
 

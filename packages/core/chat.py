@@ -53,10 +53,14 @@ class ChatService:
     def lock(self, scope):
         return self.locks.setdefault(scope.key, asyncio.Lock())
 
-    async def clear(self, scope):
+    async def clear(self, scope, *, message_id=None):
         async with self.lock(scope):
             with self.db.transaction() as conn:
                 conn.execute("DELETE FROM conversations WHERE scope=?", (scope.key,))
+                if scope.kind == "group":
+                    reset = {"at": time.time(), "message_id": str(message_id) if message_id is not None else None}
+                    conn.execute("INSERT INTO state VALUES(?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                                 ("group_context_reset", scope.key, json.dumps(reset)))
             await asyncio.to_thread(self.image_history.clear, scope)
 
     def _render_history(self, scope, history, image_limit):
@@ -88,8 +92,10 @@ class ChatService:
         return rendered, tuple(restored), missing
 
     async def reply(self, scope, user_id, name, text, *, attachments=(), search_query=None, prepared_media=None,
-                    attachment_context="", message_id=None):
+                    attachment_context="", message_id=None, group_context=None):
         async with self.lock(scope):
+            if group_context is not None:
+                group_context.validate(scope)
             if len(text) > 6000:
                 return "消息过长，请控制在 6,000 字符以内。"
             prepared = prepared_media
@@ -140,9 +146,10 @@ class ChatService:
                 elif needs_search_context(query):
                     query = await query_from_context(self.llm, self.settings, query, history,
                                                      kind=scope.kind, user_id=user_id,
-                                                     attachment_context=attachment_context)
+                                                     attachment_context=attachment_context, group_context=group_context)
                     if not query:
-                        return "要查哪个主题？请补充名称或关键词，或者引用前面那条具体问题再让我搜索。"
+                        clarification = "要查哪个主题？请补充名称或关键词，或者引用前面那条具体问题再让我搜索。"
+                        return clarification + ("\n\n" + group_context.note if group_context and group_context.note else "")
                 bundle = await self.search.search(scope, query)
             stored_text = effective + (f"\n[本轮附有 {len(images)} 张图片，原图按当前会话缓存。]" if images else "")
             if attachment_context:
@@ -177,6 +184,8 @@ class ChatService:
                     generation["thinking"] = self.settings.private_chat_thinking
             request_messages = messages + rendered_history
             if scope.kind == "group":
+                if group_context and group_context.messages:
+                    request_messages.append({"role": "system", "content": group_context.context()})
                 request_messages.append({"role": "system", "content": group_identity_context(
                     scope.bot_id, scope.target_id, user_id, name, history,
                 )})
@@ -197,6 +206,8 @@ class ChatService:
                 answer += bundle.sources_text()
             if prepared and prepared.notes:
                 answer += "\n\n" + "\n".join(prepared.notes)
+            if group_context and group_context.note:
+                answer += "\n\n" + group_context.note
             if missing_history and available_images and image_question:
                 answer += "\n\n部分历史图片缓存已过期或不可用，需要细节时可重新引用原图。"
             if images:

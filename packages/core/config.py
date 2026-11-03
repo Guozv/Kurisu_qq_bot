@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     media_max_image_bytes: int = Field(default=8 * 1024 * 1024, ge=1024, le=8 * 1024 * 1024)
     media_max_audio_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=10 * 1024 * 1024)
     media_timeout_seconds: float = Field(default=15, gt=0, le=60)
+    image_history_ttl_seconds: int = Field(default=7 * 86400, ge=60, le=30 * 86400)
+    image_history_max_bytes: int = Field(default=256 * 1024 * 1024, ge=8 * 1024 * 1024)
+    image_history_max_images: int = Field(default=80, ge=4, le=400)
     network_fake_ip_ranges: str = Field(default="", max_length=256)
     speech_enabled: bool = True
     speech_url: str = "http://speech:8091"

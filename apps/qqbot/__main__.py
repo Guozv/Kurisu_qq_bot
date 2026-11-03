@@ -17,6 +17,7 @@ from packages.core.napcat import NapCatClient
 from packages.core.notifications import Dispatcher
 from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
 from packages.core.media import extract_media
+from packages.core.message_images import extract_message_links
 from packages.core.qq_probe import probe
 
 
@@ -84,11 +85,13 @@ def main():
         try:
             owner_phase(db, settings, event, "received")
             group = isinstance(event, GroupMessageEvent)
+            reply_id, forward_ids = extract_message_links(event.original_message, event.reply)
             req = Request(bot_id=int(event.self_id), user_id=event.user_id,
                           kind="group" if group else "private", target_id=event.group_id if group else event.user_id,
                           text=event.get_plaintext(), addressed=event.is_tome(),
                           nickname=event.sender.card or event.sender.nickname or str(event.user_id),
-                          message_id=event.message_id, attachments=extract_media(event.message))
+                          message_id=event.message_id, attachments=extract_media(event.message),
+                          reply_message_id=reply_id, forward_ids=forward_ids)
             answer = await router.handle(req)
         except Exception as exc:
             handler_error = type(exc).__name__

@@ -14,7 +14,8 @@ from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
 from packages.core.websearch import SearchBundle, SearchResult, SearchUnavailable
 
 IMAGE_URL = "https://gchat.qpic.cn/private-image?rkey=QQ-URL-SECRET"
-IMAGE_DATA = "data:image/png;base64,U1lOVEhFVElDLVBSSVZBVEUtSU1BR0U="
+IMAGE_DATA = ("data:image/png;base64,"
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 IMAGE = {"type": "image_url", "image_url": {"url": IMAGE_DATA}}
 
 
@@ -157,7 +158,7 @@ async def test_image_only_chat_has_real_image_parts_but_does_not_persist_binary_
     assert media.calls == [(scope.key, refs)]
     assert search.calls == []
     await chat.reply(scope, user, "昵称", "继续刚才的话题")
-    assert IMAGE_DATA not in json.dumps(llm.calls[-1], ensure_ascii=False)
+    assert IMAGE_DATA in json.dumps(llm.calls[-1], ensure_ascii=False)
 
 
 async def test_voice_only_transcript_is_owned_by_current_group_speaker(tmp_path):

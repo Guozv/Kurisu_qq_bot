@@ -1,13 +1,15 @@
 import re
 import time
 import asyncio
+import json
 from dataclasses import dataclass, field
 
 from packages.core.chat import ChatService, ConversationScope
 from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.webchat import WebChatClient
 from packages.core.qq_probe import supervisor_status
-from packages.core.media import MediaRef, MediaUnavailable
+from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
+from packages.core.message_images import MessageImageResolver
 from packages.core.websearch import SearchUnavailable, should_search
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
@@ -26,6 +28,8 @@ class Request:
     nickname: str = ""
     message_id: int | str | None = None
     attachments: tuple[MediaRef, ...] = field(default=(), repr=False)
+    reply_message_id: int | str | None = None
+    forward_ids: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass
@@ -62,6 +66,7 @@ class Router:
         self.web = web or WebChatClient(settings, db)
         self.plugins = load_plugins()
         self.request_locks = {}
+        self.message_images = MessageImageResolver(settings)
 
     @property
     def groups(self):
@@ -89,7 +94,7 @@ class Router:
     async def _handle_authorized(self, req):
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
-        if not text and not req.attachments:
+        if not text and not req.attachments and req.reply_message_id is None and not req.forward_ids:
             return "请发送文字、图片或语音。"
         if len(text) > 6000:
             return "消息过长，请控制在 6,000 字符以内。"
@@ -119,7 +124,10 @@ class Router:
         if command in {"reset", "memory"} and (command == "reset" or argument == "reset"):
             if web_private:
                 return "当前使用 ChatGPT 网页会话；发送 /web new 开始新对话，原网页对话会保留。"
-            await self.chat.clear(scope)
+            try:
+                await self.chat.clear(scope)
+            except MediaUnavailable as exc:
+                return str(exc)
             return "已清空当前会话记忆。"
         if command in {"status", "feature", "group"}:
             if not private_owner:
@@ -162,11 +170,11 @@ class Router:
                 return "参数不正确，请查看 /help。"
             except LLMUnavailable as exc:
                 return str(exc)
-        prepared = None
+        prepared, attachment_context = None, ""
         intent_text = text
-        if req.attachments:
+        if req.attachments or req.reply_message_id is not None or req.forward_ids:
             try:
-                prepared = await self.chat.media.prepare(scope, req.attachments)
+                prepared, attachment_context = await self.prepare_request_media(req, scope)
             except MediaUnavailable as exc:
                 return str(exc)
             if prepared.transcript:
@@ -189,9 +197,47 @@ class Router:
             kwargs = {"attachments": req.attachments} if req.attachments else {}
             if prepared is not None:
                 kwargs["prepared_media"] = prepared
+            if attachment_context:
+                kwargs["attachment_context"] = attachment_context
+            if req.message_id is not None:
+                kwargs["message_id"] = req.message_id
             return await self.chat.reply(scope, req.user_id, req.nickname, text, **kwargs)
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             return str(exc)
+
+    async def prepare_request_media(self, req, scope):
+        enabled = self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
+        text_quote = req.reply_message_id is not None and not req.attachments and not req.forward_ids
+        if text_quote and not (enabled and self.settings.vision_enabled) and not re.search(r"图|照片|截图|那张|这张", req.text):
+            return PreparedMedia(), ""
+        if not enabled:
+            raise MediaUnavailable("图片和语音聊天功能已关闭。")
+        if req.kind == "private" and self.web.enabled:
+            raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 /web off 切换聊天通道。")
+        refs, context, notes = req.attachments, "", ()
+        if req.reply_message_id is not None or req.forward_ids:
+            if not self.settings.vision_enabled:
+                raise MediaUnavailable("图片理解功能已关闭。")
+            resolved = await self.message_images.resolve(scope, req.user_id,
+                reply_message_id=req.reply_message_id, forward_ids=req.forward_ids)
+            if resolved.notes and not resolved.refs and not req.attachments:
+                raise MediaUnavailable("\n".join(resolved.notes))
+            context, notes = resolved.context, resolved.notes
+            extra = tuple(ref for ref in resolved.refs if ref not in refs)
+            room = max(0, self.settings.media_max_images - sum(ref.kind == "image" for ref in refs))
+            refs += extra[:room]
+            if context:
+                combined_images = [ref for ref in refs if ref.kind == "image"]
+                numbers = {i + 1: combined_images.index(ref) + 1 for i, ref in enumerate(resolved.refs)
+                           if ref in combined_images}
+                data = json.loads(context)
+                for record in data.get("shared_message_context", []):
+                    record["image_numbers"] = [numbers[n] for n in record.get("image_numbers", []) if n in numbers]
+                context = json.dumps(data, ensure_ascii=False)
+            if len(extra) > room:
+                notes += ("本轮图片较多，先读取其中四张；其余图片可分次引用询问。",)
+        prepared = await self.chat.media.prepare(scope, refs) if refs else PreparedMedia()
+        return PreparedMedia(prepared.images, prepared.transcript, prepared.notes + notes), context
 
     async def search_chat(self, req, query):
         if req.kind == "private" and self.web.enabled:
@@ -200,8 +246,12 @@ class Router:
             return "用法：/search 搜索词，例如 /search Python 最新版本"
         try:
             scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+            prepared, context = (await self.prepare_request_media(req, scope)
+                                 if req.attachments or req.reply_message_id is not None or req.forward_ids
+                                 else (None, ""))
             return await self.chat.reply(scope, req.user_id, req.nickname, query,
-                                         attachments=req.attachments, search_query=query)
+                                         attachments=req.attachments, search_query=query, prepared_media=prepared,
+                                         attachment_context=context, message_id=req.message_id)
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             return str(exc)
 

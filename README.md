@@ -87,7 +87,7 @@ systemctl --user restart kurisu-qq-admin.service
 
 联网搜索使用 `/search 关键词`、`/搜 关键词` 或 `/websearch 关键词`，也会识别明确的联网请求及当前天气、最新版本等实况问题；普通闲聊不自动检索。答案附本次真实搜索来源，接口失败或无结果时会明确说明。`/media` 查看用法，主人可通过 `/feature multimodal on|off`、`/feature websearch on|off` 控制功能。
 
-搜索复用官方 DeepSeek 密钥，使用独立 Search API，不需要另开搜索账户；该接口按提供商规则计费。只发送本条提问、当前语音转写或图片所需的检索词，不额外附带 QQ 身份及聊天历史。网页正文只当资料，不执行其中指令。[DeepSeek 搜索说明](https://api-docs.deepseek.com/guides/search/)
+搜索复用官方 DeepSeek 密钥，使用独立 Search API，该接口按提供商规则计费。主题明确的请求直接检索；“你不会自己上网搜吗”“它现在多少钱”等追问，会先由模型从当前发言者最多八条近期对话和本轮引用资料中确定主题，整理成公开检索词。群内按发言者 QQ 号选取对应对话，主题缺失或无法可靠确定时追问。搜索服务只接收所需的公开检索词。网页正文作为回答资料处理。[DeepSeek 搜索说明](https://api-docs.deepseek.com/guides/search/)
 
 服务器使用透明代理的虚拟 DNS 时，可在核对网络后配置 `NETWORK_FAKE_IP_RANGES`；支持常见的 `198.18.0.0/15,fdfe:dcba:9876::/48` 代理地址范围。默认不启用，普通内网、回环和本地文件仍不可作为附件地址。图片指代不明确的联网问题会先从本次图片识别名称或型号，无法确认时追问，不把无关搜索冒充看图结果。
 

@@ -740,6 +740,7 @@ browser = [
     { name = "playwright" },
 ]
 pixiv = [
+    { name = "numpy" },
     { name = "pillow" },
 ]
 speech = [
@@ -749,6 +750,8 @@ speech = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "numpy" },
+    { name = "pillow" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
@@ -762,6 +765,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "nonebot-adapter-onebot", specifier = ">=2.4,<3" },
     { name = "nonebot2", extras = ["fastapi", "httpx", "websockets"], specifier = ">=2.4,<3" },
+    { name = "numpy", marker = "extra == 'pixiv'", specifier = ">=2,<3" },
     { name = "numpy", marker = "extra == 'speech'", specifier = ">=1.26,<3" },
     { name = "pillow", marker = "extra == 'pixiv'", specifier = ">=12,<14" },
     { name = "playwright", marker = "extra == 'browser'", specifier = "==1.64.1" },
@@ -776,6 +780,8 @@ provides-extras = ["browser", "speech", "bilibili", "pixiv"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "numpy", specifier = ">=2,<3" },
+    { name = "pillow", specifier = ">=12,<14" },
     { name = "pytest", specifier = ">=8.3,<10" },
     { name = "pytest-asyncio", specifier = ">=0.25,<2" },
     { name = "ruff", specifier = ">=0.12,<1" },

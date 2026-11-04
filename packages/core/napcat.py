@@ -69,8 +69,14 @@ class NapCatClient:
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             raise SendUncertain("Missing forward acknowledgement") from None
 
-    async def send_media(self, kind, target_id, url, name, *, as_file=False):
-        prefix = self.settings.bili_internal_url.rstrip("/") + "/media/"
+    async def send_media(self, kind, target_id, url, name, *, as_file=False, provider="bili"):
+        if provider == "bili":
+            base = self.settings.bili_internal_url
+        elif provider == "pixiv" and as_file:
+            base = self.settings.pixiv_internal_url
+        else:
+            raise ValueError("Invalid media provider")
+        prefix = base.rstrip("/") + "/media/"
         if (kind not in {"private", "group"} or not isinstance(target_id, int) or isinstance(target_id, bool) or target_id <= 0
                 or not isinstance(url, str) or not url.startswith(prefix)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", url[len(prefix):])
@@ -84,7 +90,8 @@ class NapCatClient:
         else:
             action = "send_private_msg" if kind == "private" else "send_group_msg"
             parameters = {target: target_id, "message": [{"type": "video", "data": {"file": url, "name": name}}]}
-        return await self._media_call(action, parameters, timeout=self.settings.bili_media_timeout,
+        timeout = self.settings.pixiv_media_timeout if provider == "pixiv" else self.settings.bili_media_timeout
+        return await self._media_call(action, parameters, timeout=timeout,
                                       receipt_field="file_id" if as_file else "message_id")
 
     async def send_images(self, kind, target_id, images, caption, *, forward=False):

@@ -25,7 +25,10 @@ CREATE INDEX IF NOT EXISTS pixiv_jobs_waiting ON pixiv_jobs(state,next_attempt,i
 CREATE TABLE IF NOT EXISTS pixiv_cache (
  cache_key TEXT PRIMARY KEY, pid TEXT NOT NULL, page INTEGER NOT NULL, source_hash TEXT NOT NULL,
  relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL,
- created_at REAL NOT NULL, accessed_at REAL NOT NULL, expires_at REAL NOT NULL
+ created_at REAL NOT NULL, accessed_at REAL NOT NULL, expires_at REAL NOT NULL,
+ variant TEXT NOT NULL DEFAULT 'ordinary', original_sha256 TEXT NOT NULL DEFAULT '',
+ review_policy TEXT NOT NULL DEFAULT '', reviewed_at REAL NOT NULL DEFAULT 0,
+ input_size INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS pixiv_job_files (
  job_id INTEGER NOT NULL, page INTEGER NOT NULL, cache_key TEXT NOT NULL, PRIMARY KEY(job_id,page)
@@ -40,7 +43,7 @@ CREATE TABLE IF NOT EXISTS pixiv_tickets (
 ERRORS = {
     "input": "请提供一个有效的 Pixiv PID 或作品链接，可在后面指定页码。",
     "auth": "等待 Pixiv 登录，请由主人更新服务器 Cookie 文件。",
-    "restricted": "该作品属于受限分级，本功能仅提供普通分级作品。",
+    "restricted": "该作品分级受限，超出当前配置的处理范围。",
     "unknown_rating": "无法确认作品分级，暂不获取图片。",
     "nonpublic": "该作品当前不属于可下载的公开作品。",
     "unsupported": "该作品是动图或其他类型，首版支持静态插画与漫画。",
@@ -51,6 +54,10 @@ ERRORS = {
     "timeout": "图片下载超过时间上限。", "storage": "图片缓存空间暂时不足。",
     "cancelled": "任务已取消。", "expired": "任务已过期。", "internal": "Pixiv 下载服务暂时异常。",
     "busy": "Pixiv 下载队列已满，请稍后提交。", "user_busy": "你的未完成 Pixiv 任务已达到上限，可先查看状态或取消任务。",
+    "review_denied": "图片未通过非色情成人体态参考审核。",
+    "review_uncertain": "无法确认图片符合非色情成人体态参考要求，请使用内容更明确的参考图。",
+    "review_unavailable": "图片审核服务暂时不可用，请稍后重新提交。",
+    "review_expired": "图片需要重新审核，请使用 /pixiv 重发 任务号。",
 }
 
 
@@ -96,6 +103,14 @@ class PixivJobs:
         self.settings, self.db, self.clock = settings, db, clock
         self.root = settings.data_dir / "pixiv"
         db.execute_script(SCHEMA)
+        with db.transaction() as conn:
+            fields = {row["name"] for row in conn.execute("PRAGMA table_info(pixiv_cache)")}
+            additions = {"variant": "TEXT NOT NULL DEFAULT 'ordinary'", "original_sha256": "TEXT NOT NULL DEFAULT ''",
+                         "review_policy": "TEXT NOT NULL DEFAULT ''", "reviewed_at": "REAL NOT NULL DEFAULT 0",
+                         "input_size": "INTEGER NOT NULL DEFAULT 0"}
+            for name, definition in additions.items():
+                if name not in fields:
+                    conn.execute(f"ALTER TABLE pixiv_cache ADD COLUMN {name} {definition}")
 
     def enabled(self):
         return self.db.get_state("features", "pixiv", self.settings.pixiv_enabled)
@@ -254,23 +269,32 @@ class PixivJobs:
                 conn.close()
 
     def file_path(self, cached):
-        if not re.fullmatch(r"cache/[1-9][0-9]{0,19}-[a-f0-9]{64}\.(?:jpg|png|webp|gif)", cached["relative_path"]):
+        if not re.fullmatch(r"cache/[1-9][0-9]{0,19}-[a-f0-9]{64}\.(?:jpg|png|webp|gif|zip)", cached["relative_path"]):
             raise PixivError("invalid_image")
         path = self.root.absolute() / cached["relative_path"]
         if any(parent.is_symlink() for parent in (path, *path.parents)):
             raise PixivError("invalid_image")
         info = path.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size != cached["size"] or not 0 < info.st_size <= self.settings.pixiv_max_image_bytes:
+        limit = self.settings.pixiv_max_image_bytes
+        if cached["relative_path"].endswith(".zip"):
+            if cached["mime"] != "application/zip" or cached["variant"] != "tomato-archive-v1" or cached["page"] != 0:
+                raise PixivError("invalid_image")
+            limit = self.settings.pixiv_max_job_bytes + 65536
+        if not stat.S_ISREG(info.st_mode) or info.st_size != cached["size"] or not 0 < info.st_size <= limit:
             raise PixivError("invalid_image")
         return path
 
     def pin(self, job, cached):
         with self.db.transaction() as conn:
             self.heartbeat(job, conn)
-            fields = list(cached)
-            updates = ",".join(f"{field}=excluded.{field}" for field in fields if field != "cache_key")
-            conn.execute(f"INSERT INTO pixiv_cache({','.join(fields)}) VALUES({','.join('?' for _ in fields)}) ON CONFLICT(cache_key) DO UPDATE SET {updates}", list(cached.values()))
+            self.store_cache(conn, cached)
             conn.execute("INSERT OR REPLACE INTO pixiv_job_files VALUES(?,?,?)", (job["id"], cached["page"], cached["cache_key"]))
+
+    @staticmethod
+    def store_cache(conn, cached):
+        fields = list(cached)
+        updates = ",".join(f"{field}=excluded.{field}" for field in fields if field != "cache_key")
+        conn.execute(f"INSERT INTO pixiv_cache({','.join(fields)}) VALUES({','.join('?' for _ in fields)}) ON CONFLICT(cache_key) DO UPDATE SET {updates}", list(cached.values()))
 
     def files(self, job_id, conn=None):
         owned = conn is None
@@ -290,8 +314,12 @@ class PixivJobs:
             if sum(image["size"] for image in files) > self.settings.pixiv_max_job_bytes:
                 raise PixivError("too_large")
             key = f"pixiv:{job['id']}:result:{secrets.token_hex(8)}"
+            metadata = json.loads(self.get(job["id"], conn=conn)["metadata"])
+            mode = "image" if len(files) == 1 else "image_forward"
+            if metadata.get("requires_review") and self.settings.pixiv_review_delivery == "file":
+                mode = "file"
             self.db.enqueue(key, job["target_kind"], job["target_id"], json.dumps({"job_id": job["id"], "delivery_key": key}),
-                            job["deadline"], conn, message_format="image" if len(files) == 1 else "image_forward")
+                            job["deadline"], conn, message_format=mode)
             conn.execute("UPDATE pixiv_jobs SET state='ready',worker_id='',lease_until=0,error_code='',delivery_key=?,updated_at=? WHERE id=?", (key, self.clock(), job["id"]))
 
     def fail(self, job, code):
@@ -345,7 +373,7 @@ class PixivJobs:
             row = conn.execute("SELECT * FROM outbox WHERE id=?", (outbox_id,)).fetchone()
         finally:
             conn.close()
-        if row is None or row["message_format"] not in {"image", "image_forward"} or row["status"] != "sending":
+        if row is None or row["message_format"] not in {"image", "image_forward", "file"} or row["status"] != "sending":
             raise PixivError("cancelled")
         try:
             payload = json.loads(row["body"])
@@ -358,20 +386,21 @@ class PixivJobs:
             raise PixivError("cancelled")
         if job["deadline"] <= self.clock():
             raise PixivError("expired")
+        job["message_format"] = row["message_format"]
         return job
 
-    def tickets(self, job):
+    def tickets(self, job, images=None):
         with self.db.transaction() as conn:
             current = self.get(job["id"], conn=conn)
             if current["delivery_key"] != job["delivery_key"] or current["cancel_requested"] or not self.permitted(current):
                 raise PixivError("cancelled")
-            images = []
-            for image in self.files(job["id"], conn):
+            result = []
+            for image in images if images is not None else self.files(job["id"], conn):
                 self.file_path(image)
                 token = secrets.token_urlsafe(32)
                 conn.execute("INSERT INTO pixiv_tickets VALUES(?,?,?,?,?)", (hashlib.sha256(token.encode()).hexdigest(), job["id"], job["delivery_key"], image["cache_key"], min(job["deadline"], self.clock() + 900)))
-                images.append({"url": self.settings.pixiv_internal_url.rstrip("/") + "/media/" + token, "page": image["page"]})
-            return images
+                result.append({"url": self.settings.pixiv_internal_url.rstrip("/") + "/media/" + token, "page": image["page"]})
+            return result
 
     def ticket_file(self, token):
         if not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", token):
@@ -388,6 +417,9 @@ class PixivJobs:
             return None
         cached = self.cache(row["cache_key"])
         if cached is None:
+            return None
+        if cached["variant"] != "ordinary" and (not self.settings.pixiv_r18_review_enabled
+                or not cached["review_policy"] or cached["reviewed_at"] + self.settings.pixiv_job_ttl <= self.clock()):
             return None
         try:
             return self.file_path(cached), cached["mime"]
@@ -415,7 +447,13 @@ class PixivClient:
             if response.status_code != 200 or not isinstance(payload, dict):
                 raise PixivError("internal")
             images, caption = payload.get("images"), payload.get("caption")
-            if not isinstance(images, list) or not 1 <= len(images) <= self.settings.pixiv_max_pages or not isinstance(caption, str):
+            file = payload.get("file")
+            if file is not None:
+                if not isinstance(file, dict) or not isinstance(file.get("url"), str) or not isinstance(file.get("name"), str):
+                    raise PixivError("invalid_image")
+            elif not isinstance(images, list) or not 1 <= len(images) <= self.settings.pixiv_max_pages:
+                raise PixivError("invalid_image")
+            if not isinstance(caption, str):
                 raise PixivError("invalid_image")
             return payload
         except httpx.HTTPError:

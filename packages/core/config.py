@@ -107,6 +107,9 @@ class Settings(BaseSettings):
     pixiv_job_ttl: int = Field(default=6 * 3600, ge=600)
     pixiv_cache_ttl: int = Field(default=86400, ge=60)
     pixiv_cache_max_bytes: int = Field(default=1024 ** 3, ge=1024)
+    pixiv_r18_review_enabled: bool = False
+    pixiv_review_model: str = ""
+    pixiv_review_delivery: Literal["file", "image"] = "file"
     chatgpt_web_enabled: bool = False
     chatgpt_web_url: str = "http://chatgpt-web:8090"
     chatgpt_web_token: SecretStr = SecretStr("")

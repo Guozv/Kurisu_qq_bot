@@ -65,10 +65,11 @@ class Dispatcher:
         try:
             prepared = None
             feature = row["dedupe_key"].split(":", 1)[0]
-            if row["message_format"] in {"image", "image_forward"}:
-                if feature != "pixiv":
-                    raise ValueError("Image delivery requires a scoped Pixiv job")
+            pixiv_delivery = feature == "pixiv" and row["message_format"] in {"image", "image_forward", "file"}
+            if pixiv_delivery:
                 prepared = await self.pixiv_client.prepare(row["id"])
+            elif row["message_format"] in {"image", "image_forward"}:
+                raise ValueError("Image delivery requires a scoped Pixiv job")
             await self._reserve_send()
             with self.db.transaction() as conn:
                 current = conn.execute("SELECT status,expires_at FROM outbox WHERE id=?", (row["id"],)).fetchone()
@@ -80,18 +81,22 @@ class Dispatcher:
                 if not self.permitted(row):
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
-            if row["message_format"] in {"video", "file"}:
-                if feature != "bili":
-                    raise ValueError("Media delivery requires a download job")
+            if feature == "bili" and row["message_format"] in {"video", "file"}:
                 from packages.core.bilibili import BiliJobs
                 url, name, caption = BiliJobs(self.settings, self.db).media_ticket(row)
                 await self.client.send_media(row["target_kind"], row["target_id"], url, name,
                                              as_file=row["message_format"] == "file")
-            elif row["message_format"] in {"image", "image_forward"}:
-                await self.client.send_images(row["target_kind"], row["target_id"], prepared["images"], prepared["caption"],
-                                              forward=row["message_format"] == "image_forward")
-                if row["message_format"] == "image":
+            elif pixiv_delivery:
+                if row["message_format"] == "file":
+                    await self.client.send_media(row["target_kind"], row["target_id"], prepared["file"]["url"], prepared["file"]["name"],
+                                                 as_file=True, provider="pixiv")
+                else:
+                    await self.client.send_images(row["target_kind"], row["target_id"], prepared["images"], prepared["caption"],
+                                                  forward=row["message_format"] == "image_forward")
+                if row["message_format"] in {"image", "file"}:
                     caption = prepared["caption"]
+            elif row["message_format"] in {"video", "file"}:
+                raise ValueError("Media delivery requires a scoped download job")
             elif row["message_format"] == "forward":
                 if row["target_kind"] != "group" or feature != "steam":
                     raise ValueError("Forward payload requires an authorized Steam group")
@@ -130,7 +135,7 @@ class Dispatcher:
             if status == "sent" and caption:
                 self.db.enqueue(row["dedupe_key"] + ":caption", row["target_kind"], row["target_id"], caption,
                                 row["expires_at"], conn)
-            if status == "sent" and row["message_format"] in {"image", "image_forward"}:
+            if status == "sent" and pixiv_delivery:
                 conn.execute("UPDATE pixiv_jobs SET error_code='' WHERE delivery_key=?", (row["dedupe_key"],))
             if pixiv_error:
                 conn.execute("UPDATE pixiv_jobs SET error_code=? WHERE delivery_key=?", (pixiv_error, row["dedupe_key"]))

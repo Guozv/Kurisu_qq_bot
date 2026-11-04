@@ -19,29 +19,33 @@ from packages.core.pixiv import PixivError
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.pixiv.net/"}
 
 
-def ordinary_metadata(body, pid):
+def ordinary_metadata(body, pid, *, allow_review=False):
     if not isinstance(body, dict) or str(body.get("id")) != pid:
         raise PixivError("unavailable")
     rating = body.get("xRestrict")
     if type(rating) is not int or rating not in {0, 1, 2}:
         raise PixivError("unknown_rating")
-    if rating != 0:
+    if rating == 2:
         raise PixivError("restricted")
+    needs_review = rating == 1
     tags = body.get("tags", {}).get("tags") if isinstance(body.get("tags"), dict) else None
     if not isinstance(tags, list) or any(not isinstance(tag, dict) or not isinstance(tag.get("tag"), str) for tag in tags):
         raise PixivError("unknown_rating")
     for tag in tags:
         normalized = unicodedata.normalize("NFKC", tag["tag"]).upper()
         normalized = re.sub(r"[\s_\-‐‑‒–—−]", "", normalized)
-        if re.search(r"(?<![A-Z0-9])R18G?(?![A-Z0-9])", normalized):
+        if re.search(r"(?<![A-Z0-9])R18G(?![A-Z0-9])", normalized):
             raise PixivError("restricted")
+        needs_review |= bool(re.search(r"(?<![A-Z0-9])R18(?![A-Z0-9])", normalized))
+    if needs_review and not allow_review:
+        raise PixivError("restricted")
     if type(body.get("restrict")) is not int or body["restrict"] != 0:
         raise PixivError("nonpublic")
     if type(body.get("illustType")) is not int or body["illustType"] not in {0, 1}:
         raise PixivError("unsupported")
     if type(body.get("pageCount")) is not int or not 1 <= body["pageCount"] <= 10000:
         raise PixivError("unavailable")
-    return body
+    return {**body, "_requires_review": needs_review}
 
 
 def source_hash(url):
@@ -143,7 +147,8 @@ class PixivAPI:
 
     async def work(self, pid, selected_page):
         await self.ensure_login()
-        body = ordinary_metadata(await self._json("/ajax/illust/" + pid), pid)
+        body = ordinary_metadata(await self._json("/ajax/illust/" + pid), pid,
+                                 allow_review=self.settings.pixiv_r18_review_enabled)
         count = body["pageCount"]
         if selected_page > count:
             raise PixivError("page")
@@ -166,7 +171,8 @@ class PixivAPI:
             return re.sub(r"[\x00-\x1f\x7f]", " ", str(text))[:limit]
         metadata = {"title": clean(body.get("illustTitle") or body.get("title") or pid, 200),
                     "author": clean(body.get("userName") or "未知作者", 100), "pid": pid,
-                    "page_count": count, "rating": 0, "pages": selected}
+                    "page_count": count, "rating": int(body["_requires_review"]), "pages": selected,
+                    "requires_review": body["_requires_review"]}
         return metadata, originals
 
     def _image_url(self, url):

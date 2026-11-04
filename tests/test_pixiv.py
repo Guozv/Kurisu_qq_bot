@@ -4,9 +4,12 @@ import io
 import json
 import os
 import sqlite3
+import threading
 import time
+import zipfile
 
 import httpx
+import numpy as np
 import pytest
 from PIL import Image
 from pydantic import SecretStr
@@ -19,6 +22,8 @@ from packages.core.notifications import Dispatcher
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs, parse_source
 from services.pixiv_downloader.client import PixivAPI, ordinary_metadata, validate_image
 from services.pixiv_downloader.server import Worker, create_app
+from services.pixiv_downloader.review import Reviewer
+from services.pixiv_downloader import tomato
 
 
 def png_bytes():
@@ -345,6 +350,7 @@ class QQTransport:
     def __init__(self, app, failure=None):
         self.app, self.failure = app, failure
         self.sent = []
+        self.files = []
 
     async def __call__(self, req):
         if req.url.path == "/get_login_info":
@@ -353,13 +359,24 @@ class QQTransport:
             return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"online": True}})
         payload = json.loads(req.content)
         self.sent.append((req.url.path, payload))
+        if "file" in payload:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(self.app)) as client:
+                response = await client.get(payload["file"])
+                assert response.status_code == 200
+                self.files.append(response.content)
+            return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"file_id": "test-file-id"}})
         contents = [node["data"]["content"] for node in payload["messages"]] if "messages" in payload else [payload["message"]]
         async with httpx.AsyncClient(transport=httpx.ASGITransport(self.app)) as client:
             for content in contents:
                 for segment in content:
                     if segment["type"] == "image":
                         response = await client.get(segment["data"]["file"])
-                        assert response.status_code == 200 and response.content == PNG
+                        assert response.status_code == 200
+                        if response.headers["content-type"] == "image/png":
+                            assert response.content == PNG
+                        else:
+                            with Image.open(io.BytesIO(response.content)) as image:
+                                assert image.format == "JPEG"
         if self.failure == "timeout":
             raise httpx.ReadTimeout("synthetic acknowledgement loss")
         return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"message_id": 123}})
@@ -638,3 +655,328 @@ async def test_explicit_resends_each_report_their_own_terminal_failure(setup):
     with db.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM outbox WHERE dedupe_key LIKE ?", (f"pixiv:{identifier}:error:%",)).fetchone()[0] == 2
     assert transport.images == 1
+
+
+def review_answer(**overrides):
+    return json.dumps({"nonsexual_adult_anatomy": True, "explicit_sexual_content": False,
+                       "sexualized_presentation": False, "minor_or_ambiguous_age": False,
+                       "graphic_violence": False, "uncertain": False, "confidence": .99, **overrides})
+
+
+class FakeReviewer:
+    configured = True
+    policy = "a" * 64
+
+    def __init__(self, error=None):
+        self.calls = 0
+        self.error = error
+
+    async def check(self, path):
+        self.calls += 1
+        with Image.open(path) as image:
+            assert image.mode == "RGB"
+        if self.error:
+            raise PixivError(self.error)
+
+
+def reviewed_setup(base, *, count=1, mode="file", reviewer=None):
+    settings, db, _ = base
+    settings = settings.model_copy(update={"pixiv_r18_review_enabled": True, "pixiv_review_delivery": mode})
+    jobs = PixivJobs(settings, db)
+    worker, transport = worker_for((settings, db, jobs), count)
+    worker.reviewer = reviewer or FakeReviewer()
+    transport.body["xRestrict"] = 1
+    return (settings, db, jobs), worker, transport
+
+
+@pytest.mark.parametrize("override,code", [
+    ({"explicit_sexual_content": True}, "review_denied"),
+    ({"sexualized_presentation": True}, "review_denied"),
+    ({"minor_or_ambiguous_age": True}, "review_denied"),
+    ({"graphic_violence": True}, "review_denied"),
+    ({"nonsexual_adult_anatomy": False}, "review_denied"),
+    ({"uncertain": True}, "review_uncertain"), ({"confidence": .94}, "review_uncertain"),
+    ({"confidence": True}, "review_uncertain"), ({"confidence": float("nan")}, "review_uncertain"),
+    ({"explicit_sexual_content": "false"}, "review_uncertain"),
+])
+def test_review_rejects_negative_ambiguous_or_malformed_classification(override, code):
+    with pytest.raises(PixivError) as error:
+        Reviewer.validate(review_answer(**override))
+    assert error.value.code == code
+
+
+@pytest.mark.parametrize("result", ["yes", "```json\n{}\n```", "{}", "[]", "null", '{"confidence":1}'])
+def test_review_requires_complete_strict_json(result):
+    with pytest.raises(PixivError) as error:
+        Reviewer.validate(result)
+    assert error.value.code == "review_uncertain"
+
+
+def test_review_accepts_only_unambiguous_adult_nonsexual_reference():
+    Reviewer.validate(review_answer())
+
+
+async def test_review_sends_only_isolated_image_to_selected_model(setup, tmp_path):
+    settings, _, _ = setup
+    settings = settings.model_copy(update={"llm_base_url": "https://model.test", "llm_model": "chat-model", "pixiv_review_model": "review-model"})
+
+    class LLM:
+        configured = True
+        calls = []
+
+        async def complete(self, messages, **kwargs):
+            self.calls.append((messages, kwargs))
+            return review_answer()
+
+    path = tmp_path / "normalized.png"
+    path.write_bytes(PNG)
+    llm = LLM()
+    reviewer = Reviewer(settings, llm)
+    await reviewer.check(path)
+    messages, kwargs = llm.calls[0]
+    assert len(messages) == 2 and messages[1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert kwargs["model"] == "review-model" and kwargs["temperature"] == 0
+    assert "cookie" not in json.dumps(messages).lower() and "history" not in kwargs
+
+
+@pytest.mark.parametrize("count,kind", [(1, "private"), (2, "private"), (1, "group"), (2, "group")])
+async def test_approved_reference_is_obfuscated_and_delivered_as_original_file(setup, count, kind):
+    active, worker, transport = reviewed_setup(setup, count=count)
+    _, db, jobs = active
+    req = request() if kind == "private" else request(kind="group", user=901, target=100)
+    identifier = jobs.submit(req, "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    job = jobs.get(identifier)
+    assert job["state"] == "ready" and worker.reviewer.calls == count
+    images = jobs.files(identifier)
+    assert all(image["variant"] == tomato.VERSION and image["review_policy"] == worker.reviewer.policy for image in images)
+    assert all(image["relative_path"].endswith(".jpg") for image in images)
+    assert list((worker.jobs.root / "tmp").iterdir()) == []
+    assert notice(db, job["delivery_key"])["message_format"] == "file"
+    dispatcher, qq = delivery(active, worker)
+    await dispatcher.tick()
+    await dispatcher.media_task
+    assert notice(db, job["delivery_key"])["status"] == "sent"
+    assert qq.sent[0][0] == f"/upload_{kind}_file"
+    if count == 2:
+        with zipfile.ZipFile(io.BytesIO(qq.files[0])) as archive:
+            assert archive.namelist() == ["1001_P1_tomato.jpg", "1001_P2_tomato.jpg"]
+            for name in archive.namelist():
+                with Image.open(io.BytesIO(archive.read(name))) as image:
+                    assert image.format == "JPEG"
+    else:
+        with Image.open(io.BytesIO(qq.files[0])) as image:
+            assert image.format == "JPEG"
+    caption = notice(db, job["delivery_key"] + ":caption")["body"]
+    assert "小番茄混淆" in caption and "pixiv.net/artworks/" not in caption
+    assert transport.images == count
+
+
+@pytest.mark.parametrize("code", ["review_denied", "review_uncertain", "review_unavailable"])
+async def test_failed_review_never_persists_or_delivers_original(setup, code):
+    active, worker, _ = reviewed_setup(setup, reviewer=FakeReviewer(code))
+    _, db, jobs = active
+    identifier = jobs.submit(request(), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    assert jobs.get(identifier)["state"] == "failed" and jobs.get(identifier)["error_code"] == code
+    assert list((worker.jobs.root / "cache").iterdir()) == []
+    assert list((worker.jobs.root / "tmp").iterdir()) == []
+    with db.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE message_format!='text'").fetchone()[0] == 0
+
+
+async def test_cached_reference_is_reviewed_again_for_each_request(setup):
+    active, worker, transport = reviewed_setup(setup)
+    _, _, jobs = active
+    first = jobs.submit(request(), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    key = jobs.files(first)[0]["cache_key"]
+    second = jobs.submit(request(kind="group", user=901, target=100), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    assert jobs.files(second)[0]["cache_key"] == key
+    assert worker.reviewer.calls == 2 and transport.images == 2
+    worker.reviewer.error = "review_denied"
+    third = jobs.submit(request(kind="group", user=902, target=100), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    assert jobs.get(third)["state"] == "failed" and jobs.files(third) == []
+
+
+async def test_all_selected_pages_must_pass_before_a_gallery_is_deliverable(setup):
+    class SecondPageFails(FakeReviewer):
+        async def check(self, path):
+            await super().check(path)
+            if self.calls == 2:
+                raise PixivError("review_denied")
+
+    active, worker, _ = reviewed_setup(setup, count=2, reviewer=SecondPageFails())
+    _, db, jobs = active
+    identifier = jobs.submit(request(), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    assert jobs.get(identifier)["state"] == "failed"
+    assert len(jobs.files(identifier)) == 1
+    with db.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE message_format!='text'").fetchone()[0] == 0
+
+
+async def test_missing_review_model_blocks_before_fetching_rated_image(setup):
+    active, worker, transport = reviewed_setup(setup)
+    settings, _, jobs = active
+    worker.reviewer = Reviewer(settings)
+    identifier = jobs.submit(request(), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    assert jobs.get(identifier)["error_code"] == "review_unavailable" and transport.images == 0
+
+
+async def test_review_policy_change_and_rating_change_invalidate_queued_derivative(setup):
+    active, worker, transport = reviewed_setup(setup)
+    _, db, jobs = active
+    identifier = jobs.submit(request(), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    key = jobs.get(identifier)["delivery_key"]
+    with db.transaction() as conn:
+        conn.execute("UPDATE outbox SET status='sending' WHERE dedupe_key=?", (key,))
+    worker.reviewer.policy = "b" * 64
+    with pytest.raises(PixivError) as error:
+        await worker.prepare(notice(db, key)["id"])
+    assert error.value.code == "review_expired"
+    transport.body["xRestrict"] = 0
+    with pytest.raises(PixivError) as error:
+        await worker.prepare(notice(db, key)["id"])
+    assert error.value.code == "updated"
+
+
+@pytest.mark.parametrize("size", [(1, 1), (1, 9), (9, 1), (3, 2), (2, 3), (7, 5), (5, 7), (33, 32)])
+def test_tomato_permutation_is_bijective_and_reversible(size):
+    width, height = size
+    points = list(tomato.curve(width, height))
+    assert len(points) == len(set(points)) == width * height
+    assert all(0 <= x < width and 0 <= y < height for x, y in points)
+    pixels = np.arange(width * height * 3, dtype=np.uint32).reshape(height, width, 3)
+    assert np.array_equal(tomato.permute(tomato.permute(pixels), reverse=True), pixels)
+
+
+def test_tomato_uses_web_tool_golden_shift_for_small_rectangle():
+    pixels = np.repeat(np.arange(6, dtype=np.uint8)[:, None], 3, axis=1).reshape(2, 3, 3)
+    # Curve (0,0),(0,1),(1,1),(2,1),(2,0),(1,0), offset round(phi*6)=4.
+    assert tomato.permute(pixels)[:, :, 0].tolist() == [[4, 3, 0], [5, 2, 1]]
+
+
+@pytest.mark.parametrize("width,height,digest", [
+    (3, 2, "9af755ff32b586c3d889b707fc44eb4123f7498641fa7847b907aa484b38239a"),
+    (5, 7, "6dcfd650241ae052a8b36d7637b8496bd1222f0794854009ab6cd90f7c3fcd50"),
+    (8, 8, "568d4b4aee37f1723fab7c980d25dad44e31bfabf0a0453bf4c8149011ab5802"),
+    (17, 4, "706f8c25772014594e6f18384fb88faf161d33f70445e2b3670a666b7a52d5e2"),
+])
+def test_tomato_matches_pixel_vectors_generated_by_original_website(width, height, digest):
+    pixels = np.arange(width * height * 3, dtype=np.uint8).reshape(height, width, 3)
+    assert hashlib.sha256(tomato.permute(pixels).tobytes()).hexdigest() == digest
+
+
+def test_normalization_preserves_visible_content_and_web_upload_limits(tmp_path):
+    original, output = tmp_path / "transparent.png", tmp_path / "normalized.png"
+    Image.new("RGBA", (4500, 2200), (255, 0, 0, 0)).save(original)
+    tomato.normalize(original, output)
+    with Image.open(output) as image:
+        assert image.mode == "RGB" and image.getpixel((0, 0)) == (255, 255, 255)
+        assert max(image.size) <= 4000 and image.width * image.height <= 8_000_000
+
+
+async def test_legacy_cache_migration_retains_normal_images_without_review_proof(tmp_path):
+    settings = Settings(_env_file=None, data_dir=tmp_path)
+    db = Database(settings.database_path)
+    with db.transaction() as conn:
+        conn.execute("CREATE TABLE pixiv_cache(cache_key TEXT PRIMARY KEY,pid TEXT NOT NULL,page INTEGER NOT NULL,source_hash TEXT NOT NULL,"
+                     "relative_path TEXT NOT NULL,sha256 TEXT NOT NULL,size INTEGER NOT NULL,mime TEXT NOT NULL,created_at REAL NOT NULL,"
+                     "accessed_at REAL NOT NULL,expires_at REAL NOT NULL)")
+        conn.execute("INSERT INTO pixiv_cache VALUES(?,?,?,?,?,?,?,?,?,?,?)", ("a" * 64, "1001", 1, "b" * 64,
+                     "cache/1001-" + "a" * 64 + ".png", hashlib.sha256(PNG).hexdigest(), len(PNG), "image/png", 1, 1, time.time() + 1000))
+    await asyncio.gather(*(asyncio.to_thread(PixivJobs, settings, Database(settings.database_path)) for _ in range(3)))
+    cached = PixivJobs(settings, db).cache("a" * 64)
+    assert cached["sha256"] == hashlib.sha256(PNG).hexdigest() and cached["variant"] == "ordinary"
+    assert cached["review_policy"] == "" and cached["reviewed_at"] == 0
+
+
+async def test_restricted_request_cannot_reuse_unreviewed_ordinary_cache(setup):
+    _, _, base_jobs = setup
+    identifier, _, _ = await prepared(setup)
+    active, worker, _ = reviewed_setup(setup, reviewer=FakeReviewer("review_denied"))
+    _, db, jobs = active
+    second = jobs.submit(request(kind="group", user=901, target=100), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    assert jobs.get(second)["error_code"] == "review_denied" and jobs.files(second) == []
+    assert jobs.files(identifier)[0]["variant"] == "ordinary"
+    with db.transaction() as conn:
+        conn.execute("UPDATE outbox SET status='sending' WHERE dedupe_key=?", (base_jobs.get(identifier)["delivery_key"],))
+    worker.reviewer.error = None
+    with pytest.raises(PixivError) as error:
+        await worker.prepare(notice(db, jobs.get(identifier)["delivery_key"])["id"])
+    assert error.value.code == "updated"
+
+
+async def test_approved_reference_can_use_explicit_chat_image_mode(setup):
+    active, worker, _ = reviewed_setup(setup, mode="image")
+    _, db, jobs = active
+    identifier = jobs.submit(request(), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    assert notice(db, jobs.get(identifier)["delivery_key"])["message_format"] == "image"
+    dispatcher, qq = delivery(active, worker)
+    await dispatcher.tick()
+    await dispatcher.media_task
+    assert notice(db, jobs.get(identifier)["delivery_key"])["status"] == "sent"
+    assert qq.sent[0][1]["message"][0]["type"] == "image"
+
+
+async def test_zip_reserves_capacity_atomically_and_releases_failed_reservation(setup, monkeypatch):
+    active, worker, _ = reviewed_setup(setup, count=2)
+    _, db, jobs = active
+    identifier = jobs.submit(request(), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    job = jobs.get(identifier)
+    files = jobs.files(identifier)
+
+    def failed_zip(*args, **kwargs):
+        with db.transaction() as conn:
+            reservation = conn.execute("SELECT * FROM pixiv_cache WHERE page=0").fetchone()
+            assert reservation and reservation["sha256"] == ""
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr("services.pixiv_downloader.server.zipfile.ZipFile", failed_zip)
+    with pytest.raises(OSError):
+        worker.archive(job, files)
+    with db.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM pixiv_cache WHERE page=0").fetchone()[0] == 0
+    assert list((worker.jobs.root / "tmp").iterdir()) == []
+
+
+async def test_cancelled_prepare_retains_pid_lock_until_archive_thread_finishes(setup, monkeypatch):
+    active, worker, _ = reviewed_setup(setup, count=2)
+    _, db, jobs = active
+    identifier = jobs.submit(request(), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    key = jobs.get(identifier)["delivery_key"]
+    with db.transaction() as conn:
+        conn.execute("UPDATE outbox SET status='sending' WHERE dedupe_key=?", (key,))
+    entered, release = threading.Event(), threading.Event()
+    original = worker.archive
+
+    def slow_archive(job, images):
+        entered.set()
+        release.wait(timeout=5)
+        return original(job, images)
+
+    monkeypatch.setattr(worker, "archive", slow_archive)
+    task = asyncio.create_task(worker.prepare(notice(db, key)["id"]))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        await asyncio.sleep(.02)
+        assert worker.lock("1001") is None
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    lock = worker.lock("1001")
+    assert lock is not None
+    lock.close()
+    with db.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM pixiv_tickets").fetchone()[0] == 0

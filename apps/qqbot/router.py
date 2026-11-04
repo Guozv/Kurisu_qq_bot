@@ -13,6 +13,7 @@ from packages.core.message_images import MessageImageResolver
 from packages.core.group_history import GroupHistoryClient
 from packages.core.bilibili import BiliJobs
 from packages.core.pixiv import PixivJobs
+from packages.core.reply_blacklist import GroupReplyBlacklist
 from packages.core.websearch import SearchUnavailable, should_search
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
@@ -47,9 +48,10 @@ class Context:
     web: object = field(init=False)
     bili: object = field(init=False)
     pixiv: object = field(init=False)
+    blacklist: object = field(init=False)
 
     def __post_init__(self):
-        for name in ("settings", "db", "reminders", "steam", "web", "bili", "pixiv"):
+        for name in ("settings", "db", "reminders", "steam", "web", "bili", "pixiv", "blacklist"):
             setattr(self, name, getattr(self.router, name))
 
     @property
@@ -71,6 +73,7 @@ class Router:
         self.steam = SteamService(settings, db)
         self.bili = BiliJobs(settings, db)
         self.pixiv = PixivJobs(settings, db)
+        self.blacklist = GroupReplyBlacklist(db, settings.bot_qq)
         self.web = web or WebChatClient(settings, db)
         self.plugins = load_plugins()
         self.request_locks = {}
@@ -88,7 +91,8 @@ class Router:
         if req.kind == "private":
             return owner
         explicit_command = re.match(r"/(?:steam|bili|pixiv|pid)(?:\s|$)", req.text.lstrip()) is not None
-        return req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
+        return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
+                and not self.blacklist.blocked(req.target_id, req.user_id))
 
     async def handle(self, req: Request):
         if not self._permitted(req):
@@ -96,10 +100,11 @@ class Router:
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
         async with lock:
-            # An owner can revoke group access while a slow voice request is queued.
+            # Recheck access after earlier requests finish processing.
             if not self._permitted(req):
                 return None
-            return await self._handle_authorized(req)
+            answer = await self._handle_authorized(req)
+            return answer if self._permitted(req) else None
 
     async def _handle_authorized(self, req):
         owner = req.user_id == self.settings.owner_qq

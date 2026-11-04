@@ -89,6 +89,7 @@ def main():
     @matcher.handle()
     async def message(bot: Bot, event: MessageEvent):
         handler_error = None
+        req = None
         try:
             owner_phase(db, settings, event, "received")
             group = isinstance(event, GroupMessageEvent)
@@ -114,6 +115,9 @@ def main():
         parts_total = (len(answer) + 3499) // 3500
         try:
             for i in range(0, len(answer), 3500):
+                if req is not None and not router._permitted(req):
+                    owner_phase(db, settings, event, "no_reply", parts_sent=parts_sent, parts_total=parts_total)
+                    return
                 first_group_part = isinstance(event, GroupMessageEvent) and i == 0
                 await bot.send(event, Message(MessageSegment.text(answer[i:i + 3500])),
                                reply_message=first_group_part, at_sender=first_group_part)

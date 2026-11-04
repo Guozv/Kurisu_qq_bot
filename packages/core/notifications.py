@@ -4,6 +4,7 @@ import time
 
 from packages.core.napcat import SendRejected, SendUncertain
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs
+from packages.core.reply_blacklist import GroupReplyBlacklist
 
 MEDIA_FORMATS = {"video", "file", "image", "image_forward"}
 
@@ -13,6 +14,7 @@ class Dispatcher:
         self.settings, self.db, self.client = settings, db, client
         self.media_task = None
         self.pixiv_client = PixivClient(settings)
+        self.blacklist = GroupReplyBlacklist(db, getattr(settings, "bot_qq", 0))
         self.rate_lock = asyncio.Lock()
         self.next_send = 0
         with db.transaction() as conn:
@@ -24,7 +26,9 @@ class Dispatcher:
         permitted = ((row["target_kind"] == "private" and row["target_id"] == self.settings.owner_qq)
                      or (row["target_kind"] == "group" and row["target_id"] in allowed and feature in {"steam", "bili", "pixiv"}))
         enabled = self.db.get_state("features", feature, getattr(self.settings, feature + "_enabled", True))
-        return permitted and enabled
+        if not permitted or not enabled:
+            return False
+        return row["target_kind"] != "group" or self.blacklist.notification_allowed(row["dedupe_key"], row["target_id"])
 
     async def tick(self):
         if self.media_task and self.media_task.done():

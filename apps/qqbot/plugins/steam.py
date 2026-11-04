@@ -22,11 +22,14 @@ async def handle(ctx, command, argument):
     if parts and parts[0] == "查询":
         argument = argument.lstrip()[len("查询"):].strip()
     rows = await ctx.steam.prepare_query(argument)
+    if not ctx.router._permitted(ctx.request):
+        return None
     if ctx.kind == "group" and rows:
         request = ctx.request
         identity = [request.bot_id, request.target_id, request.user_id, request.message_id, request.message_time]
         request_id = (hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
                       if request.message_id is not None else uuid.uuid4().hex)
+        ctx.blacklist.remember_notification("steam:query:" + request_id, request.target_id, request.user_id)
         ctx.steam.enqueue_group_query(request.target_id, request_id, rows)
         return None
     return ctx.steam.query_text(argument, rows=rows)

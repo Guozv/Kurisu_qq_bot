@@ -8,6 +8,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.media import MediaRef
 from packages.core.reply_blacklist import GroupReplyBlacklist
+from packages.core.notifications import Dispatcher
 
 
 class LLM:
@@ -185,3 +186,63 @@ async def test_concurrent_updates_keep_every_user_and_duplicate_add_is_idempoten
     assert len(router.blacklist.entries()) == 20
     assert router.blacklist.add(1000, 100) is False
     assert len(router.blacklist.entries()) == 20
+
+
+async def test_pending_steam_query_is_suppressed_but_scheduled_broadcast_is_allowed(router):
+    store = router.blacklist
+    store.remember_notification("steam:query:test", 100, 901)
+    store.add(901)
+    assert not store.notification_allowed("steam:query:test:group:100", 100)
+    assert store.notification_allowed("steam:daily:2026-11-04:group:100", 100)
+    assert store.notification_allowed("steam:query:legacy:group:100", 100)
+
+
+@pytest.mark.parametrize("feature", ["bili", "pixiv"])
+async def test_pending_download_notification_checks_original_requester(router, feature):
+    service = getattr(router, feature)
+    req = group("unused")
+    argument = "BV13x41117TL" if feature == "bili" else "1001"
+    identifier = service.submit(req, argument)
+    router.blacklist.add(901, 100)
+    assert not router.blacklist.notification_allowed(f"{feature}:{identifier}:result:test", 100)
+    assert not router.blacklist.notification_allowed(f"{feature}:{identifier}:error", 100)
+    assert not router.blacklist.notification_allowed(f"{feature}:{identifier}:result:test", 200)
+    assert router.blacklist.notification_allowed(f"{feature}:999999999999999999:result:test", 100)
+
+
+async def test_blocklist_added_during_steam_preparation_prevents_enqueue(router):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_query(*args):
+        entered.set()
+        await release.wait()
+        return [{"title": "test"}]
+
+    router.steam.prepare_query = slow_query
+    task = asyncio.create_task(router.handle(group("/steam")))
+    await asyncio.wait_for(entered.wait(), 1)
+    await router.handle(private("/blacklist add 901"))
+    release.set()
+    assert await task is None
+    with router.db.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
+
+
+async def test_dispatcher_cancels_already_queued_reply_for_blocked_user(router):
+    class Client:
+        sent = []
+
+        async def ready(self):
+            return True
+
+        async def send_group_forward(self, *args):
+            self.sent.append(args)
+
+    router.blacklist.remember_notification("steam:query:queued", 100, 901)
+    router.db.enqueue("steam:query:queued:group:100", "group", 100, "queued reply")
+    router.blacklist.add(901)
+    client = Client()
+    await Dispatcher(router.settings, router.db, client).tick()
+    assert client.sent == []
+    with router.db.transaction() as conn:
+        assert conn.execute("SELECT status FROM outbox").fetchone()[0] == "cancelled"

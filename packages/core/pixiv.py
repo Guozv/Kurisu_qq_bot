@@ -53,7 +53,7 @@ ERRORS = {
     "invalid_image": "图片格式、尺寸或完整性未通过校验。", "updated": "作品原图已更新，请重新提交 PID。",
     "timeout": "图片下载超过时间上限。", "storage": "图片缓存空间暂时不足。",
     "cancelled": "任务已取消。", "expired": "任务已过期。", "internal": "Pixiv 下载服务暂时异常。",
-    "busy": "Pixiv 下载队列已满，请稍后提交。", "user_busy": "你的未完成 Pixiv 任务已达到上限，可先查看状态或取消任务。",
+    "busy": "Pixiv 下载队列已满，请稍后提交。", "user_busy": "你的 Pixiv 排队或处理中任务已达到上限，可用 /pixiv 状态 查看，或 /pixiv 取消 任务号。",
     "review_denied": "图片未通过非色情成人体态参考审核。",
     "review_uncertain": "无法确认图片符合非色情成人体态参考要求，请使用内容更明确的参考图。",
     "review_unavailable": "图片审核服务暂时不可用，请稍后重新提交。",
@@ -65,6 +65,11 @@ class PixivError(ValueError):
     def __init__(self, code):
         self.code = code
         super().__init__(ERRORS.get(code, ERRORS["input"]))
+
+
+def status_payload(job_id, text):
+    """Build a merged-forward card for an asynchronous Pixiv status notice."""
+    return json.dumps({"title": f"Pixiv 任务 #{job_id}", "nodes": [text]}, ensure_ascii=False)
 
 
 def parse_source(argument):
@@ -154,7 +159,7 @@ class PixivJobs:
 
     def _check_limits(self, conn, user_id, exclude_id=-1):
         rows = conn.execute("SELECT user_id FROM pixiv_jobs j LEFT JOIN outbox o ON o.dedupe_key=j.delivery_key "
-                            "WHERE j.id!=? AND j.deadline>? AND (j.state IN ('queued','downloading') OR j.state='ready' AND o.status IN ('pending','sending','uncertain'))",
+                            "WHERE j.id!=? AND j.deadline>? AND (j.state IN ('queued','downloading') OR j.state='ready' AND o.status IN ('pending','sending'))",
                             (exclude_id, self.clock())).fetchall()
         if len(rows) >= self.settings.pixiv_max_pending:
             raise PixivError("busy") from None

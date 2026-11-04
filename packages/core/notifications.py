@@ -3,7 +3,7 @@ import json
 import time
 
 from packages.core.napcat import SendRejected, SendUncertain
-from packages.core.pixiv import PixivClient, PixivError, PixivJobs
+from packages.core.pixiv import PixivClient, PixivError, PixivJobs, status_payload
 from packages.core.reply_blacklist import GroupReplyBlacklist
 
 MEDIA_FORMATS = {"video", "file", "image", "image_forward"}
@@ -42,7 +42,9 @@ class Dispatcher:
         now = time.time()
         with self.db.transaction() as conn:
             conn.execute("UPDATE outbox SET status='expired' WHERE status='pending' AND expires_at<=?", (now,))
-            condition = " AND message_format IN ('text','forward')" if self.media_task else ""
+            # Merged forwards also upload QQ resources. Keep them behind active media.
+            condition = (" AND message_format='text' AND NOT (target_kind='group' AND dedupe_key LIKE 'steam:%')"
+                         if self.media_task else "")
             row = conn.execute("SELECT * FROM outbox WHERE status='pending' AND next_attempt<=?" + condition + " ORDER BY id LIMIT 1", (now,)).fetchone()
             if not row:
                 return "media_uploading" if self.media_task else "ok"
@@ -66,11 +68,19 @@ class Dispatcher:
     async def _send(self, row):
         caption = None
         pixiv_error = None
+        pixiv_job_id = None
+        pixiv_delivery = False
         try:
             prepared = None
             feature = row["dedupe_key"].split(":", 1)[0]
             pixiv_delivery = feature == "pixiv" and row["message_format"] in {"image", "image_forward", "file"}
             if pixiv_delivery:
+                try:
+                    pixiv_job_id = json.loads(row["body"])["job_id"]
+                except (ValueError, TypeError, KeyError):
+                    raise ValueError("Invalid notification payload") from None
+                if not isinstance(pixiv_job_id, int) or isinstance(pixiv_job_id, bool) or pixiv_job_id <= 0:
+                    raise ValueError("Invalid notification payload")
                 prepared = await self.pixiv_client.prepare(row["id"])
             elif row["message_format"] in {"image", "image_forward"}:
                 raise ValueError("Image delivery requires a scoped Pixiv job")
@@ -102,10 +112,18 @@ class Dispatcher:
             elif row["message_format"] in {"video", "file"}:
                 raise ValueError("Media delivery requires a scoped download job")
             elif row["message_format"] == "forward":
-                if row["target_kind"] != "group" or feature != "steam":
-                    raise ValueError("Forward payload requires an authorized Steam group")
                 payload = json.loads(row["body"])
-                await self.client.send_group_forward(row["target_id"], payload["title"], payload["nodes"])
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid forward payload")
+                title, nodes = payload.get("title"), payload.get("nodes")
+                if feature == "steam":
+                    if row["target_kind"] != "group":
+                        raise ValueError("Forward payload requires an authorized Steam group")
+                    await self.client.send_group_forward(row["target_id"], title, nodes)
+                elif feature == "pixiv":
+                    await self.client.send_forward(row["target_kind"], row["target_id"], title, nodes)
+                else:
+                    raise ValueError("Forward payload requires an authorized notification")
             elif feature == "steam" and row["target_kind"] == "group":
                 await self.client.send_group_forward(row["target_id"], "Steam 国区播报", [row["body"]])
             else:
@@ -141,6 +159,12 @@ class Dispatcher:
                                 row["expires_at"], conn)
             if status == "sent" and pixiv_delivery:
                 conn.execute("UPDATE pixiv_jobs SET error_code='' WHERE delivery_key=?", (row["dedupe_key"],))
+            if status == "uncertain" and pixiv_delivery and self.permitted(row):
+                text = (f"Pixiv 任务 #{pixiv_job_id} 已下载完成，QQ 发送结果待确认。"
+                        f"请先查看聊天记录，若未收到，可发送 /pixiv 重发 {pixiv_job_id}。")
+                self.db.enqueue(row["dedupe_key"] + ":delivery-status", row["target_kind"], row["target_id"],
+                                status_payload(pixiv_job_id, text), row["expires_at"], conn,
+                                message_format="forward")
             if pixiv_error:
                 conn.execute("UPDATE pixiv_jobs SET error_code=? WHERE delivery_key=?", (pixiv_error, row["dedupe_key"]))
                 if pixiv_error == "auth":

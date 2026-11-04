@@ -105,7 +105,7 @@ class Database:
     def enqueue(self, key, target_kind, target_id, body, expires_at=None, conn=None, *, message_format="text"):
         if target_kind not in {"private", "group"} or target_id <= 0:
             raise ValueError("Invalid notification target")
-        if message_format not in {"text", "forward", "video", "file", "image", "image_forward"} or message_format == "forward" and target_kind != "group":
+        if message_format not in {"text", "forward", "video", "file", "image", "image_forward"}:
             raise ValueError("Invalid notification format")
         if conn is None:
             with self.transaction() as tx:

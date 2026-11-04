@@ -51,23 +51,35 @@ class NapCatClient:
             # No acknowledgement: sending may already have succeeded.
             raise SendUncertain("Missing send acknowledgement") from None
 
-    async def send_group_forward(self, group_id, title, nodes):
-        if (not isinstance(group_id, int) or isinstance(group_id, bool) or group_id <= 0
-                or not isinstance(title, str) or not 1 <= len(title) <= 1000
+    def _forward_messages(self, title, nodes, name):
+        if (not isinstance(title, str) or not 1 <= len(title) <= 1000
                 or not isinstance(nodes, list) or not 1 <= len(nodes) <= 49
                 or any(not isinstance(text, str) or not 1 <= len(text) <= 3500 for text in nodes)
+                or not isinstance(name, str) or not 1 <= len(name) <= 100
                 or not self.settings.bot_qq):
             raise ValueError("Invalid forward notification")
-        messages = [{"type": "node", "data": {
-            "name": "Kurisu · Steam", "uin": str(self.settings.bot_qq),
+        return [{"type": "node", "data": {
+            "name": name, "uin": str(self.settings.bot_qq),
             "content": [{"type": "text", "data": {"text": text}}],
         }} for text in [title, *nodes]]
+
+    async def send_forward(self, kind, target_id, title, nodes, *, name="Kurisu · Pixiv"):
+        if kind not in {"private", "group"} or type(target_id) is not int or target_id <= 0:
+            raise ValueError("Invalid forward target")
+        messages = self._forward_messages(title, nodes, name)
+        target = "user_id" if kind == "private" else "group_id"
+        action = "send_private_forward_msg" if kind == "private" else "send_group_forward_msg"
         try:
-            return await self.call("send_group_forward_msg", {"group_id": group_id, "messages": messages})
+            return await self.call(action, {target: target_id, "messages": messages})
         except SendRejected:
             raise
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             raise SendUncertain("Missing forward acknowledgement") from None
+
+    async def send_group_forward(self, group_id, title, nodes):
+        if not isinstance(group_id, int) or isinstance(group_id, bool) or group_id <= 0:
+            raise ValueError("Invalid forward notification")
+        return await self.send_forward("group", group_id, title, nodes, name="Kurisu · Steam")
 
     async def send_media(self, kind, target_id, url, name, *, as_file=False, provider="bili"):
         if provider == "bili":

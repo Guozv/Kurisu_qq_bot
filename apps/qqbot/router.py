@@ -81,7 +81,8 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         if req.kind == "private":
             return owner
-        return req.kind == "group" and req.target_id in self.groups and req.addressed
+        explicit_steam = re.match(r"/steam(?:\s|$)", req.text.lstrip()) is not None
+        return req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_steam)
 
     async def handle(self, req: Request):
         if not self._permitted(req):
@@ -103,7 +104,9 @@ class Router:
             return "消息过长，请控制在 6,000 字符以内。"
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         ctx = Context(self, req)
-        command, _, argument = text.lstrip("/").partition(" ")
+        parts = text.lstrip("/").split(maxsplit=1)
+        command = parts[0] if parts else ""
+        argument = parts[1] if len(parts) > 1 else ""
         command = {"帮助": "help", "状态": "status", "清空记忆": "reset"}.get(command, command)
         private_owner = owner and req.kind == "private"
         web_private = private_owner and self.web.enabled

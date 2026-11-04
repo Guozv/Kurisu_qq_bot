@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 
 from apps.qqbot.router import Request, Router
 from packages.core.config import Settings
@@ -94,19 +95,62 @@ async def test_long_new_low_bulletins_split_only_between_games_and_keep_valid_js
     assert len(set(titles)) == 81
 
 
-async def test_group_query_is_enqueued_and_deduplicated_while_private_query_returns_text(tmp_path):
+@pytest.mark.parametrize("command,node_count", [
+    ("/steam", 2), ("/steam 游戏1", 1), ("  /steam   游戏1  ", 1),
+    ("/steam\t游戏1", 1), ("/steam\n游戏1", 1), ("/steam\u3000游戏1", 1),
+    ("/steam 查询", 2), ("/steam 查询 游戏1", 1), ("/steam 查询\t游戏1", 1),
+])
+async def test_group_query_is_enqueued_and_deduplicated_while_private_query_returns_text(tmp_path, command, node_count):
     settings, db, _, service = setup(tmp_path)
     await service.tick(NOW)
     router = Router(settings, db)
     router.steam = service
-    request = Request(800, 901, "group", 100, "/steam", message_id=123, message_time=1000)
+    request = Request(800, 901, "group", 100, command, addressed=False, message_id=123, message_time=1000)
     assert await router.handle(request) is None
     assert await router.handle(request) is None
     rows = queued(db, "steam:query:%")
     assert len(rows) == 1 and rows[0]["message_format"] == "forward"
-    assert len(json.loads(rows[0]["body"])["nodes"]) == 2
+    assert len(json.loads(rows[0]["body"])["nodes"]) == node_count
     answer = await router.handle(Request(800, 900, "private", 900, "/steam"))
     assert "探索地图" in answer and "¥100.00" in answer
+
+
+@pytest.mark.parametrize("text", ["/steamx", "//steam", "steam", "大家看看 /steam", "/help", "/status", "/feature steam off"])
+async def test_unaddressed_non_steam_messages_are_ignored(tmp_path, text):
+    settings, db, _, service = setup(tmp_path)
+    router = Router(settings, db)
+    router.steam = service
+
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("Untriggered messages must not query games or group history")
+
+    router.steam.prepare_query = unexpected
+    router.group_history.fetch = unexpected
+    assert await router.handle(Request(800, 901, "group", 100, text, addressed=False)) is None
+    assert queued(db) == []
+
+
+@pytest.mark.parametrize("bot,user,kind,target", [
+    (800, 901, "group", 999), (801, 901, "group", 100), (800, 800, "group", 100), (800, 901, "private", 901),
+])
+async def test_direct_steam_commands_respect_account_group_and_private_access(tmp_path, bot, user, kind, target):
+    settings, db, _, service = setup(tmp_path)
+    router = Router(settings, db)
+    router.steam = service
+    assert await router.handle(Request(bot, user, kind, target, "/steam", addressed=False)) is None
+    assert queued(db) == []
+
+
+@pytest.mark.parametrize("command", ["/steam subscribe 100", "/steam unsubscribe 100"])
+@pytest.mark.parametrize("user", [900, 901])
+async def test_plain_group_steam_management_requires_owner_private_chat(tmp_path, command, user):
+    settings, db, _, service = setup(tmp_path)
+    router = Router(settings, db)
+    router.steam = service
+    before = service.subscriptions()
+    answer = await router.handle(Request(800, user, "group", 100, command, addressed=False))
+    assert "私聊" in answer and service.subscriptions() == before
+    assert queued(db) == []
 
 
 def test_legacy_database_and_writers_keep_text_rows_during_concurrent_migration(tmp_path):

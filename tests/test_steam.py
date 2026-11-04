@@ -26,6 +26,14 @@ class FixtureAPI:
         self.calls = []
 
     def __call__(self, request):
+        if request.url.host == "store.steampowered.com":
+            assert "ITAD-API-Key" not in request.headers
+            return httpx.Response(200, json={"123": {"success": True, "data": {
+                "steam_appid": 123, "short_description": "探索世界、体验故事的动作游戏。", "genres": [], "categories": [],
+            }}})
+        if request.url.path == "/games/info/v2":
+            assert request.headers["ITAD-API-Key"] == "test-key"
+            return httpx.Response(200, json={"id": "game-1", "appid": 123, "tags": ["动作"]})
         self.calls.append(request)
         assert request.headers["ITAD-API-Key"] == "test-key"
         assert request.headers["User-Agent"] == "myllm-qqbot/0.1"

@@ -12,6 +12,7 @@ import httpx
 
 from packages.core.config import Settings
 from packages.core.db import Database
+from .intros import GameIntros
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS steam_prices (
@@ -113,6 +114,7 @@ def format_deal(row: dict[str, Any]) -> str:
     }[row["status"]]
     return (
         f"{row['title']}｜{label}\n"
+        f"{row.get('intro') or '简介暂未取得，稍后补充。'}\n"
         f"{money(row['price'])}（原价 {money(row['regular'])}，优惠 {row['discount']}%）\n"
         f"Steam 国区历史低价：{money(row['historical_low'])}\n"
         f"{row['url']}"
@@ -120,11 +122,12 @@ def format_deal(row: dict[str, Any]) -> str:
 
 
 class SteamService:
-    def __init__(self, settings: Settings, db: Database, client: httpx.AsyncClient | None = None):
+    def __init__(self, settings: Settings, db: Database, client: httpx.AsyncClient | None = None, *, intros=None):
         self.settings = settings
         self.db = db
         self.client = client
         self.db.execute_script(SCHEMA)
+        self.intros = intros or GameIntros(settings, db)
 
     def _key(self) -> str:
         key = self.settings.itad_api_key
@@ -180,6 +183,8 @@ class SteamService:
                     self._daily_digest(conn, now)
                 raise
         else:
+            await self.intros.ensure(self.cached(self.settings.steam_popular_limit, now=now),
+                                     client=self.client, now=now.timestamp())
             with self.db.transaction() as conn:
                 self._daily_digest(conn, now)
         return "ok"
@@ -258,6 +263,15 @@ class SteamService:
                     )
                 if offers:
                     records[entry["id"]] = (min(offers, key=lambda x: x["price"]), low_map.get(entry["id"]))
+        with self.db.transaction() as conn:
+            previous = {row["game_id"]: row["historical_low"] for row in conn.execute(
+                "SELECT game_id,historical_low FROM steam_prices WHERE country='CN' AND currency='CNY'"
+            )}
+        descriptions = [{"game_id": identifier, "title": games[identifier]["title"], "url": offer["url"]}
+                        for identifier, (offer, _) in records.items()
+                        if offer["discount"] >= self.settings.steam_min_discount
+                        or offer["discount"] > 0 and previous.get(identifier) is not None and offer["price"] < previous[identifier]]
+        await self.intros.ensure(descriptions, client=client, now=now.timestamp())
         self._save(games, records, now)
 
     def _save(self, games: dict, records: dict, now: datetime):
@@ -309,13 +323,11 @@ class SteamService:
             targets = self._targets(conn)
             if new_records:
                 new_records.sort(key=lambda x: (x["popularity"], -x["discount"]))
-                body = "Steam 国区新史低\n\n" + "\n\n".join(format_deal(row) for row in new_records)
-                body += "\n\n数据来源：IsThereAnyDeal https://isthereanydeal.com/"
                 digest = hashlib.sha256(
                     json.dumps(sorted((r["game_id"], r["price"]) for r in new_records)).encode()
                 ).hexdigest()[:24]
-                for kind, target_id in targets:
-                    self.db.enqueue(f"steam:new:{digest}:{kind}:{target_id}", kind, target_id, body, expires_at=ts + 86400, conn=conn)
+                self._enqueue_deals(conn, f"steam:new:{digest}", "Steam 国区新史低",
+                                    self.intros.attach(new_records, conn), ts + 86400, targets=targets)
             conn.execute(
                 "INSERT INTO steam_meta VALUES('last_refresh',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(ts),),
@@ -331,17 +343,40 @@ class SteamService:
         selected = self._cached(conn, now, self.settings.steam_digest_limit)
         if not selected:
             return
-        body = f"Steam 国区折扣精选 {day}\n\n" + "\n\n".join(format_deal(row) for row in selected)
-        body += "\n\n数据来源：IsThereAnyDeal https://isthereanydeal.com/"
-        for kind, target_id in self._targets(conn):
-            self.db.enqueue(
-                f"steam:digest:{day}:{kind}:{target_id}", kind, target_id, body,
-                expires_at=now.timestamp() + 86400, conn=conn,
-            )
+        self._enqueue_deals(conn, f"steam:digest:{day}", f"Steam 国区折扣精选 {day}", selected,
+                            now.timestamp() + 86400)
         conn.execute(
             "INSERT INTO steam_meta VALUES('digest_day',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (day,),
         )
+
+    def _enqueue_deals(self, conn, prefix, title, rows, expires_at, *, targets=None):
+        source = "价格数据来自 IsThereAnyDeal https://isthereanydeal.com/\n游戏介绍依据 Steam 商店或 ITAD 资料。"
+        recipients = self._targets(conn) if targets is None else targets
+        for kind, target_id in recipients:
+            key = f"{prefix}:{kind}:{target_id}"
+            if kind == "group":
+                batches = [rows[offset:offset + 40] for offset in range(0, len(rows), 40)]
+                for index, batch in enumerate(batches):
+                    part = f"（{index + 1}/{len(batches)}）" if len(batches) > 1 else ""
+                    payload = json.dumps({"title": title + part + "\n" + source,
+                                          "nodes": [format_deal(row) for row in batch]}, ensure_ascii=False)
+                    part_key = key if len(batches) == 1 else f"{key}:part:{index}"
+                    self.db.enqueue(part_key, kind, target_id, payload, expires_at, conn,
+                                    message_format="forward")
+            else:
+                body = title + "\n\n" + "\n\n".join(format_deal(row) for row in rows) + "\n\n" + source
+                self.db.enqueue(key, kind, target_id, body, expires_at, conn)
+
+    async def prepare_query(self, query=""):
+        rows = self.cached(query=query)
+        await self.intros.ensure(rows, client=self.client)
+        return self.intros.attach(rows)
+
+    def enqueue_group_query(self, group_id, request_id, rows):
+        with self.db.transaction() as conn:
+            self._enqueue_deals(conn, f"steam:query:{request_id}", "Steam 国区折扣查询", rows,
+                                datetime.now(UTC).timestamp() + 600, targets=[("group", group_id)])
 
     def _targets(self, conn) -> list[tuple[str, int]]:
         targets = {(row["target_kind"], row["target_id"]) for row in conn.execute("SELECT * FROM steam_subscriptions")}
@@ -374,14 +409,15 @@ class SteamService:
             (now.timestamp() - max(7200, self.settings.steam_poll_seconds * 2), now.timestamp(), self.settings.steam_min_discount),
         )
         folded = query.casefold().strip()
-        return [dict(row) for row in rows if not folded or folded in row["title"].casefold() or folded == row["game_id"]][:limit]
+        selected = [dict(row) for row in rows if not folded or folded in row["title"].casefold() or folded == row["game_id"]][:limit]
+        return self.intros.attach(selected, conn)
 
     def cached(self, limit: int = 10, query: str = "", now: datetime | None = None) -> list[dict]:
         with self.db.transaction() as conn:
             return self._cached(conn, now or datetime.now(UTC), limit, query)
 
-    def query_text(self, query: str = "") -> str:
-        rows = self.cached(query=query)
+    def query_text(self, query: str = "", *, rows=None) -> str:
+        rows = self.cached(query=query) if rows is None else rows
         if not rows:
             return "暂无符合条件的最新折扣数据。请检查 Steam 功能配置或稍后再试。"
         return "\n\n".join(format_deal(row) for row in rows) + "\n\n数据来源：IsThereAnyDeal https://isthereanydeal.com/"

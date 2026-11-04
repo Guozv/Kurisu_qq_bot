@@ -1,4 +1,7 @@
 from apps.qqbot.registry import PluginSpec
+import hashlib
+import json
+import uuid
 
 
 async def handle(ctx, command, argument):
@@ -16,7 +19,15 @@ async def handle(ctx, command, argument):
             return "已开启该群的Steam提醒。"
         ctx.steam.unsubscribe("group", group)
         return "已关闭该群的Steam提醒。"
-    return ctx.steam.query_text(argument)
+    rows = await ctx.steam.prepare_query(argument)
+    if ctx.kind == "group" and rows:
+        request = ctx.request
+        identity = [request.bot_id, request.target_id, request.user_id, request.message_id, request.message_time]
+        request_id = (hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:24]
+                      if request.message_id is not None else uuid.uuid4().hex)
+        ctx.steam.enqueue_group_query(request.target_id, request_id, rows)
+        return None
+    return ctx.steam.query_text(argument, rows=rows)
 
 
 PLUGIN = PluginSpec("steam", "Steam国区折扣", {"steam": "查询折扣；主人可管理群订阅"}, handle,

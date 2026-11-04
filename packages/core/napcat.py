@@ -45,3 +45,21 @@ class NapCatClient:
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             # No acknowledgement: sending may already have succeeded.
             raise SendUncertain("Missing send acknowledgement") from None
+
+    async def send_group_forward(self, group_id, title, nodes):
+        if (not isinstance(group_id, int) or isinstance(group_id, bool) or group_id <= 0
+                or not isinstance(title, str) or not 1 <= len(title) <= 1000
+                or not isinstance(nodes, list) or not 1 <= len(nodes) <= 49
+                or any(not isinstance(text, str) or not 1 <= len(text) <= 3500 for text in nodes)
+                or not self.settings.bot_qq):
+            raise ValueError("Invalid forward notification")
+        messages = [{"type": "node", "data": {
+            "name": "Kurisu · Steam", "uin": str(self.settings.bot_qq),
+            "content": [{"type": "text", "data": {"text": text}}],
+        }} for text in [title, *nodes]]
+        try:
+            return await self.call("send_group_forward_msg", {"group_id": group_id, "messages": messages})
+        except SendRejected:
+            raise
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            raise SendUncertain("Missing forward acknowledgement") from None

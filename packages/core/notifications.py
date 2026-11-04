@@ -1,4 +1,5 @@
 import time
+import json
 
 from packages.core.napcat import SendRejected, SendUncertain
 
@@ -39,7 +40,15 @@ class Dispatcher:
                 conn.execute("UPDATE outbox SET status='expired' WHERE id=?", (row["id"],))
                 return "ok"
         try:
-            await self.client.send(row["target_kind"], row["target_id"], row["body"])
+            if row["message_format"] == "forward":
+                if row["target_kind"] != "group" or feature != "steam":
+                    raise ValueError("Forward payload requires an authorized Steam group")
+                payload = json.loads(row["body"])
+                await self.client.send_group_forward(row["target_id"], payload["title"], payload["nodes"])
+            elif feature == "steam" and row["target_kind"] == "group":
+                await self.client.send_group_forward(row["target_id"], "Steam 国区播报", [row["body"]])
+            else:
+                await self.client.send(row["target_kind"], row["target_id"], row["body"])
         except SendUncertain:
             status, error = "uncertain", "acknowledgement_missing"
             next_attempt = 0
@@ -47,6 +56,8 @@ class Dispatcher:
             attempts = row["attempts"] + 1
             status, error = ("failed" if attempts >= 3 else "pending"), "onebot_rejected"
             next_attempt = now + 30 * 2 ** attempts
+        except (ValueError, TypeError, KeyError):
+            status, error, next_attempt = "failed", "invalid_notification_payload", 0
         else:
             status, error, next_attempt = "sent", None, 0
         with self.db.transaction() as conn:

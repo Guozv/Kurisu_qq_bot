@@ -1,0 +1,214 @@
+"""Steam bulletins remain one durable forward packet with a node for each game."""
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+
+import httpx
+
+from apps.qqbot.router import Request, Router
+from packages.core.config import Settings
+from packages.core.db import Database
+from packages.core.napcat import NapCatClient
+from packages.core.notifications import Dispatcher
+from services.steam_notifier import SteamService
+
+NOW = datetime.now(UTC)
+
+
+class GameAPI:
+    def __init__(self, count=2):
+        self.count, self.current, self.low = count, 10000, 10000
+
+    def __call__(self, request):
+        if request.url.host == "store.steampowered.com":
+            appid = int(request.url.params["appids"])
+            return httpx.Response(200, json={str(appid): {"success": True, "data": {
+                "steam_appid": appid, "short_description": "探索地图、完成关卡的冒险游戏。", "genres": [], "categories": [],
+            }}})
+        if request.url.path == "/stats/most-popular/v1":
+            return httpx.Response(200, json=[{"id": f"game-{i}", "title": f"游戏{i}", "type": "game", "position": i}
+                                             for i in range(1, self.count + 1)])
+        if request.url.path == "/games/info/v2":
+            identifier = request.url.params["id"]
+            return httpx.Response(200, json={"id": identifier, "appid": 100 + int(identifier.split("-")[-1]), "tags": []})
+        ids = json.loads(request.content)
+        def price(amount):
+            return {"amountInt": amount, "amount": amount / 100, "currency": "CNY"}
+        if request.url.path == "/games/storelow/v2":
+            return httpx.Response(200, json=[{"id": identifier, "lows": [{"shop": {"id": 61}, "price": price(self.low)}]}
+                                             for identifier in ids])
+        assert request.url.path == "/games/prices/v3"
+        return httpx.Response(200, json=[{"id": identifier, "deals": [{"shop": {"id": 61},
+            "price": price(self.current), "regular": price(20000), "cut": 100 - self.current * 100 // 20000,
+            "url": f"https://itad.link/{identifier}/", "voucher": None, "expiry": None}]} for identifier in ids])
+
+
+def setup(tmp_path, count=2):
+    settings = Settings(_env_file=None, data_dir=tmp_path, owner_qq=900, bot_qq=800, allowed_groups="100",
+                        itad_api_key="synthetic-itad", onebot_access_token="synthetic-onebot", steam_digest_hour=0)
+    db, api = Database(settings.database_path), GameAPI(count)
+    service = SteamService(settings, db, httpx.AsyncClient(transport=httpx.MockTransport(api)))
+    service.subscribe("group", 100)
+    return settings, db, api, service
+
+
+def queued(db, pattern="steam:%"):
+    conn = db.connect()
+    try:
+        return [dict(row) for row in conn.execute("SELECT * FROM outbox WHERE dedupe_key LIKE ? ORDER BY id", (pattern,))]
+    finally:
+        conn.close()
+
+
+async def test_daily_and_new_low_group_messages_each_have_one_node_per_game(tmp_path):
+    _, db, api, service = setup(tmp_path)
+    await service.tick(NOW)
+    initial = queued(db)
+    group = next(row for row in initial if row["target_kind"] == "group")
+    private = next(row for row in initial if row["target_kind"] == "private")
+    payload = json.loads(group["body"])
+    assert group["message_format"] == "forward" and len(payload["nodes"]) == 2
+    assert all("探索地图" in node and "¥100.00" in node and "历史低价" in node for node in payload["nodes"])
+    assert private["message_format"] == "text" and "探索地图" in private["body"]
+    api.current = api.low = 8000
+    await service.tick(NOW + timedelta(hours=1))
+    group_new = next(row for row in queued(db, "steam:new:%") if row["target_kind"] == "group")
+    assert group_new["message_format"] == "forward"
+    assert all("新史低" in node and "¥80.00" in node for node in json.loads(group_new["body"])["nodes"])
+    before = len(queued(db))
+    await service.tick(NOW + timedelta(hours=2))
+    assert len(queued(db)) == before
+
+
+async def test_long_new_low_bulletins_split_only_between_games_and_keep_valid_json(tmp_path):
+    _, db, api, service = setup(tmp_path, 81)
+    await service.tick(NOW)
+    api.current = api.low = 8000
+    await service.tick(NOW + timedelta(hours=1))
+    groups = [row for row in queued(db, "steam:new:%") if row["target_kind"] == "group"]
+    packets = [json.loads(row["body"]) for row in groups]
+    assert len(groups) == 3 and [len(packet["nodes"]) for packet in packets] == [40, 40, 1]
+    assert len(groups[0]["body"]) > 3500
+    titles = [node.split("｜", 1)[0] for packet in packets for node in packet["nodes"]]
+    assert len(set(titles)) == 81
+
+
+async def test_group_query_is_enqueued_and_deduplicated_while_private_query_returns_text(tmp_path):
+    settings, db, _, service = setup(tmp_path)
+    await service.tick(NOW)
+    router = Router(settings, db)
+    router.steam = service
+    request = Request(800, 901, "group", 100, "/steam", message_id=123, message_time=1000)
+    assert await router.handle(request) is None
+    assert await router.handle(request) is None
+    rows = queued(db, "steam:query:%")
+    assert len(rows) == 1 and rows[0]["message_format"] == "forward"
+    assert len(json.loads(rows[0]["body"])["nodes"]) == 2
+    answer = await router.handle(Request(800, 900, "private", 900, "/steam"))
+    assert "探索地图" in answer and "¥100.00" in answer
+
+
+def test_legacy_database_and_writers_keep_text_rows_during_concurrent_migration(tmp_path):
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE outbox(id INTEGER PRIMARY KEY,dedupe_key TEXT UNIQUE NOT NULL,"
+                     "target_kind TEXT NOT NULL,target_id INTEGER NOT NULL,body TEXT NOT NULL,status TEXT DEFAULT 'pending',"
+                     "created_at REAL NOT NULL,expires_at REAL,next_attempt REAL DEFAULT 0,attempts INTEGER DEFAULT 0,last_error TEXT)")
+        conn.execute("INSERT INTO outbox(dedupe_key,target_kind,target_id,body,created_at) VALUES(?,?,?,?,?)",
+                     ("gmail:legacy", "private", 900, "old notice", NOW.timestamp()))
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        list(workers.map(lambda _: Database(path), range(4)))
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT INTO outbox(dedupe_key,target_kind,target_id,body,created_at) VALUES(?,?,?,?,?)",
+                     ("ddl:old-writer", "private", 900, "old writer", NOW.timestamp()))
+        assert conn.execute("SELECT message_format FROM outbox").fetchall() == [("text",), ("text",)]
+
+
+class QQTransport:
+    def __init__(self, failure=None):
+        self.failure, self.sent, self.plain = failure, [], []
+
+    def __call__(self, request):
+        if request.url.path == "/get_login_info":
+            return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"user_id": 800}})
+        if request.url.path == "/get_status":
+            return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"online": True}})
+        if request.url.path == "/send_group_forward_msg":
+            self.sent.append(json.loads(request.content))
+            if self.failure == "timeout":
+                raise httpx.ReadTimeout("synthetic missing acknowledgement")
+            if self.failure == "rejected":
+                return httpx.Response(200, json={"status": "failed", "retcode": 100})
+        else:
+            self.plain.append(json.loads(request.content))
+        return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"message_id": 123}})
+
+
+def delivery(tmp_path, failure=None):
+    settings, db, _, _ = setup(tmp_path)
+    transport = QQTransport(failure)
+    client = NapCatClient(settings.model_copy(update={"napcat_http_url": "http://napcat.test"}), httpx.MockTransport(transport))
+    return db, transport, Dispatcher(settings, db, client)
+
+
+async def test_forward_transport_uses_bot_identity_and_literal_text_segments(tmp_path):
+    db, transport, dispatcher = delivery(tmp_path)
+    payload = {"title": "Steam精选", "nodes": ["游戏A [CQ:at,qq=all]", "游戏B"]}
+    db.enqueue("steam:forward", "group", 100, json.dumps(payload), message_format="forward")
+    await dispatcher.tick()
+    assert queued(db)[0]["status"] == "sent" and transport.plain == []
+    sent = transport.sent[0]
+    assert sent["group_id"] == 100 and len(sent["messages"]) == 3
+    assert all(node["type"] == "node" and node["data"]["uin"] == "800" for node in sent["messages"])
+    assert sent["messages"][1]["data"]["content"] == [{"type": "text", "data": {"text": payload["nodes"][0]}}]
+    await Dispatcher(dispatcher.settings, Database(db.path), dispatcher.client).tick()
+    assert len(transport.sent) == 1
+
+
+async def test_legacy_steam_group_queue_rows_also_use_forward_delivery(tmp_path):
+    db, transport, dispatcher = delivery(tmp_path)
+    db.enqueue("steam:legacy", "group", 100, "previously queued Steam text")
+    await dispatcher.tick()
+    assert len(transport.sent) == 1 and transport.plain == []
+    assert transport.sent[0]["messages"][1]["data"]["content"][0]["data"]["text"] == "previously queued Steam text"
+
+
+async def test_forward_acknowledgement_loss_is_retained_without_replay(tmp_path):
+    db, transport, dispatcher = delivery(tmp_path, "timeout")
+    db.enqueue("steam:uncertain", "group", 100, json.dumps({"title": "Steam", "nodes": ["游戏"]}), message_format="forward")
+    await dispatcher.tick()
+    assert queued(db)[0]["status"] == "uncertain"
+    await Dispatcher(dispatcher.settings, Database(db.path), dispatcher.client).tick()
+    assert len(transport.sent) == 1 and transport.plain == []
+
+
+async def test_forward_rejections_have_bounded_retries(tmp_path, monkeypatch):
+    db, transport, dispatcher = delivery(tmp_path, "rejected")
+    clock = [NOW.timestamp()]
+    monkeypatch.setattr("packages.core.notifications.time.time", lambda: clock[0])
+    db.enqueue("steam:retry", "group", 100, json.dumps({"title": "Steam", "nodes": ["游戏"]}), message_format="forward")
+    for _ in range(4):
+        await dispatcher.tick()
+        clock[0] += 1000
+    assert len(transport.sent) == 3 and queued(db)[0]["status"] == "failed"
+
+
+async def test_invalid_or_private_forward_payload_never_reaches_transport(tmp_path):
+    db, transport, dispatcher = delivery(tmp_path)
+    db.enqueue("steam:invalid", "group", 100, "not JSON", message_format="forward")
+    db.enqueue("steam:wrong-scope", "group", 100, json.dumps({"title": "Steam", "nodes": ["game"]}), message_format="forward")
+    with db.transaction() as conn:
+        conn.execute("UPDATE outbox SET target_kind=?,target_id=? WHERE dedupe_key=?", ("private", 900, "steam:wrong-scope"))
+    await dispatcher.tick()
+    await dispatcher.tick()
+    assert all(row["status"] == "failed" for row in queued(db))
+    assert transport.sent == transport.plain == []
+
+
+async def test_revoked_group_cannot_receive_an_already_queued_packet(tmp_path):
+    db, transport, dispatcher = delivery(tmp_path)
+    db.enqueue("steam:revoked", "group", 100, json.dumps({"title": "Steam", "nodes": ["game"]}), message_format="forward")
+    db.set_state("access", "groups", [])
+    await dispatcher.tick()
+    assert queued(db)[0]["status"] == "cancelled" and transport.sent == []

@@ -117,7 +117,7 @@ def prepare():
     os.chmod(env, 0o600)
     values = dotenv_values(env)
     _prepare_gmail_secrets(env, values)
-    for key in ("ONEBOT_ACCESS_TOKEN", "NAPCAT_WEBUI_TOKEN", "CHATGPT_WEB_TOKEN", "SPEECH_ACCESS_TOKEN"):
+    for key in ("ONEBOT_ACCESS_TOKEN", "NAPCAT_WEBUI_TOKEN", "CHATGPT_WEB_TOKEN", "SPEECH_ACCESS_TOKEN", "PIXIV_SERVICE_TOKEN"):
         if not values.get(key):
             set_key(env, key, secrets.token_urlsafe(36), quote_mode="always")
     if not values.get("CHATGPT_WEB_VNC_PASSWORD"):
@@ -136,6 +136,14 @@ def prepare():
         path = ROOT / name
         path.mkdir(parents=True, exist_ok=True)
         path.chmod(0o700)
+    pixiv_secrets = ROOT / "secrets/pixiv"
+    cookie_file = pixiv_secrets / "cookies.txt"
+    if pixiv_secrets.is_symlink() or cookie_file.is_symlink():
+        raise SystemExit("Pixiv 凭据路径必须为普通目录和文件。")
+    pixiv_secrets.mkdir(exist_ok=True, mode=0o700)
+    pixiv_secrets.chmod(0o700)
+    if cookie_file.is_file():
+        cookie_file.chmod(0o600)
     config = ROOT / "data/napcat/config" / f"onebot11_{settings.bot_qq}.json"
     if not config.exists():
         token = settings.onebot_access_token.get_secret_value()

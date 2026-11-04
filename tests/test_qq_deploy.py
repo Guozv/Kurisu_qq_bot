@@ -93,6 +93,9 @@ args=sys.argv[1:]
 with open(os.environ['OPS_LOG'],'a') as out:out.write(json.dumps(['docker',*args])+'\\n')
 if args[:2]==['compose','build'] and os.environ.get('FAIL_BUILD')=='1':sys.exit(1)
 if args[:2]==['image','inspect'] and args[-1].startswith('kurisu-bilibili:') and os.environ.get('MISSING_BILI_IMAGE')=='1':sys.exit(1)
+if args[:2]==['image','inspect'] and args[-1].startswith('kurisu-pixiv:') and os.environ.get('MISSING_PIXIV_IMAGE')=='1':sys.exit(1)
+if args==['compose','ps','-q','bilibili'] and os.environ.get('PRESERVE_BILIBILI_CONTAINER')=='1':print('existing-bilibili-container')
+if args[:2]==['inspect','--format'] and args[-1]=='existing-bilibili-container':print('sha256:retained-bilibili')
 if args[:2]==['compose','up'] and os.environ.get('FAIL_UP_ONCE')=='1':
     marker=Path(os.environ['OPS_LOG']+'.failed')
     if not marker.exists():marker.write_text('failed');sys.exit(1)
@@ -146,7 +149,7 @@ def test_rollback_default_explicitly_lists_application_services_without_napcat(t
     commands = records(log)
     ups = [c for c in commands if c[:3] == ["docker", "compose", "up"]]
     assert len(ups) == 1
-    assert ups[0][-7:] == ["qqbot", "gmail", "ddl", "steam", "maintenance", "chatgpt-web", "bilibili"]
+    assert ups[0][-8:] == ["qqbot", "gmail", "ddl", "steam", "maintenance", "chatgpt-web", "bilibili", "pixiv"]
     assert "napcat" not in ups[0]
     assert any(c[:4] == ["python", "-m", "scripts.manage", "qq-maintenance"] and "--clear" in c for c in commands)
 
@@ -216,3 +219,60 @@ def test_first_bilibili_release_failure_restores_bot_without_starting_other_serv
     assert len(ups) == 2 and all(c[-1] == "qqbot" for c in ups)
     assert ["docker", "compose", "stop", "bilibili"] in commands
     assert all("napcat" not in c for c in commands if c[0] == "docker")
+
+
+def test_pixiv_release_waits_for_bot_before_starting_download_service(tmp_path):
+    project, env, log, _ = fake_project(tmp_path)
+    result = subprocess.run(["bash", "deploy/release.sh", "qqbot", "pixiv"], cwd=project, env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    commands = records(log)
+    assert ["docker", "compose", "build", "qqbot", "chatgpt-web", "pixiv"] in commands
+    ups = [c for c in commands if c[:3] == ["docker", "compose", "up"]]
+    assert [c[-1] for c in ups] == ["qqbot", "pixiv"]
+    assert all("napcat" not in c for c in commands if c[0] == "docker")
+
+
+def test_rollback_before_pixiv_cancels_only_unsent_images_and_preserves_video(tmp_path):
+    project, env, log, previous = fake_project(tmp_path)
+    directory = project / "data"
+    db = Database(directory / "bot.sqlite3")
+    for key, mode in [("pixiv:queued", "image"), ("pixiv:uncertain", "image_forward"), ("bili:keep", "video")]:
+        db.enqueue(key, "private", 900, "{}", message_format=mode)
+    with db.transaction() as conn:
+        conn.execute("UPDATE outbox SET status='uncertain' WHERE dedupe_key='pixiv:uncertain'")
+    env = {**env, "MISSING_PIXIV_IMAGE": "1", "DATA_DIR": str(directory),
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    result = subprocess.run(["bash", "deploy/rollback.sh", previous], cwd=project, env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    commands = records(log)
+    assert ["docker", "compose", "stop", "pixiv"] in commands
+    assert ["docker", "compose", "stop", "bilibili"] not in commands
+    with db.transaction() as conn:
+        states = dict(conn.execute("SELECT dedupe_key,status FROM outbox"))
+    assert states == {"pixiv:queued": "cancelled", "pixiv:uncertain": "uncertain", "bili:keep": "pending"}
+
+
+def test_first_pixiv_release_failure_restores_requested_bot_only(tmp_path):
+    project, env, log, previous = fake_project(tmp_path)
+    env = {**env, "MISSING_PIXIV_IMAGE": "1", "FAIL_UP_ONCE": "1", "DATA_DIR": str(project / "data"),
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    result = subprocess.run(["bash", "deploy/release.sh", "qqbot", "pixiv"], cwd=project, env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1 and f"RELEASE_TAG={previous}" in (project / ".env").read_text()
+    commands = records(log)
+    assert ["docker", "compose", "stop", "pixiv"] in commands
+    assert all(c[-1] == "qqbot" for c in commands if c[:3] == ["docker", "compose", "up"])
+
+
+def test_pixiv_release_retains_untouched_bilibili_image_for_default_rollback(tmp_path):
+    project, env, log, _ = fake_project(tmp_path)
+    result = subprocess.run(["bash", "deploy/release.sh", "qqbot", "pixiv"], cwd=project,
+                            env={**env, "PRESERVE_BILIBILI_CONTAINER": "1"}, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    commands = records(log)
+    aliases = [c for c in commands if c[:3] == ["docker", "image", "tag"]]
+    assert len(aliases) == 1 and aliases[0][3] == "sha256:retained-bilibili"
+    assert aliases[0][4].startswith("kurisu-bilibili:")
+    assert all(c[-1] != "bilibili" for c in commands if c[:3] == ["docker", "compose", "up"])

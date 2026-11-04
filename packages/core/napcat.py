@@ -84,10 +84,41 @@ class NapCatClient:
         else:
             action = "send_private_msg" if kind == "private" else "send_group_msg"
             parameters = {target: target_id, "message": [{"type": "video", "data": {"file": url, "name": name}}]}
+        return await self._media_call(action, parameters, timeout=self.settings.bili_media_timeout,
+                                      receipt_field="file_id" if as_file else "message_id")
+
+    async def send_images(self, kind, target_id, images, caption, *, forward=False):
+        prefix = self.settings.pixiv_internal_url.rstrip("/") + "/media/"
+        if (kind not in {"private", "group"} or type(target_id) is not int or target_id <= 0
+                or not isinstance(images, list) or not 1 <= len(images) <= self.settings.pixiv_max_pages
+                or not isinstance(caption, str) or not 1 <= len(caption) <= 2000 or not self.settings.bot_qq
+                or forward != (len(images) > 1)):
+            raise ValueError("Invalid scoped image notification")
+        for image in images:
+            if (not isinstance(image, dict) or type(image.get("page")) is not int or image["page"] <= 0
+                    or not isinstance(image.get("url"), str) or not image["url"].startswith(prefix)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", image["url"][len(prefix):])):
+                raise ValueError("Invalid scoped image reference")
+        target = "user_id" if kind == "private" else "group_id"
+        if forward:
+            nodes = [{"type": "node", "data": {
+                "name": "Kurisu · Pixiv", "uin": str(self.settings.bot_qq), "content": [
+                    {"type": "text", "data": {"text": caption + f"\nP{image['page']}"}},
+                    {"type": "image", "data": {"file": image["url"]}},
+                ],
+            }} for image in images]
+            action = "send_private_forward_msg" if kind == "private" else "send_group_forward_msg"
+            parameters = {target: target_id, "messages": nodes}
+        else:
+            action = "send_private_msg" if kind == "private" else "send_group_msg"
+            parameters = {target: target_id, "message": [{"type": "image", "data": {"file": images[0]["url"]}}]}
+        return await self._media_call(action, parameters, timeout=self.settings.pixiv_media_timeout)
+
+    async def _media_call(self, action, parameters, *, timeout, receipt_field="message_id"):
         try:
-            async with asyncio.timeout(self.settings.bili_media_timeout):
-                data = await self.call(action, parameters, timeout=self.settings.bili_media_timeout, media=True)
-            receipt = data.get("file_id" if as_file else "message_id") if isinstance(data, dict) else None
+            async with asyncio.timeout(timeout):
+                data = await self.call(action, parameters, timeout=timeout, media=True)
+            receipt = data.get(receipt_field) if isinstance(data, dict) else None
             if not isinstance(receipt, (int, str)) or isinstance(receipt, bool) or receipt == "":
                 raise SendUncertain("Media receipt was missing")
             return data

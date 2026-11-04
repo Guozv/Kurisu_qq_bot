@@ -3,12 +3,16 @@ import json
 import time
 
 from packages.core.napcat import SendRejected, SendUncertain
+from packages.core.pixiv import PixivClient, PixivError, PixivJobs
+
+MEDIA_FORMATS = {"video", "file", "image", "image_forward"}
 
 
 class Dispatcher:
     def __init__(self, settings, db, client):
         self.settings, self.db, self.client = settings, db, client
         self.media_task = None
+        self.pixiv_client = PixivClient(settings)
         self.rate_lock = asyncio.Lock()
         self.next_send = 0
         with db.transaction() as conn:
@@ -18,7 +22,7 @@ class Dispatcher:
         feature = row["dedupe_key"].split(":", 1)[0]
         allowed = self.db.get_state("access", "groups", self.settings.group_ids)
         permitted = ((row["target_kind"] == "private" and row["target_id"] == self.settings.owner_qq)
-                     or (row["target_kind"] == "group" and row["target_id"] in allowed and feature in {"steam", "bili"}))
+                     or (row["target_kind"] == "group" and row["target_id"] in allowed and feature in {"steam", "bili", "pixiv"}))
         enabled = self.db.get_state("features", feature, getattr(self.settings, feature + "_enabled", True))
         return permitted and enabled
 
@@ -42,7 +46,7 @@ class Dispatcher:
                 conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                 return "ok"
             conn.execute("UPDATE outbox SET status='sending',attempts=attempts+1 WHERE id=?", (row["id"],))
-        if row["message_format"] in {"video", "file"}:
+        if row["message_format"] in MEDIA_FORMATS:
             self.media_task = asyncio.create_task(self._send(dict(row)))
             return "media_uploading"
         await self._send(dict(row))
@@ -57,7 +61,14 @@ class Dispatcher:
 
     async def _send(self, row):
         caption = None
+        pixiv_error = None
         try:
+            prepared = None
+            feature = row["dedupe_key"].split(":", 1)[0]
+            if row["message_format"] in {"image", "image_forward"}:
+                if feature != "pixiv":
+                    raise ValueError("Image delivery requires a scoped Pixiv job")
+                prepared = await self.pixiv_client.prepare(row["id"])
             await self._reserve_send()
             with self.db.transaction() as conn:
                 current = conn.execute("SELECT status,expires_at FROM outbox WHERE id=?", (row["id"],)).fetchone()
@@ -69,7 +80,6 @@ class Dispatcher:
                 if not self.permitted(row):
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
-            feature = row["dedupe_key"].split(":", 1)[0]
             if row["message_format"] in {"video", "file"}:
                 if feature != "bili":
                     raise ValueError("Media delivery requires a download job")
@@ -77,6 +87,11 @@ class Dispatcher:
                 url, name, caption = BiliJobs(self.settings, self.db).media_ticket(row)
                 await self.client.send_media(row["target_kind"], row["target_id"], url, name,
                                              as_file=row["message_format"] == "file")
+            elif row["message_format"] in {"image", "image_forward"}:
+                await self.client.send_images(row["target_kind"], row["target_id"], prepared["images"], prepared["caption"],
+                                              forward=row["message_format"] == "image_forward")
+                if row["message_format"] == "image":
+                    caption = prepared["caption"]
             elif row["message_format"] == "forward":
                 if row["target_kind"] != "group" or feature != "steam":
                     raise ValueError("Forward payload requires an authorized Steam group")
@@ -96,6 +111,13 @@ class Dispatcher:
             attempts = row["attempts"] + 1
             status = "failed" if attempts >= 3 else "pending"
             error, next_attempt = "onebot_rejected", time.time() + 30 * 2 ** attempts
+        except PixivError as exc:
+            pixiv_error = exc.code
+            attempts = row["attempts"] + 1
+            retry = exc.code == "auth" or exc.code == "network" and attempts < 3
+            status = "pending" if retry else "cancelled" if exc.code == "cancelled" else "expired" if exc.code == "expired" else "failed"
+            error, next_attempt = "pixiv_" + exc.code, time.time() + 30 * 2 ** min(attempts, 3)
+            PixivJobs(self.settings, self.db)
         except (ValueError, TypeError, KeyError, OSError):
             status, error, next_attempt = "failed", "invalid_notification_payload", 0
         except Exception:
@@ -108,6 +130,15 @@ class Dispatcher:
             if status == "sent" and caption:
                 self.db.enqueue(row["dedupe_key"] + ":caption", row["target_kind"], row["target_id"], caption,
                                 row["expires_at"], conn)
+            if status == "sent" and row["message_format"] in {"image", "image_forward"}:
+                conn.execute("UPDATE pixiv_jobs SET error_code='' WHERE delivery_key=?", (row["dedupe_key"],))
+            if pixiv_error:
+                conn.execute("UPDATE pixiv_jobs SET error_code=? WHERE delivery_key=?", (pixiv_error, row["dedupe_key"]))
+                if pixiv_error == "auth":
+                    conn.execute("UPDATE outbox SET attempts=MAX(0,attempts-1) WHERE id=?", (row["id"],))
+                if status == "failed" and self.permitted(row):
+                    self.db.enqueue(row["dedupe_key"] + ":error", row["target_kind"], row["target_id"],
+                                    f"Pixiv 图片交付结束。{PixivError(pixiv_error)}", row["expires_at"], conn)
 
     async def close(self):
         if self.media_task:

@@ -92,6 +92,21 @@ class Settings(BaseSettings):
     bili_cache_ttl: int = Field(default=86400, ge=3600)
     bili_cache_max_bytes: int = Field(default=5 * 1024 ** 3, ge=1024 * 1024)
     bili_internal_url: str = "http://bilibili:8092"
+    pixiv_enabled: bool = True
+    pixiv_cookie_file: Path = Path("secrets/pixiv/cookies.txt")
+    pixiv_service_token: SecretStr = SecretStr("")
+    pixiv_internal_url: str = "http://pixiv:8093"
+    pixiv_max_pages: int = Field(default=20, ge=1, le=20)
+    pixiv_max_image_bytes: int = Field(default=20 * 1024 * 1024, ge=1024)
+    pixiv_max_job_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
+    pixiv_download_concurrency: int = Field(default=2, ge=1, le=4)
+    pixiv_max_pending: int = Field(default=20, ge=1, le=100)
+    pixiv_user_max_pending: int = Field(default=2, ge=1, le=10)
+    pixiv_download_timeout: float = Field(default=300, ge=10, le=1200)
+    pixiv_media_timeout: float = Field(default=600, ge=10, le=600)
+    pixiv_job_ttl: int = Field(default=6 * 3600, ge=600)
+    pixiv_cache_ttl: int = Field(default=86400, ge=60)
+    pixiv_cache_max_bytes: int = Field(default=1024 ** 3, ge=1024)
     chatgpt_web_enabled: bool = False
     chatgpt_web_url: str = "http://chatgpt-web:8090"
     chatgpt_web_token: SecretStr = SecretStr("")

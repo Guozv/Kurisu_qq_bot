@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS outbox (
  status TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL,
  expires_at REAL, next_attempt REAL NOT NULL DEFAULT 0,
  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
- message_format TEXT NOT NULL DEFAULT 'text' CHECK(message_format IN ('text','forward','video','file'))
+ message_format TEXT NOT NULL DEFAULT 'text' CHECK(message_format IN ('text','forward','video','file','image','image_forward'))
 );
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox(status,next_attempt,id);
 CREATE TABLE IF NOT EXISTS conversations (
@@ -47,7 +47,7 @@ class Database:
                 conn.execute("ALTER TABLE outbox ADD COLUMN message_format TEXT NOT NULL DEFAULT 'text' "
                              "CHECK(message_format IN ('text','forward'))")
             definition = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='outbox'").fetchone()[0]
-            if "'video'" not in definition or "'file'" not in definition:
+            if any(f"'{kind}'" not in definition for kind in ("video", "file", "image", "image_forward")):
                 conn.execute("ALTER TABLE outbox RENAME TO outbox_before_media")
                 conn.execute("DROP INDEX IF EXISTS outbox_ready")
                 outbox_schema = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS outbox"):SCHEMA.index("CREATE TABLE IF NOT EXISTS conversations")]
@@ -105,7 +105,7 @@ class Database:
     def enqueue(self, key, target_kind, target_id, body, expires_at=None, conn=None, *, message_format="text"):
         if target_kind not in {"private", "group"} or target_id <= 0:
             raise ValueError("Invalid notification target")
-        if message_format not in {"text", "forward", "video", "file"} or message_format == "forward" and target_kind != "group":
+        if message_format not in {"text", "forward", "video", "file", "image", "image_forward"} or message_format == "forward" and target_kind != "group":
             raise ValueError("Invalid notification format")
         if conn is None:
             with self.transaction() as tx:

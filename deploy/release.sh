@@ -8,6 +8,9 @@ if [ "${#targets[@]}" -eq 0 ]; then
     if [ "$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().bili_enabled else "false")')" = true ]; then
         targets+=(bilibili)
     fi
+    if [ "$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().pixiv_enabled else "false")')" = true ]; then
+        targets+=(pixiv)
+    fi
     speech_default=$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().speech_enabled else "false")')
     if [ "$speech_default" = true ]; then
         targets+=(speech)
@@ -15,7 +18,7 @@ if [ "${#targets[@]}" -eq 0 ]; then
 fi
 for service in "${targets[@]}"; do
     case "$service" in
-        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili) ;;
+        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv) ;;
         *) echo "Unsupported application service: $service" >&2; exit 2 ;;
     esac
 done
@@ -45,8 +48,8 @@ maintenance_pid=$!
 "$PYTHON_BIN" -m scripts.manage backup
 build_targets=(qqbot chatgpt-web)
 for service in "${targets[@]}"; do
-    if [ "$service" = bilibili ]; then
-        build_targets+=(bilibili)
+    if [ "$service" = bilibili ] || [ "$service" = pixiv ]; then
+        build_targets+=("$service")
     fi
 done
 for service in "${targets[@]}"; do
@@ -63,9 +66,20 @@ tar --exclude=./data --exclude=./secrets --exclude=./.env --exclude=./.venv --ex
     -czf "data/releases/$release_tag/source.tar.gz" .
 previous_tag=$("$PYTHON_BIN" -c 'from dotenv import dotenv_values; print(dotenv_values(".env").get("RELEASE_TAG","local"))')
 "$PYTHON_BIN" -c 'import sys; from dotenv import set_key; set_key(".env","RELEASE_TAG",sys.argv[1],quote_mode="never")' "$release_tag"
+preserve_download_images() {
+    local service container image
+    for service in bilibili pixiv; do
+        if [[ " ${targets[*]} " == *" $service "* ]]; then continue; fi
+        container=$(docker compose ps -q "$service")
+        if [ -n "$container" ]; then
+            image=$(docker inspect --format '{{.Image}}' "$container")
+            docker image tag "$image" "kurisu-$service:$release_tag"
+        fi
+    done
+}
 start_targets() {
     local remaining=() service
-    if [[ " ${targets[*]} " == *" qqbot "* && " ${targets[*]} " == *" bilibili "* ]]; then
+    if [[ " ${targets[*]} " == *" qqbot "* && ( " ${targets[*]} " == *" bilibili "* || " ${targets[*]} " == *" pixiv "* ) ]]; then
         docker compose up -d --no-build --wait --wait-timeout 240 qqbot || return
         for service in "${targets[@]}"; do
             if [ "$service" != qqbot ]; then remaining+=("$service"); fi
@@ -75,17 +89,18 @@ start_targets() {
     fi
     docker compose up -d --no-build --wait --wait-timeout 240 "${remaining[@]}"
 }
-if docker compose build "${build_targets[@]}" && start_targets; then
+if docker compose build "${build_targets[@]}" && preserve_download_images && start_targets; then
     echo "Release ready: $release_tag"
 else
     "$PYTHON_BIN" -c 'import sys; from dotenv import set_key; set_key(".env","RELEASE_TAG",sys.argv[1],quote_mode="never")' "$previous_tag"
     restore_targets=()
     for service in "${targets[@]}"; do
-        if [ "$service" = bilibili ] && ! docker image inspect "kurisu-bilibili:$previous_tag" >/dev/null 2>&1; then
-            docker compose stop bilibili || true
-            "$PYTHON_BIN" -c 'from packages.core.config import Settings; from packages.core.db import Database; db=Database(Settings().database_path)
+        if [[ "$service" =~ ^(bilibili|pixiv)$ ]] && ! docker image inspect "kurisu-$service:$previous_tag" >/dev/null 2>&1; then
+            docker compose stop "$service" || true
+            "$PYTHON_BIN" -c 'import sys; from packages.core.config import Settings; from packages.core.db import Database; db=Database(Settings().database_path)
+formats={"bilibili":("video","file"),"pixiv":("image","image_forward")}[sys.argv[1]]
 with db.transaction() as conn:
-    conn.execute("UPDATE outbox SET status=?,last_error=? WHERE message_format IN (?,?) AND status=?", ("cancelled","rollback_before_media","video","file","pending"))'
+    conn.execute("UPDATE outbox SET status=?,last_error=? WHERE message_format IN (?,?) AND status=?", ("cancelled","rollback_before_media",*formats,"pending"))' "$service"
         else
             restore_targets+=("$service")
         fi

@@ -20,6 +20,7 @@ dependencies = [
 browser = ["playwright==1.64.1"]
 speech = ["sherpa-onnx==2.0.1", "numpy>=1.26,<3"]
 bilibili = ["yt-dlp==2026.10.26"]
+pixiv = ["Pillow>=12,<14"]
 
 [dependency-groups]
 dev = ["pytest>=8.3,<10", "pytest-asyncio>=0.25,<2", "ruff>=0.12,<1"]

@@ -129,6 +129,51 @@ services:
       start_period: 30s
       retries: 3
 
+  pixiv:
+    image: kurisu-pixiv:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.pixiv
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+    restart: unless-stopped
+    init: true
+    mem_limit: 1g
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATA_DIR: data
+      BOT_QQ: ${BOT_QQ}
+      OWNER_QQ: ${OWNER_QQ}
+      ALLOWED_GROUPS: ${ALLOWED_GROUPS:-}
+      PIXIV_ENABLED: ${PIXIV_ENABLED:-true}
+      PIXIV_SERVICE_TOKEN: ${PIXIV_SERVICE_TOKEN:-}
+      PIXIV_COOKIE_FILE: secrets/pixiv/cookies.txt
+      PIXIV_INTERNAL_URL: ${PIXIV_INTERNAL_URL:-http://pixiv:8093}
+      PIXIV_MAX_PAGES: ${PIXIV_MAX_PAGES:-20}
+      PIXIV_MAX_IMAGE_BYTES: ${PIXIV_MAX_IMAGE_BYTES:-20971520}
+      PIXIV_MAX_JOB_BYTES: ${PIXIV_MAX_JOB_BYTES:-209715200}
+      PIXIV_DOWNLOAD_CONCURRENCY: ${PIXIV_DOWNLOAD_CONCURRENCY:-2}
+      PIXIV_MAX_PENDING: ${PIXIV_MAX_PENDING:-20}
+      PIXIV_USER_MAX_PENDING: ${PIXIV_USER_MAX_PENDING:-2}
+      PIXIV_DOWNLOAD_TIMEOUT: ${PIXIV_DOWNLOAD_TIMEOUT:-300}
+      PIXIV_JOB_TTL: ${PIXIV_JOB_TTL:-21600}
+      PIXIV_CACHE_TTL: ${PIXIV_CACHE_TTL:-86400}
+      PIXIV_CACHE_MAX_BYTES: ${PIXIV_CACHE_MAX_BYTES:-1073741824}
+      NETWORK_FAKE_IP_RANGES: ${NETWORK_FAKE_IP_RANGES:-}
+    volumes:
+      - ./data:/app/data
+      - ./secrets/pixiv:/app/secrets/pixiv:ro
+    logging: *logging
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      start_period: 30s
+      retries: 3
+
   speech:
     image: kurisu-speech:${RELEASE_TAG:-local}
     build:

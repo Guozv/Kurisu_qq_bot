@@ -263,6 +263,12 @@ def test_format_selection_prefers_h264_aac_and_size_downgrade(setup):
     assert [expression for expression, _ in selected] == ["480+audio", "hevc+audio"]
 
 
+def test_legacy_muxed_format_with_unknown_codec_is_validated_after_download(setup):
+    settings, _, _ = setup
+    formats = [{"format_id": "16", "height": 360, "protocol": "http_dash_segments", "filesize": 1000}]
+    assert choices({"formats": formats}, settings) == [("16", formats)]
+
+
 async def test_download_falls_back_when_actual_size_exceeds_estimate(setup, monkeypatch, tmp_path):
     settings, _, jobs = setup
     downloader = Downloader(settings, jobs)

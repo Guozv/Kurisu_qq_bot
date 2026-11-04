@@ -47,8 +47,8 @@ def choices(info, settings):
              and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", str(entry.get("format_id", "")))
              and entry.get("protocol", "https") in {"http", "https", "http_dash_segments"}]
     audio = [entry for entry in valid if entry.get("vcodec") == "none" and entry.get("acodec") not in {None, "none"}]
-    audio.sort(key=lambda entry: (str(entry.get("acodec", "")).startswith("mp4a"), entry.get("abr") or entry.get("tbr") or 0), reverse=True)
-    video = [entry for entry in valid if entry.get("vcodec") not in {None, "none"}
+    audio.sort(key=lambda entry: (str(entry.get("acodec", "")).startswith(("mp4a", "aac")), entry.get("abr") or entry.get("tbr") or 0), reverse=True)
+    video = [entry for entry in valid if entry.get("vcodec") != "none"
              and isinstance(entry.get("height"), (int, float)) and 0 < entry["height"] <= settings.bili_max_height]
     video.sort(key=lambda entry: (str(entry.get("vcodec", "")).startswith(("avc", "h264")), entry["height"], entry.get("tbr") or 0), reverse=True)
     selected = []

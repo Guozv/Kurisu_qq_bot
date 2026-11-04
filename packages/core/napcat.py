@@ -1,3 +1,6 @@
+import asyncio
+import re
+
 import httpx
 
 
@@ -14,14 +17,16 @@ class NapCatClient:
         self.settings = settings
         self.transport = transport
 
-    async def call(self, action, params):
-        async with httpx.AsyncClient(timeout=20, transport=self.transport) as client:
+    async def call(self, action, params, *, timeout=20, media=False):
+        async with httpx.AsyncClient(timeout=timeout, transport=self.transport) as client:
             response = await client.post(self.settings.napcat_http_url.rstrip("/") + "/" + action,
                                          headers={"Authorization": "Bearer " + self.settings.onebot_access_token.get_secret_value()},
                                          json=params)
             response.raise_for_status()
             data = response.json()
             if data.get("status") != "ok" or data.get("retcode") != 0:
+                if media:
+                    raise SendUncertain("Media action result was not confirmed")
                 raise SendRejected("OneBot rejected action")
             return data.get("data")
 
@@ -63,3 +68,36 @@ class NapCatClient:
             raise
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             raise SendUncertain("Missing forward acknowledgement") from None
+
+    async def send_media(self, kind, target_id, url, name, *, as_file=False):
+        prefix = self.settings.bili_internal_url.rstrip("/") + "/media/"
+        if (kind not in {"private", "group"} or not isinstance(target_id, int) or isinstance(target_id, bool) or target_id <= 0
+                or not isinstance(url, str) or not url.startswith(prefix)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", url[len(prefix):])
+                or not isinstance(name, str) or not 1 <= len(name.encode("utf-8")) <= 240
+                or any(character in name for character in ("/", "\\", "\n", "\r", "\0"))):
+            raise ValueError("Invalid scoped media notification")
+        target = "user_id" if kind == "private" else "group_id"
+        if as_file:
+            action = "upload_private_file" if kind == "private" else "upload_group_file"
+            parameters = {target: target_id, "file": url, "name": name}
+        else:
+            action = "send_private_msg" if kind == "private" else "send_group_msg"
+            parameters = {target: target_id, "message": [{"type": "video", "data": {"file": url, "name": name}}]}
+        try:
+            async with asyncio.timeout(self.settings.bili_media_timeout):
+                data = await self.call(action, parameters, timeout=self.settings.bili_media_timeout, media=True)
+            receipt = data.get("file_id" if as_file else "message_id") if isinstance(data, dict) else None
+            if not isinstance(receipt, (int, str)) or isinstance(receipt, bool) or receipt == "":
+                raise SendUncertain("Media receipt was missing")
+            return data
+        except (SendRejected, SendUncertain):
+            raise
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise SendRejected("Media connection was not established") from None
+        except httpx.HTTPStatusError as exc:
+            if 400 <= exc.response.status_code < 500:
+                raise SendRejected("Media request was rejected before execution") from None
+            raise SendUncertain("Media HTTP result was not confirmed") from None
+        except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError):
+            raise SendUncertain("Missing media acknowledgement") from None

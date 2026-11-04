@@ -92,6 +92,7 @@ from pathlib import Path
 args=sys.argv[1:]
 with open(os.environ['OPS_LOG'],'a') as out:out.write(json.dumps(['docker',*args])+'\\n')
 if args[:2]==['compose','build'] and os.environ.get('FAIL_BUILD')=='1':sys.exit(1)
+if args[:2]==['image','inspect'] and args[-1].startswith('kurisu-bilibili:') and os.environ.get('MISSING_BILI_IMAGE')=='1':sys.exit(1)
 if args[:2]==['compose','up'] and os.environ.get('FAIL_UP_ONCE')=='1':
     marker=Path(os.environ['OPS_LOG']+'.failed')
     if not marker.exists():marker.write_text('failed');sys.exit(1)
@@ -145,7 +146,7 @@ def test_rollback_default_explicitly_lists_application_services_without_napcat(t
     commands = records(log)
     ups = [c for c in commands if c[:3] == ["docker", "compose", "up"]]
     assert len(ups) == 1
-    assert ups[0][-6:] == ["qqbot", "gmail", "ddl", "steam", "maintenance", "chatgpt-web"]
+    assert ups[0][-7:] == ["qqbot", "gmail", "ddl", "steam", "maintenance", "chatgpt-web", "bilibili"]
     assert "napcat" not in ups[0]
     assert any(c[:4] == ["python", "-m", "scripts.manage", "qq-maintenance"] and "--clear" in c for c in commands)
 
@@ -156,3 +157,62 @@ def test_default_release_rejects_qq_service_recreation_before_any_docker_call(tm
                             capture_output=True, text=True, timeout=5)
     assert result.returncode == 2
     assert not records(log)
+
+
+def test_bilibili_release_waits_for_bot_migration_before_worker_start(tmp_path):
+    project, env, log, _ = fake_project(tmp_path)
+    result = subprocess.run(["bash", "deploy/release.sh", "qqbot", "bilibili"], cwd=project, env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    commands = records(log)
+    assert ["docker", "compose", "build", "qqbot", "chatgpt-web", "bilibili"] in commands
+    ups = [c for c in commands if c[:3] == ["docker", "compose", "up"]]
+    assert len(ups) == 2 and ups[0][-1] == "qqbot" and ups[1][-1] == "bilibili"
+    assert all("napcat" not in c for c in commands if c[0] == "docker")
+
+
+def test_explicit_bilibili_rollback_checks_retained_image(tmp_path):
+    project, env, log, previous = fake_project(tmp_path)
+    result = subprocess.run(["bash", "deploy/rollback.sh", previous, "bilibili"], cwd=project, env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    commands = records(log)
+    assert ["docker", "image", "inspect", "kurisu-bilibili:" + previous] in commands
+    assert [c for c in commands if c[:3] == ["docker", "compose", "up"]][0][-1] == "bilibili"
+
+
+def test_rollback_before_media_stops_producer_and_cancels_only_pending_media(tmp_path):
+    project, env, log, previous = fake_project(tmp_path)
+    directory = project / "data"
+    db = Database(directory / "bot.sqlite3")
+    db.enqueue("bili:queued", "private", 900, "{}", message_format="video")
+    db.enqueue("bili:uncertain", "private", 900, "{}", message_format="file")
+    db.enqueue("gmail:keep", "private", 900, "mail")
+    with db.transaction() as conn:
+        conn.execute("UPDATE outbox SET status='uncertain' WHERE dedupe_key='bili:uncertain'")
+    env = {**env, "MISSING_BILI_IMAGE": "1", "DATA_DIR": str(directory),
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    result = subprocess.run(["bash", "deploy/rollback.sh", previous], cwd=project, env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    commands = records(log)
+    stop = commands.index(["docker", "compose", "stop", "bilibili"])
+    assert stop < next(i for i, c in enumerate(commands) if c[:3] == ["docker", "compose", "up"])
+    with db.transaction() as conn:
+        statuses = dict(conn.execute("SELECT dedupe_key,status FROM outbox"))
+    assert statuses == {"bili:queued": "cancelled", "bili:uncertain": "uncertain", "gmail:keep": "pending"}
+
+
+def test_first_bilibili_release_failure_restores_bot_without_starting_other_services(tmp_path):
+    project, env, log, previous = fake_project(tmp_path)
+    env = {**env, "MISSING_BILI_IMAGE": "1", "FAIL_UP_ONCE": "1", "DATA_DIR": str(project / "data"),
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    result = subprocess.run(["bash", "deploy/release.sh", "qqbot", "bilibili"], cwd=project, env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1, result.stderr
+    assert f"RELEASE_TAG={previous}" in (project / ".env").read_text()
+    commands = records(log)
+    ups = [c for c in commands if c[:3] == ["docker", "compose", "up"]]
+    assert len(ups) == 2 and all(c[-1] == "qqbot" for c in ups)
+    assert ["docker", "compose", "stop", "bilibili"] in commands
+    assert all("napcat" not in c for c in commands if c[0] == "docker")

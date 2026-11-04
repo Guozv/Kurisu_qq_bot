@@ -5,6 +5,9 @@ PYTHON_BIN=${PYTHON_BIN:-.venv/bin/python}
 targets=("$@")
 if [ "${#targets[@]}" -eq 0 ]; then
     targets=(qqbot gmail ddl steam maintenance chatgpt-web)
+    if [ "$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().bili_enabled else "false")')" = true ]; then
+        targets+=(bilibili)
+    fi
     speech_default=$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().speech_enabled else "false")')
     if [ "$speech_default" = true ]; then
         targets+=(speech)
@@ -12,7 +15,7 @@ if [ "${#targets[@]}" -eq 0 ]; then
 fi
 for service in "${targets[@]}"; do
     case "$service" in
-        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech) ;;
+        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili) ;;
         *) echo "Unsupported application service: $service" >&2; exit 2 ;;
     esac
 done
@@ -42,6 +45,11 @@ maintenance_pid=$!
 "$PYTHON_BIN" -m scripts.manage backup
 build_targets=(qqbot chatgpt-web)
 for service in "${targets[@]}"; do
+    if [ "$service" = bilibili ]; then
+        build_targets+=(bilibili)
+    fi
+done
+for service in "${targets[@]}"; do
     if [ "$service" = speech ]; then
         build_targets+=(speech)
         "$PYTHON_BIN" -m scripts.prepare_speech_model
@@ -55,11 +63,36 @@ tar --exclude=./data --exclude=./secrets --exclude=./.env --exclude=./.venv --ex
     -czf "data/releases/$release_tag/source.tar.gz" .
 previous_tag=$("$PYTHON_BIN" -c 'from dotenv import dotenv_values; print(dotenv_values(".env").get("RELEASE_TAG","local"))')
 "$PYTHON_BIN" -c 'import sys; from dotenv import set_key; set_key(".env","RELEASE_TAG",sys.argv[1],quote_mode="never")' "$release_tag"
-if docker compose build "${build_targets[@]}" && docker compose up -d --no-build --wait --wait-timeout 240 "${targets[@]}"; then
+start_targets() {
+    local remaining=() service
+    if [[ " ${targets[*]} " == *" qqbot "* && " ${targets[*]} " == *" bilibili "* ]]; then
+        docker compose up -d --no-build --wait --wait-timeout 240 qqbot || return
+        for service in "${targets[@]}"; do
+            if [ "$service" != qqbot ]; then remaining+=("$service"); fi
+        done
+    else
+        remaining=("${targets[@]}")
+    fi
+    docker compose up -d --no-build --wait --wait-timeout 240 "${remaining[@]}"
+}
+if docker compose build "${build_targets[@]}" && start_targets; then
     echo "Release ready: $release_tag"
 else
     "$PYTHON_BIN" -c 'import sys; from dotenv import set_key; set_key(".env","RELEASE_TAG",sys.argv[1],quote_mode="never")' "$previous_tag"
-    docker compose up -d --no-build --wait --wait-timeout 240 "${targets[@]}" || true
+    restore_targets=()
+    for service in "${targets[@]}"; do
+        if [ "$service" = bilibili ] && ! docker image inspect "kurisu-bilibili:$previous_tag" >/dev/null 2>&1; then
+            docker compose stop bilibili || true
+            "$PYTHON_BIN" -c 'from packages.core.config import Settings; from packages.core.db import Database; db=Database(Settings().database_path)
+with db.transaction() as conn:
+    conn.execute("UPDATE outbox SET status=?,last_error=? WHERE message_format IN (?,?) AND status=?", ("cancelled","rollback_before_media","video","file","pending"))'
+        else
+            restore_targets+=("$service")
+        fi
+    done
+    if [ "${#restore_targets[@]}" -gt 0 ]; then
+        docker compose up -d --no-build --wait --wait-timeout 240 "${restore_targets[@]}" || true
+    fi
     echo "Release failed; configuration restored to $previous_tag. Inspect logs before retrying." >&2
     exit 1
 fi

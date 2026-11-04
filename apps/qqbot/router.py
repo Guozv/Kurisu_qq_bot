@@ -11,6 +11,7 @@ from packages.core.qq_probe import supervisor_status
 from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
 from packages.core.message_images import MessageImageResolver
 from packages.core.group_history import GroupHistoryClient
+from packages.core.bilibili import BiliJobs
 from packages.core.websearch import SearchUnavailable, should_search
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
@@ -43,9 +44,10 @@ class Context:
     reminders: object = field(init=False)
     steam: object = field(init=False)
     web: object = field(init=False)
+    bili: object = field(init=False)
 
     def __post_init__(self):
-        for name in ("settings", "db", "reminders", "steam", "web"):
+        for name in ("settings", "db", "reminders", "steam", "web", "bili"):
             setattr(self, name, getattr(self.router, name))
 
     @property
@@ -65,6 +67,7 @@ class Router:
         self.chat = ChatService(settings, db, self.llm)
         self.reminders = ReminderService(settings, db, self.llm)
         self.steam = SteamService(settings, db)
+        self.bili = BiliJobs(settings, db)
         self.web = web or WebChatClient(settings, db)
         self.plugins = load_plugins()
         self.request_locks = {}
@@ -81,8 +84,8 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         if req.kind == "private":
             return owner
-        explicit_steam = re.match(r"/steam(?:\s|$)", req.text.lstrip()) is not None
-        return req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_steam)
+        explicit_command = re.match(r"/(?:steam|bili)(?:\s|$)", req.text.lstrip()) is not None
+        return req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
 
     async def handle(self, req: Request):
         if not self._permitted(req):
@@ -276,7 +279,7 @@ class Router:
     def status(self):
         lines = ["服务状态："]
         now = time.time()
-        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "maintenance", "chatgpt_web"):
+        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "bilibili", "maintenance", "chatgpt_web"):
             row = self.db.get_state("health", name)
             lines.append(f"{name}: {row.get('status', 'unknown')}（{int(now - row['at'])}秒前）" if row else f"{name}: 尚未启动")
         with self.db.transaction() as conn:

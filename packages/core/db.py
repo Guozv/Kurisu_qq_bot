@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS outbox (
  status TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL,
  expires_at REAL, next_attempt REAL NOT NULL DEFAULT 0,
  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
- message_format TEXT NOT NULL DEFAULT 'text' CHECK(message_format IN ('text','forward'))
+ message_format TEXT NOT NULL DEFAULT 'text' CHECK(message_format IN ('text','forward','video','file'))
 );
 CREATE INDEX IF NOT EXISTS outbox_ready ON outbox(status,next_attempt,id);
 CREATE TABLE IF NOT EXISTS conversations (
@@ -32,13 +32,32 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = self.connect()
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            for attempt in range(30):
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if getattr(exc, "sqlite_errorcode", None) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or attempt == 29:
+                        raise
+                    time.sleep(.1)
             conn.executescript(SCHEMA)
             conn.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(outbox)")}
             if "message_format" not in columns:
                 conn.execute("ALTER TABLE outbox ADD COLUMN message_format TEXT NOT NULL DEFAULT 'text' "
                              "CHECK(message_format IN ('text','forward'))")
+            definition = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='outbox'").fetchone()[0]
+            if "'video'" not in definition or "'file'" not in definition:
+                conn.execute("ALTER TABLE outbox RENAME TO outbox_before_media")
+                conn.execute("DROP INDEX IF EXISTS outbox_ready")
+                outbox_schema = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS outbox"):SCHEMA.index("CREATE TABLE IF NOT EXISTS conversations")]
+                for statement in outbox_schema.split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+                names = [row["name"] for row in conn.execute("PRAGMA table_info(outbox)")]
+                fields = ",".join(names)
+                conn.execute(f"INSERT INTO outbox({fields}) SELECT {fields} FROM outbox_before_media")
+                conn.execute("DROP TABLE outbox_before_media")
             conn.commit()
         finally:
             conn.close()
@@ -86,12 +105,12 @@ class Database:
     def enqueue(self, key, target_kind, target_id, body, expires_at=None, conn=None, *, message_format="text"):
         if target_kind not in {"private", "group"} or target_id <= 0:
             raise ValueError("Invalid notification target")
-        if message_format not in {"text", "forward"} or message_format == "forward" and target_kind != "group":
+        if message_format not in {"text", "forward", "video", "file"} or message_format == "forward" and target_kind != "group":
             raise ValueError("Invalid notification format")
         if conn is None:
             with self.transaction() as tx:
                 return self.enqueue(key, target_kind, target_id, body, expires_at, conn=tx, message_format=message_format)
-        parts = [body] if message_format == "forward" else [body[i:i + 3500] for i in range(0, len(body), 3500)] or [""]
+        parts = [body] if message_format != "text" else [body[i:i + 3500] for i in range(0, len(body), 3500)] or [""]
         inserted = False
         for i, part in enumerate(parts):
             part_key = key if len(parts) == 1 else f"{key}:part:{i}"

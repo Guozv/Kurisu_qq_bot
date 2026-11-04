@@ -41,11 +41,17 @@ def main():
                 try:
                     status = await dispatcher.tick()
                     db.set_state("health", "dispatcher", {"at": time.time(), "status": status})
-                    db.set_state("health", "qqbot", {"at": time.time(), "status": "running"})
                 except Exception as exc:
                     logger.warning("Notification dispatcher error: {}", type(exc).__name__)
                 await asyncio.sleep(settings.notification_interval)
+
+        async def heartbeat():
+            while True:
+                db.set_state("health", "qqbot", {"at": time.time(), "status": "running"})
+                await asyncio.sleep(5)
+
         tasks.append(asyncio.create_task(background()))
+        tasks.append(asyncio.create_task(heartbeat()))
         for plugin in router.plugins:
             for task in plugin.background_tasks:
                 tasks.append(asyncio.create_task(run_plugin_task(router, plugin, task)))
@@ -65,6 +71,7 @@ def main():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await dispatcher.close()
 
     matcher = nonebot.on_message(priority=20, block=True)
 

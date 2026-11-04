@@ -88,6 +88,47 @@ services:
       timeout: 5s
       retries: 3
 
+  bilibili:
+    image: kurisu-bilibili:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.bilibili
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+    restart: unless-stopped
+    init: true
+    mem_limit: 2g
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATA_DIR: data
+      BOT_QQ: ${BOT_QQ}
+      OWNER_QQ: ${OWNER_QQ}
+      ALLOWED_GROUPS: ${ALLOWED_GROUPS:-}
+      BILI_ENABLED: ${BILI_ENABLED:-true}
+      BILI_MAX_HEIGHT: ${BILI_MAX_HEIGHT:-720}
+      BILI_MAX_FILE_BYTES: ${BILI_MAX_FILE_BYTES:-314572800}
+      BILI_VIDEO_MAX_BYTES: ${BILI_VIDEO_MAX_BYTES:-104857600}
+      BILI_DOWNLOAD_CONCURRENCY: ${BILI_DOWNLOAD_CONCURRENCY:-2}
+      BILI_MAX_PENDING: ${BILI_MAX_PENDING:-20}
+      BILI_USER_MAX_PENDING: ${BILI_USER_MAX_PENDING:-2}
+      BILI_DOWNLOAD_TIMEOUT: ${BILI_DOWNLOAD_TIMEOUT:-1200}
+      BILI_JOB_TTL: ${BILI_JOB_TTL:-21600}
+      BILI_CACHE_TTL: ${BILI_CACHE_TTL:-86400}
+      BILI_CACHE_MAX_BYTES: ${BILI_CACHE_MAX_BYTES:-5368709120}
+      NETWORK_FAKE_IP_RANGES: ${NETWORK_FAKE_IP_RANGES:-}
+    volumes:
+      - ./data:/app/data
+    logging: *logging
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      start_period: 30s
+      retries: 3
+
   speech:
     image: kurisu-speech:${RELEASE_TAG:-local}
     build:

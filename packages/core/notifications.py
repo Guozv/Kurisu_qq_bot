@@ -1,5 +1,6 @@
-import time
+import asyncio
 import json
+import time
 
 from packages.core.napcat import SendRejected, SendUncertain
 
@@ -7,10 +8,24 @@ from packages.core.napcat import SendRejected, SendUncertain
 class Dispatcher:
     def __init__(self, settings, db, client):
         self.settings, self.db, self.client = settings, db, client
+        self.media_task = None
+        self.rate_lock = asyncio.Lock()
+        self.next_send = 0
         with db.transaction() as conn:
             conn.execute("UPDATE outbox SET status='uncertain',last_error='interrupted_send' WHERE status='sending'")
 
+    def permitted(self, row):
+        feature = row["dedupe_key"].split(":", 1)[0]
+        allowed = self.db.get_state("access", "groups", self.settings.group_ids)
+        permitted = ((row["target_kind"] == "private" and row["target_id"] == self.settings.owner_qq)
+                     or (row["target_kind"] == "group" and row["target_id"] in allowed and feature in {"steam", "bili"}))
+        enabled = self.db.get_state("features", feature, getattr(self.settings, feature + "_enabled", True))
+        return permitted and enabled
+
     async def tick(self):
+        if self.media_task and self.media_task.done():
+            await self.media_task
+            self.media_task = None
         now = time.time()
         with self.db.transaction() as conn:
             conn.execute("UPDATE outbox SET status='expired' WHERE status='pending' AND expires_at<=?", (now,))
@@ -19,28 +34,50 @@ class Dispatcher:
         now = time.time()
         with self.db.transaction() as conn:
             conn.execute("UPDATE outbox SET status='expired' WHERE status='pending' AND expires_at<=?", (now,))
-            row = conn.execute("SELECT * FROM outbox WHERE status='pending' AND next_attempt<=? ORDER BY id LIMIT 1", (now,)).fetchone()
+            condition = " AND message_format IN ('text','forward')" if self.media_task else ""
+            row = conn.execute("SELECT * FROM outbox WHERE status='pending' AND next_attempt<=?" + condition + " ORDER BY id LIMIT 1", (now,)).fetchone()
             if not row:
-                return "ok"
-            feature = row["dedupe_key"].split(":", 1)[0]
-            allowed = self.db.get_state("access", "groups", self.settings.group_ids)
-            permitted = ((row["target_kind"] == "private" and row["target_id"] == self.settings.owner_qq)
-                         or (row["target_kind"] == "group" and row["target_id"] in allowed and feature == "steam"))
-            enabled = self.db.get_state("features", feature, getattr(self.settings, feature + "_enabled", True))
-            if not permitted or not enabled:
+                return "media_uploading" if self.media_task else "ok"
+            if not self.permitted(row):
                 conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                 return "ok"
             conn.execute("UPDATE outbox SET status='sending',attempts=attempts+1 WHERE id=?", (row["id"],))
-        # A task may have been completed or edited while readiness/claiming ran.
-        with self.db.transaction() as conn:
-            current = conn.execute("SELECT status,expires_at FROM outbox WHERE id=?", (row["id"],)).fetchone()
-            if current["status"] != "sending":
-                return "ok"
-            if current["expires_at"] is not None and current["expires_at"] <= time.time():
-                conn.execute("UPDATE outbox SET status='expired' WHERE id=?", (row["id"],))
-                return "ok"
+        if row["message_format"] in {"video", "file"}:
+            self.media_task = asyncio.create_task(self._send(dict(row)))
+            return "media_uploading"
+        await self._send(dict(row))
+        return "ok"
+
+    async def _reserve_send(self):
+        async with self.rate_lock:
+            delay = self.next_send - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self.next_send = time.monotonic() + getattr(self.settings, "notification_interval", 0)
+
+    async def _send(self, row):
+        caption = None
         try:
-            if row["message_format"] == "forward":
+            await self._reserve_send()
+            with self.db.transaction() as conn:
+                current = conn.execute("SELECT status,expires_at FROM outbox WHERE id=?", (row["id"],)).fetchone()
+                if current["status"] != "sending":
+                    return
+                if current["expires_at"] is not None and current["expires_at"] <= time.time():
+                    conn.execute("UPDATE outbox SET status='expired' WHERE id=?", (row["id"],))
+                    return
+                if not self.permitted(row):
+                    conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
+                    return
+            feature = row["dedupe_key"].split(":", 1)[0]
+            if row["message_format"] in {"video", "file"}:
+                if feature != "bili":
+                    raise ValueError("Media delivery requires a download job")
+                from packages.core.bilibili import BiliJobs
+                url, name, caption = BiliJobs(self.settings, self.db).media_ticket(row)
+                await self.client.send_media(row["target_kind"], row["target_id"], url, name,
+                                             as_file=row["message_format"] == "file")
+            elif row["message_format"] == "forward":
                 if row["target_kind"] != "group" or feature != "steam":
                     raise ValueError("Forward payload requires an authorized Steam group")
                 payload = json.loads(row["body"])
@@ -49,18 +86,30 @@ class Dispatcher:
                 await self.client.send_group_forward(row["target_id"], "Steam 国区播报", [row["body"]])
             else:
                 await self.client.send(row["target_kind"], row["target_id"], row["body"])
+        except asyncio.CancelledError:
+            with self.db.transaction() as conn:
+                conn.execute("UPDATE outbox SET status='uncertain',last_error='interrupted_send' WHERE id=? AND status='sending'", (row["id"],))
+            raise
         except SendUncertain:
-            status, error = "uncertain", "acknowledgement_missing"
-            next_attempt = 0
+            status, error, next_attempt = "uncertain", "acknowledgement_missing", 0
         except SendRejected:
             attempts = row["attempts"] + 1
-            status, error = ("failed" if attempts >= 3 else "pending"), "onebot_rejected"
-            next_attempt = now + 30 * 2 ** attempts
-        except (ValueError, TypeError, KeyError):
+            status = "failed" if attempts >= 3 else "pending"
+            error, next_attempt = "onebot_rejected", time.time() + 30 * 2 ** attempts
+        except (ValueError, TypeError, KeyError, OSError):
             status, error, next_attempt = "failed", "invalid_notification_payload", 0
+        except Exception:
+            status, error, next_attempt = "uncertain", "send_result_unknown", 0
         else:
             status, error, next_attempt = "sent", None, 0
         with self.db.transaction() as conn:
             conn.execute("UPDATE outbox SET status=?,last_error=?,next_attempt=? WHERE id=? AND status='sending'",
                          (status, error, next_attempt, row["id"]))
-        return "ok"
+            if status == "sent" and caption:
+                self.db.enqueue(row["dedupe_key"] + ":caption", row["target_kind"], row["target_id"], caption,
+                                row["expires_at"], conn)
+
+    async def close(self):
+        if self.media_task:
+            self.media_task.cancel()
+            await asyncio.gather(self.media_task, return_exceptions=True)

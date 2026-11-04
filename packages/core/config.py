@@ -79,6 +79,19 @@ class Settings(BaseSettings):
     steam_digest_limit: int = Field(default=10, ge=1, le=30)
     steam_poll_seconds: float = Field(default=3600, ge=60)
     notification_interval: float = Field(default=2, ge=0.5)
+    bili_enabled: bool = True
+    bili_max_height: int = Field(default=720, ge=144, le=720)
+    bili_max_file_bytes: int = Field(default=300 * 1024 * 1024, ge=1024 * 1024)
+    bili_video_max_bytes: int = Field(default=100 * 1024 * 1024, ge=1024 * 1024)
+    bili_download_concurrency: int = Field(default=2, ge=1, le=4)
+    bili_max_pending: int = Field(default=20, ge=1, le=100)
+    bili_user_max_pending: int = Field(default=2, ge=1, le=10)
+    bili_download_timeout: float = Field(default=1200, ge=30, le=3600)
+    bili_media_timeout: float = Field(default=600, ge=10, le=1800)
+    bili_job_ttl: int = Field(default=6 * 3600, ge=600)
+    bili_cache_ttl: int = Field(default=86400, ge=3600)
+    bili_cache_max_bytes: int = Field(default=5 * 1024 ** 3, ge=1024 * 1024)
+    bili_internal_url: str = "http://bilibili:8092"
     chatgpt_web_enabled: bool = False
     chatgpt_web_url: str = "http://chatgpt-web:8090"
     chatgpt_web_token: SecretStr = SecretStr("")

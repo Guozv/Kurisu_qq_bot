@@ -71,6 +71,9 @@ def seed(db, scope, history):
 @pytest.mark.parametrize("text", [
     "你不会自己上网搜吗？", "那你倒是搜一下啊", "你自己联网查一下吧", "搜一下", "搜索", "再查查", "你不会自己上网搜索吗",
     "它现在多少钱", "请帮我查一下它的最新价格", "这个最新版本是什么", "查一下这款的价格", "look it up", "search that yourself",
+    "你就不会上网搜吗", "你就不会上网搜吗，懒狗", "你就不会上网搜吗, 懒狗？",
+    "你就不会自己上网查一下吗，笨蛋", "那你倒是去搜一下啊，大佬", "你连上网搜都不会吗，兄弟",
+    "你就不会上网搜吗，懒逼", "你咋不上网搜啊，废物", "你就不会上网搜 Python 吗，懒狗",
 ])
 def test_followups_require_a_resolved_subject(text):
     assert needs_search_context(text)
@@ -78,6 +81,7 @@ def test_followups_require_a_resolved_subject(text):
 
 @pytest.mark.parametrize("text", [
     "无畏契约基础教学", "帮我联网搜索 Python 最新版本", "上海今天天气", "查一下索尼 A7M4 最新价格", "Python 官方文档", "Python 其他库 官方文档",
+    "懒狗", "搜索懒狗", "懒狗炸弹的历史",
 ])
 def test_named_subjects_keep_the_existing_direct_search_path(text):
     assert not needs_search_context(text)
@@ -95,13 +99,14 @@ def test_contextual_routing_preserves_negative_requests_and_idle_chat(text):
 
 
 @pytest.mark.parametrize("kind,target,speaker", [("private", 900, 900), ("group", 100, 901)])
-async def test_screenshot_followup_searches_game_topic_instead_of_the_retort(tmp_path, kind, target, speaker):
+@pytest.mark.parametrize("followup", ["你不会自己上网搜吗？", "你就不会上网搜吗，懒狗"])
+async def test_screenshot_followup_searches_game_topic_instead_of_the_retort(tmp_path, kind, target, speaker, followup):
     _, db, model, search, chat = setup(tmp_path)
     scope = ConversationScope(800, kind, target)
     history = ([user("我想了解无畏契约基础教学", speaker), assistant("你想先学哪部分？", speaker)] if kind == "group"
                else [{"role": "user", "content": "我想了解无畏契约基础教学"}, {"role": "assistant", "content": "你想先学哪部分？"}])
     seed(db, scope, history)
-    answer = await chat.reply(scope, speaker, "SYNTHETIC-NICKNAME", "你不会自己上网搜吗？")
+    answer = await chat.reply(scope, speaker, "SYNTHETIC-NICKNAME", followup)
     assert search.calls == [(scope.key, QUERY)]
     assert "来源：" in answer and "https://example.com/game-guide" in answer
     query_input = json.dumps(model.calls[0][0], ensure_ascii=False)
@@ -138,6 +143,22 @@ async def test_unrelated_private_and_other_group_threads_are_never_read(tmp_path
     answer = await chat.reply(ConversationScope(800, "group", 100), 901, "当前人", "你不会自己上网搜吗？")
     assert "主题" in answer and "来源" not in answer
     assert model.calls == [] and search.calls == []
+
+
+async def test_retort_without_a_topic_asks_for_clarification_before_search(tmp_path):
+    _, _, model, search, chat = setup(tmp_path)
+    answer = await chat.reply(ConversationScope(800, "group", 100), 901, "当前人", "你就不会上网搜吗，懒狗")
+    assert "主题" in answer and "来源" not in answer
+    assert len(model.calls) == 1 and search.calls == []
+
+
+async def test_named_subject_in_a_retort_can_be_resolved_without_previous_messages(tmp_path):
+    model = Model(json.dumps({"topic": "Python", "query": "Python 官方文档", "needs_clarification": False}))
+    _, _, _, search, chat = setup(tmp_path, model=model)
+    scope = ConversationScope(800, "private", 900)
+    answer = await chat.reply(scope, 900, "主人", "你就不会上网搜 Python 官方文档吗，懒狗")
+    assert search.calls == [(scope.key, "Python 官方文档")]
+    assert "来源：" in answer and len(model.calls) == 2
 
 
 async def test_new_group_member_can_continue_another_members_shared_topic(tmp_path):
@@ -192,6 +213,17 @@ async def test_query_can_separate_a_quoted_chinese_topic_with_search_keyword_spa
     query = await query_from_context(model, settings, "那你去搜一下", [user("Python最新版本")],
                                     kind="group", user_id=901, attachment_context=quoted)
     assert query == "无畏契约 新手 基础教学"
+
+
+async def test_aliyun_deepseek_query_resolution_disables_reasoning(tmp_path):
+    settings, _, model, _, _ = setup(
+        tmp_path, llm_base_url="https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        llm_model="deepseek-v4.1-flash-1017",
+    )
+    query = await query_from_context(model, settings, "你就不会上网搜吗，懒狗",
+                                     [user("无畏契约基础教学")], kind="group", user_id=901)
+    assert query == QUERY
+    assert model.calls[0][1]["thinking"] == "disabled"
 
 
 async def test_explicit_named_query_still_exports_only_current_query(tmp_path):

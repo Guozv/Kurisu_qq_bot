@@ -65,7 +65,8 @@ class FixtureAPI:
 
 @pytest.fixture
 def setup(tmp_path):
-    settings = Settings(_env_file=None, data_dir=tmp_path, owner_qq=123456, itad_api_key="test-key")
+    settings = Settings(_env_file=None, data_dir=tmp_path, owner_qq=123456, itad_api_key="test-key",
+                        steam_auto_push=True)
     db = Database(settings.database_path)
     return settings, db, FixtureAPI()
 
@@ -239,3 +240,18 @@ def test_failed_refresh_never_sends_stale_cached_digest(setup):
     with pytest.raises(httpx.HTTPStatusError):
         run(service, NOW)
     assert outbox(db) == []
+
+
+def test_scheduled_pushes_stay_off_until_queried(tmp_path):
+    # Scheduled bulletins are opt-in, so a fresh deployment never posts on its own.
+    settings = Settings(_env_file=None, data_dir=tmp_path, owner_qq=123456, itad_api_key="test-key")
+    assert settings.steam_auto_push is False
+    db, api = Database(settings.database_path), FixtureAPI()
+    service = SteamService(settings, db, httpx.AsyncClient(transport=httpx.MockTransport(api)))
+    assert run(service) == "ok"  # 19:00 digest hour passes without enqueueing anything
+    api.current = api.low = 8000
+    run(service, NOW + timedelta(hours=1))  # a brand-new record is still not pushed
+    assert outbox(db) == []
+    rows = service.cached(now=NOW + timedelta(hours=1))
+    assert rows and rows[0]["status"] == "new_low"
+    assert "¥80.00" in service.query_text(rows=rows)

@@ -75,9 +75,26 @@ class Settings(BaseSettings):
     steam_currency: str = "CNY"
     steam_popular_limit: int = Field(default=500, ge=1, le=500)
     steam_min_discount: int = Field(default=30, ge=0, le=100)
+    # Scheduled bulletins stay off by default: Steam only answers /steam queries
+    # unless the owner opts back in to the daily digest and new-low alerts.
+    steam_auto_push: bool = False
     steam_digest_hour: int = Field(default=19, ge=0, le=23)
     steam_digest_limit: int = Field(default=10, ge=1, le=30)
     steam_poll_seconds: float = Field(default=3600, ge=60)
+    steam_query_timeout: float = Field(default=30, gt=0, le=120)
+    steam_query_candidate_limit: int = Field(default=200, ge=10, le=200)
+    steam_query_page_size: int = Field(default=10, ge=1, le=10)
+    steam_price_cache_ttl: int = Field(default=300, ge=1)
+    steam_catalog_cache_ttl: int = Field(default=3600, ge=1)
+    steam_metadata_cache_ttl: int = Field(default=86400, ge=1)
+    steam_recommend_min_positive: float = Field(default=80, ge=0, le=100)
+    steam_recommend_min_reviews: int = Field(default=100, ge=1)
+    steam_new_days: int = Field(default=30, ge=1, le=90)
+    steam_new_min_positive: float = Field(default=75, ge=0, le=100)
+    steam_new_min_reviews: int = Field(default=20, ge=1)
+    steam_quality_weight: float = Field(default=0.5, ge=0)
+    steam_popularity_weight: float = Field(default=0.3, ge=0)
+    steam_value_weight: float = Field(default=0.2, ge=0)
     notification_interval: float = Field(default=2, ge=0.5)
     bili_enabled: bool = True
     bili_max_height: int = Field(default=720, ge=144, le=720)

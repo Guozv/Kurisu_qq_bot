@@ -10,9 +10,16 @@ async def main():
     settings = Settings()
     db = Database(settings.database_path)
     service = SteamService(settings, db)
+
+    async def tick():
+        try:
+            return await service.tick()
+        finally:
+            await service.queries.warm()
+
     # Check the daily send schedule every minute; SteamService independently
     # persists and enforces the hourly external price refresh interval.
-    await run_worker("steam", service.tick, 60, settings, db)
+    await run_worker("steam", tick, 60, settings, db)
 
 
 if __name__ == "__main__":

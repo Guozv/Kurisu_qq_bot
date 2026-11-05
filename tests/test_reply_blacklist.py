@@ -218,7 +218,7 @@ async def test_blocklist_added_during_steam_preparation_prevents_enqueue(router)
         await release.wait()
         return [{"title": "test"}]
 
-    router.steam.prepare_query = slow_query
+    router.steam.queries.query = slow_query
     task = asyncio.create_task(router.handle(group("/steam")))
     await asyncio.wait_for(entered.wait(), 1)
     await router.handle(private("/blacklist add 901"))

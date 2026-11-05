@@ -68,6 +68,7 @@ class GameIntros:
     def __init__(self, settings, db, *, llm=None, clock=time.time):
         self.settings, self.db, self.clock = settings, db, clock
         self.llm = llm or LLMClient(settings)
+        self.request_gate = None
 
     def _load(self, ids, conn=None):
         ids = list(dict.fromkeys(ids))
@@ -103,7 +104,11 @@ class GameIntros:
         if authenticated:
             key = self.settings.itad_api_key
             request.headers["ITAD-API-Key"] = key.get_secret_value() if hasattr(key, "get_secret_value") else str(key or "")
-        response = await client.send(request, auth=None, follow_redirects=False)
+        if self.request_gate is None:
+            response = await client.send(request, auth=None, follow_redirects=False)
+        else:
+            async with self.request_gate():
+                response = await client.send(request, auth=None, follow_redirects=False)
         response.raise_for_status()
         if len(response.content) > 2 * 1024 * 1024:
             raise ValueError("Game metadata response is too large")

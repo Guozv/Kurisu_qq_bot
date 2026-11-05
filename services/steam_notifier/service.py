@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -13,6 +12,8 @@ import httpx
 from packages.core.config import Settings
 from packages.core.db import Database
 from .intros import GameIntros
+from .pricing import classify_price, money, price_cents
+from .queries import SteamQueries, format_game
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS steam_prices (
@@ -61,50 +62,6 @@ CREATE TABLE IF NOT EXISTS steam_meta (
 """
 
 
-def price_cents(value: Any, currency: str = "CNY") -> int | None:
-    """Keep exact integer minor units; reject unexpected currency or corrupt amounts."""
-    if not isinstance(value, dict) or value.get("currency") != currency:
-        return None
-    amount_int = value.get("amountInt")
-    if isinstance(amount_int, bool) or not isinstance(amount_int, int) or amount_int < 0:
-        return None
-    try:
-        if Decimal(str(value["amount"])) * 100 != amount_int:
-            return None
-    except (KeyError, InvalidOperation, ValueError):
-        return None
-    return amount_int
-
-
-def classify_price(
-    price: int,
-    previous_low: int | None,
-    provider_low: int | None,
-    *,
-    bootstrap: bool = False,
-) -> tuple[str, int | None]:
-    """The previous snapshot is the only evidence of a newly broken record.
-
-    The provider's latest store low often ALREADY includes this observation.
-    Its all-shop `historyLow`/flag fields are deliberately never used here.
-    """
-    known_lows = [p for p in (previous_low, provider_low) if p is not None]
-    if not known_lows:
-        return "unknown", None
-    trusted_low = min(known_lows)
-    if not bootstrap and previous_low is not None and price < previous_low:
-        if provider_low is None or price <= provider_low:
-            return "new_low", min(price, trusted_low)
-    if price <= trusted_low:
-        # On initial observation, a record is merely established, not broken.
-        return "historical_low", min(price, trusted_low)
-    return "discount", trusted_low
-
-
-def money(cents: int | None) -> str:
-    return "未知" if cents is None else f"¥{Decimal(cents) / 100:.2f}"
-
-
 def format_deal(row: dict[str, Any]) -> str:
     label = {
         "new_low": "新史低",
@@ -128,22 +85,26 @@ class SteamService:
         self.client = client
         self.db.execute_script(SCHEMA)
         self.intros = intros or GameIntros(settings, db)
+        self.queries = SteamQueries(settings, db, self.intros, client)
+        if isinstance(self.intros, GameIntros):
+            self.intros.request_gate = self.queries.catalog.http_slot
 
     def _key(self) -> str:
         key = self.settings.itad_api_key
         return key.get_secret_value() if hasattr(key, "get_secret_value") else str(key or "")
 
     async def _request(self, client: httpx.AsyncClient, method: str, path: str, **kwargs):
-        response = await client.request(
-            method,
-            f"https://api.isthereanydeal.com{path}",
-            headers={
-                "ITAD-API-Key": self._key(),
-                "User-Agent": "myllm-qqbot/0.1",
-                "Accept": "application/json",
-            },
-            **kwargs,
-        )
+        async with self.queries.catalog.http_slot():
+            response = await client.request(
+                method,
+                f"https://api.isthereanydeal.com{path}",
+                headers={
+                    "ITAD-API-Key": self._key(),
+                    "User-Agent": "myllm-qqbot/0.1",
+                    "Accept": "application/json",
+                },
+                **kwargs,
+            )
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, list):
@@ -320,14 +281,14 @@ class SteamService:
                     ).rowcount
                     if inserted:
                         new_records.append(row)
-            targets = self._targets(conn)
-            if new_records:
+            if new_records and self.settings.steam_auto_push:
                 new_records.sort(key=lambda x: (x["popularity"], -x["discount"]))
                 digest = hashlib.sha256(
                     json.dumps(sorted((r["game_id"], r["price"]) for r in new_records)).encode()
                 ).hexdigest()[:24]
                 self._enqueue_deals(conn, f"steam:new:{digest}", "Steam 国区新史低",
-                                    self.intros.attach(new_records, conn), ts + 86400, targets=targets)
+                                    self.intros.attach(new_records, conn), ts + 86400,
+                                    targets=self._targets(conn))
             conn.execute(
                 "INSERT INTO steam_meta VALUES('last_refresh',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(ts),),
@@ -335,6 +296,8 @@ class SteamService:
             self._daily_digest(conn, now)
 
     def _daily_digest(self, conn, now: datetime):
+        if not self.settings.steam_auto_push:
+            return
         local = now.astimezone(ZoneInfo(self.settings.timezone))
         day = local.date().isoformat()
         sent = conn.execute("SELECT value FROM steam_meta WHERE key='digest_day'").fetchone()
@@ -377,6 +340,18 @@ class SteamService:
         with self.db.transaction() as conn:
             self._enqueue_deals(conn, f"steam:query:{request_id}", "Steam 国区折扣查询", rows,
                                 datetime.now(UTC).timestamp() + 600, targets=[("group", group_id)])
+
+    def enqueue_query_result(self, group_id, request_id, result):
+        title = result.title
+        if result.pages > 1:
+            title += f"（第{result.page}/{result.pages}页）"
+        title += "\n现价与资料来自 Steam 国区商店，历史价来自 IsThereAnyDeal 的 Steam 单店记录。"
+        if result.notices:
+            title += "\n" + "\n".join(result.notices)
+        payload = {"title": title, "nodes": [format_game(game, self.settings.timezone) for game in result.games]}
+        self.db.enqueue(f"steam:query:{request_id}:group:{group_id}", "group", group_id,
+                        json.dumps(payload, ensure_ascii=False), datetime.now(UTC).timestamp() + 600,
+                        message_format="forward")
 
     def _targets(self, conn) -> list[tuple[str, int]]:
         targets = {(row["target_kind"], row["target_id"]) for row in conn.execute("SELECT * FROM steam_subscriptions")}

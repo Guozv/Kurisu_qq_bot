@@ -13,6 +13,7 @@ from packages.core.db import Database
 from packages.core.napcat import NapCatClient
 from packages.core.notifications import Dispatcher
 from services.steam_notifier import SteamService
+from services.steam_notifier.queries import SteamResult
 
 NOW = datetime.now(UTC)
 
@@ -47,7 +48,8 @@ class GameAPI:
 
 def setup(tmp_path, count=2):
     settings = Settings(_env_file=None, data_dir=tmp_path, owner_qq=900, bot_qq=800, allowed_groups="100",
-                        itad_api_key="synthetic-itad", onebot_access_token="synthetic-onebot", steam_digest_hour=0)
+                        itad_api_key="synthetic-itad", onebot_access_token="synthetic-onebot",
+                        steam_auto_push=True, steam_digest_hour=0)
     db, api = Database(settings.database_path), GameAPI(count)
     service = SteamService(settings, db, httpx.AsyncClient(transport=httpx.MockTransport(api)))
     service.subscribe("group", 100)
@@ -77,9 +79,9 @@ async def test_daily_and_new_low_group_messages_each_have_one_node_per_game(tmp_
     group_new = next(row for row in queued(db, "steam:new:%") if row["target_kind"] == "group")
     assert group_new["message_format"] == "forward"
     assert all("新史低" in node and "¥80.00" in node for node in json.loads(group_new["body"])["nodes"])
-    before = len(queued(db))
+    before = len(queued(db, "steam:new:%"))
     await service.tick(NOW + timedelta(hours=2))
-    assert len(queued(db)) == before
+    assert len(queued(db, "steam:new:%")) == before
 
 
 async def test_long_new_low_bulletins_split_only_between_games_and_keep_valid_json(tmp_path):
@@ -105,6 +107,14 @@ async def test_group_query_is_enqueued_and_deduplicated_while_private_query_retu
     await service.tick(NOW)
     router = Router(settings, db)
     router.steam = service
+
+    async def query(request):
+        rows = service.cached(query=request.selector)
+        games = [{**row, "appid": index + 1, "positive": 900, "review_count": 1000,
+                  "free": False, "historical_low_at": None} for index, row in enumerate(rows)]
+        return SteamResult("Steam 国区查询", games)
+
+    service.queries.query = query
     request = Request(800, 901, "group", 100, command, addressed=False, message_id=123, message_time=1000)
     assert await router.handle(request) is None
     assert await router.handle(request) is None
@@ -124,7 +134,7 @@ async def test_unaddressed_non_steam_messages_are_ignored(tmp_path, text):
     async def unexpected(*args, **kwargs):
         raise AssertionError("Untriggered messages must not query games or group history")
 
-    router.steam.prepare_query = unexpected
+    router.steam.queries.query = unexpected
     router.group_history.fetch = unexpected
     assert await router.handle(Request(800, 901, "group", 100, text, addressed=False)) is None
     assert queued(db) == []

@@ -168,7 +168,7 @@ async def test_unknown_delivery_releases_capacity_and_reports_the_job_once(setup
     jobs.submit(private_request(), "1002")
     assert "a" * 64 in jobs.protected_keys()
     with db.transaction() as conn:
-        notice = conn.execute("SELECT * FROM outbox WHERE dedupe_key=?", (key + ":delivery-status",)).fetchone()
+        notice = conn.execute("SELECT * FROM outbox WHERE dedupe_key=?", (f"pixiv:{identifier}:delivery-status",)).fetchone()
         text = json.loads(notice["body"])["nodes"][0]
         assert f"#{identifier}" in text and f"/pixiv 重发 {identifier}" in text
     await dispatcher.tick()
@@ -177,6 +177,57 @@ async def test_unknown_delivery_releases_capacity_and_reports_the_job_once(setup
     await restarted.tick()
     assert client.calls == ["image", "forward"]
     await restarted.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_resending_a_job_does_not_repeat_its_uncertain_notice(setup, legacy):
+    settings, db, jobs = setup
+    identifier, original_key = ready_job(db, jobs)
+    client = DeliveryClient(fail=True)
+    client.release.set()
+    dispatcher = Dispatcher(settings.model_copy(update={"notification_interval": 0}), db, client)
+    dispatcher.pixiv_client.prepare = prepare_delivery
+    if legacy:
+        old_key = f"pixiv:{identifier}:result:legacy:delivery-status"
+        db.enqueue(old_key, "private", 900, json.dumps({"title": "status", "nodes": ["old notice"]}),
+                   message_format="forward")
+        with db.transaction() as conn:
+            conn.execute("UPDATE outbox SET status='sent' WHERE dedupe_key=?", (old_key,))
+    await dispatcher.tick()
+    await dispatcher.media_task
+    await dispatcher.tick()
+    key = original_key + "-second"
+    with db.transaction() as conn:
+        conn.execute("UPDATE pixiv_jobs SET delivery_key=? WHERE id=?", (key, identifier))
+        db.enqueue(key, "private", 900, json.dumps({"job_id": identifier, "delivery_key": key}),
+                   time.time() + 3600, conn, message_format="image_forward")
+    await dispatcher.tick()
+    await dispatcher.media_task
+    with db.transaction() as conn:
+        notices = conn.execute("SELECT * FROM outbox WHERE dedupe_key LIKE ?", (f"pixiv:{identifier}:%delivery-status",)).fetchall()
+        assert len(notices) == 1
+        assert conn.execute("SELECT count(*) FROM outbox WHERE status='uncertain' AND message_format='image_forward'").fetchone()[0] == 2
+    await dispatcher.close()
+
+
+async def test_native_media_failure_is_visible_in_task_status(setup):
+    settings, db, jobs = setup
+    identifier, key = ready_job(db, jobs)
+    client = DeliveryClient()
+
+    async def failed(*args, **kwargs):
+        raise SendUncertain("Native upload failed", reason="qq_media_transfer_failed")
+
+    client.send_images = failed
+    dispatcher = Dispatcher(settings, db, client)
+    dispatcher.pixiv_client.prepare = prepare_delivery
+    await dispatcher.tick()
+    await dispatcher.media_task
+    assert jobs.get(identifier)["error_code"] == "qq_media"
+    assert "QQ媒体传输失败" in jobs.status("800:private:900", 900, identifier)
+    with db.transaction() as conn:
+        assert conn.execute("SELECT last_error FROM outbox WHERE dedupe_key=?", (key,)).fetchone()[0] == "qq_media_transfer_failed"
+    await dispatcher.close()
 
 
 def test_interrupted_delivery_keeps_its_record_and_releases_capacity(setup):

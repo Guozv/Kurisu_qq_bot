@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS pixiv_jobs (
  attempts INTEGER NOT NULL DEFAULT 0, worker_id TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0,
  next_attempt REAL NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0,
  error_code TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}', delivery_key TEXT NOT NULL DEFAULT '',
+ delivery_as_file INTEGER NOT NULL DEFAULT 0,
  created_at REAL NOT NULL, updated_at REAL NOT NULL, deadline REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pixiv_jobs_waiting ON pixiv_jobs(state,next_attempt,id);
@@ -41,6 +42,7 @@ CREATE TABLE IF NOT EXISTS pixiv_tickets (
 """
 
 ERRORS = {
+    "qq_media": "QQ内核返回媒体传输失败，原图仍保存在缓存中。",
     "input": "请提供一个有效的 Pixiv PID 或作品链接，可在后面指定页码。",
     "auth": "等待 Pixiv 登录，请由主人更新服务器 Cookie 文件。",
     "restricted": "该作品分级受限，超出当前配置的处理范围。",
@@ -109,6 +111,9 @@ class PixivJobs:
         self.root = settings.data_dir / "pixiv"
         db.execute_script(SCHEMA)
         with db.transaction() as conn:
+            job_fields = {row["name"] for row in conn.execute("PRAGMA table_info(pixiv_jobs)")}
+            if "delivery_as_file" not in job_fields:
+                conn.execute("ALTER TABLE pixiv_jobs ADD COLUMN delivery_as_file INTEGER NOT NULL DEFAULT 0")
             fields = {row["name"] for row in conn.execute("PRAGMA table_info(pixiv_cache)")}
             additions = {"variant": "TEXT NOT NULL DEFAULT 'ordinary'", "original_sha256": "TEXT NOT NULL DEFAULT ''",
                          "review_policy": "TEXT NOT NULL DEFAULT ''", "reviewed_at": "REAL NOT NULL DEFAULT 0",
@@ -181,6 +186,8 @@ class PixivJobs:
             if job is None:
                 continue
             label = deliveries.get(job["delivery_status"], "图片已准备") if job["state"] == "ready" else states[job["state"]]
+            if job["delivery_status"] == "uncertain" and job["error_code"] == "qq_media":
+                label = "QQ媒体传输失败"
             if job["state"] == "queued" and job["error_code"] == "auth":
                 label = "等待 Pixiv 登录"
             if job["cancel_requested"] and job["state"] == "downloading":
@@ -208,7 +215,7 @@ class PixivJobs:
             conn.execute("UPDATE outbox SET status='cancelled' WHERE dedupe_key=? AND status='pending'", (job["delivery_key"],))
         return "取消请求已提交。" if state == "downloading" else "任务已取消。"
 
-    def resend(self, identifier, scope, user_id):
+    def resend(self, identifier, scope, user_id, *, as_file=False):
         with self.db.transaction() as conn:
             job = self.get(identifier, scope, conn)
             if job is None:
@@ -219,12 +226,17 @@ class PixivJobs:
                 return "任务正在处理或等待发送，可先查看状态。"
             if not self.permitted(job):
                 return "该功能或当前会话权限已关闭。"
-            if not self.files(identifier, conn):
+            files = self.files(identifier, conn)
+            if not files:
                 return "原图片缓存已不可用，请重新提交 PID。"
+            metadata = json.loads(job["metadata"])
+            if as_file and (len(files) != 1 or files[0]["variant"] != "ordinary"
+                            or metadata.get("requires_obfuscation") or metadata.get("requires_review")):
+                return "原图附件重发适用于普通单页插画。多页作品可先用 /pixiv PID 页码 获取指定页。"
             self._check_limits(conn, job["user_id"], identifier)
-            conn.execute("UPDATE pixiv_jobs SET state='queued',attempts=0,worker_id='',lease_until=0,next_attempt=0,cancel_requested=0,error_code='',delivery_key='',deadline=?,updated_at=? WHERE id=?",
-                         (self.clock() + self.settings.pixiv_job_ttl, self.clock(), identifier))
-        return "重新发送已加入队列，将重新核验作品分级及原图。"
+            conn.execute("UPDATE pixiv_jobs SET state='queued',attempts=0,worker_id='',lease_until=0,next_attempt=0,cancel_requested=0,error_code='',delivery_key='',delivery_as_file=?,deadline=?,updated_at=? WHERE id=?",
+                         (int(as_file), self.clock() + self.settings.pixiv_job_ttl, self.clock(), identifier))
+        return "原图附件重发已加入队列，将重新核验作品。" if as_file else "重新发送已加入队列，将重新核验作品分级及原图。"
 
     def claim(self, worker):
         now = self.clock()
@@ -320,7 +332,12 @@ class PixivJobs:
                 raise PixivError("too_large")
             key = f"pixiv:{job['id']}:result:{secrets.token_hex(8)}"
             metadata = json.loads(self.get(job["id"], conn=conn)["metadata"])
+            if job.get("delivery_as_file") and (len(files) != 1 or files[0]["variant"] != "ordinary"
+                                                  or metadata.get("requires_obfuscation") or metadata.get("requires_review")):
+                raise PixivError("updated")
             mode = "image" if len(files) == 1 else "image_forward"
+            if job.get("delivery_as_file"):
+                mode = "file"
             if metadata.get("requires_review") and self.settings.pixiv_review_delivery == "file":
                 mode = "file"
             self.db.enqueue(key, job["target_kind"], job["target_id"], json.dumps({"job_id": job["id"], "delivery_key": key}),

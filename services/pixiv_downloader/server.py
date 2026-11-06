@@ -66,6 +66,9 @@ class Worker:
             async with asyncio.timeout(self.settings.pixiv_download_timeout):
                 self.jobs.heartbeat(job)
                 metadata, originals = await self.api.work(job["pid"], job["page"])
+                if job.get("delivery_as_file") and (metadata.get("requires_obfuscation") or metadata.get("requires_review")
+                        or metadata.get("kind", "illust") != "illust" or len(originals) != 1):
+                    raise PixivError("updated")
                 self.jobs.set_work(job, metadata)
                 total, input_total = 0, 0
                 for entry in originals:
@@ -190,7 +193,13 @@ class Worker:
                        + ("小番茄混淆 · 按原尺寸保存后解混淆\nhttps://xiaofanqiehunxiao.com/" if needs_review else f"https://www.pixiv.net/artworks/{job['pid']}"))
             if job["message_format"] == "file":
                 if not needs_review:
-                    raise PixivError("invalid_image")
+                    if not job.get("delivery_as_file") or len(images) != 1 or images[0]["variant"] != "ordinary":
+                        raise PixivError("invalid_image")
+                    asset = images[0]
+                    extension = self.jobs.file_path(asset).suffix
+                    file = self.jobs.tickets(job, [asset])[0]
+                    return {"file": {"url": file["url"], "name": f"Pixiv_{job['pid']}_P{asset['page']}{extension}"},
+                            "caption": caption}
                 asset = images[0]
                 name = f"Pixiv_{job['pid']}_P{asset['page']}_tomato.jpg"
                 if len(images) > 1:

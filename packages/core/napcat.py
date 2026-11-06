@@ -9,7 +9,9 @@ class SendRejected(RuntimeError):
 
 
 class SendUncertain(RuntimeError):
-    pass
+    def __init__(self, *args, reason="acknowledgement_missing"):
+        super().__init__(*args)
+        self.reason = reason
 
 
 class NapCatClient:
@@ -26,7 +28,10 @@ class NapCatClient:
             data = response.json()
             if data.get("status") != "ok" or data.get("retcode") != 0:
                 if media:
-                    raise SendUncertain("Media action result was not confirmed")
+                    details = " ".join(value for value in (data.get("message"), data.get("wording")) if isinstance(value, str))
+                    reason = ("qq_media_transfer_failed" if "rich media transfer failed" in details.lower()
+                              else "acknowledgement_missing")
+                    raise SendUncertain("Media action result was not confirmed", reason=reason)
                 raise SendRejected("OneBot rejected action")
             return data.get("data")
 
@@ -99,6 +104,8 @@ class NapCatClient:
         if as_file:
             action = "upload_private_file" if kind == "private" else "upload_group_file"
             parameters = {target: target_id, "file": url, "name": name}
+            if provider == "pixiv":
+                parameters["upload_file"] = True
         else:
             action = "send_private_msg" if kind == "private" else "send_group_msg"
             parameters = {target: target_id, "message": [{"type": "video", "data": {"file": url, "name": name}}]}

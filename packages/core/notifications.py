@@ -132,8 +132,9 @@ class Dispatcher:
             with self.db.transaction() as conn:
                 conn.execute("UPDATE outbox SET status='uncertain',last_error='interrupted_send' WHERE id=? AND status='sending'", (row["id"],))
             raise
-        except SendUncertain:
-            status, error, next_attempt = "uncertain", "acknowledgement_missing", 0
+        except SendUncertain as exc:
+            error = "qq_media_transfer_failed" if exc.reason == "qq_media_transfer_failed" else "acknowledgement_missing"
+            status, next_attempt = "uncertain", 0
         except SendRejected:
             attempts = row["attempts"] + 1
             status = "failed" if attempts >= 3 else "pending"
@@ -152,19 +153,29 @@ class Dispatcher:
         else:
             status, error, next_attempt = "sent", None, 0
         with self.db.transaction() as conn:
-            conn.execute("UPDATE outbox SET status=?,last_error=?,next_attempt=? WHERE id=? AND status='sending'",
-                         (status, error, next_attempt, row["id"]))
+            updated = conn.execute("UPDATE outbox SET status=?,last_error=?,next_attempt=? WHERE id=? AND status='sending'",
+                                   (status, error, next_attempt, row["id"]))
             if status == "sent" and caption:
                 self.db.enqueue(row["dedupe_key"] + ":caption", row["target_kind"], row["target_id"], caption,
                                 row["expires_at"], conn)
             if status == "sent" and pixiv_delivery:
                 conn.execute("UPDATE pixiv_jobs SET error_code='' WHERE delivery_key=?", (row["dedupe_key"],))
-            if status == "uncertain" and pixiv_delivery and self.permitted(row):
-                text = (f"Pixiv 任务 #{pixiv_job_id} 已下载完成，QQ 发送结果待确认。"
-                        f"请先查看聊天记录，若未收到，可发送 /pixiv 重发 {pixiv_job_id}。")
-                self.db.enqueue(row["dedupe_key"] + ":delivery-status", row["target_kind"], row["target_id"],
-                                status_payload(pixiv_job_id, text), row["expires_at"], conn,
-                                message_format="forward")
+            if status == "uncertain" and pixiv_delivery and updated.rowcount and error == "qq_media_transfer_failed":
+                conn.execute("UPDATE pixiv_jobs SET error_code='qq_media' WHERE delivery_key=?", (row["dedupe_key"],))
+            if status == "uncertain" and pixiv_delivery and updated.rowcount and self.permitted(row):
+                key = f"pixiv:{pixiv_job_id}:delivery-status"
+                prior = conn.execute(
+                    "SELECT 1 FROM outbox WHERE target_kind=? AND target_id=? "
+                    "AND (dedupe_key=? OR dedupe_key LIKE ?) AND status IN ('pending','sending','sent','uncertain') LIMIT 1",
+                    (row["target_kind"], row["target_id"], key, f"pixiv:{pixiv_job_id}:result:%:delivery-status"),
+                ).fetchone()
+                if not prior:
+                    reason = "QQ返回媒体传输失败" if error == "qq_media_transfer_failed" else "QQ发送未取得成功回执"
+                    text = f"Pixiv 任务 #{pixiv_job_id} 已缓存，{reason}。可用 /pixiv 状态 {pixiv_job_id} 查看。"
+                    if row["message_format"] in {"image", "image_forward"}:
+                        text += f"普通单页插画未收到时，可发送 /pixiv 重发 {pixiv_job_id} 文件，改用原图附件。"
+                    self.db.enqueue(key, row["target_kind"], row["target_id"], status_payload(pixiv_job_id, text),
+                                    row["expires_at"], conn, message_format="forward")
             if pixiv_error:
                 conn.execute("UPDATE pixiv_jobs SET error_code=? WHERE delivery_key=?", (pixiv_error, row["dedupe_key"]))
                 if pixiv_error == "auth":

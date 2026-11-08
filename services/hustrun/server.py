@@ -17,6 +17,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.hustrun import HustStore, HustError
 from .runtime import save_login
+from .records import RecordsService, RecordsError
 from .login_errors import classify, details, MESSAGES
 
 
@@ -225,10 +226,11 @@ class Worker:
                     await asyncio.gather(self.active, return_exceptions=True)
 
 
-def create_app(s=None, db=None):
+def create_app(s=None, db=None, *, records=None):
     s = s or Settings()
     db = db or Database(s.database_path)
     worker = Worker(s, db)
+    records = records or RecordsService(worker.store)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -302,6 +304,32 @@ def create_app(s=None, db=None):
             entry.answer = data["answer"]
             entry.event.set()
         return entry.public()
+
+    @app.post("/records")
+    async def school_records(request: Request):
+        from fastapi.responses import JSONResponse
+
+        data = await request.json()
+        if not isinstance(data, dict) or set(data) - {"session", "page", "refresh"}:
+            raise HTTPException(400, "查询参数不正确。")
+        try:
+            session = worker.store.session(data.get("session", ""))
+            result = await records.query(session["qq"], data.get("page", 1), data.get("refresh", False))
+            worker.store.session(data.get("session", ""))
+            return result
+        except HustError:
+            raise HTTPException(401, "个人会话已失效，请从QQ获取新链接。") from None
+        except RecordsError as exc:
+            status = (
+                401
+                if exc.code == "auth"
+                else 403
+                if exc.code in {"access", "scope"}
+                else 400
+                if exc.code == "page"
+                else 502
+            )
+            return JSONResponse({"ok": False, "code": exc.code, "detail": str(exc)}, status_code=status)
 
     @app.post("/check")
     async def check(request: Request):

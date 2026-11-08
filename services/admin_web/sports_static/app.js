@@ -17,6 +17,7 @@ function render(me, fill) {
   $('panel').hidden = false;
   const loggedIn = p.token_exp > Date.now() / 1000;
   $('check').disabled = !loggedIn;
+  $('records-refresh').disabled = !loggedIn;
   $('check').textContent = loggedIn ? '只读自检' : '登录成功后可自检';
   $('summary').textContent = `QQ ${me.qq} · ${p.masked || '未登录'} · 登录态${loggedIn ? '有效' : '未建立或已过期'} · 定时${p.auto ? p.clock : '关闭'}`;
   $('jobs').textContent = me.jobs.map(j => `#${j.id} ${states[j.state] || j.state}`).join('\n') || '暂无任务';
@@ -90,3 +91,45 @@ $('check').onclick = async () => {
     say(me.profile.token_exp > Date.now()/1000 ? '校园登录态有效，可以进行只读自检。' : '请填写个人参数、学号和校园密码，再点击“开始登录”。');
   } catch (error) { say(error.message); }
 })();
+
+let recordsPage = 1, recordsPages = 1, recordsBusy = false;
+function recordNode(tag, content) { const node=document.createElement(tag); node.textContent=content; return node; }
+async function loadRecords(page=1, refreshData=false) {
+  if (recordsBusy) return;
+  recordsBusy=true;
+  for (const id of ['records-refresh','records-prev','records-next']) $(id).disabled=true;
+  $('records-info').textContent='正在向学校查询记录…';
+  try {
+    const result=await api('records', {page, refresh:refreshData});
+    recordsPage=result.page; recordsPages=result.pages;
+    const when=new Date(result.checked_at*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'});
+    $('records-info').textContent=`学校共返回 ${result.total} 条记录；查询时间：${when}（北京时间）${result.cached?'，使用最近缓存':''}。` + (result.notices||[]).join(' ');
+    $('records-page').textContent=`第 ${result.page}/${result.pages} 页`;
+    $('records-summary').replaceChildren();
+    if (result.summary) {
+      $('records-summary').append(recordNode('strong',result.summary.tips||'学校当前学期汇总'));
+      for (const metric of result.summary.metrics) $('records-summary').append(recordNode('p',`${metric.label}：${metric.value} ${metric.unit}`));
+    }
+    $('records-list').replaceChildren();
+    for (const row of result.records) {
+      const card=document.createElement('article');card.className='school-record';
+      card.append(recordNode('strong',row.begin_time||'时间未知'));
+      card.append(recordNode('p',`${row.distance_km===null?'—':row.distance_km} 公里 · ${row.duration||'时长未知'} · ${row.status_label}`));
+      if(row.valid_distance_km!==null) card.append(recordNode('p',`学校返回有效里程：${row.valid_distance_km} 公里`));
+      if(row.end_time) card.append(recordNode('p',`结束：${row.end_time}`));
+      if(row.reason) card.append(recordNode('p',`学校说明：${row.reason}`));
+      $('records-list').append(card);
+    }
+    if(!result.records.length) $('records-list').append(recordNode('p','学校当前未返回运动记录。'));
+  } catch(error) {
+    $('records-info').textContent=`查询未成功：${error.message} 已显示的旧结果不代表当前状态。`;
+  } finally {
+    recordsBusy=false;
+    $('records-refresh').disabled=false;
+    $('records-prev').disabled=recordsPage<=1;
+    $('records-next').disabled=recordsPage>=recordsPages;
+  }
+}
+$('records-refresh').onclick=()=>loadRecords(1,true);
+$('records-prev').onclick=()=>loadRecords(recordsPage-1);
+$('records-next').onclick=()=>loadRecords(recordsPage+1);

@@ -43,6 +43,33 @@ def run(files):
                 value = {"status": phase[0], "image": "", "message": ""}
             elif path.endswith("/check"):
                 value = {"ok": True, "message": "只读自检通过。"}
+            elif path.endswith("/records"):
+                number = r.request.post_data_json.get("page", 1)
+                value = {
+                    "ok": True,
+                    "page": number,
+                    "pages": 2,
+                    "total": 21,
+                    "checked_at": time.time(),
+                    "cached": False,
+                    "notices": [],
+                    "summary": {
+                        "tips": "本学期汇总",
+                        "metrics": [{"label": "评分次数", "value": "24", "unit": "次"}],
+                    },
+                    "records": [
+                        {
+                            "begin_time": f"2026-11-0{number} 18:00:00",
+                            "end_time": "18:20:00",
+                            "distance_km": "2.050",
+                            "valid_distance_km": "2.000",
+                            "duration": "00:20:00",
+                            "status_label": "有效",
+                            "reason": "<img src=x onerror=alert(1)>",
+                        }
+                    ],
+                }
+
             r.fulfill(json=value)
         else:
             name = path.rsplit("/", 1)[-1] or "index.html"
@@ -86,6 +113,13 @@ def run(files):
             page.wait_for_function("!document.getElementById('check').disabled")
             page.get_by_role("button", name="只读自检", exact=True).click()
             page.wait_for_function("document.getElementById('status').textContent.includes('只读自检通过')")
+            page.get_by_role("button", name="刷新校园跑记录").click()
+            page.wait_for_function("document.getElementById('records-page').textContent.includes('1/2')")
+            assert page.locator("#records-list img").count() == 0
+            assert "<img" in page.locator("#records-list").inner_text()
+            page.get_by_role("button", name="下一页").click()
+            page.wait_for_function("document.getElementById('records-page').textContent.includes('2/2')")
+            assert page.get_by_role("button", name="下一页").is_disabled()
             assert not errors, errors
             print(
                 json.dumps(

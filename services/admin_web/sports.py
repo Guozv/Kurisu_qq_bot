@@ -93,7 +93,9 @@ def install(app, root, config, settings, db):
         data["session"] = request.cookies.get(COOKIE, "")
         token = (Path(root) / "secrets/hustrun/service-token").read_text().strip()
         try:
-            async with httpx.AsyncClient(timeout=75 if path == "/check" else 10, trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=75 if path in {"/check", "/records"} else 10, trust_env=False
+            ) as client:
                 response = await client.post(
                     "http://127.0.0.1:16420" + path, json=data, headers={"Authorization": "Bearer " + token}
                 )
@@ -112,5 +114,9 @@ def install(app, root, config, settings, db):
     @app.post("/sports/api/check")
     async def check(request: Request):
         return await forward(request, "/check")
+
+    @app.post("/sports/api/records")
+    async def school_records(request: Request):
+        return await forward(request, "/records")
 
     app.mount("/sports/static", StaticFiles(directory=static), name="sports-static")

@@ -19,6 +19,7 @@ from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
 from apps.qqbot.registry import load_plugins
+from apps.qqbot.help import parse_help, guide as usage_guide
 from packages.core.hustrun import HustStore
 
 
@@ -92,8 +93,9 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         if req.kind == "private":
             sports = re.match(r"^/(?:hustrun|校园跑)(?:\s|$)", req.text.lstrip()) is not None
-            return owner or sports
+            return owner or sports or parse_help(req.text) is not None
         explicit_command = re.match(r"/(?:steam|bili|pixiv|pid)(?:\s|$)", req.text.lstrip()) is not None
+        explicit_command = explicit_command or (req.text.lstrip().startswith('-') and parse_help(req.text) is not None)
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
 
@@ -124,23 +126,13 @@ class Router:
         command = {"帮助": "help", "状态": "status", "清空记忆": "reset"}.get(command, command)
         private_owner = owner and req.kind == "private"
         web_private = private_owner and self.web.enabled
+        help_topic = parse_help(text)
+        if help_topic is not None:
+            return usage_guide(self, req, help_topic)
         if req.attachments and not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
             return "图片和语音聊天功能已关闭。"
         if req.attachments and web_private:
             return "图片和语音目前通过模型 API 处理，请先发送 /web off 切换聊天通道。"
-        if command in {"help", "帮助"}:
-            lines = ["QQ助手命令：", "/reset — 查看网页会话重置方式" if web_private else "/reset — 清空当前会话记忆"]
-            for plugin in self.plugins:
-                if plugin.owner_only and not owner or plugin.private_only and req.kind != "private":
-                    continue
-                for cmd, description in plugin.commands.items():
-                    lines.append(f"/{cmd} — {description}")
-            if private_owner:
-                lines += ["/status — 查看服务状态", "/feature 功能名 on|off — 功能开关（chat/gmail/ddl/steam/插件名）",
-                          "/group allow|remove 群号 — 管理允许名单", "/group list — 查看允许名单",
-                          "网页模式请用 /web new 开始新对话，DDL 请显式使用 /ddl 命令。" if web_private else
-                          "也可以直接说：下周五晚上八点交报告，提前一天提醒我。"]
-            return "\n".join(lines)
         if command in {"reset", "memory"} and (command == "reset" or argument == "reset"):
             if web_private:
                 return "当前使用 ChatGPT 网页会话；发送 /web new 开始新对话，原网页对话会保留。"

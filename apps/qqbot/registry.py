@@ -20,6 +20,7 @@ class PluginSpec:
     private_only: bool = False
     config_keys: tuple[str, ...] = ()
     background_tasks: tuple[BackgroundTaskSpec, ...] = ()
+    guide: str = ""
 
 
 def load_plugins():

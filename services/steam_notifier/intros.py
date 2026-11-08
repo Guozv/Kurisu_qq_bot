@@ -69,6 +69,7 @@ class GameIntros:
         self.settings, self.db, self.clock = settings, db, clock
         self.llm = llm or LLMClient(settings)
         self.request_gate = None
+        self.response_observer = None
 
     def _load(self, ids, conn=None):
         ids = list(dict.fromkeys(ids))
@@ -107,8 +108,10 @@ class GameIntros:
         if self.request_gate is None:
             response = await client.send(request, auth=None, follow_redirects=False)
         else:
-            async with self.request_gate():
+            async with self.request_gate(url=url, lease_seconds=10):
                 response = await client.send(request, auth=None, follow_redirects=False)
+        if self.response_observer is not None:
+            self.response_observer(response)
         response.raise_for_status()
         if len(response.content) > 2 * 1024 * 1024:
             raise ValueError("Game metadata response is too large")

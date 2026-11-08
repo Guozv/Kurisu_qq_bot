@@ -10,6 +10,8 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -19,8 +21,9 @@ from .pricing import price_cents
 
 
 class SteamDataError(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, *, http_status=None, endpoint=None):
         self.code = code
+        self.http_status, self.endpoint = http_status, endpoint
         messages = {
             "timeout": "Steam 查询等待超时，请稍后重试。",
             "busy": "Steam 数据源正在限流，请稍后重试。",
@@ -29,6 +32,29 @@ class SteamDataError(RuntimeError):
             "format": "Steam 数据源返回了无法确认的资料，请稍后重试。",
         }
         super().__init__(messages.get(code, messages["source"]))
+
+
+class SteamRateLimitWait(httpx.HTTPError):
+    def __init__(self, endpoint):
+        super().__init__("ITAD rate-limit cooldown is active")
+        self.http_status, self.endpoint = 429, endpoint
+
+
+def retry_after_seconds(response, *, default=1, now=None):
+    value = response.headers.get("Retry-After")
+    if value is None:
+        return default
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            stamp = parsedate_to_datetime(value)
+            if stamp.tzinfo is None:
+                return default
+            delay = stamp.timestamp() - (time.time() if now is None else now)
+        except (ValueError, TypeError, OverflowError):
+            return default
+    return max(0, delay) if math.isfinite(delay) else default
 
 
 class QueryCache:
@@ -143,13 +169,16 @@ class SteamCatalog:
         self.cache = QueryCache(db, clock)
 
     @asynccontextmanager
-    async def http_slot(self):
+    async def http_slot(self, *, url=None, lease_seconds=12):
         owner = secrets.token_hex(16)
         slot = None
+        endpoint = urlsplit(url).path if url and urlsplit(url).hostname == "api.isthereanydeal.com" else None
         while slot is None:
+            if endpoint and self.db.get_state("steam_provider", "itad_retry_until", 0) > self.clock():
+                raise SteamRateLimitWait(endpoint)
             for number in range(3):
                 key = f"http:{number}"
-                if self.cache.claim(key, owner, 12):
+                if self.cache.claim(key, owner, lease_seconds):
                     slot = key
                     break
             if slot is None:
@@ -158,6 +187,16 @@ class SteamCatalog:
             yield
         finally:
             self.cache.release(slot, owner)
+
+    def record_rate_limit(self, response):
+        if response.status_code != 429 or response.request.url.host != "api.isthereanydeal.com":
+            return
+        until = self.clock() + retry_after_seconds(response, now=self.clock())
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT value FROM state WHERE namespace='steam_provider' AND key='itad_retry_until'").fetchone()
+            previous = json.loads(row[0]) if row else 0
+            conn.execute("INSERT INTO state VALUES('steam_provider','itad_retry_until',?) "
+                         "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value", (json.dumps(max(until, previous)),))
 
     async def _send(self, client, url, *, method="GET", params=None, body=None, authenticated=False):
         headers = {"Accept": "application/json", "User-Agent": "Kurisu-qq-bot/0.1"}
@@ -181,28 +220,30 @@ class SteamCatalog:
     async def request(self, url, **kwargs):
         for attempt in range(3):
             try:
-                async with self.http_slot(), asyncio.timeout(10):
+                async with self.http_slot(url=url), asyncio.timeout(10):
                     if self.client is not None:
                         return await self._send(self.client, url, **kwargs)
                     async with httpx.AsyncClient(follow_redirects=False) as client:
                         return await self._send(client, url, **kwargs)
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
+                endpoint = exc.request.url.path
+                self.record_rate_limit(exc.response)
                 if status in {401, 403}:
-                    raise SteamDataError("auth" if kwargs.get("authenticated") else "source") from None
+                    raise SteamDataError("auth" if kwargs.get("authenticated") else "source",
+                                         http_status=status, endpoint=endpoint) from None
                 if status not in {408, 429} and status < 500:
-                    raise SteamDataError("source") from None
+                    raise SteamDataError("source", http_status=status, endpoint=endpoint) from None
                 if attempt == 2:
-                    raise SteamDataError("busy" if status == 429 else "source") from None
-                try:
-                    delay = float(exc.response.headers.get("Retry-After", "1"))
-                except ValueError:
-                    delay = 1
-                if not math.isfinite(delay):
-                    delay = 1
+                    raise SteamDataError("busy" if status == 429 else "source",
+                                         http_status=status, endpoint=endpoint) from None
+                delay = retry_after_seconds(exc.response, now=self.clock())
                 if delay > 3:
-                    raise SteamDataError("busy" if status == 429 else "source") from None
+                    raise SteamDataError("busy" if status == 429 else "source",
+                                         http_status=status, endpoint=endpoint) from None
                 await asyncio.sleep(max(0.2, min(delay, 3)))
+            except SteamRateLimitWait as exc:
+                raise SteamDataError("busy", http_status=429, endpoint=exc.endpoint) from None
             except (httpx.TimeoutException, TimeoutError):
                 raise SteamDataError("timeout") from None
             except httpx.HTTPError:

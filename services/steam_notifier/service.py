@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -12,6 +14,7 @@ import httpx
 from packages.core.config import Settings
 from packages.core.db import Database
 from .intros import GameIntros
+from .catalog import retry_after_seconds
 from .pricing import classify_price, money, price_cents
 from .queries import SteamQueries, format_game
 
@@ -88,28 +91,38 @@ class SteamService:
         self.queries = SteamQueries(settings, db, self.intros, client)
         if isinstance(self.intros, GameIntros):
             self.intros.request_gate = self.queries.catalog.http_slot
+            self.intros.response_observer = self.queries.catalog.record_rate_limit
 
     def _key(self) -> str:
         key = self.settings.itad_api_key
         return key.get_secret_value() if hasattr(key, "get_secret_value") else str(key or "")
 
     async def _request(self, client: httpx.AsyncClient, method: str, path: str, **kwargs):
-        async with self.queries.catalog.http_slot():
-            response = await client.request(
-                method,
-                f"https://api.isthereanydeal.com{path}",
-                headers={
-                    "ITAD-API-Key": self._key(),
-                    "User-Agent": "myllm-qqbot/0.1",
-                    "Accept": "application/json",
-                },
-                **kwargs,
-            )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, list):
-            raise ValueError("Invalid ITAD list response")
-        return data
+        url = f"https://api.isthereanydeal.com{path}"
+        kwargs.setdefault("timeout", 30)
+        for attempt in range(3):
+            try:
+                async with self.queries.catalog.http_slot(url=url, lease_seconds=35), asyncio.timeout(32):
+                    response = await client.request(
+                        method, url,
+                        headers={"ITAD-API-Key": self._key(), "User-Agent": "myllm-qqbot/0.1", "Accept": "application/json"},
+                        **kwargs,
+                    )
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, list):
+                    raise ValueError("Invalid ITAD list response")
+                return data
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                logging.getLogger("steam").warning("ITAD HTTP failure endpoint=%s status=%s attempt=%s", path, status, attempt + 1)
+                self.queries.catalog.record_rate_limit(exc.response)
+                if attempt == 2 or (status not in {408, 429} and status < 500):
+                    raise
+                delay = retry_after_seconds(exc.response, default=2 ** attempt)
+                if delay > 5:
+                    raise
+                await asyncio.sleep(max(0.2, delay))
 
     async def tick(self, now: datetime | None = None) -> str:
         if not self.db.get_state("features", "steam", self.settings.steam_enabled):

@@ -57,7 +57,7 @@ $('login').onsubmit = async e => {
   const button = e.target.querySelector('button');
   const username = field('login','username').value.trim();
   const password = field('login','password').value;
-  if (!/^\d{1,32}$/.test(username)) { say('请填写数字学号。'); return; }
+  if (!username || username.length > 64 || /[\s\u0000-\u001f\u007f]/.test(username)) { say('请填写完整学号或工号，保留 U 等字母前缀；账号中不要包含空格。'); return; }
   if (!password || password.length > 256) { say('请填写校园密码。密码仅用于本次登录。'); return; }
   button.disabled = true;
   try {

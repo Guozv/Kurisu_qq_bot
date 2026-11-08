@@ -230,7 +230,8 @@ async def test_interrupted_child_keeps_correct_submission_state(setup, monkeypat
     assert st.jobs(900, jid)[0]["state"] == expected
 
 
-async def test_login_captcha_dynamic_and_user_scoping(setup, tmp_path, monkeypatch):
+@pytest.mark.parametrize("school_username", ["123456", "USYNTHETIC", "uSYNTHETIC"])
+async def test_login_captcha_dynamic_and_user_scoping(setup, tmp_path, monkeypatch, school_username):
     from types import SimpleNamespace
     from services.hustrun.server import create_app as worker_app
     import services.hustrun.server as server
@@ -247,7 +248,7 @@ async def test_login_captcha_dynamic_and_user_scoping(setup, tmp_path, monkeypat
     other = st.exchange(st.capability("web", 901))
 
     def login(url, username, password, captcha_callback, dynamic_code_callback):
-        assert username == "123456" and password == "not-persisted"
+        assert username == school_username and password == "not-persisted"
         assert captcha_callback(b"png", "png") == "1234"
         assert dynamic_code_callback("challenge") == "5678"
         return SimpleNamespace(success=True)
@@ -262,7 +263,7 @@ async def test_login_captcha_dynamic_and_user_scoping(setup, tmp_path, monkeypat
         assert (await client.post("/login", json={})).status_code == 401
         r = await client.post(
             "/login",
-            json={"session": session, "username": "123456", "password": "not-persisted"},
+            json={"session": session, "username": school_username, "password": "not-persisted"},
             headers=headers,
         )
         assert r.status_code == 200

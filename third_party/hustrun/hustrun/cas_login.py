@@ -42,6 +42,8 @@ class LoginResult:
     xh: str = ""
     name: str = ""
     error: str = ""
+    source_host: str = ""
+    http_status: int = 0
     trace: list[str] = field(default_factory=list)
 
     @property
@@ -149,13 +151,6 @@ def cas_login(
             trace=trace,
         )
 
-    try:
-        public_key = _fetch_rsa_public_key(session, page.url)
-        encrypted_user = _rsa_encrypt(username.strip(), public_key)
-        encrypted_password = _rsa_encrypt(password.strip(), public_key)
-    except (requests.RequestException, ValueError, KeyError) as exc:
-        return LoginResult(False, error=f"CAS RSA 初始化失败: {exc}", trace=trace)
-
     captcha_code = ""
     if parser.captcha_url:
         if captcha_callback is None:
@@ -179,6 +174,14 @@ def cas_login(
             )
         if not captcha_code:
             return LoginResult(False, error="未输入验证码", trace=trace)
+
+    # Match the official browser: get RSA parameters only after the human challenge.
+    try:
+        public_key = _fetch_rsa_public_key(session, page.url)
+        encrypted_user = _rsa_encrypt(username.strip(), public_key)
+        encrypted_password = _rsa_encrypt(password, public_key)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        return LoginResult(False, error=f"CAS RSA 初始化失败: {exc}", trace=trace)
 
     # 浏览器提交前会禁用可见的 un/pd，只提交隐藏的 ul/pl。
     post_data = dict(parser.inputs)
@@ -265,6 +268,8 @@ def cas_login(
 
     parsed = _parse_login_response(response)
     parsed.trace = trace
+    parsed.source_host = urlparse(response.url).hostname or ""
+    parsed.http_status = response.status_code
     return parsed
 
 
@@ -297,7 +302,7 @@ def _build_post_data(
     data.update(
         {
             "ul": _rsa_encrypt(username.strip(), public_key),
-            "pl": _rsa_encrypt(password.strip(), public_key),
+            "pl": _rsa_encrypt(password, public_key),
             "ua": _browser_ua_json(user_agent),
             "visitorId": _visitor_id(user_agent),
             "code": captcha_code,
@@ -312,7 +317,7 @@ def _is_dynamic_code_challenge(message: str) -> bool:
     # 首次触发通常返回“验证码已发送到企业微信”；若服务端已经记住该终端
     # 处于二次认证状态，空 phoneCode 会直接返回“动态验证码错误”。两者都
     # 应进入同一个 e1s2 输入流程，而不是提前终止。
-    return bool(message and "动态验证码" in message)
+    return bool(message and "验证码" in message and any(word in message for word in ("动态", "企业微信", "短信", "二次认证")))
 
 
 def _fetch_rsa_public_key(session: requests.Session, login_url: str) -> str:

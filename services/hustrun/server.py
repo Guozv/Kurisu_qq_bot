@@ -17,6 +17,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.hustrun import HustStore, HustError
 from .runtime import save_login
+from .login_errors import classify, details, MESSAGES
 
 
 class Login:
@@ -25,6 +26,8 @@ class Login:
         self.status = "running"
         self.image = ""
         self.message = ""
+        self.code = ""
+        self.phase = "starting"
         self.answer = None
         self.event = threading.Event()
         self.expires = time.time() + 600
@@ -34,6 +37,7 @@ class Login:
         self.event.clear()
         self.image = base64.b64encode(image).decode() if image else ""
         self.status = status
+        self.phase = status
         if not self.event.wait(180) or not self.answer:
             raise TimeoutError()
         self.status = "running"
@@ -41,7 +45,7 @@ class Login:
         return self.answer
 
     def public(self):
-        return {"status": self.status, "image": self.image, "message": self.message}
+        return {"status": self.status, "image": self.image, "message": self.message, "code": self.code}
 
 
 class Worker:
@@ -66,16 +70,45 @@ class Worker:
             if result.success:
                 save_login(self.s, self.store, entry.qq, entry.revision, result, username)
                 entry.status = "ok"
+                entry.code = "ok"
                 entry.message = "登录成功。"
+                self.db.set_state(
+                    "hustrun_login",
+                    f"{self.s.bot_qq}:{entry.qq}",
+                    {"at": time.time(), "code": "ok", "phase": "authenticated"},
+                )
             else:
-                entry.status = "error"
-                entry.message = "登录未成功，请检查账号、密码或验证码后重新开始。"
+                source_host = getattr(result, "source_host", "")
+                extra = details(
+                    result.error, (username, password, (self.store.user(entry.qq) or {}).get("name", ""))
+                )
+                if source_host in {"petzjk.hust.edu.cn", "pass.hust.edu.cn"}:
+                    extra["source_host"] = source_host
+                status = getattr(result, "http_status", 0)
+                if type(status) is int and 100 <= status <= 599:
+                    extra["http_status"] = status
+                self.login_failure(entry, classify(result.error, source_host), extra)
+        except TimeoutError:
+            self.login_failure(entry, "timeout")
+        except HustError:
+            self.login_failure(entry, "credential_save")
         except Exception:
-            entry.status = "error"
-            entry.message = "登录未成功或已超时，请重新开始。"
+            self.login_failure(entry, "internal")
         finally:
             entry.answer = None
             entry.image = ""
+
+    def login_failure(self, entry, code, extra=None):
+        entry.status = "error"
+        entry.code = code
+        entry.message = MESSAGES[code] + f"（错误码：{code}）"
+        if (extra or {}).get("school_message"):
+            entry.message += "\n学校提示：" + extra["school_message"]
+        self.db.set_state(
+            "hustrun_login",
+            f"{self.s.bot_qq}:{entry.qq}",
+            {"at": time.time(), "code": code, "phase": entry.phase, **(extra or {})},
+        )
 
     async def execute(self, job):
         proc = None
@@ -228,11 +261,13 @@ def create_app(s=None, db=None):
         if not user["configured"]:
             raise HTTPException(400, "请先保存个人参数。")
         username = data.get("username")
+        if isinstance(username, str):
+            username = username.strip()
         password = data.get("password")
         if (
             not isinstance(username, str)
-            or not username.isdigit()
-            or len(username) > 32
+            or not 1 <= len(username) <= 64
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in username)
             or not isinstance(password, str)
             or not 1 <= len(password) <= 256
         ):

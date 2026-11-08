@@ -33,6 +33,7 @@ def run(files):
                 profile.update(r.request.post_data_json)
                 profile["configured"] = 1
             elif path.endswith("/login"):
+                assert r.request.post_data_json["username"] == "USYNTHETIC"
                 value = {"id": "synthetic-flow"}
             elif path.endswith("/login/state"):
                 if "answer" in r.request.post_data_json:
@@ -73,7 +74,7 @@ def run(files):
             page.wait_for_function("document.getElementById('status').textContent.includes('个人参数已保存')")
             page.get_by_role("button", name="开始登录").click()
             assert "学号" in page.locator("#status").inner_text()
-            page.locator("[name=username]").fill("123456")
+            page.locator("[name=username]").fill("USYNTHETIC")
             page.locator("[name=password]").fill("synthetic-password")
             page.get_by_role("button", name="开始登录").click()
             for word in ("图片验证码", "动态验证码"):

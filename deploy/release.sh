@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 PYTHON_BIN=${PYTHON_BIN:-.venv/bin/python}
 targets=("$@")
 if [ "${#targets[@]}" -eq 0 ]; then
-    targets=(qqbot gmail ddl steam maintenance chatgpt-web)
+    targets=(qqbot gmail ddl steam maintenance chatgpt-web hustrun)
     if [ "$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().bili_enabled else "false")')" = true ]; then
         targets+=(bilibili)
     fi
@@ -18,7 +18,7 @@ if [ "${#targets[@]}" -eq 0 ]; then
 fi
 for service in "${targets[@]}"; do
     case "$service" in
-        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv) ;;
+        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv|hustrun) ;;
         *) echo "Unsupported application service: $service" >&2; exit 2 ;;
     esac
 done
@@ -48,7 +48,7 @@ maintenance_pid=$!
 "$PYTHON_BIN" -m scripts.manage backup
 build_targets=(qqbot chatgpt-web)
 for service in "${targets[@]}"; do
-    if [ "$service" = bilibili ] || [ "$service" = pixiv ]; then
+    if [ "$service" = bilibili ] || [ "$service" = pixiv ] || [ "$service" = hustrun ]; then
         build_targets+=("$service")
     fi
 done

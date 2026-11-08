@@ -249,3 +249,30 @@ services:
       timeout: 10s
       start_period: 90s
       retries: 3
+
+  hustrun:
+    image: kurisu-hustrun:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.hustrun
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - 127.0.0.1:16420:8094
+    volumes:
+      - ./data:/app/data
+      - ./secrets/hustrun:/app/secrets/hustrun
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, hustrun, "30"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3

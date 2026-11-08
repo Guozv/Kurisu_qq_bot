@@ -149,7 +149,7 @@ def test_rollback_default_explicitly_lists_application_services_without_napcat(t
     commands = records(log)
     ups = [c for c in commands if c[:3] == ["docker", "compose", "up"]]
     assert len(ups) == 1
-    assert ups[0][-8:] == ["qqbot", "gmail", "ddl", "steam", "maintenance", "chatgpt-web", "bilibili", "pixiv"]
+    assert ups[0][-9:] == ["qqbot", "gmail", "ddl", "steam", "maintenance", "chatgpt-web", "bilibili", "pixiv", "hustrun"]
     assert "napcat" not in ups[0]
     assert any(c[:4] == ["python", "-m", "scripts.manage", "qq-maintenance"] and "--clear" in c for c in commands)
 

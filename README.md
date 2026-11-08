@@ -326,3 +326,16 @@ docker compose config --quiet
 测试覆盖邮件基线/筛选/历史游标恢复/去重/摘要降级，DDL 确认/取消/重启/补发，私聊与两群隔离和权限，史低与新史低边界，通知取消/过期/不确定发送，SQLite 并发与备份，以及实际 NoneBot 反向 WebSocket 的鉴权、命令和群触发流程。外部服务使用模拟响应，真实 QQ、OAuth、模型和带密钥价格请求需在配置后另行验收。
 
 参考：[NapCat 接入](https://doc.napneko.icu/use/integration)、[Gmail 同步](https://developers.google.com/workspace/gmail/api/guides/sync)、[Google OAuth](https://developers.google.com/identity/protocols/oauth2)、[ITAD API](https://docs.isthereanydeal.com/)、[OpenAI 兼容 Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)。
+
+
+## HUST 校园跑
+
+私聊 `/hustrun 登录` 获取十分钟有效的个人网页登录链接，先保存姓名、路线与距离，再填写校园账号、密码及验证码。密码仅在本次登录内存中使用。受邀好友发送 `/hustrun 绑定 邀请码`；主人使用 `/hustrun 邀请 备注` 生成单次邀请码。
+
+`/hustrun 上传` 展示参数，`/hustrun 确认 确认码` 在两分钟内确认。每个校园账号每天最多提交一次，主记录提交结果不明时当天停止重试。`/hustrun 状态`、`日志 [任务号]`、`取消 任务号` 查询与管理自己的任务。
+
+`/hustrun 自动 on 10:00` 开启北京时间定时，默认关闭；off 关闭。重启补执行范围为当天三十分钟以内。主记录受理表示待审核，学校最终结果请在校园跑应用查看。
+
+后台服务 `hustrun` 使用独立镜像，本机接口 `127.0.0.1:16420`，只挂载 `secrets/hustrun` 凭据目录。`scripts.manage prepare` 创建 service-token（600），此令牌同时用于接口鉴权与账号匿名标识，勿在同一天轮换。网页 `/sports/` 与管理员会话独立。数据库备份包含授权、任务和日内去重记录；凭据不进入 Git。
+
+上游源码及 MIT 许可见 `third_party/hustrun/UPSTREAM.md`。发布与回滚使用现有 deploy 脚本并包含 hustrun 服务。真实验收：网页登录成功 → QQ 上传并确认 → 在校园跑应用核对待审核记录；登录失败不会发起上传。

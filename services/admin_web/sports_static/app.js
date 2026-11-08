@@ -1,0 +1,14 @@
+'use strict';
+let csrf='', loginId='', timer;
+const $=id=>document.getElementById(id);
+const say=text=>{$('status').textContent=text;};
+async function api(path,data){const r=await fetch('/sports/api/'+path,{method:data?'POST':'GET',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:data?JSON.stringify(data):undefined});const value=await r.json();if(!r.ok)throw Error(typeof value.detail==='string'?value.detail:'操作失败');return value;}
+const states={accepted:'提交成功，待审核',invalid:'记录无效',uncertain:'结果待确认，请在校园跑应用检查',sensor_failed:'主记录成功，传感器补传失败',failed:'未提交',queued:'排队中',running:'处理中',cancelled:'已取消'};
+async function refresh(){const me=await api('me');csrf=me.csrf;const p=me.profile;for(const k of ['name','route','distance'])$('profile').elements[k].value=p[k];$('panel').hidden=false;$('summary').textContent=`QQ ${me.qq} · ${p.masked||'未登录'} · 定时${p.auto?p.clock:'关闭'}`;$('jobs').textContent=me.jobs.map(j=>`#${j.id} ${states[j.state]||j.state}`).join('\n')||'暂无任务';return me;}
+async function poll(){try{const r=await api('login/state',{id:loginId});say(r.message||({running:'登录处理中…',captcha:'请输入图片验证码',dynamic:'请输入企业微信动态验证码'}[r.status]||r.status));$('challenge').hidden=!['captcha','dynamic'].includes(r.status);$('prompt').textContent=r.status==='dynamic'?'企业微信动态验证码':'图片验证码';$('captcha').hidden=!r.image;if(r.image)$('captcha').src='data:image/png;base64,'+r.image;if(['ok','error'].includes(r.status)){clearInterval(timer);$('login').querySelector('button').disabled=false;if(r.status==='ok')await refresh();}}catch(e){clearInterval(timer);say(e.message);$('login').querySelector('button').disabled=false;}}
+$('profile').onsubmit=async e=>{e.preventDefault();try{const f=e.target.elements;await api('profile',{name:f.name.value,route:f.route.value,distance:Number(f.distance.value)});say('个人参数已保存。');}catch(e){say(e.message);}};
+$('login').onsubmit=async e=>{e.preventDefault();const f=e.target.elements;f.password.disabled=false;try{const data={username:f.username.value,password:f.password.value};f.password.value='';e.target.querySelector('button').disabled=true;const r=await api('login',data);data.password='';loginId=r.id;clearInterval(timer);timer=setInterval(poll,2000);await poll();}catch(e){say(e.message);$('login').querySelector('button').disabled=false;}};
+$('challenge').onsubmit=async e=>{e.preventDefault();try{await api('login/state',{id:loginId,answer:e.target.elements.answer.value});e.target.elements.answer.value='';$('challenge').hidden=true;}catch(e){say(e.message);}};
+(async()=>{try{const token=new URLSearchParams(location.hash.slice(1)).get('token');history.replaceState(null,'',location.pathname);if(token)await api('exchange',{token});await refresh();say('请先确认个人参数，再登录校园账号。');}catch(e){say(e.message);}})();
+
+$('check').onclick=async()=>{try{say('正在自检…');const r=await api('check',{});say(r.message+(r.in_sport_time===false?' 当前不在允许运动时段。':''));}catch(e){say(e.message);}};

@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     gmail_summary_threshold: int = Field(default=1200, ge=100)
     gmail_client_file: Path = Path("secrets/gmail/gmail-client.json")
     gmail_token_file: Path = Path("secrets/gmail/gmail-token.json")
+    hustrun_enabled: bool = True
+    hustrun_public_url: str = "https://kurisu.stickv.cc"
     ddl_enabled: bool = True
     ddl_poll_seconds: float = Field(default=15, ge=1)
     steam_enabled: bool = True

@@ -243,5 +243,7 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     async def login_qr_image():
         return Response(backend.qr_image(), media_type="image/png")
 
+    from .sports import install
+    install(app, root, config, settings, getattr(backend, "db", None) or Database(settings.database_path))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app

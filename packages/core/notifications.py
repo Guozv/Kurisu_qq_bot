@@ -5,6 +5,7 @@ import time
 from packages.core.napcat import SendRejected, SendUncertain
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs, status_payload
 from packages.core.reply_blacklist import GroupReplyBlacklist
+from packages.core.hustrun import HustStore
 
 MEDIA_FORMATS = {"video", "file", "image", "image_forward"}
 
@@ -15,6 +16,7 @@ class Dispatcher:
         self.media_task = None
         self.pixiv_client = PixivClient(settings)
         self.blacklist = GroupReplyBlacklist(db, getattr(settings, "bot_qq", 0))
+        self.hustrun = HustStore(settings, db)
         self.rate_lock = asyncio.Lock()
         self.next_send = 0
         with db.transaction() as conn:
@@ -22,6 +24,8 @@ class Dispatcher:
 
     def permitted(self, row):
         feature = row["dedupe_key"].split(":", 1)[0]
+        if feature == "hustrun":
+            return self.hustrun.notification_allowed(row)
         allowed = self.db.get_state("access", "groups", self.settings.group_ids)
         permitted = ((row["target_kind"] == "private" and row["target_id"] == self.settings.owner_qq)
                      or (row["target_kind"] == "group" and row["target_id"] in allowed and feature in {"steam", "bili", "pixiv"}))

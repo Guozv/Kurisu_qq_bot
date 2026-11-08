@@ -13,7 +13,7 @@ targets=("$@")
 stop_downloads=()
 if [ "${#targets[@]}" -eq 0 ]; then
     targets=(qqbot gmail ddl steam maintenance chatgpt-web)
-    for service in bilibili pixiv; do
+    for service in bilibili pixiv hustrun; do
         if docker image inspect "kurisu-$service:$release_tag" >/dev/null 2>&1; then
             targets+=("$service")
         fi
@@ -21,7 +21,7 @@ if [ "${#targets[@]}" -eq 0 ]; then
 fi
 for service in "${targets[@]}"; do
     case "$service" in
-        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv) ;;
+        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv|hustrun) ;;
         *) echo "Unsupported application service: $service" >&2; exit 2 ;;
     esac
 done
@@ -36,7 +36,7 @@ docker image inspect "myllm-qqbot:$release_tag" >/dev/null
 for service in "${targets[@]}"; do
     if [ "$service" = chatgpt-web ]; then
         docker image inspect "kurisu-chatgpt-web:$release_tag" >/dev/null
-    elif [ "$service" = bilibili ] || [ "$service" = pixiv ]; then
+    elif [ "$service" = bilibili ] || [ "$service" = pixiv ] || [ "$service" = hustrun ]; then
         docker image inspect "kurisu-$service:$release_tag" >/dev/null
     fi
 done
@@ -61,6 +61,9 @@ trap cleanup EXIT
 ) >/dev/null 2>&1 &
 maintenance_pid=$!
 "$PYTHON_BIN" -m scripts.manage backup
+if [[ " ${targets[*]} " == *" qqbot "* ]] && ! docker image inspect "kurisu-hustrun:$release_tag" >/dev/null 2>&1; then
+    docker compose stop hustrun || true
+fi
 for service in "${stop_downloads[@]}"; do
     docker compose stop "$service"
     "$PYTHON_BIN" -c 'import sys; from packages.core.config import Settings; from packages.core.db import Database; db=Database(Settings().database_path)

@@ -111,6 +111,15 @@ def _prepare_gmail_secrets(env, values):
 
 
 def prepare():
+    hust = ROOT / 'secrets/hustrun'
+    hust.mkdir(parents=True, exist_ok=True, mode=0o700)
+    hust.chmod(0o700)
+    key = hust / 'service-token'
+    if not key.exists():
+        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd,'w') as stream:
+            stream.write(secrets.token_urlsafe(48))
+    key.chmod(0o600)
     env = ROOT / ".env"
     if not env.exists():
         env.write_text((ROOT / ".env.example").read_text())

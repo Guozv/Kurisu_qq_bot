@@ -19,6 +19,7 @@ from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
 from apps.qqbot.registry import load_plugins
+from packages.core.hustrun import HustStore
 
 
 @dataclass
@@ -75,6 +76,7 @@ class Router:
         self.pixiv = PixivJobs(settings, db)
         self.blacklist = GroupReplyBlacklist(db, settings.bot_qq)
         self.web = web or WebChatClient(settings, db)
+        self.hustrun = HustStore(settings, db)
         self.plugins = load_plugins()
         self.request_locks = {}
         self.message_images = MessageImageResolver(settings)
@@ -89,7 +91,8 @@ class Router:
             return False
         owner = req.user_id == self.settings.owner_qq
         if req.kind == "private":
-            return owner
+            sports = re.match(r"^/(?:hustrun|校园跑)(?:\s|$)", req.text.lstrip()) is not None
+            return owner or sports
         explicit_command = re.match(r"/(?:steam|bili|pixiv|pid)(?:\s|$)", req.text.lstrip()) is not None
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
@@ -287,7 +290,7 @@ class Router:
     def status(self):
         lines = ["服务状态："]
         now = time.time()
-        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "bilibili", "pixiv", "maintenance", "chatgpt_web"):
+        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "bilibili", "pixiv", "maintenance", "chatgpt_web", "hustrun"):
             row = self.db.get_state("health", name)
             lines.append(f"{name}: {row.get('status', 'unknown')}（{int(now - row['at'])}秒前）" if row else f"{name}: 尚未启动")
         with self.db.transaction() as conn:

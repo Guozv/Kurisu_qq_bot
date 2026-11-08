@@ -1,0 +1,97 @@
+"""One subprocess, one explicit user and job. Never replays an uncertain POST."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+from packages.core.config import Settings
+from packages.core.db import Database
+from packages.core.hustrun import HustStore
+from .runtime import UPSTREAM, home, prepare_job
+
+
+def main():
+    os.umask(0o077)
+    settings = Settings()
+    db = Database(settings.database_path)
+    store = HustStore(settings, db)
+    with db.transaction() as c:
+        job = dict(c.execute("SELECT * FROM hust_jobs WHERE id=?", (int(sys.argv[1]),)).fetchone())
+    user = store.require(job["qq"])
+    if user["revision"] != job["revision"]:
+        return
+    from hustrun.pipeline import UploadOptions, prepare_route, submit_session
+    import hustrun.pipeline as pipeline
+
+    directory = prepare_job(settings, job)
+    options = json.loads(job["payload"])
+    auth_home = home(settings, job["qq"], job["revision"])
+    # This process has exactly one job; no shared latest-session lookup is used.
+    pipeline.SESSION_DIR = directory
+
+    def checkpoint(stage):
+        if stage in {"main_accepted", "main_invalid"}:
+            with db.transaction() as c:
+                c.execute("UPDATE hust_jobs SET stage=? WHERE id=?", (stage, job["id"]))
+            return
+        with db.transaction() as c:
+            current = store.require(job["qq"], c)
+            active = c.execute("SELECT state FROM hust_jobs WHERE id=?", (job["id"],)).fetchone()
+            if active["state"] != "running":
+                raise RuntimeError("Job cancelled")
+            if current["revision"] != job["revision"]:
+                raise RuntimeError("Authorization revoked")
+            c.execute("UPDATE hust_jobs SET stage=? WHERE id=?", (stage, job["id"]))
+
+    opts = UploadOptions(
+        route_path=str(UPSTREAM / "config/routes" / f"route_{options['route']}.json"),
+        target_distance_m=options["distance"],
+    )
+    import xml.etree.ElementTree as ET
+
+    info = ET.parse(auth_home / "USERINFO.xml")
+    info.getroot().find("string[@name='USERNAME']").text = options["name"]
+    info.write(auth_home / "USERINFO.xml", encoding="utf-8")
+    checkpoint("preparing")
+    report = prepare_route(str(auth_home / "config.yaml"), opts)
+    if not report.session_path:
+        if report.result.api_code == "2001":
+            with db.transaction() as c:
+                c.execute(
+                    "UPDATE hust_users SET token_exp=0 WHERE bot=? AND qq=?", (settings.bot_qq, job["qq"])
+                )
+        store.finish(job, "failed", "请查看登录状态或运动时段后重试。")
+        return
+    Path(report.session_path).chmod(0o600)
+    # Called by the vendored pipeline immediately before the mutating main POST.
+    pipeline.SUBMIT_CHECKPOINT = lambda: checkpoint("submitting")
+    pipeline.ACCEPTED_CHECKPOINT = lambda result: checkpoint(
+        "main_accepted" if result.is_valid == "1" else "main_invalid"
+    )
+    report = submit_session(str(auth_home / "config.yaml"), session_path=report.session_path)
+    result = report.result
+    state = submission_state(result)
+    if result.api_code == "2001":
+        with db.transaction() as c:
+            c.execute("UPDATE hust_users SET token_exp=0 WHERE bot=? AND qq=?", (settings.bot_qq, job["qq"]))
+    (directory / "result.json").write_text(
+        json.dumps({"state": state, "http_status": result.http_status, "api_code": result.api_code})
+    )
+    store.finish(job, state, "学校审核结果请在校园跑应用查看。" if state == "accepted" else "")
+
+
+def submission_state(result):
+    if result.success:
+        return (
+            "invalid" if result.is_valid != "1" else "accepted" if result.sensor_zip_ok else "sensor_failed"
+        )
+    return (
+        "failed"
+        if result.api_code not in ("", "0", "200") or result.http_status in (400, 401, 403, 404, 422)
+        else "uncertain"
+    )
+
+
+if __name__ == "__main__":
+    main()

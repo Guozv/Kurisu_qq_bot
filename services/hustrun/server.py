@@ -1,0 +1,296 @@
+import asyncio
+import base64
+import fcntl
+import hmac
+import os
+import secrets
+import shutil
+import sys
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+
+from packages.core.config import Settings
+from packages.core.db import Database
+from packages.core.hustrun import HustStore, HustError
+from .runtime import save_login
+
+
+class Login:
+    def __init__(self, qq, revision):
+        self.qq, self.revision = qq, revision
+        self.status = "running"
+        self.image = ""
+        self.message = ""
+        self.answer = None
+        self.event = threading.Event()
+        self.expires = time.time() + 600
+
+    def ask(self, status, image=b""):
+        self.answer = None
+        self.event.clear()
+        self.image = base64.b64encode(image).decode() if image else ""
+        self.status = status
+        if not self.event.wait(180) or not self.answer:
+            raise TimeoutError()
+        self.status = "running"
+        self.image = ""
+        return self.answer
+
+    def public(self):
+        return {"status": self.status, "image": self.image, "message": self.message}
+
+
+class Worker:
+    def __init__(self, s, db):
+        self.s, self.db = s, db
+        self.store = HustStore(s, db)
+        self.logins = {}
+        self.active = None
+        Path("secrets/hustrun").mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def login(self, entry, username, password):
+        try:
+            from hustrun.cas_login import cas_login
+
+            result = cas_login(
+                "https://petzjk.hust.edu.cn/cgapp-server",
+                username,
+                password,
+                captcha_callback=lambda image, suffix: entry.ask("captcha", image),
+                dynamic_code_callback=lambda message: entry.ask("dynamic"),
+            )
+            if result.success:
+                save_login(self.s, self.store, entry.qq, entry.revision, result, username)
+                entry.status = "ok"
+                entry.message = "登录成功。"
+            else:
+                entry.status = "error"
+                entry.message = "登录未成功，请检查账号、密码或验证码后重新开始。"
+        except Exception:
+            entry.status = "error"
+            entry.message = "登录未成功或已超时，请重新开始。"
+        finally:
+            entry.answer = None
+            entry.image = ""
+
+    async def execute(self, job):
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "services.hustrun.runner",
+                str(job["id"]),
+                start_new_session=True,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), 300)
+        except (TimeoutError, asyncio.CancelledError):
+            if proc and proc.returncode is None:
+                import signal
+
+                os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+        except OSError:
+            pass
+        finally:
+            with self.db.transaction() as c:
+                row = c.execute("SELECT state,stage FROM hust_jobs WHERE id=?", (job["id"],)).fetchone()
+            if row["state"] == "running":
+                self.store.finish(
+                    job,
+                    "invalid"
+                    if row["stage"] == "main_invalid"
+                    else "sensor_failed"
+                    if row["stage"] == "main_accepted"
+                    else "uncertain"
+                    if row["stage"] == "submitting"
+                    else "failed",
+                )
+
+    async def loop(self):
+        lockpath = self.s.data_dir / "hustrun-worker.lock"
+        lockpath.parent.mkdir(parents=True, exist_ok=True)
+        with lockpath.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.db.transaction() as c:
+                interrupted = [
+                    dict(r)
+                    for r in c.execute(
+                        "SELECT * FROM hust_jobs WHERE bot=? AND state='running'", (self.s.bot_qq,)
+                    )
+                ]
+            for job in interrupted:
+                self.store.finish(
+                    job,
+                    "invalid"
+                    if job["stage"] == "main_invalid"
+                    else "sensor_failed"
+                    if job["stage"] == "main_accepted"
+                    else "uncertain"
+                    if job["stage"] == "submitting"
+                    else "failed",
+                )
+            try:
+                while True:
+                    self.db.set_state("health", "hustrun", {"at": time.time(), "status": "ok"})
+                    for key, entry in list(self.logins.items()):
+                        user = self.store.user(entry.qq)
+                        if entry.expires < time.time() or not user or user["revision"] != entry.revision:
+                            entry.answer = ""
+                            entry.event.set()
+                            self.logins.pop(key, None)
+                    root = Path("secrets/hustrun") / str(self.s.bot_qq)
+                    if root.exists():
+                        for qqdir in root.iterdir():
+                            if not qqdir.is_dir() or not qqdir.name.isdigit():
+                                continue
+                            user = self.store.user(int(qqdir.name))
+                            for revdir in qqdir.iterdir():
+                                if not user or revdir.name != str(user["revision"]):
+                                    shutil.rmtree(revdir)
+                    with self.db.transaction() as c:
+                        from datetime import datetime
+                        from zoneinfo import ZoneInfo
+
+                        day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+                        c.execute(
+                            "UPDATE hust_jobs SET state='cancelled' WHERE bot=? AND state='queued' AND day<>?",
+                            (self.s.bot_qq, day),
+                        )
+                    if self.store.enabled():
+                        self.store.schedule()
+                    else:
+                        with self.db.transaction() as c:
+                            c.execute(
+                                "UPDATE hust_jobs SET state='cancelled' WHERE bot=? AND state='queued'",
+                                (self.s.bot_qq,),
+                            )
+                    if self.active and self.active.done():
+                        await self.active
+                        self.active = None
+                    if not self.active and self.store.enabled():
+                        with self.db.transaction() as c:
+                            row = c.execute(
+                                "SELECT j.* FROM hust_jobs j JOIN hust_users u ON j.bot=u.bot AND j.qq=u.qq AND j.revision=u.revision WHERE j.bot=? AND j.state='queued' AND u.active=1 ORDER BY j.id LIMIT 1",
+                                (self.s.bot_qq,),
+                            ).fetchone()
+                            if row:
+                                job = dict(row)
+                                c.execute("UPDATE hust_jobs SET state='running' WHERE id=?", (job["id"],))
+                        if row:
+                            self.active = asyncio.create_task(self.execute(job))
+                    await asyncio.sleep(5)
+            finally:
+                if self.active:
+                    self.active.cancel()
+                    await asyncio.gather(self.active, return_exceptions=True)
+
+
+def create_app(s=None, db=None):
+    s = s or Settings()
+    db = db or Database(s.database_path)
+    worker = Worker(s, db)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        task = asyncio.create_task(worker.loop())
+        yield
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def auth(request, call_next):
+        from fastapi.responses import JSONResponse
+
+        key = Path("secrets/hustrun/service-token").read_text().strip()
+        token = request.headers.get("authorization", "")
+        if not hmac.compare_digest(token, "Bearer " + key):
+            return JSONResponse({"detail": "Unauthorized"}, 401)
+        try:
+            return await call_next(request)
+        except HustError as exc:
+            return JSONResponse({"detail": str(exc)}, 400)
+
+    @app.post("/login")
+    async def login(request: Request):
+        data = await request.json()
+        session = worker.store.session(data.get("session", ""))
+        qq = session["qq"]
+        user = worker.store.require(qq)
+        if not user["configured"]:
+            raise HTTPException(400, "请先保存个人参数。")
+        username = data.get("username")
+        password = data.get("password")
+        if (
+            not isinstance(username, str)
+            or not username.isdigit()
+            or len(username) > 32
+            or not isinstance(password, str)
+            or not 1 <= len(password) <= 256
+        ):
+            raise HTTPException(400, "账号或密码格式错误。")
+        pending = [
+            e
+            for e in worker.logins.values()
+            if e.status in ("running", "captcha", "dynamic") and e.expires > time.time()
+        ]
+        if any(e.qq == qq for e in pending) or len(pending) >= 3:
+            raise HTTPException(429, "已有登录在处理，请稍后。")
+        entry = Login(qq, user["revision"])
+        key = secrets.token_urlsafe(24)
+        worker.logins[key] = entry
+        asyncio.get_running_loop().run_in_executor(None, worker.login, entry, username, password)
+        return {"id": key}
+
+    @app.post("/login/state")
+    async def state(request: Request):
+        data = await request.json()
+        session = worker.store.session(data.get("session", ""))
+        entry = worker.logins.get(data.get("id"))
+        if not entry or entry.qq != session["qq"] or entry.expires < time.time():
+            raise HTTPException(404, "登录流程已过期。")
+        if "answer" in data:
+            if (
+                entry.status not in ("captcha", "dynamic")
+                or not isinstance(data["answer"], str)
+                or not 1 <= len(data["answer"]) <= 32
+            ):
+                raise HTTPException(400, "验证码无效。")
+            entry.answer = data["answer"]
+            entry.event.set()
+        return entry.public()
+
+    @app.post("/check")
+    async def check(request: Request):
+        data = await request.json()
+        session = worker.store.session(data.get("session", ""))
+        user = worker.store.require(session["qq"])
+        from hustrun.pipeline import check_session
+        from .runtime import home
+
+        try:
+            async with asyncio.timeout(70):
+                report = await asyncio.to_thread(
+                    check_session, str(home(s, user["qq"], user["revision"]) / "config.yaml")
+                )
+        except Exception:
+            return {"ok": False, "message": "自检请求失败，请稍后重试。"}
+        result = {
+            k: report.get(k)
+            for k in ("ok", "token_expired", "in_sport_time", "server_time", "http_status", "api_code")
+        }
+        result["message"] = "只读自检通过。" if result["ok"] else "自检未通过，请检查登录状态后重试。"
+        if report.get("api_code") == "2001" or report.get("token_expired"):
+            with db.transaction() as c:
+                c.execute("UPDATE hust_users SET token_exp=0 WHERE bot=? AND qq=?", (s.bot_qq, user["qq"]))
+        return result
+
+    return app

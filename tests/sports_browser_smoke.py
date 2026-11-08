@@ -1,0 +1,110 @@
+"""Manual Chromium regression: all requests are intercepted; no campus credentials or uploads."""
+
+import json
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import sync_playwright
+
+
+def run(files):
+    calls, errors = [], []
+    profile = {
+        "name": "",
+        "route": "track",
+        "distance": 2050,
+        "configured": 0,
+        "token_exp": 0,
+        "auto": 0,
+        "masked": "",
+    }
+    phase = ["captcha"]
+
+    def route(r):
+        path = urlsplit(r.request.url).path
+        if "/api/" in path:
+            calls.append(path)
+            value = {}
+            if path.endswith("/me"):
+                value = {"qq": 900, "csrf": "synthetic", "profile": profile, "jobs": []}
+            elif path.endswith("/profile"):
+                profile.update(r.request.post_data_json)
+                profile["configured"] = 1
+            elif path.endswith("/login"):
+                value = {"id": "synthetic-flow"}
+            elif path.endswith("/login/state"):
+                if "answer" in r.request.post_data_json:
+                    phase[0] = "dynamic" if phase[0] == "captcha" else "ok"
+                    if phase[0] == "ok":
+                        profile["token_exp"] = time.time() + 3600
+                value = {"status": phase[0], "image": "", "message": ""}
+            elif path.endswith("/check"):
+                value = {"ok": True, "message": "只读自检通过。"}
+            r.fulfill(json=value)
+        else:
+            name = path.rsplit("/", 1)[-1] or "index.html"
+            r.fulfill(
+                body=files[name],
+                content_type={"html": "text/html", "js": "application/javascript", "css": "text/css"}[
+                    name.rsplit(".", 1)[-1]
+                ],
+            )
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+        try:
+            page = browser.new_page()
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.route("**/*", route)
+            page.goto("https://example.test/sports/")
+            page.locator("#panel").wait_for(state="visible")
+            assert page.locator("#check").is_disabled()
+            page.get_by_role("button", name="保存参数").click()
+            assert "姓名" in page.locator("#status").inner_text()
+            page.locator("[name=name]").fill("测试用户")
+            page.locator("[name=distance]").fill("2.05")
+            page.get_by_role("button", name="保存参数").click()
+            assert "单位是米" in page.locator("#status").inner_text()
+            assert "/sports/api/profile" not in calls
+            page.locator("[name=distance]").fill("2050")
+            page.get_by_role("button", name="保存参数").click()
+            page.wait_for_function("document.getElementById('status').textContent.includes('个人参数已保存')")
+            page.get_by_role("button", name="开始登录").click()
+            assert "学号" in page.locator("#status").inner_text()
+            page.locator("[name=username]").fill("123456")
+            page.locator("[name=password]").fill("synthetic-password")
+            page.get_by_role("button", name="开始登录").click()
+            for word in ("图片验证码", "动态验证码"):
+                page.wait_for_function(
+                    "document.getElementById('prompt').textContent.includes(" + json.dumps(word) + ")"
+                )
+                page.locator("[name=answer]").fill("1234")
+                page.get_by_role("button", name="提交验证码").click()
+            page.wait_for_function("!document.getElementById('check').disabled")
+            page.get_by_role("button", name="只读自检", exact=True).click()
+            page.wait_for_function("document.getElementById('status').textContent.includes('只读自检通过')")
+            assert not errors, errors
+            print(
+                json.dumps(
+                    {
+                        "browser_flow": "passed",
+                        "requests_intercepted": len(calls),
+                        "javascript_errors": len(errors),
+                    }
+                )
+            )
+        finally:
+            browser.close()
+
+
+if __name__ == "__main__":
+    files = (
+        json.loads(sys.stdin.readline())
+        if "--stdin" in sys.argv
+        else {
+            p.name: p.read_text() for p in Path("services/admin_web/sports_static").iterdir() if p.is_file()
+        }
+    )
+    run(files)

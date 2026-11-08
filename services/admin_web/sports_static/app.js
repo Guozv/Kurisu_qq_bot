@@ -1,14 +1,92 @@
 'use strict';
-let csrf='', loginId='', timer;
-const $=id=>document.getElementById(id);
-const say=text=>{$('status').textContent=text;};
-async function api(path,data){const r=await fetch('/sports/api/'+path,{method:data?'POST':'GET',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:data?JSON.stringify(data):undefined});const value=await r.json();if(!r.ok)throw Error(typeof value.detail==='string'?value.detail:'操作失败');return value;}
-const states={accepted:'提交成功，待审核',invalid:'记录无效',uncertain:'结果待确认，请在校园跑应用检查',sensor_failed:'主记录成功，传感器补传失败',failed:'未提交',queued:'排队中',running:'处理中',cancelled:'已取消'};
-async function refresh(){const me=await api('me');csrf=me.csrf;const p=me.profile;for(const k of ['name','route','distance'])$('profile').elements[k].value=p[k];$('panel').hidden=false;$('summary').textContent=`QQ ${me.qq} · ${p.masked||'未登录'} · 定时${p.auto?p.clock:'关闭'}`;$('jobs').textContent=me.jobs.map(j=>`#${j.id} ${states[j.state]||j.state}`).join('\n')||'暂无任务';return me;}
-async function poll(){try{const r=await api('login/state',{id:loginId});say(r.message||({running:'登录处理中…',captcha:'请输入图片验证码',dynamic:'请输入企业微信动态验证码'}[r.status]||r.status));$('challenge').hidden=!['captcha','dynamic'].includes(r.status);$('prompt').textContent=r.status==='dynamic'?'企业微信动态验证码':'图片验证码';$('captcha').hidden=!r.image;if(r.image)$('captcha').src='data:image/png;base64,'+r.image;if(['ok','error'].includes(r.status)){clearInterval(timer);$('login').querySelector('button').disabled=false;if(r.status==='ok')await refresh();}}catch(e){clearInterval(timer);say(e.message);$('login').querySelector('button').disabled=false;}}
-$('profile').onsubmit=async e=>{e.preventDefault();try{const f=e.target.elements;await api('profile',{name:f.name.value,route:f.route.value,distance:Number(f.distance.value)});say('个人参数已保存。');}catch(e){say(e.message);}};
-$('login').onsubmit=async e=>{e.preventDefault();const f=e.target.elements;f.password.disabled=false;try{const data={username:f.username.value,password:f.password.value};f.password.value='';e.target.querySelector('button').disabled=true;const r=await api('login',data);data.password='';loginId=r.id;clearInterval(timer);timer=setInterval(poll,2000);await poll();}catch(e){say(e.message);$('login').querySelector('button').disabled=false;}};
-$('challenge').onsubmit=async e=>{e.preventDefault();try{await api('login/state',{id:loginId,answer:e.target.elements.answer.value});e.target.elements.answer.value='';$('challenge').hidden=true;}catch(e){say(e.message);}};
-(async()=>{try{const token=new URLSearchParams(location.hash.slice(1)).get('token');history.replaceState(null,'',location.pathname);if(token)await api('exchange',{token});await refresh();say('请先确认个人参数，再登录校园账号。');}catch(e){say(e.message);}})();
-
-$('check').onclick=async()=>{try{say('正在自检…');const r=await api('check',{});say(r.message+(r.in_sport_time===false?' 当前不在允许运动时段。':''));}catch(e){say(e.message);}};
+let csrf = '', loginId = '', timer;
+const $ = id => document.getElementById(id);
+const say = text => { $('status').textContent = text; };
+const field = (form, name) => $(form).elements.namedItem(name);
+const states = {accepted:'提交成功，待审核', invalid:'记录无效', uncertain:'结果待确认，请在校园跑应用检查', sensor_failed:'主记录成功，传感器补传失败', failed:'未提交', queued:'排队中', running:'处理中', cancelled:'已取消'};
+async function api(path, data) {
+  const r = await fetch('/sports/api/' + path, {method:data ? 'POST' : 'GET', headers:{'Content-Type':'application/json', 'X-CSRF-Token':csrf}, body:data ? JSON.stringify(data) : undefined});
+  const value = await r.json();
+  if (!r.ok) throw Error(typeof value.detail === 'string' ? value.detail : '操作失败，请重试。');
+  return value;
+}
+function render(me, fill) {
+  csrf = me.csrf;
+  const p = me.profile;
+  if (fill) for (const k of ['name','route','distance']) field('profile', k).value = p[k];
+  $('panel').hidden = false;
+  const loggedIn = p.token_exp > Date.now() / 1000;
+  $('check').disabled = !loggedIn;
+  $('check').textContent = loggedIn ? '只读自检' : '登录成功后可自检';
+  $('summary').textContent = `QQ ${me.qq} · ${p.masked || '未登录'} · 登录态${loggedIn ? '有效' : '未建立或已过期'} · 定时${p.auto ? p.clock : '关闭'}`;
+  $('jobs').textContent = me.jobs.map(j => `#${j.id} ${states[j.state] || j.state}`).join('\n') || '暂无任务';
+}
+async function refresh(fill = true) { const me = await api('me'); render(me, fill); return me; }
+async function saveProfile() {
+  const name = field('profile', 'name').value.trim();
+  const route = field('profile', 'route').value;
+  const distance = Number(field('profile', 'distance').value);
+  if (!name || name.length > 40) throw Error('请先填写姓名（1–40字）。');
+  if (!Number.isInteger(distance) || distance < 2000 || distance > 10000) throw Error('距离单位是米，请填写 2000–10000 的整数，例如 2050；不要填写 2.05。');
+  await api('profile', {name, route, distance});
+  await refresh(false);
+}
+$('profile').onsubmit = async e => {
+  e.preventDefault();
+  const button = e.target.querySelector('button'); button.disabled = true;
+  try { say('正在保存个人参数…'); await saveProfile(); say('个人参数已保存。下一步：填写学号和校园密码，点击“开始登录”。'); }
+  catch (error) { say(error.message); }
+  finally { button.disabled = false; }
+};
+async function poll() {
+  try {
+    const r = await api('login/state', {id:loginId});
+    say(r.message || ({running:'登录处理中，请稍候…', captcha:'请输入下方图片验证码并提交。', dynamic:'请输入企业微信收到的动态验证码并提交。'}[r.status] || r.status));
+    $('challenge').hidden = !['captcha','dynamic'].includes(r.status);
+    $('prompt').textContent = r.status === 'dynamic' ? '企业微信动态验证码' : '图片验证码';
+    $('captcha').hidden = !r.image;
+    if (r.image) $('captcha').src = 'data:image/png;base64,' + r.image;
+    if (['ok','error'].includes(r.status)) {
+      clearInterval(timer); $('login').querySelector('button').disabled = false;
+      if (r.status === 'ok') { await refresh(false); say('校园账号登录成功。下一步：点击“只读自检”。'); }
+    }
+  } catch (error) { clearInterval(timer); say(error.message); $('login').querySelector('button').disabled = false; }
+}
+$('login').onsubmit = async e => {
+  e.preventDefault();
+  const button = e.target.querySelector('button');
+  const username = field('login','username').value.trim();
+  const password = field('login','password').value;
+  if (!/^\d{1,32}$/.test(username)) { say('请填写数字学号。'); return; }
+  if (!password || password.length > 256) { say('请填写校园密码。密码仅用于本次登录。'); return; }
+  button.disabled = true;
+  try {
+    say('正在保存参数并开始校园登录…'); await saveProfile();
+    const data = {username, password};
+    field('login','password').value = '';
+    let r;
+    try { r = await api('login', data); } finally { data.password = ''; }
+    loginId = r.id; clearInterval(timer); timer = setInterval(poll, 2000); await poll();
+  } catch (error) { say(error.message); button.disabled = false; }
+};
+$('challenge').onsubmit = async e => {
+  e.preventDefault();
+  const answer = field('challenge','answer').value.trim();
+  if (!answer) { say('请填写验证码。'); return; }
+  try { await api('login/state', {id:loginId, answer}); field('challenge','answer').value = ''; $('challenge').hidden = true; say('验证码已提交，正在验证…'); }
+  catch (error) { say(error.message); }
+};
+$('check').onclick = async () => {
+  $('check').disabled = true;
+  try { say('正在进行只读自检…'); const r = await api('check', {}); say(r.message + (r.in_sport_time === false ? ' 当前不在允许运动时段。' : '')); await refresh(false); }
+  catch (error) { say(error.message); $('check').disabled = false; }
+};
+(async () => {
+  try {
+    const token = new URLSearchParams(location.hash.slice(1)).get('token');
+    history.replaceState(null, '', location.pathname);
+    if (token) await api('exchange', {token});
+    const me = await refresh();
+    say(me.profile.token_exp > Date.now()/1000 ? '校园登录态有效，可以进行只读自检。' : '请填写个人参数、学号和校园密码，再点击“开始登录”。');
+  } catch (error) { say(error.message); }
+})();

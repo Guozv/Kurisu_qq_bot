@@ -314,3 +314,37 @@ def test_submission_results_distinguish_explicit_rejection_from_missing_receipts
         )
         == expected
     )
+
+
+async def test_readonly_check_explains_missing_steps_without_calling_campus(setup, tmp_path, monkeypatch):
+    from services.hustrun.server import create_app as worker_app
+    import hustrun.pipeline as pipeline
+
+    s, db, st, _ = setup
+    monkeypatch.chdir(tmp_path)
+    key = tmp_path / "secrets/hustrun/service-token"
+    key.parent.mkdir(parents=True)
+    key.write_text("test-check-token")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A missing-login check must not call the campus API")
+
+    monkeypatch.setattr(pipeline, "check_session", forbidden)
+    app = worker_app(s, db)
+    session = st.exchange(st.capability("web", 900))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://internal"
+    ) as client:
+
+        async def check():
+            return (
+                await client.post(
+                    "/check", json={"session": session}, headers={"Authorization": "Bearer test-check-token"}
+                )
+            ).json()
+
+        result = await check()
+        assert result["code"] == "profile_required" and not result["ok"]
+        st.profile(900, "测试", "track", 2050)
+        result = await check()
+        assert result["code"] == "login_required" and not result["ok"]

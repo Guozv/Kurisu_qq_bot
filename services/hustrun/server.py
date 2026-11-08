@@ -273,21 +273,51 @@ def create_app(s=None, db=None):
         data = await request.json()
         session = worker.store.session(data.get("session", ""))
         user = worker.store.require(session["qq"])
+        if not user["configured"]:
+            return {
+                "ok": False,
+                "code": "profile_required",
+                "message": "尚未保存个人参数。请填写姓名、路线和以米为单位的距离，再点击开始登录。",
+            }
+        from hustrun.config import load_auth_config
         from hustrun.pipeline import check_session
         from .runtime import home
 
+        config_path = str(home(s, user["qq"], user["revision"]) / "config.yaml")
+        auth = load_auth_config(config_path)
+        if not auth.token or not auth.secret:
+            return {
+                "ok": False,
+                "code": "login_required",
+                "message": "尚未完成校园账号登录。请填写学号和校园密码，点击开始登录并完成验证码。",
+            }
+        if auth.is_token_expired:
+            return {
+                "ok": False,
+                "code": "login_expired",
+                "message": "校园登录凭据已过期，请重新登录并完成验证码。",
+            }
+
         try:
             async with asyncio.timeout(70):
-                report = await asyncio.to_thread(
-                    check_session, str(home(s, user["qq"], user["revision"]) / "config.yaml")
-                )
+                report = await asyncio.to_thread(check_session, config_path)
         except Exception:
             return {"ok": False, "message": "自检请求失败，请稍后重试。"}
         result = {
             k: report.get(k)
             for k in ("ok", "token_expired", "in_sport_time", "server_time", "http_status", "api_code")
         }
-        result["message"] = "只读自检通过。" if result["ok"] else "自检未通过，请检查登录状态后重试。"
+        if result["ok"]:
+            result["message"] = "只读自检通过。"
+        elif report.get("api_code") == "2001" or report.get("http_status") in (401, 403):
+            result["message"] = "校园接口未接受当前登录凭据，请重新完成校园登录。"
+        elif report.get("http_status", 0) and report["http_status"] >= 500:
+            result["message"] = "校园接口暂时异常，请稍后重试自检。"
+        elif not report.get("http_status"):
+            result["message"] = "校园接口暂时无法连接，请稍后重试自检。"
+        else:
+            result["message"] = "校园接口返回异常响应，请稍后重试自检。"
+
         if report.get("api_code") == "2001" or report.get("token_expired"):
             with db.transaction() as c:
                 c.execute("UPDATE hust_users SET token_exp=0 WHERE bot=? AND qq=?", (s.bot_qq, user["qq"]))

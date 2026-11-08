@@ -19,7 +19,14 @@ function render(me, fill) {
   $('check').disabled = !loggedIn;
   $('records-refresh').disabled = !loggedIn;
   $('check').textContent = loggedIn ? '只读自检' : '登录成功后可自检';
-  $('summary').textContent = `QQ ${me.qq} · ${p.masked || '未登录'} · 登录态${loggedIn ? '有效' : '未建立或已过期'} · 定时${p.auto ? p.clock : '关闭'}`;
+  const timing=me.schedule ? (me.schedule.enabled ? `${me.schedule.mode==='random'?'随机区间 ':''}${me.schedule.clock}` : '关闭') : (p.auto?p.clock:'关闭');
+  $('summary').textContent = `QQ ${me.qq} · ${p.masked || '未登录'} · 登录态${loggedIn ? '有效' : '未建立或已过期'} · 定时${timing}`;
+  if(me.schedule && me.schedule.enabled && me.schedule.mode==='random') {
+    const plan=me.schedule;
+    const at=plan.planned_at ? new Date(plan.planned_at*1000).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hour12:false}) : '';
+    const state=at?`今日计划 ${at}${({queued:'（已入队）',running:'（执行中）',handled:'（已处理）'}[plan.today_state]||'')}`:({handled:'今日已处理，当前设置明日起执行',tomorrow:'今日无剩余完整分钟，明日起执行',waiting_plan:'今日计划待生成',queued:'今日任务已入队',running:'今日任务执行中'}[plan.today_state]||'');
+    $('summary').textContent+=`（北京时间） · ${state}`;
+  }
   $('jobs').textContent = me.jobs.map(j => `#${j.id} ${states[j.state] || j.state}`).join('\n') || '暂无任务';
 }
 async function refresh(fill = true) { const me = await api('me'); render(me, fill); return me; }

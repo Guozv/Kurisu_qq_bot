@@ -19,7 +19,8 @@ def main():
     with db.transaction() as c:
         job = dict(c.execute("SELECT * FROM hust_jobs WHERE id=?", (int(sys.argv[1]),)).fetchone())
     user = store.require(job["qq"])
-    if user["revision"] != job["revision"]:
+    if user["revision"] != job["revision"] or user["account"] != job["account"]:
+        store.finish(job, "cancelled", "校园账号绑定发生变化，旧任务已取消。")
         return
     from hustrun.pipeline import UploadOptions, prepare_route, submit_session
     import hustrun.pipeline as pipeline
@@ -40,8 +41,8 @@ def main():
             active = c.execute("SELECT state FROM hust_jobs WHERE id=?", (job["id"],)).fetchone()
             if active["state"] != "running":
                 raise RuntimeError("Job cancelled")
-            if current["revision"] != job["revision"]:
-                raise RuntimeError("Authorization revoked")
+            if current["revision"] != job["revision"] or current["account"] != job["account"]:
+                raise RuntimeError("Authorization or campus account changed")
             c.execute("UPDATE hust_jobs SET stage=? WHERE id=?", (stage, job["id"]))
 
     opts = UploadOptions(

@@ -2,11 +2,11 @@
 
 import hashlib
 import json
-import re
 import secrets
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from . import hustrun_schedule as scheduling
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hust_users(bot INTEGER,qq INTEGER,active INTEGER DEFAULT 1,revision INTEGER DEFAULT 1,label TEXT DEFAULT '',account TEXT,masked TEXT DEFAULT '',name TEXT DEFAULT '',route TEXT DEFAULT 'track',distance INTEGER DEFAULT 2050,configured INTEGER DEFAULT 0,token_exp REAL DEFAULT 0,auto INTEGER DEFAULT 0,clock TEXT DEFAULT '10:00',PRIMARY KEY(bot,qq));
@@ -29,7 +29,7 @@ TERMINAL = {
 }
 HELP = (
     "校园跑命令（仅私聊）：\n/hustrun 登录\n/hustrun 上传 → /hustrun 确认 确认码\n"
-    "/hustrun 状态\n/hustrun 日志 [任务号]\n/hustrun 取消 任务号\n/hustrun 自动 on|off [HH:MM]\n"
+    "/hustrun 状态\n/hustrun 日志 [任务号]\n/hustrun 取消 任务号\n/hustrun 自动 on 10:00 或 on 18:00-20:00；off 关闭\n"
     "/hustrun 绑定 邀请码\n/hustrun 解绑\n主人：/hustrun 邀请 [备注]、用户、撤销 QQ号"
 )
 
@@ -43,10 +43,12 @@ class HustError(ValueError):
 
 
 class HustStore:
-    def __init__(self, settings, db, clock=time.time):
+    def __init__(self, settings, db, clock=time.time, randbelow=None):
         self.s, self.db, self.clock = settings, db, clock
         self.bot = getattr(settings, "bot_qq", 0)
         db.execute_script(SCHEMA)
+        scheduling.install(db)
+        self.randbelow = randbelow or secrets.randbelow
         if settings.owner_qq:
             with db.transaction() as c:
                 c.execute(
@@ -188,17 +190,17 @@ class HustStore:
                     raise HustError("该校园账号已绑定其他 QQ，请先解绑。") from None
                 raise
 
-    def enqueue(self, qq, source="manual", c=None):
+    def enqueue(self, qq, source="manual", c=None, *, not_after=None):
         if c is None:
             with self.db.transaction() as conn:
-                return self.enqueue(qq, source, conn)
+                return self.enqueue(qq, source, conn, not_after=not_after)
         user = self.require(qq, c)
         if not user["configured"] or not user["account"] or user["token_exp"] <= self.clock():
             raise HustError("请先网页登录并确认个人参数。")
         day = datetime.fromtimestamp(self.clock(), ZoneInfo("Asia/Shanghai")).date().isoformat()
         try:
             cur = c.execute(
-                "INSERT INTO hust_jobs(bot,qq,revision,account,day,source,payload,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO hust_jobs(bot,qq,revision,account,day,source,payload,created,updated,not_after) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.bot,
                     qq,
@@ -209,6 +211,7 @@ class HustStore:
                     json.dumps({k: user[k] for k in ("name", "route", "distance")}),
                     self.clock(),
                     self.clock(),
+                    not_after,
                 ),
             )
         except Exception as exc:
@@ -217,29 +220,106 @@ class HustStore:
             raise
         return cur.lastrowid
 
+    def schedule_info(self, qq):
+        now = datetime.fromtimestamp(self.clock(), scheduling.TZ)
+        with self.db.transaction() as c:
+            return scheduling.info(c, self.bot, self.require(qq, c), now)
+
     def schedule(self):
-        now = datetime.fromtimestamp(self.clock(), ZoneInfo("Asia/Shanghai"))
+        if not self.enabled():
+            return
+        now = datetime.fromtimestamp(self.clock(), scheduling.TZ)
+        day = now.date().isoformat()
         with self.db.transaction() as c:
             users = c.execute(
                 "SELECT * FROM hust_users WHERE bot=? AND active=1 AND auto=1", (self.bot,)
             ).fetchall()
-            for u in users:
-                hour, minute = map(int, u["clock"].split(":"))
-                lag = (now - now.replace(hour=hour, minute=minute, second=0, microsecond=0)).total_seconds()
+            for user in users:
+                if c.execute(
+                    "SELECT 1 FROM hust_schedule WHERE bot=? AND qq=? AND day=?", (self.bot, user["qq"], day)
+                ).fetchone():
+                    continue
+                low, high, random = scheduling.parse_window(user["clock"])
+                deadline = None
+                if random:
+                    plan = scheduling.ensure_plan(c, self.bot, user, now, self.randbelow)
+                    if plan["planned_at"] is None:
+                        continue
+                    planned = plan["planned_at"]
+                    deadline = min(planned + 1800, plan["window_end"])
+                else:
+                    planned = now.replace(
+                        hour=low // 60, minute=low % 60, second=0, microsecond=0
+                    ).timestamp()
+                lag = now.timestamp() - planned
                 if lag < 0:
                     continue
-                inserted = c.execute(
-                    "INSERT OR IGNORE INTO hust_schedule VALUES(?,?,?)",
-                    (self.bot, u["qq"], now.date().isoformat()),
-                ).rowcount
-                if not inserted:
-                    continue
+                c.execute(
+                    "INSERT OR IGNORE INTO hust_schedule(bot,qq,day) VALUES(?,?,?)",
+                    (self.bot, user["qq"], day),
+                )
                 try:
                     if lag > 1800:
-                        raise HustError("今日定时已错过超过三十分钟，已跳过。")
-                    self.enqueue(u["qq"], "scheduled", c)
+                        raise HustError("今日定时迟到超过三十分钟，已跳过。")
+                    if deadline is not None and now.timestamp() > deadline:
+                        raise HustError("已错过今日随机开始区间，已跳过。")
+                    self.enqueue(user["qq"], "scheduled", c, not_after=deadline)
                 except HustError as exc:
-                    self.notify(c, u["qq"], f"schedule:{now.date()}", str(exc))
+                    self.notify(c, user["qq"], f"schedule:{day}", f"校园跑定时 {day}：{exc}")
+
+    def expire_scheduled_jobs(self):
+        with self.db.transaction() as c:
+            rows = c.execute(
+                "SELECT * FROM hust_jobs WHERE bot=? AND source='scheduled' AND state='queued' AND not_after IS NOT NULL AND not_after<?",
+                (self.bot, self.clock()),
+            ).fetchall()
+            for row in rows:
+                c.execute(
+                    "UPDATE hust_jobs SET state='cancelled',result='已超过随机计划允许的启动时间，已跳过。' WHERE id=? AND state='queued'",
+                    (row["id"],),
+                )
+                if self.user(row["qq"], c):
+                    self.notify(
+                        c,
+                        row["qq"],
+                        f"job:{row['id']}:result",
+                        f"校园跑任务 #{row['id']} 已超过随机计划允许的启动时间，已跳过。",
+                    )
+
+    def configure_auto(self, qq, value):
+        values = value.split()
+        if not values or len(values) > 2 or values[0] not in {"on", "off", "随机"}:
+            raise HustError("用法：/hustrun 自动 on 10:00，或 /hustrun 自动 on 18:00-20:00；关闭用 off。")
+        with self.db.transaction() as c:
+            user = self.require(qq, c)
+            when = values[1] if len(values) > 1 else user["clock"]
+            try:
+                _, _, random = scheduling.parse_window(when)
+            except ValueError as exc:
+                raise HustError(str(exc)) from None
+            if values[0] == "随机" and not random:
+                raise HustError("用法：/hustrun 自动 随机 18:00-20:00。")
+            on = values[0] != "off"
+            if on and (not user["configured"] or user["token_exp"] <= self.clock()):
+                raise HustError("请先网页登录并确认个人参数。")
+            changed = bool(user["auto"]) != on or user["clock"] != when
+            c.execute(
+                "UPDATE hust_users SET auto=?,clock=? WHERE bot=? AND qq=?", (int(on), when, self.bot, qq)
+            )
+            if changed:
+                c.execute(
+                    "UPDATE hust_jobs SET state='cancelled',result='定时设置已更改，尚未提交的旧定时任务已取消。' WHERE bot=? AND qq=? AND source='scheduled' AND (state='queued' OR state='running' AND stage NOT IN ('submitting','main_accepted','main_invalid'))",
+                    (self.bot, qq),
+                )
+            user = self.require(qq, c)
+            now = datetime.fromtimestamp(self.clock(), scheduling.TZ)
+            handled = c.execute(
+                "SELECT 1 FROM hust_schedule WHERE bot=? AND qq=? AND day=?",
+                (self.bot, qq, now.date().isoformat()),
+            ).fetchone()
+            if on and random and not handled:
+                scheduling.ensure_plan(c, self.bot, user, now, self.randbelow)
+            return "定时设置：" + scheduling.describe(scheduling.info(c, self.bot, user, now)) + "。"
 
     def jobs(self, qq, job_id=None):
         self.require(qq)
@@ -333,25 +413,12 @@ class HustStore:
                 job_id = self.enqueue(qq, c=c)
             return f"校园跑任务 #{job_id} 已排队。"
         if cmd == "自动":
-            values = tail.split()
-            if not values or values[0] not in ("on", "off") or len(values) > 2:
-                raise HustError("用法：/hustrun 自动 on|off [HH:MM]")
-            when = values[1] if len(values) > 1 else user["clock"]
-            if not re.fullmatch(r"(?:0[6-9]|1\d|2[0-2]):[0-5]\d", when):
-                raise HustError("请选择北京时间 06:00–22:59。")
-            if values[0] == "on" and (not user["configured"] or user["token_exp"] <= self.clock()):
-                raise HustError("请先网页登录并确认个人参数。")
-            with self.db.transaction() as c:
-                c.execute(
-                    "UPDATE hust_users SET auto=?,clock=? WHERE bot=? AND qq=?",
-                    (int(values[0] == "on"), when, self.bot, qq),
-                )
-            return f"定时 {values[0]}，北京时间 {when}。"
+            return self.configure_auto(qq, tail)
         if cmd == "取消" and tail.isdigit():
             return self.cancel(qq, int(tail))
         if cmd in ("状态", "日志"):
             rows = self.jobs(qq, int(tail) if tail.isdigit() else None)
-            text = f"账号：{user['masked'] or '未登录'}；登录态：{'有效' if user['token_exp'] > self.clock() else '需登录'}；定时：{user['clock'] if user['auto'] else '关闭'}\n"
+            text = f"账号：{user['masked'] or '未登录'}；登录态：{'有效' if user['token_exp'] > self.clock() else '需登录'}；定时：{scheduling.describe(self.schedule_info(qq))}\n"
             return text + (
                 "\n".join(f"#{r['id']} {TERMINAL[r['state']]} {r['result']}" for r in rows) or "暂无任务。"
             )

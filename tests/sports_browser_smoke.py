@@ -28,7 +28,19 @@ def run(files):
             calls.append(path)
             value = {}
             if path.endswith("/me"):
-                value = {"qq": 900, "csrf": "synthetic", "profile": profile, "jobs": []}
+                value = {
+                    "qq": 900,
+                    "csrf": "synthetic",
+                    "profile": profile,
+                    "jobs": [],
+                    "schedule": {
+                        "enabled": bool(profile["auto"]),
+                        "mode": "random",
+                        "clock": "18:00-20:00",
+                        "planned_at": time.time() + 60,
+                        "today_state": "pending",
+                    },
+                }
             elif path.endswith("/profile"):
                 profile.update(r.request.post_data_json)
                 profile["configured"] = 1
@@ -40,6 +52,8 @@ def run(files):
                     phase[0] = "dynamic" if phase[0] == "captcha" else "ok"
                     if phase[0] == "ok":
                         profile["token_exp"] = time.time() + 3600
+                        profile["auto"] = 1
+                        profile["clock"] = "18:00-20:00"
                 value = {"status": phase[0], "image": "", "message": ""}
             elif path.endswith("/check"):
                 value = {"ok": True, "message": "只读自检通过。"}
@@ -125,6 +139,8 @@ def run(files):
             page.get_by_role("button", name="下一页").click()
             page.wait_for_function("document.getElementById('records-page').textContent.includes('2/2')")
             assert page.get_by_role("button", name="下一页").is_disabled()
+            assert "随机区间" in page.locator("#summary").inner_text()
+            assert "今日计划" in page.locator("#summary").inner_text()
             assert not errors, errors
             print(
                 json.dumps(

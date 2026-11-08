@@ -114,6 +114,9 @@ class Worker:
     async def execute(self, job):
         proc = None
         try:
+            if job.get("not_after") is not None and time.time() > job["not_after"]:
+                self.store.finish(job, "cancelled", "已超过随机计划允许的启动时间，已跳过。")
+                return
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-m",
@@ -199,6 +202,7 @@ class Worker:
                         )
                     if self.store.enabled():
                         self.store.schedule()
+                        self.store.expire_scheduled_jobs()
                     else:
                         with self.db.transaction() as c:
                             c.execute(
@@ -211,8 +215,8 @@ class Worker:
                     if not self.active and self.store.enabled():
                         with self.db.transaction() as c:
                             row = c.execute(
-                                "SELECT j.* FROM hust_jobs j JOIN hust_users u ON j.bot=u.bot AND j.qq=u.qq AND j.revision=u.revision WHERE j.bot=? AND j.state='queued' AND u.active=1 ORDER BY j.id LIMIT 1",
-                                (self.s.bot_qq,),
+                                "SELECT j.* FROM hust_jobs j JOIN hust_users u ON j.bot=u.bot AND j.qq=u.qq AND j.revision=u.revision WHERE j.bot=? AND j.state='queued' AND u.active=1 AND (j.not_after IS NULL OR j.not_after>=?) ORDER BY j.id LIMIT 1",
+                                (self.s.bot_qq, time.time()),
                             ).fetchone()
                             if row:
                                 job = dict(row)

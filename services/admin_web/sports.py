@@ -78,6 +78,7 @@ def install(app, root, config, settings, db):
                 for k in ("name", "route", "distance", "masked", "configured", "token_exp", "auto", "clock")
             },
             "jobs": store.jobs(entry["qq"]),
+            "schedule": store.schedule_info(entry["qq"]),
         }
 
     @app.post("/sports/api/profile")

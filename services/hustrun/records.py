@@ -27,10 +27,15 @@ MESSAGES = {
     "format": "学校记录接口返回了无法识别的数据，请稍后重试。",
     "network": "连接学校记录接口超时或失败，请稍后刷新。",
     "page": "页码无效，请选择当前记录范围内的页码。",
+    "term": "未能确认学校当前学期，请稍后重试。",
 }
 PAGE_SIZE = 20
 BASE_URL = "https://petzjk.hust.edu.cn/cgapp-server"
-PATHS = {"records": "/api/l/v7/sportlist", "summary": "/api/l/v6/termSportTotal"}
+PATHS = {
+    "records": "/api/l/v7/sportlist",
+    "summary": "/api/l/v6/termSportTotal",
+    "terms": "/api/l/v6/termlist",
+}
 
 
 class RecordsError(Exception):
@@ -90,11 +95,37 @@ def project(row):
     }
 
 
-def order(row):
+def timestamp(value):
     try:
-        return datetime.fromisoformat(row["begin_time"]).replace(tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
-    except (ValueError, OverflowError):
-        return 0
+        stamp = datetime.fromisoformat(value)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        return stamp.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def order(row):
+    return timestamp(row["begin_time"]) or 0
+
+
+def current_term(data):
+    if not isinstance(data, list):
+        raise RecordsError("term")
+    candidates = [
+        t
+        for t in data
+        if isinstance(t, dict)
+        and (t.get("isCurrentTerm") is True or str(t.get("isCurrentTerm")).lower() in {"1", "true"})
+    ]
+    if len(candidates) != 1:
+        raise RecordsError("term")
+    term = candidates[0]
+    start, end = timestamp(term.get("stadate")), timestamp(term.get("enddate"))
+    name = text(term.get("name"), 120)
+    if start is None or end is None or start >= end or not name:
+        raise RecordsError("term")
+    return {"name": name, "start": text(term["stadate"], 32), "end": text(term["enddate"], 32)}, start, end
 
 
 class RecordsService:
@@ -155,15 +186,28 @@ class RecordsService:
     async def fetch(self, auth):
         async def run(client):
             with PythonSigner() as signer:
-                raw = await self.get(client, auth, signer, PATHS["records"], {"xh": auth.xh, "type": 0})
+                term, start, end = current_term(await self.get(client, auth, signer, PATHS["terms"], {}))
+                # School API: type=1 current semester; type=0 historical records.
+                raw = await self.get(client, auth, signer, PATHS["records"], {"xh": auth.xh, "type": 1})
                 if not isinstance(raw, list) or len(raw) > 10000 or any(not isinstance(r, dict) for r in raw):
                     raise RecordsError("format")
                 if any(
                     "xh" in r and str(r["xh"]).strip().casefold() != auth.xh.strip().casefold() for r in raw
                 ):
                     raise RecordsError("scope")
-                rows = sorted((project(r) for r in raw), key=order, reverse=True)
+                projected = [project(r) for r in raw]
+                rows = sorted(
+                    (
+                        r
+                        for r in projected
+                        if (stamp := timestamp(r["begin_time"])) is not None and start <= stamp <= end
+                    ),
+                    key=order,
+                    reverse=True,
+                )
                 summary, notices = None, []
+                if len(rows) != len(raw):
+                    notices.append("已排除不属于本学期或日期无法确认的记录。")
                 try:
                     data = await self.get(client, auth, signer, PATHS["summary"], {"xh": auth.xh})
                     if not isinstance(data, dict) or not isinstance(data.get("datas"), list):
@@ -184,7 +228,13 @@ class RecordsService:
                     if exc.code in {"auth", "access", "scope"}:
                         raise
                     notices.append("记录查询成功，学校学期汇总暂不可用。")
-                return {"records": rows, "summary": summary, "notices": notices, "checked_at": self.clock()}
+                return {
+                    "records": rows,
+                    "summary": summary,
+                    "notices": notices,
+                    "checked_at": self.clock(),
+                    "term": term,
+                }
 
         if self.client is not None:
             return await run(self.client)
@@ -199,13 +249,17 @@ class RecordsService:
         if user["token_exp"] <= self.clock() or not auth.token or not auth.secret or auth.is_token_expired:
             raise RecordsError("auth")
         scope = (self.store.bot, qq, user["revision"], user["account"])
-        key = (*scope, hashlib.sha256(auth.token.encode()).hexdigest())
+        key = ("current-term-v1", *scope, hashlib.sha256(auth.token.encode()).hexdigest())
         lock = self.locks.setdefault(scope, asyncio.Lock())
         try:
             async with asyncio.timeout(35), lock:
                 cached = self.cache.get(key)
                 age = self.clock() - cached["checked_at"] if cached else 1e9
-                hit = bool(cached and 0 <= age < (5 if refresh else 60))
+                hit = bool(
+                    cached
+                    and 0 <= age < (5 if refresh else 60)
+                    and (timestamp(cached["term"]["end"]) or 0) >= self.clock()
+                )
                 if not hit:
                     async with self.slots:
                         cached = await self.fetch(auth)
@@ -228,6 +282,7 @@ class RecordsService:
                     "pages": pages,
                     "page_size": PAGE_SIZE,
                     "total": len(rows),
+                    "term": cached["term"],
                     "records": rows[(page - 1) * PAGE_SIZE : page * PAGE_SIZE],
                     "summary": cached["summary"],
                     "notices": cached["notices"],

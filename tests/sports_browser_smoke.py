@@ -49,6 +49,11 @@ def run(files):
                     "ok": True,
                     "page": number,
                     "pages": 2,
+                    "term": {
+                        "name": "2026-2027学年秋冬学期",
+                        "start": "2026-07-08 00:00:00",
+                        "end": "2027-01-17 23:59:59",
+                    },
                     "total": 21,
                     "checked_at": time.time(),
                     "cached": False,

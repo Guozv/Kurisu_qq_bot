@@ -98,12 +98,13 @@ async function loadRecords(page=1, refreshData=false) {
   if (recordsBusy) return;
   recordsBusy=true;
   for (const id of ['records-refresh','records-prev','records-next']) $(id).disabled=true;
-  $('records-info').textContent='正在向学校查询记录…';
+  $('records-info').textContent='正在向学校查询本学期记录…';
+  if (page===1 && refreshData) { $('records-list').replaceChildren(); $('records-summary').replaceChildren(); $('records-page').textContent=''; }
   try {
     const result=await api('records', {page, refresh:refreshData});
     recordsPage=result.page; recordsPages=result.pages;
     const when=new Date(result.checked_at*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'});
-    $('records-info').textContent=`学校共返回 ${result.total} 条记录；查询时间：${when}（北京时间）${result.cached?'，使用最近缓存':''}。` + (result.notices||[]).join(' ');
+    $('records-info').textContent=`本学期：${result.term.name}（${result.term.start.slice(0,10)} 至 ${result.term.end.slice(0,10)}）；共 ${result.total} 条记录；查询时间：${when}（北京时间）${result.cached?'，使用最近缓存':''}。` + (result.notices||[]).join(' ');
     $('records-page').textContent=`第 ${result.page}/${result.pages} 页`;
     $('records-summary').replaceChildren();
     if (result.summary) {
@@ -120,7 +121,7 @@ async function loadRecords(page=1, refreshData=false) {
       if(row.reason) card.append(recordNode('p',`学校说明：${row.reason}`));
       $('records-list').append(card);
     }
-    if(!result.records.length) $('records-list').append(recordNode('p','学校当前未返回运动记录。'));
+    if(!result.records.length) $('records-list').append(recordNode('p','学校本学期未返回运动记录。'));
   } catch(error) {
     $('records-info').textContent=`查询未成功：${error.message} 已显示的旧结果不代表当前状态。`;
   } finally {

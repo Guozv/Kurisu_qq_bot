@@ -44,7 +44,7 @@ def setup(tmp_path, monkeypatch):
         imei="synthetic-device",
         user_agent="synthetic-app",
     )
-    clock = [time.time()]
+    clock = [1794139200.0]  # 2026-11-08 12:00 UTC, inside the fixture semester.
     return settings, db, store, auth, clock
 
 
@@ -68,11 +68,27 @@ def row(i=1, **kw):
 
 def handler(request):
     assert request.method == "GET"
+    if request.url.path.endswith("/termlist"):
+        return httpx.Response(
+            200,
+            json={
+                "code": 200,
+                "data": [
+                    {
+                        "name": "2026-2027学年秋冬学期",
+                        "isCurrentTerm": True,
+                        "stadate": "2026-07-08 00:00:00",
+                        "enddate": "2027-01-17 23:59:59",
+                    }
+                ],
+            },
+        )
     assert request.url.params["xh"] == "USYNTHETIC"
     assert request.headers["Host"] == "petzjk.hust.edu.cn"
     assert request.headers["cgAuthorization"]
     assert "authorization" not in request.headers and "cookie" not in request.headers
     if request.url.path.endswith("/sportlist"):
+        assert request.url.params["type"] == "1"
         return httpx.Response(200, json={"code": 200, "data": [row(i) for i in range(1, 26)]})
     assert request.url.path.endswith("/termSportTotal")
     return httpx.Response(
@@ -110,7 +126,11 @@ async def test_current_records_are_sorted_paginated_projected_and_signed_for_api
     assert first["records"][0]["begin_time"] == "2026-11-25 18:00:00"
     assert len(second["records"]) == 5 and second["cached"]
     assert first["summary"]["metrics"][0]["value"] == "24"
-    assert signing == ["/api/l/v7/sportlist?xh=USYNTHETIC&type=0", "/api/l/v6/termSportTotal?xh=USYNTHETIC"]
+    assert signing == [
+        "/api/l/v6/termlist",
+        "/api/l/v7/sportlist?xh=USYNTHETIC&type=1",
+        "/api/l/v6/termSportTotal?xh=USYNTHETIC",
+    ]
     encoded = json.dumps(first)
     for private in ("USYNTHETIC", "private-name", "private-device", "coordinate", "gps", auth.token):
         assert private not in encoded
@@ -128,11 +148,11 @@ async def test_concurrent_queries_share_cache_and_refresh_is_bounded(setup):
     async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
         service = RecordsService(store, client=client, clock=lambda: clock[0], auth_loader=lambda _: auth)
         await asyncio.gather(*(service.query(900) for _ in range(5)))
-        assert len(count) == 2
+        assert len(count) == 3
         assert (await service.query(900, refresh=True))["cached"]
         clock[0] += 6
         assert not (await service.query(900, refresh=True))["cached"]
-        assert len(count) == 4
+        assert len(count) == 6
 
 
 @pytest.mark.parametrize("code,expected", [(2001, "auth"), (500, "source")])
@@ -155,7 +175,11 @@ async def test_foreign_account_record_is_blocked(setup):
     _, _, store, auth, _ = setup
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
-            lambda r: httpx.Response(200, json={"code": 200, "data": [row(xh="OTHER")]})
+            lambda r: (
+                handler(r)
+                if r.url.path.endswith("/termlist")
+                else httpx.Response(200, json={"code": 200, "data": [row(xh="OTHER")]})
+            )
         )
     ) as client:
         service = RecordsService(store, client=client, auth_loader=lambda _: auth)
@@ -167,6 +191,8 @@ async def test_empty_school_list_is_valid_and_summary_failure_is_partial(setup):
     _, _, store, auth, _ = setup
 
     def response(r):
+        if r.url.path.endswith("/termlist"):
+            return handler(r)
         return (
             httpx.Response(200, json={"code": 200, "data": []})
             if r.url.path.endswith("/sportlist")
@@ -248,3 +274,59 @@ async def test_failure_from_old_token_does_not_invalidate_a_new_login(setup):
         with pytest.raises(RecordsError):
             await service.query(900)
     assert store.user(900)["token_exp"] == new_exp
+
+
+async def test_current_term_filters_previous_semester_and_includes_official_boundaries(setup):
+    _, _, store, auth, clock = setup
+
+    def response(request):
+        if request.url.path.endswith("/sportlist"):
+            assert request.url.params["type"] == "1"
+            return httpx.Response(
+                200,
+                json={
+                    "code": 200,
+                    "data": [
+                        row(beginTime="2026-04-14 18:00:00"),
+                        row(beginTime="2026-07-07 23:59:59"),
+                        row(beginTime="2026-07-08 00:00:00"),
+                        row(beginTime="2026-11-08 18:00:00"),
+                        row(beginTime="2027-01-17 23:59:59"),
+                        row(beginTime="2027-01-18 00:00:00"),
+                        row(beginTime="bad-date"),
+                    ],
+                },
+            )
+        return handler(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        result = await RecordsService(
+            store, client=client, clock=lambda: clock[0], auth_loader=lambda _: auth
+        ).query(900)
+    assert result["total"] == 3
+    assert result["term"]["name"] == "2026-2027学年秋冬学期"
+    assert result["records"][0]["begin_time"] == "2027-01-17 23:59:59"
+    assert result["notices"]
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        [],
+        [{"name": "历史学期", "isCurrentTerm": False, "stadate": "2026-01-26", "enddate": "2026-07-08"}],
+        [{"name": "坏数据", "isCurrentTerm": True, "stadate": "bad", "enddate": "2027-01-17"}],
+    ],
+)
+async def test_no_current_term_never_falls_back_to_history(setup, terms):
+    _, _, store, auth, _ = setup
+    seen = []
+
+    def response(request):
+        seen.append(request.url.path)
+        assert request.url.path.endswith("/termlist")
+        return httpx.Response(200, json={"code": 200, "data": terms})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        with pytest.raises(RecordsError) as failed:
+            await RecordsService(store, client=client, auth_loader=lambda _: auth).query(900)
+    assert failed.value.code == "term" and len(seen) == 1

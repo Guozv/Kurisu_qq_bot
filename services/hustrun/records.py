@@ -247,6 +247,7 @@ class RecordsService:
         user = self.store.require(qq)
         auth = self.auth_loader(user)
         if user["token_exp"] <= self.clock() or not auth.token or not auth.secret or auth.is_token_expired:
+            self.store.invalidate_login(user)
             raise RecordsError("auth")
         scope = (self.store.bot, qq, user["revision"], user["account"])
         key = ("current-term-v1", *scope, hashlib.sha256(auth.token.encode()).hexdigest())
@@ -295,11 +296,7 @@ class RecordsService:
                 except Exception:
                     same_token = False
                 if same_token:
-                    with self.store.db.transaction() as c:
-                        c.execute(
-                            "UPDATE hust_users SET token_exp=0 WHERE bot=? AND qq=? AND revision=? AND account=? AND token_exp=?",
-                            (self.store.bot, qq, user["revision"], user["account"], user["token_exp"]),
-                        )
+                    self.store.invalidate_login(user)
             raise
         except TimeoutError:
             raise RecordsError("network") from None

@@ -18,6 +18,7 @@ from packages.core.db import Database
 from packages.core.hustrun import HustStore, HustError
 from .runtime import save_login
 from .records import RecordsService, RecordsError
+from .auth_watch import AuthWatch
 from .login_errors import classify, details, MESSAGES
 
 
@@ -215,8 +216,8 @@ class Worker:
                     if not self.active and self.store.enabled():
                         with self.db.transaction() as c:
                             row = c.execute(
-                                "SELECT j.* FROM hust_jobs j JOIN hust_users u ON j.bot=u.bot AND j.qq=u.qq AND j.revision=u.revision WHERE j.bot=? AND j.state='queued' AND u.active=1 AND (j.not_after IS NULL OR j.not_after>=?) ORDER BY j.id LIMIT 1",
-                                (self.s.bot_qq, time.time()),
+                                "SELECT j.* FROM hust_jobs j JOIN hust_users u ON j.bot=u.bot AND j.qq=u.qq AND j.revision=u.revision WHERE j.bot=? AND j.state='queued' AND u.active=1 AND u.token_exp>? AND (j.not_after IS NULL OR j.not_after>=?) ORDER BY j.id LIMIT 1",
+                                (self.s.bot_qq, time.time(), time.time()),
                             ).fetchone()
                             if row:
                                 job = dict(row)
@@ -238,10 +239,11 @@ def create_app(s=None, db=None, *, records=None):
 
     @asynccontextmanager
     async def lifespan(app):
-        task = asyncio.create_task(worker.loop())
+        tasks = [asyncio.create_task(worker.loop()), asyncio.create_task(AuthWatch(worker.store).run())]
         yield
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -353,12 +355,14 @@ def create_app(s=None, db=None, *, records=None):
         config_path = str(home(s, user["qq"], user["revision"]) / "config.yaml")
         auth = load_auth_config(config_path)
         if not auth.token or not auth.secret:
+            worker.store.invalidate_login(user)
             return {
                 "ok": False,
                 "code": "login_required",
                 "message": "尚未完成校园账号登录。请填写学号和校园密码，点击开始登录并完成验证码。",
             }
         if auth.is_token_expired:
+            worker.store.invalidate_login(user)
             return {
                 "ok": False,
                 "code": "login_expired",
@@ -376,8 +380,10 @@ def create_app(s=None, db=None, *, records=None):
         }
         if result["ok"]:
             result["message"] = "只读自检通过。"
-        elif report.get("api_code") == "2001" or report.get("http_status") in (401, 403):
+        elif str(report.get("api_code")) == "2001" or report.get("http_status") == 401:
             result["message"] = "校园接口未接受当前登录凭据，请重新完成校园登录。"
+        elif report.get("http_status") == 403:
+            result["message"] = "学校接口拒绝了本次访问，请稍后重试。"
         elif report.get("http_status", 0) and report["http_status"] >= 500:
             result["message"] = "校园接口暂时异常，请稍后重试自检。"
         elif not report.get("http_status"):
@@ -385,9 +391,12 @@ def create_app(s=None, db=None, *, records=None):
         else:
             result["message"] = "校园接口返回异常响应，请稍后重试自检。"
 
-        if report.get("api_code") == "2001" or report.get("token_expired"):
-            with db.transaction() as c:
-                c.execute("UPDATE hust_users SET token_exp=0 WHERE bot=? AND qq=?", (s.bot_qq, user["qq"]))
+        if (
+            str(report.get("api_code")) == "2001"
+            or report.get("http_status") == 401
+            or report.get("token_expired")
+        ):
+            worker.store.invalidate_login(user)
         return result
 
     return app

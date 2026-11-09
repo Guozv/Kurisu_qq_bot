@@ -22,6 +22,10 @@ def main():
     if user["revision"] != job["revision"] or user["account"] != job["account"]:
         store.finish(job, "cancelled", "校园账号绑定发生变化，旧任务已取消。")
         return
+    if user["token_exp"] <= store.clock():
+        store.invalidate_login(user)
+        store.finish(job, "failed", "校园登录已失效，请重新登录。")
+        return
     from hustrun.pipeline import UploadOptions, prepare_route, submit_session
     import hustrun.pipeline as pipeline
 
@@ -41,6 +45,8 @@ def main():
             active = c.execute("SELECT state FROM hust_jobs WHERE id=?", (job["id"],)).fetchone()
             if active["state"] != "running":
                 raise RuntimeError("Job cancelled")
+            if current["token_exp"] <= store.clock():
+                raise RuntimeError("Campus authentication unavailable")
             if current["revision"] != job["revision"] or current["account"] != job["account"]:
                 raise RuntimeError("Authorization or campus account changed")
             c.execute("UPDATE hust_jobs SET stage=? WHERE id=?", (stage, job["id"]))
@@ -48,6 +54,7 @@ def main():
     opts = UploadOptions(
         route_path=str(UPSTREAM / "config/routes" / f"route_{options['route']}.json"),
         target_distance_m=options["distance"],
+        end_ms=options.get("end_ms"),
     )
     import xml.etree.ElementTree as ET
 
@@ -57,11 +64,8 @@ def main():
     checkpoint("preparing")
     report = prepare_route(str(auth_home / "config.yaml"), opts)
     if not report.session_path:
-        if report.result.api_code == "2001":
-            with db.transaction() as c:
-                c.execute(
-                    "UPDATE hust_users SET token_exp=0 WHERE bot=? AND qq=?", (settings.bot_qq, job["qq"])
-                )
+        if str(report.result.api_code) == "2001" or report.result.http_status == 401:
+            store.invalidate_login(user)
         store.finish(job, "failed", "请查看登录状态或运动时段后重试。")
         return
     Path(report.session_path).chmod(0o600)
@@ -73,9 +77,8 @@ def main():
     report = submit_session(str(auth_home / "config.yaml"), session_path=report.session_path)
     result = report.result
     state = submission_state(result)
-    if result.api_code == "2001":
-        with db.transaction() as c:
-            c.execute("UPDATE hust_users SET token_exp=0 WHERE bot=? AND qq=?", (settings.bot_qq, job["qq"]))
+    if str(result.api_code) == "2001" or result.http_status == 401:
+        store.invalidate_login(user)
     (directory / "result.json").write_text(
         json.dumps({"state": state, "http_status": result.http_status, "api_code": result.api_code})
     )

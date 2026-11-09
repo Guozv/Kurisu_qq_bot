@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from . import hustrun_schedule as scheduling
+from .hustrun_upload import parse_end, format_end
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hust_users(bot INTEGER,qq INTEGER,active INTEGER DEFAULT 1,revision INTEGER DEFAULT 1,label TEXT DEFAULT '',account TEXT,masked TEXT DEFAULT '',name TEXT DEFAULT '',route TEXT DEFAULT 'track',distance INTEGER DEFAULT 2050,configured INTEGER DEFAULT 0,token_exp REAL DEFAULT 0,auto INTEGER DEFAULT 0,clock TEXT DEFAULT '10:00',PRIMARY KEY(bot,qq));
@@ -28,7 +29,7 @@ TERMINAL = {
     "running": "处理中",
 }
 HELP = (
-    "校园跑命令（仅私聊）：\n/hustrun 登录\n/hustrun 上传 → /hustrun 确认 确认码\n"
+    "校园跑命令（仅私聊）：\n/hustrun 登录\n/hustrun 上传 [HH:MM或日期 时间] → /hustrun 确认 确认码\n"
     "/hustrun 状态\n/hustrun 日志 [任务号]\n/hustrun 取消 任务号\n/hustrun 自动 on 10:00 或 on 18:00-20:00；off 关闭\n"
     "/hustrun 绑定 邀请码\n/hustrun 解绑\n主人：/hustrun 邀请 [备注]、用户、撤销 QQ号"
 )
@@ -48,6 +49,9 @@ class HustStore:
         self.bot = getattr(settings, "bot_qq", 0)
         db.execute_script(SCHEMA)
         scheduling.install(db)
+        with db.transaction() as c:
+            if "auth_epoch" not in {r["name"] for r in c.execute("PRAGMA table_info(hust_users)")}:
+                c.execute("ALTER TABLE hust_users ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0")
         self.randbelow = randbelow or secrets.randbelow
         if settings.owner_qq:
             with db.transaction() as c:
@@ -121,6 +125,16 @@ class HustStore:
 
     def notification_allowed(self, row):
         parts = row["dedupe_key"].split(":")
+        user = self.user(row["target_id"])
+        if len(parts) > 3 and parts[3] == "auth-expired":
+            if (
+                not user
+                or len(parts) != 6
+                or parts[4] != str(user["revision"])
+                or parts[5] != str(user["auth_epoch"])
+                or user["token_exp"] > self.clock()
+            ):
+                return False
         return (
             len(parts) >= 4
             and parts[0] == "hustrun"
@@ -182,21 +196,52 @@ class HustStore:
                 raise HustError("授权已失效，请重新登录。")
             try:
                 c.execute(
-                    "UPDATE hust_users SET account=?,masked=?,token_exp=? WHERE bot=? AND qq=?",
+                    "UPDATE hust_users SET account=?,masked=?,token_exp=?,auth_epoch=auth_epoch+1 WHERE bot=? AND qq=?",
                     (account, masked, expires, self.bot, qq),
                 )
             except Exception as exc:
                 if "UNIQUE" in str(exc):
                     raise HustError("该校园账号已绑定其他 QQ，请先解绑。") from None
                 raise
+            c.execute(
+                "UPDATE outbox SET status='cancelled' WHERE dedupe_key LIKE ? AND status='pending'",
+                (f"hustrun:{self.bot}:{qq}:auth-expired:%",),
+            )
 
-    def enqueue(self, qq, source="manual", c=None, *, not_after=None):
+    def invalidate_login(self, snapshot):
+        if not self.enabled():
+            return False
+        with self.db.transaction() as c:
+            current = self.user(snapshot["qq"], c)
+            if not current or not current["configured"] or not current["account"]:
+                return False
+            if any(current[k] != snapshot[k] for k in ("revision", "account", "auth_epoch")):
+                return False
+            c.execute("UPDATE hust_users SET token_exp=0 WHERE bot=? AND qq=?", (self.bot, current["qq"]))
+            key = f"hustrun:{self.bot}:{current['qq']}:auth-expired:{current['revision']}:{current['auth_epoch']}"
+            return self.db.enqueue(
+                key,
+                "private",
+                current["qq"],
+                "校园跑登录凭据已不可用或到期。请私聊发送 /hustrun 登录，在个人网页重新完成校园认证。失效期间无法自动上传。",
+                conn=c,
+            )
+
+    def enqueue(self, qq, source="manual", c=None, *, not_after=None, end_ms=None):
         if c is None:
             with self.db.transaction() as conn:
-                return self.enqueue(qq, source, conn, not_after=not_after)
+                return self.enqueue(qq, source, conn, not_after=not_after, end_ms=end_ms)
         user = self.require(qq, c)
         if not user["configured"] or not user["account"] or user["token_exp"] <= self.clock():
             raise HustError("请先网页登录并确认个人参数。")
+        if end_ms is not None:
+            try:
+                parse_end(format_end(end_ms), self.clock())
+            except (ValueError, TypeError, OverflowError):
+                raise HustError("指定的运动结束时间无效或位于未来。") from None
+        payload = {k: user[k] for k in ("name", "route", "distance")}
+        if end_ms is not None:
+            payload["end_ms"] = end_ms
         day = datetime.fromtimestamp(self.clock(), ZoneInfo("Asia/Shanghai")).date().isoformat()
         try:
             cur = c.execute(
@@ -208,7 +253,7 @@ class HustStore:
                     user["account"],
                     day,
                     source,
-                    json.dumps({k: user[k] for k in ("name", "route", "distance")}),
+                    json.dumps(payload),
                     self.clock(),
                     self.clock(),
                     not_after,
@@ -235,6 +280,8 @@ class HustStore:
                 "SELECT * FROM hust_users WHERE bot=? AND active=1 AND auto=1", (self.bot,)
             ).fetchall()
             for user in users:
+                if user["token_exp"] <= self.clock():
+                    continue
                 if c.execute(
                     "SELECT 1 FROM hust_schedule WHERE bot=? AND qq=? AND day=?", (self.bot, user["qq"], day)
                 ).fetchone():
@@ -397,20 +444,41 @@ class HustStore:
         if cmd == "上传":
             if not user["configured"] or user["token_exp"] <= self.clock():
                 raise HustError("请先网页登录并确认个人参数。")
+            try:
+                end_ms = parse_end(tail, self.clock())
+            except ValueError as exc:
+                raise HustError(str(exc)) from None
+            snapshot = {k: user[k] for k in ("route", "distance", "name", "account")}
+            snapshot["submission_day"] = (
+                datetime.fromtimestamp(self.clock(), scheduling.TZ).date().isoformat()
+            )
+            if end_ms is not None:
+                snapshot["end_ms"] = end_ms
+            ending = (
+                f"\n运动结束时间：{format_end(end_ms)}（北京时间）；确认后立即上传，仍占用提交当天的一次额度。"
+                if end_ms is not None
+                else ""
+            )
             return (
-                f"账号 {user['masked']}，北京时间今天，{ROUTES[user['route']]}，{user['distance']}米。\n两分钟内确认：/hustrun 确认 "
-                + self.capability(
-                    "confirm", qq, {k: user[k] for k in ("route", "distance", "name", "account")}, 120
-                )
+                f"账号 {user['masked']}，提交日 {snapshot['submission_day']}（北京时间），{ROUTES[user['route']]}，{user['distance']}米。"
+                + ending
+                + "\n两分钟内确认：/hustrun 确认 "
+                + self.capability("confirm", qq, snapshot, 120)
             )
         if cmd == "确认":
             with self.db.transaction() as c:
                 cap = self.consume(tail, "confirm", c, qq)
-                if json.loads(cap["payload"]) != {
+                payload = json.loads(cap["payload"])
+                if payload.get("submission_day") not in (
+                    None,
+                    datetime.fromtimestamp(self.clock(), scheduling.TZ).date().isoformat(),
+                ):
+                    raise HustError("已跨日，请重新发起上传，核对提交日期和运动结束时间。")
+                if {k: payload[k] for k in ("route", "distance", "name", "account")} != {
                     k: self.require(qq, c)[k] for k in ("route", "distance", "name", "account")
                 }:
                     raise HustError("参数已更改，请重新发起上传。")
-                job_id = self.enqueue(qq, c=c)
+                job_id = self.enqueue(qq, c=c, end_ms=payload.get("end_ms"))
             return f"校园跑任务 #{job_id} 已排队。"
         if cmd == "自动":
             return self.configure_auto(qq, tail)

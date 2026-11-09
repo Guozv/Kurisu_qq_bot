@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kurisu QQ Bot · Gmail 收信提醒</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <nav aria-label="说明页面"><a href="index.html" aria-current="page">应用介绍</a><a href="privacy.html">隐私说明</a><a href="terms.html">使用条款</a></nav>
+    <p class="eyebrow">KURISU QQ BOT</p>
+    <h1>在 QQ 私聊中接收 Gmail 提醒</h1>
+    <p class="lead">Kurisu QQ Bot 是部署者自行维护的 QQ 机器人。本页介绍其中的 Gmail 集成功能：经邮箱所有者授权后，检查新邮件，并将符合规则的邮件提醒发送到预先配置的本人 QQ 私聊。</p>
+    <section>
+      <h2>收信提醒如何工作</h2>
+      <ol>
+        <li>在 Google 官方授权页授予 Gmail 只读权限。无需向机器人提供 Google 密码。</li>
+        <li>首次连接建立同步基线，之后定期检查新增邮件。默认排除促销、社交、垃圾邮件和回收站。</li>
+        <li>私聊提醒包含发件人、标题、正文预览或中文摘要，以及返回 Gmail 查看原信的链接。</li>
+      </ol>
+      <p>此部署的 Gmail 功能供部署者个人使用，提醒目标为固定的私人 QQ 会话，不向群聊提供邮件访问。</p>
+    </section>
+    <section class="notice">
+      <h2>授权前请了解</h2>
+      <p>清理后的邮件正文超过 1,200 字符时，当前配置会将正文的前 20,000 字符交给部署者配置的第三方模型服务生成摘要。邮件预览或摘要会保存在本地通知数据库，并通过 QQ 发送。详细的数据访问、共享与留存方式见<a href="privacy.html">隐私说明</a>。</p>
+      <p>邮件摘要独立于聊天记忆。机器人不会利用 Gmail 权限发送、删除或修改邮件，也不下载邮件附件。</p>
+    </section>
+    <section>
+      <h2>授权与支持</h2>
+      <p>此说明页不接受密码或授权令牌。连接、暂停及删除数据由部署者管理；相关问题可通过现有机器人私聊渠道联系部署者，或使用 Google 授权页面列出的用户支持邮箱。</p>
+      <p>使用前请阅读<a href="terms.html">使用条款</a>。如不希望第三方模型处理邮件正文，请先要求部署者停用摘要处理，再决定是否授权。</p>
+    </section>
+    <footer>Kurisu QQ Bot · 说明版本：2026-11-09</footer>
+  </main>
+</body>
+</html>

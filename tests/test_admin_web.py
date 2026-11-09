@@ -133,6 +133,25 @@ async def test_unauthenticated_status_qr_and_mutations_are_inaccessible(web):
     assert backend.status_calls == backend.qr_calls == 0
 
 
+async def test_oauth_information_is_public_without_opening_admin_or_source_files(web):
+    app, backend, _ = web
+    async with client_for(app) as client:
+        for path, marker in (("/app/", "在 QQ 私聊中接收 Gmail 提醒"),
+                             ("/app/privacy.html", "第三方模型摘要"),
+                             ("/app/terms.html", "Gmail 集成使用条款")):
+            response = await client.get(path)
+            assert response.status_code == 200 and marker in response.text
+            assert "text/html" in response.headers["content-type"]
+            assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+            assert COOKIE_NAME not in response.cookies
+        assert (await client.get("/app/style.css")).status_code == 200
+        for path in ("/app/server.py", "/app/%2e%2e/server.py", "/app/secrets/qq-admin.env"):
+            assert (await client.get(path)).status_code == 404
+        assert (await client.get("/api/status")).status_code == 401
+        assert (await client.get("/api/login-qr.png")).status_code == 401
+    assert backend.status_calls == backend.qr_calls == 0
+
+
 @pytest.mark.parametrize("origin", [None, "https://attacker.example", "null", "http://admin.example"])
 async def test_login_rejects_missing_or_foreign_origin(web, origin):
     app, _, _ = web

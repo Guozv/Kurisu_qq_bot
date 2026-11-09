@@ -30,6 +30,7 @@ from .auth import SESSION_SECONDS, BrowserSessions, LoginBudget, valid_password_
 
 COOKIE_NAME = "__Host-kurisu_admin"
 STATIC = Path(__file__).with_name("static")
+PUBLIC_INFO = Path(__file__).with_name("public_info")
 
 
 @dataclass(frozen=True)
@@ -246,4 +247,5 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     from .sports import install
     install(app, root, config, settings, getattr(backend, "db", None) or Database(settings.database_path))
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.mount("/app", StaticFiles(directory=PUBLIC_INFO, html=True), name="public_info")
     return app

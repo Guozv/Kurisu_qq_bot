@@ -1,0 +1,21 @@
+:root { color-scheme: light; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: #24303b; background: #f5f7fa; line-height: 1.85; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 840px; margin: 0 auto; padding: 28px 24px 48px; }
+nav { display: flex; flex-wrap: wrap; gap: 12px 24px; padding-bottom: 36px; }
+a { color: #8b2b36; text-underline-offset: 4px; }
+nav a { text-decoration: none; }
+nav [aria-current] { text-decoration: underline; font-weight: 650; }
+h1 { font-size: clamp(1.8rem, 5vw, 2.5rem); line-height: 1.35; margin: 8px 0 20px; }
+h2 { font-size: 1.2rem; line-height: 1.5; margin: 0 0 12px; }
+p { margin: 0 0 14px; }
+.eyebrow { color: #8b2b36; font-size: .8rem; font-weight: 700; letter-spacing: .12em; }
+.lead { color: #465361; font-size: 1.08rem; }
+section { background: #fff; border: 1px solid #e0e5eb; border-radius: 12px; margin-top: 24px; padding: 24px; }
+section > :last-child { margin-bottom: 0; }
+.notice { border-left: 4px solid #8b2b36; }
+ul, ol { padding-left: 24px; }
+li { margin: 10px 0; }
+code { overflow-wrap: anywhere; font-size: .9em; }
+footer { padding-top: 32px; color: #586574; font-size: .9rem; }
+@media (max-width: 480px) { main { padding: 20px 16px 36px; } section { padding: 20px 16px; } }

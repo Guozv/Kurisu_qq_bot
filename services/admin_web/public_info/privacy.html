@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gmail 隐私说明 · Kurisu QQ Bot</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <nav aria-label="说明页面"><a href="index.html">应用介绍</a><a href="privacy.html" aria-current="page">隐私说明</a><a href="terms.html">使用条款</a></nav>
+    <p class="eyebrow">KURISU QQ BOT</p>
+    <h1>Gmail 集成隐私说明</h1>
+    <p class="lead">本说明适用于部署者自行运行的 Kurisu QQ Bot 的 Gmail 收信提醒功能。更新日期：2026-11-09。</p>
+    <section>
+      <h2>访问哪些数据，为什么访问</h2>
+      <p>应用仅申请 <code>https://www.googleapis.com/auth/gmail.readonly</code>，用于读取授权邮箱的账户标识、增量同步游标、邮件 ID、时间、标签、发件人、标题和正文，以判断新邮件是否符合筛选规则并生成私人提醒。</p>
+      <p>授权范围允许读取邮箱；应用实际按增量同步和筛选流程处理邮件。首次连接不推送积压邮件。默认排除促销、社交、垃圾邮件及回收站；具体规则由部署者配置。应用不使用该权限发送、删除、修改邮件或标记已读，不下载邮件附件。</p>
+    </section>
+    <section>
+      <h2>数据如何使用与共享</h2>
+      <ul>
+        <li><strong>QQ 私聊通知：</strong>符合条件的邮件，其发件人、标题、正文预览或摘要以及邮件链接会发送到部署者预先配置的私人 QQ 会话。因此 QQ 平台会处理这些通知内容。群聊不能通过此功能读取邮件。</li>
+        <li><strong>第三方模型摘要：</strong>清理后的正文超过 1,200 字符时，当前配置会将正文的前 20,000 字符发送至部署者配置的 OpenAI 兼容模型服务，用于生成中文摘要。正文可能包含姓名、联系方式或其他私人信息；模型提供商的数据处理与留存受其适用条款约束。摘要失败时发送正文预览。</li>
+        <li><strong>用途限制：</strong>应用中的 Gmail 数据仅用于上述收信提醒、摘要、同步去重和运行维护，不写入聊天记忆，不用于广告、出售数据或训练应用自身的通用模型。</li>
+      </ul>
+      <p>涉及 Google 用户数据的使用与向其他应用的转移，应遵守 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>，包括 Limited Use 要求。启用摘要前，部署者须确认其模型服务的数据使用方式符合这些要求；本说明不代表 Google 已审核或认证此部署。</p>
+    </section>
+    <section>
+      <h2>服务器保存什么，保存多久</h2>
+      <p>OAuth 访问令牌和刷新令牌保存在部署者控制的服务器凭据文件中，限制文件访问权限。同步数据库保存邮箱标识的哈希值、邮件 ID、同步进度及处理时间，用于增量同步和防止重复通知。</p>
+      <p>本地持久化通知队列会保存通知正文，其中可能包括邮件发件人、标题、正文预览或摘要以及链接。通知的发送有效期目前为七天；有效期届满不等于数据库记录已删除。当前实现没有自动定期清理全部已发送通知和邮件去重记录，相关记录会保留至部署者清理。</p>
+      <p>数据库每日备份，目前最多保留七份每日备份；删除活动数据库中的记录后，既有备份仍可能保留副本，直至轮换或被部署者清除。邮件原文在处理时读取；应用不另建完整原信归档，但通知中的正文预览或摘要会按上述方式保存。</p>
+    </section>
+    <section>
+      <h2>停止访问与删除数据</h2>
+      <p>可在 <a href="https://myaccount.google.com/connections">Google 账号的第三方连接页面</a>撤销授权，也可要求部署者关闭 Gmail 功能。撤销 Google 授权会阻止后续授权访问，但不会自动删除已存通知、数据库备份或 QQ 聊天记录；已经排队的通知也需要部署者单独取消。</p>
+      <p>如需删除本地数据，请通过现有机器人私聊渠道或 Google 授权页面列出的用户支持邮箱联系部署者，要求清除相关令牌、同步与去重记录、通知记录和备份。QQ 与模型服务持有的数据需按各平台提供的方式处理。</p>
+    </section>
+    <section>
+      <h2>本说明的范围与变更</h2>
+      <p>本页描述 Gmail 集成，不涵盖机器人其他独立功能的数据处理。说明页面本身不使用分析脚本或第三方追踪资源，站点基础设施可能产生正常访问日志。数据用途或共享方式发生变化时，部署者应更新说明，并在新增用途开始前重新取得必要同意。</p>
+    </section>
+    <footer>Kurisu QQ Bot · <a href="index.html">返回应用介绍</a></footer>
+  </main>
+</body>
+</html>

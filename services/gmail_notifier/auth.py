@@ -1,10 +1,12 @@
 """Authorize Gmail from an SSH-forwarded desktop loopback redirect."""
+
 from __future__ import annotations
 
 import argparse
 import json
 import logging
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -28,16 +30,21 @@ def save_credentials(path: Path, contents: str) -> None:
 
 
 def main() -> None:
-    from google_auth_oauthlib.flow import InstalledAppFlow
+    from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
     from packages.core.config import Settings
 
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     settings = Settings()
     parser = argparse.ArgumentParser(description="使用 Google 只读权限连接 Gmail")
     parser.add_argument("--client-file", "--client", type=Path, default=settings.gmail_client_file)
     parser.add_argument("--token-file", "--token", type=Path, default=settings.gmail_token_file)
     parser.add_argument("--port", type=int, default=18080)
+    parser.add_argument("--timeout-seconds", type=int, default=1800, help="等待浏览器授权的秒数，默认30分钟")
     parser.add_argument("--no-browser", action="store_true", help="默认不自动打开浏览器")
     args = parser.parse_args()
+    if not 60 <= args.timeout_seconds <= 3600:
+        parser.error("授权等待时间必须在60–3600秒内。")
     if not args.client_file.is_file():
         parser.error("找不到 Google OAuth 客户端文件，请先下载 Desktop app 类型的 JSON 文件。")
     client = json.loads(args.client_file.read_text(encoding="utf-8"))
@@ -49,13 +56,22 @@ def main() -> None:
     logging.getLogger("requests_oauthlib").setLevel(logging.WARNING)
     logging.getLogger("oauthlib").setLevel(logging.WARNING)
     flow = InstalledAppFlow.from_client_config(client, scopes=SCOPES)
-    print(f"先在本机保持 SSH 转发：ssh -N -L {args.port}:127.0.0.1:{args.port} stickv@10.126.126.3", flush=True)
-    credentials = flow.run_local_server(
-        host="localhost", bind_addr="127.0.0.1", port=args.port,
-        open_browser=False, timeout_seconds=600, prompt="consent",
-        authorization_prompt_message="请在本机浏览器打开以下 Google 授权地址：\n{url}",
-        success_message="Gmail 授权完成，可以关闭此页面。",
+    print(
+        f"先在本机保持 SSH 转发：ssh -N -L {args.port}:127.0.0.1:{args.port} stickv@10.126.126.3", flush=True
     )
+    try:
+        credentials = flow.run_local_server(
+            host="localhost",
+            bind_addr="127.0.0.1",
+            port=args.port,
+            open_browser=False,
+            timeout_seconds=args.timeout_seconds,
+            prompt="consent",
+            authorization_prompt_message="请在本机浏览器打开以下 Google 授权地址：\n{url}",
+            success_message="已收到 Gmail 授权回调。请返回聊天，等待服务器保存和验证授权。",
+        )
+    except WSGITimeoutError:
+        raise SystemExit("等待浏览器授权已超时。请重新运行授权命令并使用新链接；旧回调链接已失效。") from None
     if not credentials.refresh_token:
         raise RuntimeError("Google 未返回长期刷新令牌，请撤销旧授权后重新授权。")
     save_credentials(args.token_file, credentials.to_json())

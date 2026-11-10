@@ -27,6 +27,17 @@ class Model:
 
     async def complete(self, messages, **kwargs):
         self.calls.append((copy.deepcopy(messages), kwargs))
+        if "SEARCH_PLAN_V1" in messages[0]["content"]:
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            try:
+                data = json.loads(self.answer)
+            except (ValueError, TypeError):
+                return self.answer
+            if isinstance(data, dict) and data.get("needs_clarification") is False:
+                return json.dumps({"action": "search", "topic": data.get("topic"),
+                                   "queries": [data.get("query")], "reason": "explicit"})
+            return json.dumps({"action": "clarify", "topic": None, "queries": [], "reason": "ambiguous"})
         if kwargs.get("max_tokens") == 384:
             if isinstance(self.answer, Exception):
                 raise self.answer
@@ -108,7 +119,7 @@ async def test_screenshot_followup_searches_game_topic_instead_of_the_retort(tmp
     seed(db, scope, history)
     answer = await chat.reply(scope, speaker, "SYNTHETIC-NICKNAME", followup)
     assert search.calls == [(scope.key, QUERY)]
-    assert "来源：" in answer and "https://example.com/game-guide" in answer
+    assert "来源：" not in answer and "https://example.com/game-guide" not in answer
     query_input = json.dumps(model.calls[0][0], ensure_ascii=False)
     assert TOPIC in query_input and "SYNTHETIC-NICKNAME" not in query_input
     assert len(model.calls) == 2
@@ -158,7 +169,7 @@ async def test_named_subject_in_a_retort_can_be_resolved_without_previous_messag
     scope = ConversationScope(800, "private", 900)
     answer = await chat.reply(scope, 900, "主人", "你就不会上网搜 Python 官方文档吗，懒狗")
     assert search.calls == [(scope.key, "Python 官方文档")]
-    assert "来源：" in answer and len(model.calls) == 2
+    assert "来源：" not in answer and len(model.calls) == 2
 
 
 async def test_new_group_member_can_continue_another_members_shared_topic(tmp_path):
@@ -166,7 +177,7 @@ async def test_new_group_member_can_continue_another_members_shared_topic(tmp_pa
     scope = ConversationScope(800, "group", 100)
     seed(db, scope, [user("无畏契约基础教学", 902), assistant("基础知识。", 902)])
     answer = await chat.reply(scope, 901, "当前人", "你不会自己上网搜吗？")
-    assert "来源：" in answer and search.calls == [(scope.key, QUERY)]
+    assert "来源：" not in answer and search.calls == [(scope.key, QUERY)]
     payload = json.loads(model.calls[0][0][-1]["content"])
     assert payload["current_speaker"] == "current_member"
     assert payload["conversation"][0]["speaker"] == "member_1"
@@ -186,7 +197,7 @@ async def test_same_scope_quoted_text_can_supply_the_topic_from_another_member(t
 
     router.message_images = MessageImageResolver(settings, napcat=QQ())
     answer = await router.handle(Request(800, 901, "group", 100, "你不会自己上网搜吗？", reply_message_id=123))
-    assert "来源：" in answer and search.calls == [("800:group:100", QUERY)]
+    assert "来源：" not in answer and search.calls == [("800:group:100", QUERY)]
     assert "QUOTED-NICKNAME" not in json.dumps(model.calls[0][0])
 
 
@@ -232,7 +243,7 @@ async def test_explicit_named_query_still_exports_only_current_query(tmp_path):
     seed(db, scope, [{"role": "user", "content": "PRIVATE-BACKGROUND"}])
     await chat.reply(scope, 900, "主人", "Python 官方文档", search_query="Python 官方文档")
     assert search.calls == [(scope.key, "Python 官方文档")]
-    assert len(model.calls) == 1 and model.calls[0][1]["max_tokens"] == 2048
+    assert len(model.calls) == 2 and model.calls[-1][1]["max_tokens"] == 2048
 
 
 async def test_no_subject_after_reset_does_not_invent_a_search(tmp_path):

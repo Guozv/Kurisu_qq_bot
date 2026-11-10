@@ -15,7 +15,7 @@ def needs_image_search(text):
     if re.search(r"(?:不要|不用|无需|别|不需要)(?:再)?(?:联网|上网|搜索|搜|查)", text):
         return False
     reference = re.search(r"图中|图里|图上|图片里|图片中|照片里|截图中|这张图|这款|这个产品|这台(?:设备|相机|手机|电脑)|这个(?:型号|东西)", text)
-    intent = re.search(r"联网|上网|搜索|搜一下|搜一搜|查一下|查查|查找|查询|检索|最新|实时|现在.{0,8}(?:价|版本)|价格|多少钱|官网|购买|发售|发布|评测|出处", text)
+    intent = re.search(r"联网|上网|搜索|搜一下|搜一搜|查一下|查查|查找|查询|检索|最新|实时|现在.{0,8}(?:价|版本)|价格|多少钱|官网|购买|发售|发布|评测|出处|值得买吗|什么型号|什么牌子|规格参数", text)
     if not reference or not intent:
         return False
     # A model/name already supplied in the current text can be searched directly.

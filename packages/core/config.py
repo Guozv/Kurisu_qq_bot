@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     speech_threads: int = Field(default=2, ge=1, le=4)
     websearch_enabled: bool = True
     websearch_auto: bool = True
+    websearch_show_sources: bool = False
+    websearch_planner_timeout_seconds: float = Field(default=8, gt=0, le=30)
+    websearch_prepare_timeout_seconds: float = Field(default=35, gt=0, le=120)
     websearch_api_url: str = "https://api.deepseek.com/v1/tools/search"
     websearch_api_key: SecretStr = SecretStr("")
     websearch_timeout_seconds: float = Field(default=20, gt=0, le=60)

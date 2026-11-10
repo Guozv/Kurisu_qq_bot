@@ -81,7 +81,8 @@ async def test_owner_private_and_two_groups_keep_distinct_history(router):
     assert "private-secret" not in prompt
     assert "beta-secret" not in prompt
     current = router.llm.calls[-1]
-    assert [message["role"] for message in current] == ["system", "user", "assistant", "system", "user"]
+    assert [message["role"] for message in current] == ["system", "user", "assistant", "system", "system", "user"]
+    assert "没有联网核实资料" in current[-3]["content"]
     assert current[2]["content"] == "模型答复"
     context = current[-2]["content"]
     identity = json.loads(context[context.index("{"):])
@@ -172,7 +173,7 @@ async def test_same_scope_serializes_model_calls_and_reset_waits_for_inflight_re
     assert len(llm.calls) == 1  # second request waits before reading history
     release.set()
     assert await asyncio.gather(first, second) == ["answer-1", "answer-2"]
-    assert [message["content"] for message in llm.calls[1][1:]] == ["first", "answer-1", "second"]
+    assert [message["content"] for message in llm.calls[1] if message["role"] != "system"] == ["first", "answer-1", "second"]
     # An arriving reset waits for an in-flight generation, then removes its
     # persisted answer too: no completed response resurrects cleared history.
     started.clear()

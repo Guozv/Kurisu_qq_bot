@@ -30,8 +30,15 @@ def image_for(number):
 class RecordingLLM:
     def __init__(self):
         self.calls = []
+        self.planner_calls = []
 
     async def complete(self, messages, **kwargs):
+        if "SEARCH_PLAN_V1" in messages[0]["content"]:
+            self.planner_calls.append(copy.deepcopy(messages))
+            data = json.loads(messages[-1]["content"])
+            forced = data["force_search"]
+            return json.dumps({"action": "search" if forced else "direct", "topic": data["question"] if forced else None,
+                               "queries": [data["question"]] if forced else [], "reason": "explicit" if forced else "stable"})
         self.calls.append((copy.deepcopy(messages), copy.deepcopy(kwargs)))
         return "我看到了本轮提供的图片资料。"
 

@@ -118,7 +118,7 @@ def guide(router, req, argument):
         return (
             "聊天使用指南\n私聊主人可直接发送文字，群里请 @机器人或回复它的消息。\n"
             "各群和私聊分别保存上下文；图片可以直接发送、引用原消息，或继续询问本会话历史图片。\n"
-            f"{reset}。\n/search 关键词 — 联网查询并附来源。\n-help 图片 查看图片和语音是否启用。"
+            f"{reset}。\n/search 关键词 — 联网查证后回答，需要链接时可明确说明。\n-help 图片 查看图片和语音是否启用。"
         )
     if topic in {"admin", "gmail"}:
         if not private_owner:
@@ -172,7 +172,7 @@ def guide(router, req, argument):
             + "\n示例：/steam 史低 1245620；/steam 优惠 预算100 中文；/steam 新游。\n价格范围为Steam国区人民币，群里结果以合并转发发送。"
         )
     if plugin.name == "websearch":
-        native = "联网搜索指南\n/search 关键词，例如 /search 今天的科技新闻。\n也可以明确说“帮我联网查一下……”，回答会附来源链接。\n群里请 @机器人或回复它的消息。"
+        native = "联网搜索指南\n/search 关键词，例如 /search 今天的科技新闻。\n时效问题或拿不准的外部事实会按需查证，也可以明确说“帮我联网查一下……”。\n默认直接回答，不列来源；需要原文或链接时请明确说明。不想联网可说“不要搜索”。\n群里请 @机器人或回复它的消息。"
         if private_owner and router.web.enabled:
             native += "\n当前使用网页聊天，先发送 /web off 切换模型API通道后再用此搜索功能。"
     if plugin.name == "example":

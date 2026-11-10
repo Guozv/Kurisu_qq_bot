@@ -100,7 +100,8 @@ async def test_private_custom_prompt_does_not_override_group_character_card(tmp_
     private_messages, _ = llm.calls[0]
     group_messages, _ = llm.calls[1]
     assert private_messages[0] == {"role": "system", "content": custom}
-    assert len(private_messages) == 2
+    assert len(private_messages) == 3
+    assert "没有联网核实资料" in private_messages[1]["content"]
     assert group_messages[0] == {"role": "system", "content": KURISU_SYSTEM_PROMPT}
     assert group_messages[-2]["content"] == group_role_reminder(settings)
     assert custom not in json.dumps(group_messages)
@@ -118,7 +119,8 @@ async def test_default_group_and_disabled_reminder_have_no_extra_role_message(tm
     assert group_system_prompt(settings) == expected
     assert group_role_reminder(settings) == ""
     assert messages[0] == {"role": "system", "content": expected}
-    assert len(messages) == 3
+    assert len(messages) == 4
+    assert "没有联网核实资料" in messages[1]["content"]
     assert messages[-2]["role"] == "system"
     assert "current_speaker" in messages[-2]["content"]
 

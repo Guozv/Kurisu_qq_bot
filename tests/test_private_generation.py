@@ -12,7 +12,7 @@ from packages.core.llm import LLMClient, LLMUnavailable
 
 def make_client(tmp_path, **overrides):
     settings = Settings(
-        _env_file=None, data_dir=tmp_path,
+        _env_file=None, data_dir=tmp_path, websearch_auto=False,
         llm_base_url="https://model.test/v1", llm_model="chosen-model", **overrides,
     )
     requests = []

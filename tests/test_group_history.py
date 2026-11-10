@@ -42,6 +42,8 @@ class Model:
 
     async def complete(self, messages, **kwargs):
         self.calls.append((copy.deepcopy(messages), kwargs))
+        if "SEARCH_PLAN_V1" in messages[0]["content"]:
+            return json.dumps({"action": "search", "topic": "无畏契约", "queries": ["无畏契约 新手基础教学"], "reason": "explicit"})
         if kwargs.get("max_tokens") == 384:
             return json.dumps({"topic": "无畏契约", "query": "无畏契约 新手基础教学", "needs_clarification": False})
         return "根据群里的共同话题接着回答。"
@@ -230,7 +232,7 @@ async def test_a_new_speaker_can_search_the_topic_from_other_members_ordinary_me
     router.group_history = client
     router.chat.search = search
     answer = await router.handle(incoming(text))
-    assert "来源：" in answer and search.calls == [(SCOPE.key, "无畏契约 新手基础教学")]
+    assert "来源：" not in answer and search.calls == [(SCOPE.key, "无畏契约 新手基础教学")]
     payload = json.loads(model.calls[0][0][-1]["content"])
     assert payload["current_speaker"] == "current_member"
     assert payload["recent_group_discussion"][0]["speaker"] == "member_1"

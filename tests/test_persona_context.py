@@ -65,8 +65,9 @@ async def test_opt_out_default_and_custom_private_prompts_do_not_receive_kurisu_
     await chat.reply(ConversationScope(800, "private", 900), 900, "主人", "你好")
     messages, _ = llm.calls[0]
     assert private_role_reminder(settings) == ""
-    assert messages == [{"role": "system", "content": private_system_prompt(settings)},
-                        {"role": "user", "content": "你好"}]
+    assert messages[0] == {"role": "system", "content": private_system_prompt(settings)}
+    assert messages[-1] == {"role": "user", "content": "你好"}
+    assert len(messages) == 3 and "没有联网核实资料" in messages[1]["content"]
 
 
 async def test_two_group_contexts_never_receive_private_role_reminder(tmp_path):
@@ -76,7 +77,7 @@ async def test_two_group_contexts_never_receive_private_role_reminder(tmp_path):
     await chat.reply(ConversationScope(800, "group", 100), 901, "甲", "甲群内容")
     await chat.reply(ConversationScope(800, "group", 200), 902, "乙", "乙群内容")
     for messages, _ in llm.calls:
-        assert [message["role"] for message in messages] == ["system", "system", "user"]
+        assert [message["role"] for message in messages] == ["system", "system", "system", "user"]
         assert "current_speaker" in messages[-2]["content"]
         assert messages[0] == {"role": "system", "content": settings.chat_system_prompt}
         assert reminder not in json.dumps(messages, ensure_ascii=False)

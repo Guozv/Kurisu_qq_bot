@@ -38,8 +38,8 @@ def _clean_text(value):
     value = value.split("\n\n来源：", 1)[0]
     value = value.split("\n[本轮附有", 1)[0]
     value = value.split("\n引用图片的原消息资料", 1)[0]
-    value = re.sub(r"https?://\S+|\b\S+@\S+|(?<!\w)\d{5,}(?!\w)", "[私密信息]", value)
-    value = re.sub(r"\b(?:sk-[\w-]+|AKIA[A-Z0-9]+|ASIA[A-Z0-9]+|eyJ[\w.-]+)", "[私密信息]", value)
+    value = re.sub(r"https?://\S+|\b\S+@\S+|(?<![A-Za-z0-9])\d{5,}(?![A-Za-z0-9])", "[私密信息]", value)
+    value = re.sub(r"(?<![A-Za-z0-9])(?:sk-[\w-]+|AKIA[A-Z0-9]+|ASIA[A-Z0-9]+|eyJ[\w.-]+)", "[私密信息]", value)
     value = re.sub(r"(?:[A-Za-z]:[\\/]|/(?:home|root|Users|etc|tmp|var)/)\S+", "[私密信息]", value)
     return value.strip()[:1000]
 
@@ -109,6 +109,27 @@ def _quoted(attachment_context):
             and (text := _clean_text(record.get("text")))]
 
 
+def topic_matches(topic, text):
+    # Preserve ordered topic words while allowing short modifiers such as
+    # "Python 当前的稳定版本" between "Python" and "稳定版本".
+    parts = topic.casefold().split()
+    text = re.sub(r"\s+", "", text).casefold()
+    if not parts:
+        return False
+    start = text.find(parts[0])
+    while start >= 0:
+        cursor = start + len(parts[0])
+        for part in parts[1:]:
+            found = text.find(part, cursor, cursor + 12 + len(part))
+            if found < 0:
+                break
+            cursor = found + len(part)
+        else:
+            return True
+        start = text.find(parts[0], start + 1)
+    return False
+
+
 def _parse(answer, evidence):
     if not isinstance(answer, str) or len(answer) > 4096:
         return None
@@ -124,10 +145,9 @@ def _parse(answer, evidence):
     if (not topic or not query or len(topic) < 2 or needs_search_context(topic)
             or needs_search_context(query)):
         return None
-    normalized_topic = re.sub(r"\s+", "", topic).casefold()
-    if normalized_topic not in re.sub(r"\s+", "", query).casefold():
+    if not topic_matches(topic, query):
         return None
-    return query if any(normalized_topic in re.sub(r"\s+", "", text).casefold() for text in evidence) else None
+    return query if any(topic_matches(topic, text) for text in evidence) else None
 
 
 async def query_from_context(llm, settings, text, history, *, kind, user_id, attachment_context="", group_context=None):

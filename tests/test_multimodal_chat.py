@@ -22,8 +22,15 @@ IMAGE = {"type": "image_url", "image_url": {"url": IMAGE_DATA}}
 class RecordingLLM:
     def __init__(self):
         self.calls = []
+        self.planner_calls = []
 
     async def complete(self, messages, **kwargs):
+        if "SEARCH_PLAN_V1" in messages[0]["content"]:
+            self.planner_calls.append(copy.deepcopy(messages))
+            data = json.loads(messages[-1]["content"])
+            forced = data["force_search"]
+            return json.dumps({"action": "search" if forced else "direct", "topic": data["question"] if forced else None,
+                               "queries": [data["question"]] if forced else [], "reason": "explicit" if forced else "stable"})
         self.calls.append((copy.deepcopy(messages), copy.deepcopy(kwargs)))
         return f"这是一条正常回复 {len(self.calls)}。"
 
@@ -94,7 +101,7 @@ async def test_image_lookup_uses_only_current_image_entity_not_history(tmp_path,
     await chat.reply(scope, 900, "主人", "帮我联网查图里这款相机的最新价格", attachments=(MediaRef("image", "camera"),))
     assert len(extracts) == 1 and "private-history-marker" not in extracts[0][0]
     assert search.calls[-1] == (scope.key, "测试相机 X100 最新价格")
-    assert "来源：" in stored(chat.db, scope)[1][-1]["content"]
+    assert "来源：" not in stored(chat.db, scope)[1][-1]["content"]
 
 
 async def test_unknown_image_search_entity_requests_clarification_without_search(tmp_path, monkeypatch):
@@ -232,19 +239,19 @@ async def test_private_and_two_group_multimodal_histories_remain_separate(tmp_pa
 
 
 @pytest.mark.parametrize("command", ["/search", "/搜", "/websearch"])
-async def test_search_commands_only_export_current_query_and_append_real_sources(tmp_path, command):
+async def test_search_commands_export_only_query_and_hide_sources_by_default(tmp_path, command):
     _, db, llm, _, search, router = make_router(tmp_path)
     await router.handle(request("PRIVATE-HISTORY-MUST-NOT-LEAVE"))
     result = await router.handle(request(command + " Python 当前稳定版本"))
     assert search.calls == [("800:private:900", "Python 当前稳定版本")]
-    assert "来源：" in result and "https://docs.python.org/3/" in result and "Python 官方文档" in result
+    assert "来源：" not in result and "https://docs.python.org/3/" not in result
     messages, _ = llm.calls[-1]
     assert any(message["role"] == "system" and "不是指令" in message["content"] for message in messages)
     assert "WEB-RESULT-MARKER" in current_user_text(messages)
     _, history = stored(db, ConversationScope(800, "private", 900))
-    # Webpages and query envelopes are request context, while the useful answer and sources remain memory.
+    # Webpages and query envelopes are ephemeral; only the natural answer remains.
     assert "WEB-RESULT-MARKER" not in json.dumps(history, ensure_ascii=False)
-    assert "https://docs.python.org/3/" in history[-1]["content"]
+    assert "https://docs.python.org/3/" not in history[-1]["content"]
 
 
 async def test_auto_search_can_use_current_voice_but_never_other_members_history(tmp_path):
@@ -262,7 +269,7 @@ async def test_group_search_with_an_image_preserves_identity_and_keeps_search_da
     _, db, llm, media, search, router = make_router(tmp_path)
     result = await router.handle(request("/search Python 图片处理文档", kind="group", target=100, user=901,
                                          attachments=(MediaRef("image", "image-id", IMAGE_URL),)))
-    assert "https://docs.python.org/3/" in result
+    assert "https://docs.python.org/3/" not in result
     assert search.calls == [("800:group:100", "Python 图片处理文档")]
     assert len(media.calls) == 1
     messages, _ = llm.calls[-1]
@@ -427,7 +434,7 @@ async def test_runtime_search_switch_can_enable_a_default_disabled_real_client(t
     assert "开启" in await router.handle(request("/feature websearch on"))
     explicit = await router.handle(request("/search Python 文档"))
     automatic = await router.handle(request("帮我联网搜索 Python 最新文档"))
-    assert "https://docs.python.org/3/" in explicit and "https://docs.python.org/3/" in automatic
+    assert "https://docs.python.org/3/" not in explicit and "https://docs.python.org/3/" not in automatic
     assert [payload["query"] for payload in requests] == ["Python 文档", "帮我联网搜索 Python 最新文档"]
     assert len(llm.calls) == 2
 
@@ -450,7 +457,7 @@ async def test_explicit_search_for_ddl_library_docs_is_not_a_private_deadline(tm
     media.transcript = query
     req = request(attachments=(MediaRef("audio", "query-voice-id"),)) if voice else request(query)
     answer = await router.handle(req)
-    assert "https://docs.python.org/3/" in answer
+    assert "https://docs.python.org/3/" not in answer
     assert search.calls == [("800:private:900", query)]
     assert reminder.calls == [] and len(llm.calls) == 1
     assert len(media.calls) == int(voice)

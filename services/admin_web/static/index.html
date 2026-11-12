@@ -20,6 +20,7 @@
           ></a
         >
         <span class="header-note">你的机器人，随时在这里</span>
+        <a href="/sports/" class="button button-quiet">校园跑个人管理</a>
         <button id="logout" class="button button-quiet" type="button" hidden>
           退出登录
         </button>
@@ -208,6 +209,21 @@
           </div>
         </div>
 
+        <section class="panel incidents-panel" aria-labelledby="sports-admin-title">
+          <div class="panel-kicker">CAMPUS ACCOUNTS</div>
+          <h2 id="sports-admin-title">校园跑账户</h2>
+          <p class="muted">你和好友各自使用QQ号与独立网页密码管理本人校园跑。此处只管理网页访问授权，不查看好友的校园资料。</p>
+          <p><a href="/sports/" class="button button-quiet">打开校园跑个人管理 →</a></p>
+          <button id="sports-feature" class="button button-quiet" type="button">正在读取功能开关…</button>
+          <form id="sports-invite-form">
+            <label for="sports-qq">本人或受邀好友的QQ号</label><input id="sports-qq" inputmode="numeric" maxlength="20" autocomplete="off" required>
+            <label for="sports-label">备注（可选）</label><input id="sports-label" maxlength="40" autocomplete="off">
+            <button class="button button-primary" type="submit">生成首次设置链接</button>
+          </form>
+          <div id="sports-link-panel" hidden><p class="help-note">链接24小时有效、单次使用。请仅发给对应本人，密码由对方自行设置。</p><label for="sports-setup-link">一次性设置链接</label><input id="sports-setup-link" readonly><button id="sports-copy-link" class="button button-quiet" type="button">复制链接</button></div>
+          <p id="sports-admin-message" role="status"></p><p id="sports-admin-error" class="error-message" role="alert" hidden></p>
+          <button id="sports-users-refresh" class="button button-quiet" type="button">刷新账户列表</button><div id="sports-users"></div>
+        </section>
         <section
           class="panel incidents-panel"
           aria-labelledby="incidents-title"

@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS hust_caps(hash TEXT PRIMARY KEY,kind TEXT,bot INTEGER
 CREATE TABLE IF NOT EXISTS hust_jobs(id INTEGER PRIMARY KEY,bot INTEGER,qq INTEGER,revision INTEGER,account TEXT,day TEXT,source TEXT,state TEXT DEFAULT 'queued',stage TEXT DEFAULT 'queued',payload TEXT,result TEXT DEFAULT '',created REAL,updated REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS hust_day ON hust_jobs(bot,account,day) WHERE state IN ('queued','running','accepted','invalid','uncertain','sensor_failed');
 CREATE TABLE IF NOT EXISTS hust_schedule(bot INTEGER,qq INTEGER,day TEXT,PRIMARY KEY(bot,qq,day));
+CREATE TABLE IF NOT EXISTS hust_web_credentials(bot INTEGER,qq INTEGER,revision INTEGER NOT NULL,password_hash TEXT NOT NULL DEFAULT '',version INTEGER NOT NULL DEFAULT 1,locked INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(bot,qq));
+CREATE TABLE IF NOT EXISTS hust_web_failures(bot INTEGER,qq INTEGER,failures INTEGER NOT NULL DEFAULT 0,locked_until REAL NOT NULL DEFAULT 0,updated REAL NOT NULL,PRIMARY KEY(bot,qq));
 """
 ROUTES = {"track": "操场", "stadium": "体育场", "hand": "手绘路线"}
 TERMINAL = {
@@ -61,7 +63,12 @@ class HustStore:
                 )
 
     def enabled(self):
-        return self.db.get_state("features", "hustrun", getattr(self.s, "hustrun_enabled", True))
+        return not self.maintenance() and self.db.get_state("features", "hustrun", getattr(self.s, "hustrun_enabled", True))
+
+    def maintenance(self):
+        hold = self.db.get_state("deployment", "hustrun_web_hold", {})
+        until = hold.get("until", 0) if isinstance(hold, dict) else 0
+        return isinstance(until, (int, float)) and until > self.clock()
 
     def user(self, qq, conn=None):
         if conn is None:
@@ -104,8 +111,8 @@ class HustStore:
         if not row or qq is not None and row["qq"] != qq:
             raise HustError("凭证无效或已过期。")
         if kind != "invite":
-            user = self.require(row["qq"], c)
-            if user["revision"] != row["revision"]:
+            user = self.user(row["qq"], c) if kind in {"session", "web_setup"} else self.require(row["qq"], c)
+            if not user or user["revision"] != row["revision"]:
                 raise HustError("授权已失效。")
         if delete:
             c.execute("DELETE FROM hust_caps WHERE hash=?", (digest(token),))
@@ -116,9 +123,18 @@ class HustStore:
             row = self.consume(token, "web", c)
             return self.capability("session", row["qq"], {"csrf": secrets.token_urlsafe(24)}, 1800, c)
 
-    def session(self, token):
-        with self.db.transaction() as c:
-            return self.consume(token, "session", c, delete=False)
+    def session(self, token, conn=None):
+        if conn is None:
+            with self.db.transaction() as c:
+                return self.session(token, c)
+        row = self.consume(token, "session", conn, delete=False)
+        payload = json.loads(row["payload"])
+        if "web_version" in payload:
+            credential = conn.execute("SELECT * FROM hust_web_credentials WHERE bot=? AND qq=?", (self.bot, row["qq"])).fetchone()
+            if (not credential or credential["locked"] or credential["revision"] != row["revision"]
+                    or credential["version"] != payload["web_version"]):
+                raise HustError("网页会话已失效，请重新登录。")
+        return row
 
     def notify(self, c, qq, key, text):
         self.db.enqueue(f"hustrun:{self.bot}:{qq}:{key}", "private", qq, text, self.clock() + 86400, conn=c)
@@ -189,24 +205,29 @@ class HustStore:
                 (name.strip(), route, distance, self.bot, qq),
             )
 
-    def login_saved(self, qq, revision, account, masked, expires):
-        with self.db.transaction() as c:
-            user = self.require(qq, c)
-            if user["revision"] != revision:
-                raise HustError("授权已失效，请重新登录。")
-            try:
-                c.execute(
-                    "UPDATE hust_users SET account=?,masked=?,token_exp=?,auth_epoch=auth_epoch+1 WHERE bot=? AND qq=?",
-                    (account, masked, expires, self.bot, qq),
-                )
-            except Exception as exc:
-                if "UNIQUE" in str(exc):
-                    raise HustError("该校园账号已绑定其他 QQ，请先解绑。") from None
-                raise
+    def login_saved(self, qq, revision, account, masked, expires, *, conn=None, session_token=None):
+        if conn is None:
+            with self.db.transaction() as c:
+                return self.login_saved(qq, revision, account, masked, expires, conn=c, session_token=session_token)
+        c = conn
+        if session_token is not None and self.session(session_token, c)["qq"] != qq:
+            raise HustError("网页会话已失效。")
+        user = self.require(qq, c)
+        if user["revision"] != revision:
+            raise HustError("授权已失效，请重新登录。")
+        try:
             c.execute(
-                "UPDATE outbox SET status='cancelled' WHERE dedupe_key LIKE ? AND status='pending'",
-                (f"hustrun:{self.bot}:{qq}:auth-expired:%",),
+                "UPDATE hust_users SET account=?,masked=?,token_exp=?,auth_epoch=auth_epoch+1 WHERE bot=? AND qq=?",
+                (account, masked, expires, self.bot, qq),
             )
+        except Exception as exc:
+            if "UNIQUE" in str(exc):
+                raise HustError("该校园账号已绑定其他 QQ，请先解绑。") from None
+            raise
+        c.execute(
+            "UPDATE outbox SET status='cancelled' WHERE dedupe_key LIKE ? AND status='pending'",
+            (f"hustrun:{self.bot}:{qq}:auth-expired:%",),
+        )
 
     def invalidate_login(self, snapshot):
         if not self.enabled():
@@ -223,7 +244,7 @@ class HustStore:
                 key,
                 "private",
                 current["qq"],
-                "校园跑登录凭据已不可用或到期。请私聊发送 /hustrun 登录，在个人网页重新完成校园认证。失效期间无法自动上传。",
+                f"校园跑登录凭据已不可用或到期。请打开 {self.s.hustrun_public_url.rstrip('/')}/sports/，在个人网页重新完成校园认证；QQ离线时也可网页登录。失效期间无法自动上传。",
                 conn=c,
             )
 
@@ -265,10 +286,13 @@ class HustStore:
             raise
         return cur.lastrowid
 
-    def schedule_info(self, qq):
+    def schedule_info(self, qq, *, allow_disabled=False):
         now = datetime.fromtimestamp(self.clock(), scheduling.TZ)
         with self.db.transaction() as c:
-            return scheduling.info(c, self.bot, self.require(qq, c), now)
+            user = self.user(qq, c) if allow_disabled else self.require(qq, c)
+            if not user:
+                raise HustError("授权已失效。")
+            return scheduling.info(c, self.bot, user, now)
 
     def schedule(self):
         if not self.enabled():
@@ -337,16 +361,23 @@ class HustStore:
         values = value.split()
         if not values or len(values) > 2 or values[0] not in {"on", "off", "随机"}:
             raise HustError("用法：/hustrun 自动 on 10:00，或 /hustrun 自动 on 18:00-20:00；关闭用 off。")
+        info = self.set_schedule(qq, values[0] != "off", values[1] if len(values) > 1 else None,
+                                 require_random=values[0] == "随机")
+        return "定时设置：" + scheduling.describe(info) + "。"
+
+    def set_schedule(self, qq, enabled, clock=None, *, require_random=False):
+        if type(enabled) is not bool or clock is not None and not isinstance(clock, str):
+            raise HustError("请选择有效的定时设置。")
         with self.db.transaction() as c:
             user = self.require(qq, c)
-            when = values[1] if len(values) > 1 else user["clock"]
+            when = clock if clock is not None else user["clock"]
             try:
                 _, _, random = scheduling.parse_window(when)
             except ValueError as exc:
                 raise HustError(str(exc)) from None
-            if values[0] == "随机" and not random:
+            if require_random and not random:
                 raise HustError("用法：/hustrun 自动 随机 18:00-20:00。")
-            on = values[0] != "off"
+            on = enabled
             if on and (not user["configured"] or user["token_exp"] <= self.clock()):
                 raise HustError("请先网页登录并确认个人参数。")
             changed = bool(user["auto"]) != on or user["clock"] != when
@@ -366,7 +397,7 @@ class HustStore:
             ).fetchone()
             if on and random and not handled:
                 scheduling.ensure_plan(c, self.bot, user, now, self.randbelow)
-            return "定时设置：" + scheduling.describe(scheduling.info(c, self.bot, user, now)) + "。"
+            return scheduling.info(c, self.bot, user, now)
 
     def jobs(self, qq, job_id=None):
         self.require(qq)
@@ -376,6 +407,60 @@ class HustStore:
                 (self.bot, qq, job_id, job_id),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def jobs_page(self, qq, page=1):
+        if type(page) is not int or page < 1 or page > 100000:
+            raise HustError("页码无效。")
+        with self.db.transaction() as c:
+            if not self.user(qq, c):
+                raise HustError("授权已失效。")
+            total = c.execute("SELECT count(*) FROM hust_jobs WHERE bot=? AND qq=?", (self.bot, qq)).fetchone()[0]
+            rows = c.execute("SELECT id,state,stage,result,created,updated,source,day FROM hust_jobs WHERE bot=? AND qq=? ORDER BY created DESC,id DESC LIMIT 20 OFFSET ?", (self.bot, qq, (page - 1) * 20)).fetchall()
+        return {"jobs": [dict(row) for row in rows], "page": page, "pages": max(1, (total + 19) // 20), "total": total}
+
+    def job(self, qq, job_id):
+        with self.db.transaction() as c:
+            if not self.user(qq, c):
+                raise HustError("授权已失效。")
+            row = c.execute("SELECT id,state,stage,result,created,updated,source,day FROM hust_jobs WHERE bot=? AND qq=? AND id=?", (self.bot, qq, job_id)).fetchone()
+            return dict(row) if row else None
+
+    def preview_upload(self, qq, end="", *, session=None):
+        with self.db.transaction() as c:
+            if session is not None and self.session(session, c)["qq"] != qq:
+                raise HustError("网页会话已失效。")
+            user = self.require(qq, c)
+            if not user["configured"] or user["token_exp"] <= self.clock():
+                raise HustError("请先网页登录并确认个人参数。")
+            try:
+                end_ms = parse_end(end, self.clock())
+            except (ValueError, AttributeError) as exc:
+                raise HustError(str(exc)) from None
+            snapshot = {k: user[k] for k in ("route", "distance", "name", "account")}
+            snapshot["submission_day"] = datetime.fromtimestamp(self.clock(), scheduling.TZ).date().isoformat()
+            if end_ms is not None:
+                snapshot["end_ms"] = end_ms
+            if session is not None:
+                snapshot["session_hash"] = digest(session)
+            token = self.capability("web_confirm" if session is not None else "confirm", qq, snapshot, 120, c)
+            return {"confirmation": token, "account": user["masked"], "submission_day": snapshot["submission_day"],
+                    "route": user["route"], "route_label": ROUTES[user["route"]], "distance": user["distance"],
+                    "end_time": format_end(end_ms) if end_ms is not None else None, "expires_at": self.clock() + 120}
+
+    def confirm_upload(self, qq, token, *, session=None):
+        with self.db.transaction() as c:
+            if session is not None and self.session(session, c)["qq"] != qq:
+                raise HustError("网页会话已失效。")
+            cap = self.consume(token, "web_confirm" if session is not None else "confirm", c, qq)
+            payload = json.loads(cap["payload"])
+            if session is not None and payload.get("session_hash") != digest(session):
+                raise HustError("预览不属于当前网页会话，请重新核对。")
+            if payload.get("submission_day") not in (None, datetime.fromtimestamp(self.clock(), scheduling.TZ).date().isoformat()):
+                raise HustError("已跨日，请重新发起上传，核对提交日期和运动结束时间。")
+            if {k: payload[k] for k in ("route", "distance", "name", "account")} != {
+                    k: self.require(qq, c)[k] for k in ("route", "distance", "name", "account")}:
+                raise HustError("参数已更改，请重新发起上传。")
+            return self.enqueue(qq, c=c, end_ms=payload.get("end_ms"))
 
     def finish(self, job, state, result=""):
         with self.db.transaction() as c:
@@ -391,21 +476,24 @@ class HustStore:
                     f"校园跑任务 #{job['id']}：{TERMINAL[state]}。" + result[:300],
                 )
 
-    def cancel(self, qq, job_id):
+    def cancel_job(self, qq, job_id):
         with self.db.transaction() as c:
             self.require(qq, c)
             changed = c.execute(
                 "UPDATE hust_jobs SET state='cancelled' WHERE id=? AND bot=? AND qq=? AND (state='queued' OR (state='running' AND stage NOT IN ('submitting','main_accepted','main_invalid')))",
                 (job_id, self.bot, qq),
             ).rowcount
-        return "已取消。" if changed else "任务不存在或已进入处理阶段，无法取消。"
+        return bool(changed)
+
+    def cancel(self, qq, job_id):
+        return "已取消。" if self.cancel_job(qq, job_id) else "任务不存在或已进入处理阶段，无法取消。"
 
     def command(self, qq, argument):
         parts = argument.split(maxsplit=1)
         cmd = parts[0] if parts else "帮助"
         tail = parts[1] if len(parts) > 1 else ""
         if not self.enabled():
-            return "校园跑功能已关闭。"
+            return "校园跑正在更新，请稍后使用。" if self.maintenance() else "校园跑功能已关闭。"
         if cmd == "绑定":
             return self.bind(qq, tail)
         if qq == self.s.owner_qq and cmd == "登录" and not self.user(qq):
@@ -416,7 +504,8 @@ class HustStore:
                 )
         user = self.require(qq)
         if cmd == "登录":
-            return self.s.hustrun_public_url.rstrip("/") + "/sports/#token=" + self.capability("web", qq)
+            return (self.s.hustrun_public_url.rstrip("/") + "/sports/#token=" + self.capability("web", qq)
+                    + "\n长期入口：" + self.s.hustrun_public_url.rstrip("/") + "/sports/，使用QQ号与独立网页密码登录；首次设置请在个人网页或联系管理员操作。")
         if cmd == "邀请":
             return (
                 "邀请码（24小时单次有效）：" + self.invite(qq, tail) + "\n对方私聊发送 /hustrun 绑定 邀请码"
@@ -442,44 +531,12 @@ class HustStore:
             self.revoke(qq)
             return "已解绑，登录凭据将由后台清理。"
         if cmd == "上传":
-            if not user["configured"] or user["token_exp"] <= self.clock():
-                raise HustError("请先网页登录并确认个人参数。")
-            try:
-                end_ms = parse_end(tail, self.clock())
-            except ValueError as exc:
-                raise HustError(str(exc)) from None
-            snapshot = {k: user[k] for k in ("route", "distance", "name", "account")}
-            snapshot["submission_day"] = (
-                datetime.fromtimestamp(self.clock(), scheduling.TZ).date().isoformat()
-            )
-            if end_ms is not None:
-                snapshot["end_ms"] = end_ms
-            ending = (
-                f"\n运动结束时间：{format_end(end_ms)}（北京时间）；确认后立即上传，仍占用提交当天的一次额度。"
-                if end_ms is not None
-                else ""
-            )
-            return (
-                f"账号 {user['masked']}，提交日 {snapshot['submission_day']}（北京时间），{ROUTES[user['route']]}，{user['distance']}米。"
-                + ending
-                + "\n两分钟内确认：/hustrun 确认 "
-                + self.capability("confirm", qq, snapshot, 120)
-            )
+            draft = self.preview_upload(qq, tail)
+            ending = (f"\n运动结束时间：{draft['end_time']}（北京时间）；确认后立即上传，仍占用提交当天的一次额度。" if draft["end_time"] else "")
+            return (f"账号 {draft['account']}，提交日 {draft['submission_day']}（北京时间），{draft['route_label']}，{draft['distance']}米。"
+                    + ending + "\n两分钟内确认：/hustrun 确认 " + draft["confirmation"])
         if cmd == "确认":
-            with self.db.transaction() as c:
-                cap = self.consume(tail, "confirm", c, qq)
-                payload = json.loads(cap["payload"])
-                if payload.get("submission_day") not in (
-                    None,
-                    datetime.fromtimestamp(self.clock(), scheduling.TZ).date().isoformat(),
-                ):
-                    raise HustError("已跨日，请重新发起上传，核对提交日期和运动结束时间。")
-                if {k: payload[k] for k in ("route", "distance", "name", "account")} != {
-                    k: self.require(qq, c)[k] for k in ("route", "distance", "name", "account")
-                }:
-                    raise HustError("参数已更改，请重新发起上传。")
-                job_id = self.enqueue(qq, c=c, end_ms=payload.get("end_ms"))
-            return f"校园跑任务 #{job_id} 已排队。"
+            return f"校园跑任务 #{self.confirm_upload(qq, tail)} 已排队。"
         if cmd == "自动":
             return self.configure_auto(qq, tail)
         if cmd == "取消" and tail.isdigit():

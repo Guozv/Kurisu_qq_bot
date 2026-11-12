@@ -63,6 +63,9 @@ function showLogin() {
   csrfToken = "";
   lastStatus = null;
   clearQr();
+  element("sports-users").replaceChildren();
+  element("sports-setup-link").value = "";
+  element("sports-link-panel").hidden = true;
   element("dashboard").hidden = true;
   element("logout").hidden = true;
   element("loading").hidden = true;
@@ -77,6 +80,7 @@ function showDashboard() {
   element("logout").hidden = false;
   element("password").value = "";
   showMessage("login-error", "");
+  loadSportsAccounts();
 }
 
 async function request(path, options = {}) {
@@ -106,7 +110,7 @@ async function request(path, options = {}) {
       if (response.status === 429) throw new Error("操作较频繁，请稍后再试。");
       if (response.status === 403)
         throw new Error("操作验证已过期，请重新登录管理页。");
-      if (path.startsWith("/api/login-qr")) {
+      if (path.startsWith("/api/login-qr") || path.startsWith("/api/sports/")) {
         const failure = await response.json().catch(() => ({}));
         const message =
           typeof failure.detail === "string" && failure.detail.length <= 200
@@ -389,3 +393,60 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refreshStatus();
 });
 initialize();
+
+let sportsEnabled = false;
+async function sportsPost(path, data) {
+  const response = await request('/api/sports/' + path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+  return response.json();
+}
+function sportsMessage(text) { element('sports-admin-message').textContent = text; showMessage('sports-admin-error',''); }
+function showSportsLink(result) {
+  element('sports-setup-link').value = result.url;
+  element('sports-link-panel').hidden = false;
+  sportsMessage('QQ '+result.qq+' 的设置链接已生成，24小时单次有效。请仅发给本人。');
+}
+async function loadSportsAccounts() {
+  if(!authenticated) return;
+  try {
+    const response = await request('/api/sports/users'); const data = await response.json();
+    if(!authenticated) return;
+    sportsEnabled = data.enabled;
+    element('sports-feature').textContent = data.maintenance ? '校园跑正在更新' : sportsEnabled ? '关闭校园跑总开关' : '开启校园跑总开关';
+    element('sports-feature').disabled=Boolean(data.maintenance);
+    element('sports-invite-form').querySelector('button').disabled=Boolean(data.maintenance);
+    element('sports-users').replaceChildren();
+    for(const user of data.users) {
+      const row=document.createElement('div'); row.className='sports-account-row';
+      const title=document.createElement('strong'); title.textContent='QQ '+user.qq+(user.label?' · '+user.label:'')+(user.is_owner?'（本人）':'');row.append(title);
+      const state=document.createElement('p');state.className='muted';state.textContent=!user.active?'已撤销授权':user.has_password?'已设置网页密码':'等待设置网页密码';row.append(state);
+      const actions=document.createElement('div');actions.className='sports-account-actions';
+      const add=(text,action)=>{const b=document.createElement('button');b.type='button';b.className='button button-quiet';b.textContent=text;b.disabled=Boolean(data.maintenance);b.onclick=async()=>{b.disabled=true;try{await action();await loadSportsAccounts();}catch(error){if(authenticated)showMessage('sports-admin-error',error.message);}finally{b.disabled=false;}};actions.append(b);};
+      if(!user.has_password) add(user.active?'生成首次设置链接':'重新邀请',async()=>showSportsLink(await sportsPost('users/setup',{qq:user.qq,label:user.label})));
+      if(user.active&&user.has_password) add('重置网页密码',async()=>{
+        if(!window.confirm('重置 QQ '+user.qq+' 的网页密码？旧网页会话立即失效，但校园登录和定时设置保持不变。'))return;
+        showSportsLink(await sportsPost('users/reset',{qq:user.qq}));
+      });
+      if(user.active&&!user.is_owner) add('撤销校园跑授权',async()=>{
+        if(!window.confirm('撤销 QQ '+user.qq+' 的校园跑授权？定时将关闭，未提交任务会取消，校园凭据将清理。已提交记录不能撤回。'))return;
+        await sportsPost('users/revoke',{qq:user.qq});sportsMessage('已撤销该用户授权。');
+      });
+      row.append(actions);element('sports-users').append(row);
+    }
+  } catch(error) { if(authenticated) showMessage('sports-admin-error',error.message); }
+}
+element('sports-invite-form').onsubmit=async event=>{
+  event.preventDefault();const b=event.target.querySelector('button');b.disabled=true;
+  try {showSportsLink(await sportsPost('users/setup',{qq:element('sports-qq').value.trim(),label:element('sports-label').value.trim()}));await loadSportsAccounts();}
+  catch(error){if(authenticated)showMessage('sports-admin-error',error.message);}finally{b.disabled=false;}
+};
+element('sports-users-refresh').onclick=loadSportsAccounts;
+element('sports-copy-link').onclick=async()=>{
+  try{await navigator.clipboard.writeText(element('sports-setup-link').value);sportsMessage('链接已复制，请仅发给对应本人。');}
+  catch{element('sports-setup-link').select();sportsMessage('请手动复制选中的链接。');}
+};
+element('sports-feature').onclick=async()=>{
+  if(sportsEnabled&&!window.confirm('关闭校园跑总开关后将停止执行并取消排队任务，已提交记录不能撤回。确定关闭？'))return;
+  const b=element('sports-feature');b.disabled=true;
+  try{await sportsPost('feature',{enabled:!sportsEnabled});await loadSportsAccounts();sportsMessage('校园跑总开关已更新。');}
+  catch(error){if(authenticated)showMessage('sports-admin-error',error.message);}finally{b.disabled=false;}
+};

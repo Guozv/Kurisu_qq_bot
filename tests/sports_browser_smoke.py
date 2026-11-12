@@ -31,6 +31,9 @@ def run(files):
                 value = {
                     "qq": 900,
                     "csrf": "synthetic",
+                    "enabled": True, "has_password": False, "session_expires": time.time()+1800,
+                    "jobs_pages": 1, "jobs_total": 0, "today": {"day":"2026-11-12", "occupied":False, "job":None},
+                    "backend": {"status":"ok", "fresh":True},
                     "profile": profile,
                     "jobs": [],
                     "schedule": {
@@ -113,16 +116,16 @@ def run(files):
             page.locator("[name=name]").fill("测试用户")
             page.locator("[name=distance]").fill("2.05")
             page.get_by_role("button", name="保存参数").click()
-            assert "单位是米" in page.locator("#status").inner_text()
+            assert "2000–10000米" in page.locator("#status").inner_text()
             assert "/sports/api/profile" not in calls
             page.locator("[name=distance]").fill("2050")
             page.get_by_role("button", name="保存参数").click()
             page.wait_for_function("document.getElementById('status').textContent.includes('个人参数已保存')")
-            page.get_by_role("button", name="开始登录").click()
+            page.get_by_role("button", name="开始校园登录").click()
             assert "学号" in page.locator("#status").inner_text()
             page.locator("[name=username]").fill("USYNTHETIC")
-            page.locator("[name=password]").fill("synthetic-password")
-            page.get_by_role("button", name="开始登录").click()
+            page.locator("#login [name=password]").fill("synthetic-password")
+            page.get_by_role("button", name="开始校园登录").click()
             for word in ("图片验证码", "动态验证码"):
                 page.wait_for_function(
                     "document.getElementById('prompt').textContent.includes(" + json.dumps(word) + ")"
@@ -132,15 +135,15 @@ def run(files):
             page.wait_for_function("!document.getElementById('check').disabled")
             page.get_by_role("button", name="只读自检", exact=True).click()
             page.wait_for_function("document.getElementById('status').textContent.includes('只读自检通过')")
-            page.get_by_role("button", name="刷新校园跑记录").click()
+            page.get_by_role("button", name="刷新本学期记录").click()
             page.wait_for_function("document.getElementById('records-page').textContent.includes('1/2')")
             assert page.locator("#records-list img").count() == 0
             assert "<img" in page.locator("#records-list").inner_text()
-            page.get_by_role("button", name="下一页").click()
+            page.locator("#records-next").click()
             page.wait_for_function("document.getElementById('records-page').textContent.includes('2/2')")
-            assert page.get_by_role("button", name="下一页").is_disabled()
-            assert "随机区间" in page.locator("#summary").inner_text()
-            assert "今日计划" in page.locator("#summary").inner_text()
+            assert page.locator("#records-next").is_disabled()
+            assert "每日随机" in page.locator("#schedule-state").inner_text()
+            assert "今日计划" in page.locator("#schedule-state").inner_text()
             assert not errors, errors
             print(
                 json.dumps(

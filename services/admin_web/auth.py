@@ -1,35 +1,11 @@
 """Independent admin credentials and bounded, expiring browser sessions."""
 import hashlib
-import hmac
 import secrets
 import time
 from dataclasses import dataclass, field
 
-PASSWORD_ROUNDS = 600_000
+from packages.core.passwords import PASSWORD_ROUNDS, password_hash, valid_password_hash, verify_password  # noqa: F401
 SESSION_SECONDS = 12 * 3600
-
-
-def password_hash(password):
-    salt = secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), PASSWORD_ROUNDS)
-    return f"pbkdf2_sha256${PASSWORD_ROUNDS}${salt}${digest.hex()}"
-
-
-def valid_password_hash(value):
-    try:
-        algorithm, rounds, salt, digest = value.split("$")
-        return (algorithm == "pbkdf2_sha256" and int(rounds) == PASSWORD_ROUNDS
-                and len(bytes.fromhex(salt)) == 16 and len(bytes.fromhex(digest)) == 32)
-    except (ValueError, TypeError, AttributeError):
-        return False
-
-
-def verify_password(password, encoded):
-    if not valid_password_hash(encoded):
-        return False
-    _, rounds, salt, expected = encoded.split("$")
-    actual = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(rounds)).hex()
-    return hmac.compare_digest(actual, expected)
 
 
 @dataclass(frozen=True)
@@ -73,14 +49,15 @@ class BrowserSessions:
 
 class LoginBudget:
     """Global bound remains effective behind a tunnel without trusting IP headers."""
-    def __init__(self, *, clock=time.monotonic):
+    def __init__(self, *, clock=time.monotonic, maximum=8):
         self.clock = clock
+        self.maximum = maximum
         self.attempts = []
 
     def take(self):
         now = self.clock()
         self.attempts = [stamp for stamp in self.attempts if stamp > now - 60]
-        if len(self.attempts) >= 8:
+        if len(self.attempts) >= self.maximum:
             return False
         self.attempts.append(now)
         return True

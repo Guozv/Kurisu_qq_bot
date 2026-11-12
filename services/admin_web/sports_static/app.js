@@ -1,143 +1,244 @@
-'use strict';
-let csrf = '', loginId = '', timer;
+"use strict";
 const $ = id => document.getElementById(id);
-const say = text => { $('status').textContent = text; };
 const field = (form, name) => $(form).elements.namedItem(name);
-const states = {accepted:'提交成功，待审核', invalid:'记录无效', uncertain:'结果待确认，请在校园跑应用检查', sensor_failed:'主记录成功，传感器补传失败', failed:'未提交', queued:'排队中', running:'处理中', cancelled:'已取消'};
-async function api(path, data) {
-  const r = await fetch('/sports/api/' + path, {method:data ? 'POST' : 'GET', headers:{'Content-Type':'application/json', 'X-CSRF-Token':csrf}, body:data ? JSON.stringify(data) : undefined});
-  const value = await r.json();
-  if (!r.ok) throw Error(typeof value.detail === 'string' ? value.detail : '操作失败，请重试。');
-  return value;
+const states = {accepted:'提交成功，待学校审核', invalid:'记录无效', uncertain:'结果待确认，请核对学校记录',
+  sensor_failed:'主记录成功，传感器补传失败', failed:'明确未提交', queued:'排队中', running:'处理中', cancelled:'已取消'};
+let csrf='', latestMe=null, setupToken='', draft=null, confirming=false, loginId='';
+let stateTimer=null, loginTimer=null, refreshBusy=false, loginBusy=false;
+let jobsPage=1, jobsPages=1, recordsPage=1, recordsPages=1, recordsBusy=false;
+const cancelling=new Set();
+function say(text) { $('status').textContent=text; }
+function when(value) { return value ? new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}) : '—'; }
+function node(tag,text) { const n=document.createElement(tag); n.textContent=text; return n; }
+function clearDraft() { draft=null; $('upload-preview').hidden=true; }
+function showLogin() {
+  clearInterval(stateTimer); clearInterval(loginTimer); latestMe=null; csrf=''; loginId=''; setupToken='';
+  $('panel').hidden=true; $('web-logout').hidden=true; $('setup-panel').hidden=true; $('web-login-panel').hidden=false;
+  clearDraft(); for(const id of ['profile','login','challenge','password-form']) $(id).reset();
+  $('challenge').hidden=true; $('captcha').removeAttribute('src');
+  for(const id of ['jobs','job-detail','records-list','records-summary']) $(id).replaceChildren();
+  for(const id of ['summary','quota','schedule-state','backend-state']) $(id).textContent='';
+  $('records-info').textContent='校园登录后可查询。'; jobsPage=1; recordsPage=1;
 }
-function render(me, fill) {
-  csrf = me.csrf;
-  const p = me.profile;
-  if (fill) for (const k of ['name','route','distance']) field('profile', k).value = p[k];
-  $('panel').hidden = false;
-  const loggedIn = p.token_exp > Date.now() / 1000;
-  $('check').disabled = !loggedIn;
-  $('records-refresh').disabled = !loggedIn;
-  $('check').textContent = loggedIn ? '只读自检' : '登录成功后可自检';
-  const timing=me.schedule ? (me.schedule.enabled ? `${me.schedule.mode==='random'?'随机区间 ':''}${me.schedule.clock}` : '关闭') : (p.auto?p.clock:'关闭');
-  $('summary').textContent = `QQ ${me.qq} · ${p.masked || '未登录'} · 登录态${loggedIn ? '有效' : '未建立或已过期'} · 定时${timing}`;
-  if(me.schedule && me.schedule.enabled && me.schedule.mode==='random') {
-    const plan=me.schedule;
-    const at=plan.planned_at ? new Date(plan.planned_at*1000).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hour12:false}) : '';
-    const state=at?`今日计划 ${at}${({queued:'（已入队）',running:'（执行中）',handled:'（已处理）'}[plan.today_state]||'')}`:({handled:'今日已处理，当前设置明日起执行',tomorrow:'今日无剩余完整分钟，明日起执行',waiting_plan:'今日计划待生成',queued:'今日任务已入队',running:'今日任务执行中'}[plan.today_state]||'');
-    $('summary').textContent+=`（北京时间） · ${state}`;
-  }
-  $('jobs').textContent = me.jobs.map(j => `#${j.id} ${states[j.state] || j.state}`).join('\n') || '暂无任务';
-}
-async function refresh(fill = true) { const me = await api('me'); render(me, fill); return me; }
-async function saveProfile() {
-  const name = field('profile', 'name').value.trim();
-  const route = field('profile', 'route').value;
-  const distance = Number(field('profile', 'distance').value);
-  if (!name || name.length > 40) throw Error('请先填写姓名（1–40字）。');
-  if (!Number.isInteger(distance) || distance < 2000 || distance > 10000) throw Error('距离单位是米，请填写 2000–10000 的整数，例如 2050；不要填写 2.05。');
-  await api('profile', {name, route, distance});
-  await refresh(false);
-}
-$('profile').onsubmit = async e => {
-  e.preventDefault();
-  const button = e.target.querySelector('button'); button.disabled = true;
-  try { say('正在保存个人参数…'); await saveProfile(); say('个人参数已保存。下一步：填写学号和校园密码，点击“开始登录”。'); }
-  catch (error) { say(error.message); }
-  finally { button.disabled = false; }
-};
-async function poll() {
+async function api(path,data) {
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),['check','records'].includes(path)?85000:15000);
   try {
-    const r = await api('login/state', {id:loginId});
-    say(r.message || ({running:'登录处理中，请稍候…', captcha:'请输入下方图片验证码并提交。', dynamic:'请输入企业微信收到的动态验证码并提交。'}[r.status] || r.status));
-    $('challenge').hidden = !['captcha','dynamic'].includes(r.status);
-    $('prompt').textContent = r.status === 'dynamic' ? '企业微信动态验证码' : '图片验证码';
-    $('captcha').hidden = !r.image;
-    if (r.image) $('captcha').src = 'data:image/png;base64,' + r.image;
-    if (['ok','error'].includes(r.status)) {
-      clearInterval(timer); $('login').querySelector('button').disabled = false;
-      if (r.status === 'ok') { await refresh(false); say('校园账号登录成功。下一步：点击“只读自检”。'); }
+    const r=await fetch('/sports/api/'+path,{method:data===undefined?'GET':'POST',credentials:'same-origin',
+      headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
+      body:data===undefined?undefined:JSON.stringify(data),signal:controller.signal});
+    let value; try { value=await r.json(); } catch { throw Error('服务返回异常，请稍后重试。'); }
+    if(!r.ok) {
+      const error=Error(typeof value.detail==='string'?value.detail:'操作失败，请稍后重试。'); error.code=value.code;
+      if(error.code==='web_session_expired') showLogin();
+      if(error.code==='campus_login_required') {
+        $('campus-alert').hidden=false; $('campus-alert').textContent='校园认证已失效，请在下方重新完成校园登录。网页登录仍有效。';
+      }
+      throw error;
     }
-  } catch (error) { clearInterval(timer); say(error.message); $('login').querySelector('button').disabled = false; }
-}
-$('login').onsubmit = async e => {
-  e.preventDefault();
-  const button = e.target.querySelector('button');
-  const username = field('login','username').value.trim();
-  const password = field('login','password').value;
-  if (!username || username.length > 64 || /[\s\u0000-\u001f\u007f]/.test(username)) { say('请填写完整学号或工号，保留 U 等字母前缀；账号中不要包含空格。'); return; }
-  if (!password || password.length > 256) { say('请填写校园密码。密码仅用于本次登录。'); return; }
-  button.disabled = true;
-  try {
-    say('正在保存参数并开始校园登录…'); await saveProfile();
-    const data = {username, password};
-    field('login','password').value = '';
-    let r;
-    try { r = await api('login', data); } finally { data.password = ''; }
-    loginId = r.id; clearInterval(timer); timer = setInterval(poll, 2000); await poll();
-  } catch (error) { say(error.message); button.disabled = false; }
-};
-$('challenge').onsubmit = async e => {
-  e.preventDefault();
-  const answer = field('challenge','answer').value.trim();
-  if (!answer) { say('请填写验证码。'); return; }
-  try { await api('login/state', {id:loginId, answer}); field('challenge','answer').value = ''; $('challenge').hidden = true; say('验证码已提交，正在验证…'); }
-  catch (error) { say(error.message); }
-};
-$('check').onclick = async () => {
-  $('check').disabled = true;
-  try { say('正在进行只读自检…'); const r = await api('check', {}); say(r.message + (r.in_sport_time === false ? ' 当前不在允许运动时段。' : '')); await refresh(false); }
-  catch (error) { say(error.message); $('check').disabled = false; }
-};
-(async () => {
-  try {
-    const token = new URLSearchParams(location.hash.slice(1)).get('token');
-    history.replaceState(null, '', location.pathname);
-    if (token) await api('exchange', {token});
-    const me = await refresh();
-    say(me.profile.token_exp > Date.now()/1000 ? '校园登录态有效，可以进行只读自检。' : '请填写个人参数、学号和校园密码，再点击“开始登录”。');
-  } catch (error) { say(error.message); }
-})();
-
-let recordsPage = 1, recordsPages = 1, recordsBusy = false;
-function recordNode(tag, content) { const node=document.createElement(tag); node.textContent=content; return node; }
-async function loadRecords(page=1, refreshData=false) {
-  if (recordsBusy) return;
-  recordsBusy=true;
-  for (const id of ['records-refresh','records-prev','records-next']) $(id).disabled=true;
-  $('records-info').textContent='正在向学校查询本学期记录…';
-  if (page===1 && refreshData) { $('records-list').replaceChildren(); $('records-summary').replaceChildren(); $('records-page').textContent=''; }
-  try {
-    const result=await api('records', {page, refresh:refreshData});
-    recordsPage=result.page; recordsPages=result.pages;
-    const when=new Date(result.checked_at*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'});
-    $('records-info').textContent=`本学期：${result.term.name}（${result.term.start.slice(0,10)} 至 ${result.term.end.slice(0,10)}）；共 ${result.total} 条记录；查询时间：${when}（北京时间）${result.cached?'，使用最近缓存':''}。` + (result.notices||[]).join(' ');
-    $('records-page').textContent=`第 ${result.page}/${result.pages} 页`;
-    $('records-summary').replaceChildren();
-    if (result.summary) {
-      $('records-summary').append(recordNode('strong',result.summary.tips||'学校当前学期汇总'));
-      for (const metric of result.summary.metrics) $('records-summary').append(recordNode('p',`${metric.label}：${metric.value} ${metric.unit}`));
-    }
-    $('records-list').replaceChildren();
-    for (const row of result.records) {
-      const card=document.createElement('article');card.className='school-record';
-      card.append(recordNode('strong',row.begin_time||'时间未知'));
-      card.append(recordNode('p',`${row.distance_km===null?'—':row.distance_km} 公里 · ${row.duration||'时长未知'} · ${row.status_label}`));
-      if(row.valid_distance_km!==null) card.append(recordNode('p',`学校返回有效里程：${row.valid_distance_km} 公里`));
-      if(row.end_time) card.append(recordNode('p',`结束：${row.end_time}`));
-      if(row.reason) card.append(recordNode('p',`学校说明：${row.reason}`));
-      $('records-list').append(card);
-    }
-    if(!result.records.length) $('records-list').append(recordNode('p','学校本学期未返回运动记录。'));
+    return value;
   } catch(error) {
-    $('records-info').textContent=`查询未成功：${error.message} 已显示的旧结果不代表当前状态。`;
-  } finally {
-    recordsBusy=false;
-    $('records-refresh').disabled=false;
-    $('records-prev').disabled=recordsPage<=1;
-    $('records-next').disabled=recordsPage>=recordsPages;
+    if(error.name==='AbortError') throw Error('请求超时。涉及提交时请先查看任务列表，不要重复确认。');
+    if(error instanceof TypeError) throw Error('网络连接失败，请检查网络后重试。');
+    throw error;
+  } finally { clearTimeout(timeout); }
+}
+function canCampus() { return latestMe && latestMe.enabled && latestMe.profile.token_exp>Date.now()/1000; }
+function scheduleControls() {
+  const mode=field('schedule-form','mode').value;
+  $('fixed-controls').hidden=mode!=='fixed'; $('random-controls').hidden=mode!=='random';
+}
+function render(me,fill) {
+  latestMe=me; csrf=me.csrf; const p=me.profile, s=me.schedule;
+  $('panel').hidden=false; $('web-login-panel').hidden=true; $('setup-panel').hidden=true; $('web-logout').hidden=false;
+  if(fill) {
+    for(const k of ['name','route','distance']) field('profile',k).value=p[k];
+    field('schedule-form','mode').value=!s.enabled?'off':s.mode;
+    if(s.mode==='random') {
+      const parts=s.clock.split('-'); field('schedule-form','start').value=parts[0]; field('schedule-form','end').value=parts[1];
+    } else field('schedule-form','fixed').value=s.clock;
+    scheduleControls();
   }
+  const valid=p.token_exp>Date.now()/1000;
+  $('summary').textContent='QQ '+me.qq+' · '+(p.masked||'校园账号未登录')+' · 校园认证'+(valid?'未过期，可自检':'需重新登录')+' · 网页会话至 '+when(me.session_expires);
+  $('quota').textContent=me.today.day+'：'+(me.today.occupied?'已有任务 #'+me.today.job.id+'（'+(states[me.today.job.state]||me.today.job.state)+'），当天不会重复提交。':'尚无占用当天额度的任务。');
+  $('backend-state').textContent='校园跑后台：'+(me.backend.fresh?'运行中':'状态待确认')+'。QQ 离线不会阻止网页操作。';
+  $('feature-alert').hidden=me.enabled; $('campus-alert').hidden=valid;
+  $('feature-alert').textContent=me.maintenance?'校园跑正在更新。网页登录仍有效，稍后即可继续操作。':'校园跑功能已由管理员关闭。可查看本地任务及管理网页密码，其他操作暂不可用。';
+  $('campus-alert').textContent='校园认证尚未建立或已失效，请在下方重新完成校园登录。网页登录仍有效。';
+  $('schedule-state').textContent='当前定时：'+(!s.enabled?'关闭':s.mode==='random'?'每日随机 '+s.clock:'每天 '+s.clock)+'（北京时间）'
+    +(s.planned_at?'；今日计划 '+when(s.planned_at):'')+'；状态：'+({off:'关闭',fixed:'固定时间',pending:'等待执行',queued:'排队中',running:'执行中',handled:'今日已处理',tomorrow:'明日起执行',waiting_plan:'等待生成计划'}[s.today_state]||s.today_state);
+  document.querySelectorAll('[data-feature]').forEach(n=>n.disabled=!me.enabled);
+  $('old-password-row').hidden=!me.has_password;
+  $('upload-preview-button').disabled=!me.enabled||!valid||!p.configured||me.today.occupied;
+  $('check').disabled=!canCampus(); $('records-refresh').disabled=!canCampus()||recordsBusy;
+  if(draft) {
+    const seconds=Math.max(0,Math.ceil(draft.expires_at-Date.now()/1000));
+    $('preview-deadline').textContent=seconds?'本次预览剩余 '+seconds+' 秒有效。':'本次预览已过期，请重新核对。';
+    $('upload-confirm').disabled=confirming||!seconds||!canCampus()||me.today.occupied;
+  }
+}
+async function loadJobs(page=jobsPage,data=null) {
+  if(!latestMe) return;
+  const result=data||await api('jobs?page='+page); jobsPage=result.page; jobsPages=result.pages;
+  $('jobs').replaceChildren();
+  for(const job of result.jobs) {
+    const card=node('article',''); card.className='job-card';
+    card.append(node('strong','#'+job.id+' · '+(states[job.state]||job.state)));
+    card.append(node('p','提交日 '+job.day+' · '+when(job.created)));
+    if(job.result) card.append(node('p',job.result));
+    const actions=node('div',''); actions.className='actions';
+    const detail=node('button','查看处理记录'); detail.type='button'; detail.className='quiet';
+    detail.onclick=async()=>{try {
+      const j=await api('jobs/'+job.id);
+      $('job-detail').hidden=false; $('job-detail').textContent='任务 #'+j.id+'\n状态：'+(states[j.state]||j.state)+'\n阶段：'+j.stage+'\n创建：'+when(j.created)+'\n更新：'+when(j.updated)+'\n结果：'+(j.result||'暂无额外说明');
+    } catch(e){say(e.message);} };
+    actions.append(detail);
+    if(latestMe.enabled&&(job.state==='queued'||job.state==='running'&&!['submitting','main_accepted','main_invalid'].includes(job.stage))) {
+      const cancel=node('button','取消任务'); cancel.type='button'; cancel.className='quiet'; cancel.disabled=cancelling.has(job.id);
+      cancel.onclick=async()=>{cancelling.add(job.id);cancel.disabled=true;try {
+        await api('jobs/'+job.id+'/cancel',{});say('任务 #'+job.id+' 已取消。');await refresh(false);
+      } catch(e){say(e.message);} finally{cancelling.delete(job.id);} };
+      actions.append(cancel);
+    }
+    card.append(actions); $('jobs').append(card);
+  }
+  if(!result.jobs.length) $('jobs').append(node('p','暂无任务。'));
+  $('jobs-page').textContent='第 '+jobsPage+'/'+jobsPages+' 页 · 共 '+result.total+' 条';
+  $('jobs-prev').disabled=jobsPage<=1; $('jobs-next').disabled=jobsPage>=jobsPages;
+}
+async function refresh(fill=false) {
+  if(refreshBusy) return;
+  refreshBusy=true;
+  try {
+    const me=await api('me'); render(me,fill);
+    if(jobsPage===1) await loadJobs(1,{jobs:me.jobs,page:1,pages:me.jobs_pages,total:me.jobs_total});
+    else await loadJobs(jobsPage);
+  } finally { refreshBusy=false; }
+}
+function startStatePoll() {
+  clearInterval(stateTimer);
+  stateTimer=setInterval(()=>{if(!document.hidden&&latestMe) refresh(false).catch(e=>say(e.message));},5000);
+}
+$('web-login-form').onsubmit=async e=>{
+  e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;
+  const password=field('web-login-form','password').value, qq=field('web-login-form','qq').value.trim();
+  field('web-login-form','password').value='';
+  try {await api('auth/login',{qq,password});await refresh(true);startStatePoll();say('网页登录成功。');}
+  catch(error){say(error.message);} finally{b.disabled=false;}
+};
+$('setup-form').onsubmit=async e=>{
+  e.preventDefault();const password=field('setup-form','password').value, repeat=field('setup-form','repeat').value;
+  if(password!==repeat){say('两次网页密码不一致。');return;}
+  const b=e.target.querySelector('button');b.disabled=true;const token=setupToken;e.target.reset();
+  try {await api('auth/setup',{token,password});setupToken='';await refresh(true);startStatePoll();say('网页密码已设置，可以随时使用QQ号和网页密码直接登录。');}
+  catch(error){say(error.message);} finally{b.disabled=false;}
+};
+$('web-logout').onclick=async()=>{try {await api('auth/logout',{});showLogin();say('已退出个人网页登录。');} catch(e){say(e.message);} };
+async function saveProfile() {
+  const name=field('profile','name').value.trim(), route=field('profile','route').value, distance=Number(field('profile','distance').value);
+  if(!name||name.length>40) throw Error('请填写1–40字的姓名。');
+  if(!Number.isInteger(distance)||distance<2000||distance>10000) throw Error('距离请填写2000–10000米的整数，例如2050。');
+  await api('profile',{name,route,distance});clearDraft();await refresh(false);
+}
+$('profile').onsubmit=async e=>{e.preventDefault();const b=e.target.querySelector('button');b.disabled=true;try{await saveProfile();say('个人参数已保存。');}catch(error){say(error.message);}finally{b.disabled=false;}};
+async function pollSchool() {
+  if(loginBusy||!loginId||!latestMe) return;loginBusy=true;
+  try {
+    const r=await api('login/state',{id:loginId});
+    say(r.message||({running:'校园登录处理中…',captcha:'请输入下方图片验证码。',dynamic:'请输入企业微信动态验证码。'}[r.status]||r.status));
+    $('challenge').hidden=!['captcha','dynamic'].includes(r.status);$('prompt').textContent=r.status==='dynamic'?'企业微信动态验证码':'图片验证码';
+    $('captcha').hidden=!r.image;if(r.image)$('captcha').src='data:image/png;base64,'+r.image;
+    if(['ok','error'].includes(r.status)) {
+      clearInterval(loginTimer);loginId='';$('login').querySelector('button').disabled=false;
+      if(r.status==='ok'){await refresh(false);say('校园账号登录成功。可先进行只读自检。');}
+    }
+  } catch(error){clearInterval(loginTimer);$('login').querySelector('button').disabled=false;say(error.message);}
+  finally{loginBusy=false;}
+}
+$('login').onsubmit=async e=>{
+  e.preventDefault();const b=e.target.querySelector('button'),username=field('login','username').value.trim(),password=field('login','password').value;
+  if(!username||username.length>64||/[\s\u0000-\u001f\u007f]/.test(username)){say('请填写完整学号，保留 U 等字母前缀。');return;}
+  if(!password||password.length>256){say('请填写校园密码。');return;}
+  b.disabled=true;field('login','password').value='';
+  try {
+    say('正在保存参数并开始校园认证…');await saveProfile();const data={username,password};
+    let result;try{result=await api('login',data);}finally{data.password='';}
+    loginId=result.id;clearInterval(loginTimer);loginTimer=setInterval(pollSchool,2000);await pollSchool();
+  }catch(error){say(error.message);b.disabled=false;}
+};
+$('challenge').onsubmit=async e=>{
+  e.preventDefault();const answer=field('challenge','answer').value.trim(),b=e.target.querySelector('button');
+  if(!answer){say('请填写验证码。');return;}b.disabled=true;
+  try{await api('login/state',{id:loginId,answer});field('challenge','answer').value='';$('challenge').hidden=true;say('验证码已提交，正在验证…');}
+  catch(error){say(error.message);}finally{b.disabled=false;}
+};
+$('check').onclick=async()=>{
+  $('check').disabled=true;
+  try{say('正在进行只读自检…');const r=await api('check',{});say(r.message+(r.in_sport_time===false?' 当前不在允许运动时段。':''));await refresh(false);}
+  catch(e){say(e.message);}finally{$('check').disabled=!canCampus();}
+};
+$('upload-form').onsubmit=async e=>{
+  e.preventDefault();const b=$('upload-preview-button');b.disabled=true;
+  try{
+    draft=await api('uploads/preview',{end_time:$('upload-end').value});
+    $('preview-content').textContent='账号：'+draft.account+'\n提交日：'+draft.submission_day+'（北京时间）\n路线：'+draft.route_label+'\n距离：'+draft.distance+'米\n运动结束时间：'+(draft.end_time||'默认运动记录时间')+'\n确认后立即排队上传。';
+    $('upload-preview').hidden=false;render(latestMe,false);say('请核对信息，确认后立即上传。');
+  }catch(error){clearDraft();say(error.message);}finally{if(latestMe)render(latestMe,false);}
+};
+$('upload-dismiss').onclick=()=>clearDraft();
+$('upload-confirm').onclick=async()=>{
+  if(!draft||confirming)return;confirming=true;$('upload-confirm').disabled=true;
+  try{const r=await api('uploads/confirm',{confirmation:draft.confirmation});clearDraft();jobsPage=1;say('校园跑任务 #'+r.job_id+' 已排队，可在下方查看结果。');await refresh(false);}
+  catch(error){clearDraft();say(error.message+' 请先查看任务列表，勿重复确认。');await refresh(false).catch(()=>{});}
+  finally{confirming=false;}
+};
+field('schedule-form','mode').onchange=scheduleControls;
+$('schedule-form').onsubmit=async e=>{
+  e.preventDefault();const mode=field('schedule-form','mode').value,b=e.target.querySelector('button');
+  const data={enabled:mode!=='off'};if(mode==='fixed')data.clock=field('schedule-form','fixed').value;
+  if(mode==='random')data.clock=field('schedule-form','start').value+'-'+field('schedule-form','end').value;
+  b.disabled=true;try{await api('schedule',data);await refresh(false);say('定时设置已保存。');}catch(error){say(error.message);}finally{b.disabled=false;}
+};
+$('jobs-prev').onclick=()=>loadJobs(jobsPage-1).catch(e=>say(e.message));
+$('jobs-next').onclick=()=>loadJobs(jobsPage+1).catch(e=>say(e.message));
+$('password-form').onsubmit=async e=>{
+  e.preventDefault();const password=field('password-form','password').value;
+  if(password!==field('password-form','repeat').value){say('两次网页密码不一致。');return;}
+  const old_password=field('password-form','old_password').value,b=e.target.querySelector('button');b.disabled=true;
+  try{await api('auth/password',{old_password,password});e.target.reset();showLogin();say('网页密码已保存，旧会话已退出，请重新登录。');}
+  catch(error){say(error.message);}finally{b.disabled=false;}
+};
+async function loadRecords(page=1,refreshData=false) {
+  if(recordsBusy||!canCampus())return;recordsBusy=true;
+  for(const id of ['records-refresh','records-prev','records-next'])$(id).disabled=true;
+  $('records-info').textContent='正在向学校查询本学期记录…';
+  try{
+    const r=await api('records',{page,refresh:refreshData});recordsPage=r.page;recordsPages=r.pages;
+    $('records-info').textContent='本学期：'+r.term.name+'（'+r.term.start.slice(0,10)+' 至 '+r.term.end.slice(0,10)+'）；共 '+r.total+' 条；查询时间：'+when(r.checked_at)+'（北京时间）'+(r.cached?'，最近缓存':'')+(r.notices||[]).join(' ');
+    $('records-page').textContent='第 '+r.page+'/'+r.pages+' 页';
+    $('records-summary').replaceChildren();$('records-list').replaceChildren();
+    if(r.summary){$('records-summary').append(node('strong',r.summary.tips||'本学期汇总'));for(const metric of r.summary.metrics)$('records-summary').append(node('p',metric.label+'：'+metric.value+' '+metric.unit));}
+    for(const row of r.records){
+      const card=node('article','');card.className='school-record';card.append(node('strong',row.begin_time||'时间未知'));
+      card.append(node('p',(row.distance_km===null?'—':row.distance_km)+' 公里 · '+(row.duration||'时长未知')+' · '+row.status_label));
+      if(row.valid_distance_km!==null)card.append(node('p','有效里程：'+row.valid_distance_km+' 公里'));
+      if(row.end_time)card.append(node('p','结束：'+row.end_time));if(row.reason)card.append(node('p','学校说明：'+row.reason));$('records-list').append(card);
+    }
+    if(!r.records.length)$('records-list').append(node('p','本学期暂无记录。'));
+  }catch(e){$('records-info').textContent='查询未成功：'+e.message+'。旧结果不代表当前状态。';}
+  finally{recordsBusy=false;$('records-refresh').disabled=!canCampus();$('records-prev').disabled=!canCampus()||recordsPage<=1;$('records-next').disabled=!canCampus()||recordsPage>=recordsPages;}
 }
 $('records-refresh').onclick=()=>loadRecords(1,true);
 $('records-prev').onclick=()=>loadRecords(recordsPage-1);
 $('records-next').onclick=()=>loadRecords(recordsPage+1);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&latestMe)refresh(false).catch(e=>say(e.message));});
+(async()=>{
+  const params=new URLSearchParams(location.hash.slice(1)),setup=params.get('setup'),token=params.get('token');
+  history.replaceState(null,'',location.pathname);
+  try{
+    if(setup){setupToken=setup;const info=await api('auth/setup/info',{token:setup});$('setup-account').textContent='为 QQ '+info.qq+' '+(info.purpose==='reset'?'重置':'设置')+'独立网页密码。';$('setup-panel').hidden=false;say('请设置仅用于校园跑网页的密码。');return;}
+    if(token)await api('exchange',{token});
+    await refresh(true);startStatePoll();say('个人管理页已就绪。');
+  }catch(error){showLogin();say(error.message);}
+})();

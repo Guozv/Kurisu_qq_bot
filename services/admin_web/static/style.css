@@ -836,3 +836,6 @@ h2 {
     transition: none !important;
   }
 }
+
+#sports-invite-form{display:grid;gap:10px;margin:20px 0;max-width:560px}#sports-invite-form input,#sports-setup-link{display:block;box-sizing:border-box;width:100%;padding:12px;border:1px solid #c9bdbc;border-radius:8px;font:inherit;background:#fff;color:#302d2d}.sports-account-row{padding:18px 0;border-bottom:1px solid #e5ddd5}.sports-account-row p{margin:6px 0}.sports-account-actions{display:flex;gap:10px;flex-wrap:wrap}#sports-link-panel{padding:16px;background:#f5ece8;border-radius:12px;margin:16px 0}#sports-admin-title{margin-bottom:12px}
+.sports-account-row{overflow-wrap:anywhere}

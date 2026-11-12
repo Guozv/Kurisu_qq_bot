@@ -23,8 +23,9 @@ from .login_errors import classify, details, MESSAGES
 
 
 class Login:
-    def __init__(self, qq, revision):
+    def __init__(self, qq, revision, session_token=None):
         self.qq, self.revision = qq, revision
+        self.session_token = session_token
         self.status = "running"
         self.image = ""
         self.message = ""
@@ -70,7 +71,7 @@ class Worker:
                 dynamic_code_callback=lambda message: entry.ask("dynamic"),
             )
             if result.success:
-                save_login(self.s, self.store, entry.qq, entry.revision, result, username)
+                save_login(self.s, self.store, entry.qq, entry.revision, result, username, entry.session_token)
                 entry.status = "ok"
                 entry.code = "ok"
                 entry.message = "登录成功。"
@@ -179,7 +180,13 @@ class Worker:
                     self.db.set_state("health", "hustrun", {"at": time.time(), "status": "ok"})
                     for key, entry in list(self.logins.items()):
                         user = self.store.user(entry.qq)
-                        if entry.expires < time.time() or not user or user["revision"] != entry.revision:
+                        session_valid = True
+                        if entry.session_token:
+                            try:
+                                self.store.session(entry.session_token)
+                            except HustError:
+                                session_valid = False
+                        if entry.expires < time.time() or not user or user["revision"] != entry.revision or not session_valid:
                             entry.answer = ""
                             entry.event.set()
                             self.logins.pop(key, None)
@@ -287,7 +294,7 @@ def create_app(s=None, db=None, *, records=None):
         ]
         if any(e.qq == qq for e in pending) or len(pending) >= 3:
             raise HTTPException(429, "已有登录在处理，请稍后。")
-        entry = Login(qq, user["revision"])
+        entry = Login(qq, user["revision"], data.get("session"))
         key = secrets.token_urlsafe(24)
         worker.logins[key] = entry
         asyncio.get_running_loop().run_in_executor(None, worker.login, entry, username, password)
@@ -298,7 +305,8 @@ def create_app(s=None, db=None, *, records=None):
         data = await request.json()
         session = worker.store.session(data.get("session", ""))
         entry = worker.logins.get(data.get("id"))
-        if not entry or entry.qq != session["qq"] or entry.expires < time.time():
+        if (not entry or entry.qq != session["qq"] or entry.expires < time.time()
+                or entry.session_token and entry.session_token != data.get("session")):
             raise HTTPException(404, "登录流程已过期。")
         if "answer" in data:
             if (
@@ -324,10 +332,10 @@ def create_app(s=None, db=None, *, records=None):
             worker.store.session(data.get("session", ""))
             return result
         except HustError:
-            raise HTTPException(401, "个人会话已失效，请从QQ获取新链接。") from None
+            return JSONResponse({"code": "web_session_expired", "detail": "网页会话已失效，请重新登录。"}, 401)
         except RecordsError as exc:
             status = (
-                401
+                409
                 if exc.code == "auth"
                 else 403
                 if exc.code in {"access", "scope"}
@@ -335,7 +343,7 @@ def create_app(s=None, db=None, *, records=None):
                 if exc.code == "page"
                 else 502
             )
-            return JSONResponse({"ok": False, "code": exc.code, "detail": str(exc)}, status_code=status)
+            return JSONResponse({"ok": False, "code": "campus_login_required" if exc.code == "auth" else exc.code, "detail": str(exc)}, status_code=status)
 
     @app.post("/check")
     async def check(request: Request):
@@ -374,6 +382,7 @@ def create_app(s=None, db=None, *, records=None):
                 report = await asyncio.to_thread(check_session, config_path)
         except Exception:
             return {"ok": False, "message": "自检请求失败，请稍后重试。"}
+        worker.store.session(data.get("session", ""))
         result = {
             k: report.get(k)
             for k in ("ok", "token_expired", "in_sport_time", "server_time", "http_status", "api_code")

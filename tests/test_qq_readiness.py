@@ -29,12 +29,16 @@ def setup_probe(tmp_path, monkeypatch, *, account=800, online=True, age=2, conne
         db.set_state("diagnostics", "onebot_connection", {"connected": connected, "at": time.time()})
 
     class FakeClient:
+        calls = []
         def __init__(self, settings):
             self.settings = settings
 
         async def call(self, action, params):
+            self.calls.append((action, params))
             if error:
                 raise error
+            if action == "get_stranger_info":
+                return {"user_id": self.settings.owner_qq}
             return {"user_id": account} if action == "get_login_info" else {"online": online}
 
     monkeypatch.setattr(qq_probe, "NapCatClient", FakeClient)

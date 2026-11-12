@@ -3,6 +3,7 @@ import asyncio
 import json
 import math
 import time
+import uuid
 
 import httpx
 
@@ -12,6 +13,56 @@ from packages.core.napcat import NapCatClient, SendRejected
 
 PROBE_TIMEOUT_SECONDS = 5
 TRANSPORT_MAX_AGE_SECONDS = 90
+NETWORK_TIMEOUT_SECONDS = 3
+NETWORK_SUCCESS_TTL = 60
+NETWORK_FAILURE_TTL = 10
+
+
+def _fresh(stamp, now, maximum):
+    return (isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+            and math.isfinite(stamp) and -5 <= now - stamp <= maximum)
+
+
+async def _network_check(settings, db, client, connection_at):
+    """A read-only forced network lookup; persist only bounded diagnostic codes."""
+    now = time.time()
+    target = settings.owner_qq or settings.bot_qq
+    identity = {"bot_id": settings.bot_qq, "target_id": target, "connection_at": connection_at}
+    lease = uuid.uuid4().hex
+    with db.transaction() as conn:
+        row = conn.execute("SELECT value FROM state WHERE namespace='diagnostics' AND key='qq_network_probe'").fetchone()
+        previous = json.loads(row[0]) if row else {}
+        matches = isinstance(previous, dict) and all(previous.get(k) == v for k, v in identity.items())
+        if matches:
+            ttl = NETWORK_SUCCESS_TTL if previous.get("outcome") == "ok" else NETWORK_FAILURE_TTL
+            if previous.get("outcome") in {"ok", "timeout", "unverified"} and _fresh(previous.get("at"), now, ttl):
+                return previous["outcome"]
+            if _fresh(previous.get("lease_started_at"), now, NETWORK_TIMEOUT_SECONDS + 2):
+                return "pending"
+        value = {**identity, "lease": lease, "lease_started_at": now}
+        conn.execute("INSERT INTO state VALUES('diagnostics','qq_network_probe',?) "
+                     "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value", (json.dumps(value),))
+    outcome = "unverified"
+    try:
+        async with asyncio.timeout(NETWORK_TIMEOUT_SECONDS):
+            data = await client.call("get_stranger_info", {"user_id": target, "no_cache": True})
+        account = data.get("user_id") if isinstance(data, dict) else None
+        if not isinstance(account, bool) and str(account) == str(target):
+            outcome = "ok"
+    except (TimeoutError, httpx.TimeoutException, httpx.NetworkError):
+        outcome = "timeout"
+    except (httpx.HTTPError, SendRejected, ValueError, TypeError, KeyError):
+        # A rejected lookup can be an API/permission problem; do not restart QQ for it.
+        outcome = "unverified"
+    finally:
+        with db.transaction() as conn:
+            row = conn.execute("SELECT value FROM state WHERE namespace='diagnostics' AND key='qq_network_probe'").fetchone()
+            current = json.loads(row[0]) if row else {}
+            if current.get("lease") == lease:
+                value = {**identity, "at": time.time(), "outcome": outcome}
+                conn.execute("UPDATE state SET value=? WHERE namespace='diagnostics' AND key='qq_network_probe'",
+                             (json.dumps(value),))
+    return outcome
 
 
 async def probe(settings, db):
@@ -61,6 +112,19 @@ async def probe(settings, db):
         return result("transport_stale", "qq_transport_not_observed")
     if age > TRANSPORT_MAX_AGE_SECONDS:
         return result("transport_stale", "qq_transport_stale")
+    # Heartbeats prove only the local OneBot socket is alive. A recent actual
+    # QQ message or a successful non-cached lookup is required for business readiness.
+    connection_at = connection.get("at", 0) if isinstance(connection, dict) else 0
+    incoming = db.get_state("diagnostics", "last_message_event", {})
+    if (isinstance(incoming, dict) and incoming.get("bot_id") == settings.bot_qq
+            and _fresh(incoming.get("at"), now, NETWORK_SUCCESS_TTL)
+            and incoming["at"] >= connection_at):
+        return result("online", "qq_online")
+    network = await _network_check(settings, db, client, connection_at)
+    if network == "timeout":
+        return result("network_unresponsive", "qq_network_timeout")
+    if network != "ok":
+        return result("network_unverified", "qq_network_check_pending" if network == "pending" else "qq_network_unverified")
     return result("online", "qq_online")
 
 

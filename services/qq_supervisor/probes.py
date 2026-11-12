@@ -185,6 +185,7 @@ class HostProbe:
         parsed = _objects(result.stdout)
         if len(parsed) != 1 or parsed[0].get("status") not in {
             "online", "wrong_account", "onebot_unreachable", "transport_stale", "not_configured",
+            "network_unresponsive", "network_unverified",
         }:
             return None
         return parsed[0]
@@ -266,6 +267,11 @@ class HostProbe:
             self._last_authenticated_at = self.clock()
         if onebot and onebot.get("status") == "wrong_account":
             return Probe("wrong_account", "account_mismatch", details=details)
+        if onebot and onebot.get("status") == "network_unresponsive":
+            return Probe("core_unhealthy", "qq_network_timeout", details=details)
+        if onebot and onebot.get("status") == "network_unverified":
+            reason = "qq_network_check_pending" if onebot.get("reason") == "qq_network_check_pending" else "qq_network_unverified"
+            return Probe("unknown", reason, details=details)
         # Trusted OneBot success is authoritative, even if WebUI is temporarily unreachable.
         if onebot and onebot.get("status") == "online" and onebot.get("ready") is True:
             if age is not None and age <= 90:

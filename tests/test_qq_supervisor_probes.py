@@ -109,6 +109,22 @@ async def test_account_mismatch_never_counts_as_online(tmp_path):
     assert result.kind == "wrong_account" and result.reason == "account_mismatch"
 
 
+async def test_cached_online_webui_cannot_override_dead_business_network(tmp_path):
+    probe, docker, _, _, _ = make_probe(tmp_path)
+    docker.onebot = {"ready": False, "status": "network_unresponsive", "reason": "qq_network_timeout"}
+    result = await probe.sample()
+    assert result.kind == "core_unhealthy" and result.reason == "qq_network_timeout"
+    assert result.details["napcat_running"] is True
+
+
+async def test_rejected_business_probe_remains_unknown_and_does_not_request_restart(tmp_path):
+    probe, docker, _, _, _ = make_probe(tmp_path)
+    docker.onebot = {"ready": False, "status": "network_unverified", "reason": "qq_network_unverified"}
+    result = await probe.sample()
+    assert result.kind == "unknown" and result.reason == "qq_network_unverified"
+    assert not any("restart" in command for command, _ in docker.calls)
+
+
 @pytest.mark.parametrize("phase", ["reconnecting", "initializing", "qrcode_scanned", "quick_login"])
 async def test_native_recovery_is_not_misclassified_as_core_crash(tmp_path, phase):
     probe, docker, _, _, _ = make_probe(tmp_path, status={

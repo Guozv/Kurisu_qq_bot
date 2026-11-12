@@ -70,6 +70,9 @@ def observe_event(db, settings, event):
     counts[post_type] = counts.get(post_type, 0) + 1
     db.set_state("diagnostics", "transport_counts", counts)
     db.set_state("diagnostics", "last_transport_event", row)
+    if (post_type == "message" and isinstance(event, MessageEvent)
+            and _number(getattr(event, "self_id", 0)) == settings.bot_qq):
+        db.set_state("diagnostics", "last_message_event", {**row, "bot_id": settings.bot_qq})
     if not is_owner(settings, event) or post_type not in {"message", "message_sent", "request"}:
         return
     owner_phase(db, settings, event, "received")

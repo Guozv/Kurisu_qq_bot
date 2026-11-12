@@ -294,6 +294,8 @@ SMTP 配置仅在宿主机 `secrets/qq-alert-mail.env` 中，权限须为 600，
 
 观测记录保留七天，报告中的无探测时间段计为未知，不计作在线。部署后先持续观察 48 小时，邮件送达及真实 QQ 收发需分别验收。服务端撤销登录授权时仍可能需要手机扫码；记录失效证据，不承诺永久免扫码。停止监管可执行 `systemctl --user stop kurisu-qq-supervisor.service`，QQ 和后台任务继续独立运行。
 
+QQ 心跳和 `get_status.online=true` 只能证明本地连接仍在。业务就绪还需要最近一分钟收到真实 QQ 消息，或对配置的主人账号完成一次 `get_stranger_info(no_cache=true)` 只读查询；成功缓存一分钟，失败缓存十秒，并发探测共用一次查询。持续网络超时显示 QQ 服务异常，沿用三次确认、90 秒原生恢复等待及每组件 30 分钟一次的恢复限制；接口拒绝或权限不明只显示待验证，不据此重启或认定授权失效。诊断只保存时间和状态码，不保存用户资料或聊天正文。
+
 ```bash
 docker compose ps
 docker compose exec qqbot python -m scripts.manage check

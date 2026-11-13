@@ -10,6 +10,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.group_history import GroupContext
 from packages.core.llm import LLMUnavailable
+from packages.core.media import PreparedMedia
 from packages.core.search_planner import _parse_plan, clean_source_footer, show_sources
 from packages.core.websearch import SearchBundle, SearchResult, SearchUnavailable
 
@@ -219,6 +220,30 @@ async def test_uncertain_identifier_is_not_replaced_with_a_similar_search_hit(tm
     answer = await chat.reply(ConversationScope(800, "private", 900), 900, "主人", "FluxionX27 是什么方法")
     assert "原文" in answer and "无法可靠确认" in answer
     assert len(search.calls) == 2 and len(model.calls) == 1
+
+
+@pytest.mark.parametrize("question,explicit", [
+    ("图片里的 Python 版本新闻是真的吗？", False),
+    ("Python 稳定版是什么", False),
+    ("图片说了什么", True),
+])
+async def test_images_preserve_external_fact_and_explicit_search_planning(tmp_path, question, explicit):
+    plan = ({"action": "clarify", "topic": None, "queries": [], "reason": "ambiguous"}
+            if explicit else PLAN)
+    chat, model, search, _ = setup(tmp_path, model=Model(plan))
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,c3ludGhldGlj"}}
+    answer = await chat.reply(ConversationScope(800, "private", 900), 900, "主人", question,
+                              prepared_media=PreparedMedia(images=(image,)),
+                              search_query=question if explicit else None)
+    decisions = [messages for messages, _ in model.calls if "SEARCH_PLAN_V1" in messages[0]["content"]]
+    assert len(decisions) == 1
+    payload = json.loads(decisions[0][-1]["content"])
+    assert payload["image_count"] == 1 and payload["force_search"] == explicit
+    assert "data:image" not in json.dumps(payload)
+    if explicit:
+        assert "要查哪个主题" in answer and not search.calls
+    else:
+        assert search.calls
 
 
 def test_source_presentation_and_legacy_footer_cleanup_do_not_destroy_links():

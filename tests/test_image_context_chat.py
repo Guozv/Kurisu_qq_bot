@@ -321,6 +321,32 @@ async def test_quoted_image_is_downloaded_then_used_with_current_speaker_and_quo
     assert "QUOTED-CAPTION" in json.dumps(messages, ensure_ascii=False)
 
 
+@pytest.mark.parametrize("kind,target,user", [("private", 900, 900), ("group", 100, 901)])
+@pytest.mark.parametrize("question", ["图片说了什么", "请识别截图文字", "这张图片里有什么？"])
+async def test_quote_reading_reaches_vision_even_when_text_only_planner_would_clarify(
+        tmp_path, kind, target, user, question):
+    _, llm, media, search, router = make_router(
+        tmp_path, llm_base_url="https://models.example.org/v1", llm_model="test", vision_model="test-vision")
+    router.message_images = RecordingResolver(refs=(MediaRef("image", "31"),), context="引用原图")
+    original_complete = llm.complete
+
+    async def ambiguous_planner(messages, **options):
+        if "SEARCH_PLAN_V1" in messages[0]["content"]:
+            llm.planner_calls.append(messages)
+            return json.dumps({"action": "clarify", "topic": None, "queries": [], "reason": "ambiguous"})
+        return await original_complete(messages, **options)
+
+    llm.complete = ambiguous_planner
+    answer = await router.handle(incoming(question, kind=kind, target_id=target, user_id=user,
+                                         reply_message_id=123))
+    assert "要查哪个主题" not in answer
+    assert llm.planner_calls == search.calls == []
+    assert len(media.calls) == 1
+    messages = last_generation(llm)
+    assert messages[-1]["content"][1] == image_for(31)
+    assert llm.calls[-1][1]["model"] == "test-vision"
+
+
 async def test_forward_only_message_can_start_image_chat_without_plain_text(tmp_path):
     _, llm, media, _, router = make_router(tmp_path)
     resolver = RecordingResolver(refs=(MediaRef("image", "13"),), context="转发聊天图片资料")

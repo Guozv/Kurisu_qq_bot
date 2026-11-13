@@ -14,7 +14,7 @@ from packages.core.search_planner import (
     NO_LIVE_POLICY, SearchPlan, clean_source_footer, fallback_query, plan_search,
     search_forbidden, show_sources, simple_chat, supports_exact_entity,
 )
-from packages.core.vision_query import needs_image_search, query_from_images
+from packages.core.vision_query import image_observation_request, needs_image_search, query_from_images
 from packages.core.search_query import needs_search_context
 from packages.core.group_context import (
     compact_group_summary,
@@ -106,6 +106,10 @@ class ChatService:
             return None, None
         enabled = self.db.get_state("features", "websearch", self.settings.websearch_enabled)
         forced = query is not None or should_search(text, allow_contextual=True)
+        # The text-only planner cannot inspect the image. A literal reading task
+        # must reach the vision model instead of becoming a missing search topic.
+        if images and not forced and image_observation_request(text):
+            return None, None
         if not enabled:
             return None, "联网搜索功能已关闭。" if query is not None or re.search(r"联网|上网|搜索|搜一下|查一下", text) else None
         if query is None and not self.settings.websearch_auto:
@@ -127,6 +131,7 @@ class ChatService:
                 plan = await plan_search(
                     self.llm, self.settings, search_text, history, kind=scope.kind, user_id=user_id,
                     force_search=forced, attachment_context=attachment_context, group_context=group_context,
+                    image_count=len(images),
                 )
             except (TimeoutError, LLMUnavailable):
                 plan = None

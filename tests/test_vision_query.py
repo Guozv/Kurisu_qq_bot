@@ -5,9 +5,27 @@ from types import SimpleNamespace
 import pytest
 
 from packages.core.llm import LLMUnavailable
-from packages.core.vision_query import needs_image_search, query_from_images
+from packages.core.vision_query import image_observation_request, needs_image_search, query_from_images
 
 IMAGE = {"type": "image_url", "image_url": {"url": "data:image/png;base64,c3ludGhldGlj"}}
+
+
+@pytest.mark.parametrize("text", [
+    "图片说了什么", "这张图片里有什么？", "请识别截图文字", "帮我看看这张图",
+    "解释引用图片的意思", "图里写的是什么", "翻译照片里的内容", "这张图左边是什么颜色",
+    "Describe this image", "What does this picture say?",
+])
+def test_literal_image_observation_is_not_an_external_fact_query(text):
+    assert image_observation_request(text)
+
+
+@pytest.mark.parametrize("text", [
+    "联网搜索图片说了什么", "图里这款相机最新价格", "图片里的新闻是真的吗？",
+    "核实截图内容", "这张图的出处是什么", "这张图中的产品什么时候发布",
+    "这张图片里的 Python 当前版本是多少", "英国首相是谁", "今天好累", None,
+])
+def test_image_reference_does_not_hide_search_or_fact_checking(text):
+    assert not image_observation_request(text)
 
 
 class LLM:

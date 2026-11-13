@@ -24,6 +24,24 @@ def needs_image_search(text):
     return True
 
 
+def image_observation_request(text):
+    """Recognize reading the supplied pixels, rather than researching an object."""
+    if not isinstance(text, str) or needs_image_search(text):
+        return False
+    if re.search(r"联网|上网|搜索|检索|出处|来源|官网|核实|真假|真的吗|辟谣|最新|实时|现价|现任|"
+                 r"当前.{0,6}(?:价格|版本)|什么时候|何时|\b(?:search|browse|latest|current|verify|source)\b", text, re.I):
+        return False
+    image = r"(?:图片|图像|截图|照片|相片|这张图|那张图|图里|图中|图上|image|picture|photo|screenshot)"
+    if not re.search(image, text, re.I):
+        return False
+    return bool(re.search(
+        image + r".{0,12}(?:(?:说|写|讲|显示|画|拍|表达|有|是).{0,6}(?:什么|啥|哪些|怎样)|"
+        r"意思|内容|文字|颜色|色块|细节|构图|翻译|转文字)|"
+        r"(?:看|读|解读|解释|描述|概括|总结|翻译|识别|提取|转写|分析).{0,12}" + image + r"|"
+        r"\b(?:describe|read|transcribe|translate|summarize)\b.{0,30}" + image + r"|"
+        r"\bwhat\b.{0,30}" + image, text, re.I))
+
+
 def _safe_query(query):
     if not isinstance(query, str):
         return None

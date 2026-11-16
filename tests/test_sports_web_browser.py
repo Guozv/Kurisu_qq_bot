@@ -62,6 +62,15 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
             return httpx.Response(200, json={"status": phase[0], "image": image, "message": ""})
         if request.url.path == "/check":
             return httpx.Response(200, json={"ok": True, "message": "只读自检通过。"})
+        if request.url.path == "/reviews":
+            with db.transaction() as c:
+                jobs = c.execute("SELECT j.* FROM hust_jobs j LEFT JOIN hust_job_reviews r ON r.job_id=j.id "
+                                 "WHERE j.qq=? AND j.state='accepted' AND r.job_id IS NULL", (user,)).fetchall()
+                for job in jobs:
+                    c.execute("INSERT INTO hust_job_reviews VALUES(?,?,?,?,?,'valid','有效','',?)",
+                              (job['id'], job['bot'], user, job['revision'], job['account'], time.time()))
+            return httpx.Response(200, json={"ok": True, "pending": len(jobs), "updated": len(jobs),
+                "unmatched": 0, "checked_at": time.time() if jobs else None})
         if request.url.path == "/records":
             return httpx.Response(200, json={"page": 1, "pages": 1, "total": 1, "checked_at": time.time(), "cached": False,
                 "term": {"name": "测试学期", "start": "2026-09-01", "end": "2027-02-01"}, "summary": None,
@@ -154,6 +163,15 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
             playwright.expect(page.locator("#status")).to_contain_text("已排队")
             page.locator("#jobs button", has_text="取消任务").click()
             playwright.expect(page.locator("#status")).to_contain_text("已取消")
+            with db.transaction() as c:
+                job = store.enqueue(900, c=c)
+                c.execute("UPDATE hust_jobs SET state='accepted',stage='main_accepted' WHERE id=?", (job,))
+            page.reload()
+            playwright.expect(page.locator('#jobs')).to_contain_text('学校审核：有效')
+            assert campus_calls.count('/reviews') == 1
+            page.locator('#reviews-refresh').click()
+            playwright.expect(page.locator('#reviews-info')).to_contain_text('没有需要重新查询')
+            assert campus_calls.count('/reviews') == 2
             page.locator("#records-refresh").click()
             page.locator("#records-list article").wait_for()
             assert page.locator("#records-list img").count() == 0
@@ -180,7 +198,7 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
             assert friend.evaluate("fetch('/api/sports/users').then(r=>r.status)") == 401
             assert friend.evaluate("fetch('/sports/api/jobs/1').then(r=>r.status)") == 404
             assert not errors, errors
-            assert all(path in {"/login", "/login/state", "/check", "/records"} for path in campus_calls)
+            assert all(path in {"/login", "/login/state", "/check", "/records", "/reviews"} for path in campus_calls)
             friend_context.close()
             context.close()
             browser.close()

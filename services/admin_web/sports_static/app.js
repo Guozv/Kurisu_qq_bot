@@ -1,15 +1,20 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const field = (form, name) => $(form).elements.namedItem(name);
-const states = {accepted:'提交成功，待学校审核', invalid:'记录无效', uncertain:'结果待确认，请核对学校记录',
+const states = {accepted:'提交成功', invalid:'记录无效', uncertain:'结果待确认，请核对学校记录',
   sensor_failed:'主记录成功，传感器补传失败', failed:'明确未提交', queued:'排队中', running:'处理中', cancelled:'已取消'};
 let csrf='', latestMe=null, setupToken='', draft=null, confirming=false, loginId='';
 let stateTimer=null, loginTimer=null, refreshBusy=false, loginBusy=false;
 let jobsPage=1, jobsPages=1, recordsPage=1, recordsPages=1, recordsBusy=false;
+let reviewsBusy=false;
 const cancelling=new Set();
 function say(text) { $('status').textContent=text; }
 function when(value) { return value ? new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}) : '—'; }
 function node(tag,text) { const n=document.createElement(tag); n.textContent=text; return n; }
+function jobLabel(job) {
+  return (states[job.state]||job.state)+(job.review?' · 学校审核：'+job.review.label:
+    ['accepted','sensor_failed'].includes(job.state)?' · 学校审核待查询':'');
+}
 function clearDraft() { draft=null; $('upload-preview').hidden=true; }
 function showLogin() {
   clearInterval(stateTimer); clearInterval(loginTimer); latestMe=null; csrf=''; loginId=''; setupToken='';
@@ -19,10 +24,11 @@ function showLogin() {
   for(const id of ['jobs','job-detail','records-list','records-summary']) $(id).replaceChildren();
   for(const id of ['summary','quota','schedule-state','backend-state']) $(id).textContent='';
   $('records-info').textContent='校园登录后可查询。'; jobsPage=1; recordsPage=1;
+  $('reviews-info').textContent='校园登录后可查询待审核结果。';
 }
 async function api(path,data) {
   const controller=new AbortController();
-  const timeout=setTimeout(()=>controller.abort(),['check','records'].includes(path)?85000:15000);
+  const timeout=setTimeout(()=>controller.abort(),['check','records','reviews'].includes(path)?85000:15000);
   try {
     const r=await fetch('/sports/api/'+path,{method:data===undefined?'GET':'POST',credentials:'same-origin',
       headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
@@ -72,6 +78,7 @@ function render(me,fill) {
   $('old-password-row').hidden=!me.has_password;
   $('upload-preview-button').disabled=!me.enabled||!valid||!p.configured||me.today.occupied;
   $('check').disabled=!canCampus(); $('records-refresh').disabled=!canCampus()||recordsBusy;
+  $('reviews-refresh').disabled=!canCampus()||reviewsBusy;
   if(draft) {
     const seconds=Math.max(0,Math.ceil(draft.expires_at-Date.now()/1000));
     $('preview-deadline').textContent=seconds?'本次预览剩余 '+seconds+' 秒有效。':'本次预览已过期，请重新核对。';
@@ -84,14 +91,18 @@ async function loadJobs(page=jobsPage,data=null) {
   $('jobs').replaceChildren();
   for(const job of result.jobs) {
     const card=node('article',''); card.className='job-card';
-    card.append(node('strong','#'+job.id+' · '+(states[job.state]||job.state)));
+    card.append(node('strong','#'+job.id+' · '+jobLabel(job)));
     card.append(node('p','提交日 '+job.day+' · '+when(job.created)));
-    if(job.result) card.append(node('p',job.result));
+    if(job.result&&job.result!=='学校审核结果请在校园跑应用查看。') card.append(node('p',job.result));
+    if(job.review) {
+      card.append(node('p','学校查询时间：'+when(job.review.checked_at)+'（北京时间）'));
+      if(job.review.reason)card.append(node('p','学校说明：'+job.review.reason));
+    }
     const actions=node('div',''); actions.className='actions';
     const detail=node('button','查看处理记录'); detail.type='button'; detail.className='quiet';
     detail.onclick=async()=>{try {
       const j=await api('jobs/'+job.id);
-      $('job-detail').hidden=false; $('job-detail').textContent='任务 #'+j.id+'\n状态：'+(states[j.state]||j.state)+'\n阶段：'+j.stage+'\n创建：'+when(j.created)+'\n更新：'+when(j.updated)+'\n结果：'+(j.result||'暂无额外说明');
+      $('job-detail').hidden=false; $('job-detail').textContent='任务 #'+j.id+'\n状态：'+jobLabel(j)+'\n阶段：'+j.stage+'\n创建：'+when(j.created)+'\n更新：'+when(j.updated)+'\n结果：'+(j.result||'暂无额外说明')+(j.review?'\n学校查询时间：'+when(j.review.checked_at)+'\n学校说明：'+(j.review.reason||'无'):'');
     } catch(e){say(e.message);} };
     actions.append(detail);
     if(latestMe.enabled&&(job.state==='queued'||job.state==='running'&&!['submitting','main_accepted','main_invalid'].includes(job.stage))) {
@@ -115,7 +126,20 @@ async function refresh(fill=false) {
     if(jobsPage===1) await loadJobs(1,{jobs:me.jobs,page:1,pages:me.jobs_pages,total:me.jobs_total});
     else await loadJobs(jobsPage);
   } finally { refreshBusy=false; }
+  if(fill)await refreshReviews();
 }
+async function refreshReviews() {
+  if(reviewsBusy||!canCampus())return;
+  reviewsBusy=true;$('reviews-refresh').disabled=true;$('reviews-info').textContent='正在向学校查询待审核任务…';
+  try {
+    const r=await api('reviews',{});await loadJobs(jobsPage);
+    $('reviews-info').textContent=!r.pending?'没有需要重新查询的待审核任务；已确认结果保留。':
+      '已核对 '+r.updated+' 条待审核任务'+(r.checked_at?'；查询时间：'+when(r.checked_at)+'（北京时间）':'')+
+      (r.unmatched?'；'+r.unmatched+' 条未能唯一匹配，保持待核对，不推断审核结果。':'。');
+  }catch(e){$('reviews-info').textContent='审核结果刷新失败：'+e.message+'。下方已有结果为上次查询，不代表最新状态。';}
+  finally{reviewsBusy=false;$('reviews-refresh').disabled=!canCampus();}
+}
+$('reviews-refresh').onclick=()=>refreshReviews();
 function startStatePoll() {
   clearInterval(stateTimer);
   stateTimer=setInterval(()=>{if(!document.hidden&&latestMe) refresh(false).catch(e=>say(e.message));},5000);

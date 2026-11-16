@@ -18,6 +18,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS hust_day ON hust_jobs(bot,account,day) WHERE s
 CREATE TABLE IF NOT EXISTS hust_schedule(bot INTEGER,qq INTEGER,day TEXT,PRIMARY KEY(bot,qq,day));
 CREATE TABLE IF NOT EXISTS hust_web_credentials(bot INTEGER,qq INTEGER,revision INTEGER NOT NULL,password_hash TEXT NOT NULL DEFAULT '',version INTEGER NOT NULL DEFAULT 1,locked INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(bot,qq));
 CREATE TABLE IF NOT EXISTS hust_web_failures(bot INTEGER,qq INTEGER,failures INTEGER NOT NULL DEFAULT 0,locked_until REAL NOT NULL DEFAULT 0,updated REAL NOT NULL,PRIMARY KEY(bot,qq));
+CREATE TABLE IF NOT EXISTS hust_job_reviews(job_id INTEGER PRIMARY KEY,bot INTEGER NOT NULL,qq INTEGER NOT NULL,revision INTEGER NOT NULL,account TEXT NOT NULL,status TEXT NOT NULL,label TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',checked_at REAL NOT NULL);
 """
 ROUTES = {"track": "操场", "stadium": "体育场", "hand": "手绘路线"}
 TERMINAL = {
@@ -416,14 +417,24 @@ class HustStore:
                 raise HustError("授权已失效。")
             total = c.execute("SELECT count(*) FROM hust_jobs WHERE bot=? AND qq=?", (self.bot, qq)).fetchone()[0]
             rows = c.execute("SELECT id,state,stage,result,created,updated,source,day FROM hust_jobs WHERE bot=? AND qq=? ORDER BY created DESC,id DESC LIMIT 20 OFFSET ?", (self.bot, qq, (page - 1) * 20)).fetchall()
-        return {"jobs": [dict(row) for row in rows], "page": page, "pages": max(1, (total + 19) // 20), "total": total}
+            jobs = [self._reviewed_job(row, qq, c) for row in rows]
+        return {"jobs": jobs, "page": page, "pages": max(1, (total + 19) // 20), "total": total}
+
+    def _reviewed_job(self, row, qq, c):
+        job = dict(row)
+        review = c.execute("SELECT r.status,r.label,r.reason,r.checked_at FROM hust_job_reviews r "
+                           "JOIN hust_jobs j ON j.id=r.job_id AND j.bot=r.bot AND j.qq=r.qq "
+                           "AND j.revision=r.revision AND j.account=r.account "
+                           "WHERE r.job_id=? AND r.bot=? AND r.qq=?", (job["id"], self.bot, qq)).fetchone()
+        job["review"] = dict(review) if review else None
+        return job
 
     def job(self, qq, job_id):
         with self.db.transaction() as c:
             if not self.user(qq, c):
                 raise HustError("授权已失效。")
             row = c.execute("SELECT id,state,stage,result,created,updated,source,day FROM hust_jobs WHERE bot=? AND qq=? AND id=?", (self.bot, qq, job_id)).fetchone()
-            return dict(row) if row else None
+            return self._reviewed_job(row, qq, c) if row else None
 
     def preview_upload(self, qq, end="", *, session=None):
         with self.db.transaction() as c:

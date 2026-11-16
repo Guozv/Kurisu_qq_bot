@@ -212,7 +212,7 @@ def install(app, root, config, settings, db, *, admin_auth=None):
         data["session"] = request.cookies.get(COOKIE, "")
         try:
             token = (Path(root) / "secrets/hustrun/service-token").read_text().strip()
-            async with httpx.AsyncClient(timeout=75 if path in {"/check", "/records"} else 10, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=75 if path in {"/check", "/records", "/reviews"} else 10, trust_env=False) as client:
                 response = await client.post("http://127.0.0.1:16420" + path, json=data, headers={"Authorization": "Bearer " + token})
             auth(request, write=True, enabled=True)
             value = response.json()
@@ -241,6 +241,10 @@ def install(app, root, config, settings, db, *, admin_auth=None):
     @app.post("/sports/api/records")
     async def school_records(request: Request):
         return await forward(request, "/records", {"page", "refresh"})
+
+    @app.post("/sports/api/reviews")
+    async def pending_reviews(request: Request):
+        return await forward(request, "/reviews", set())
 
     if admin_auth is not None:
         def admin_writable():

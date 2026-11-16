@@ -27,6 +27,7 @@ def setup(tmp_path, monkeypatch):
             return "1234567890", "synthetic-signature"
 
     monkeypatch.setattr("services.hustrun.records.PythonSigner", Signer)
+    monkeypatch.setattr("services.hustrun.reviews.PythonSigner", Signer)
     settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900)
     db = Database(settings.database_path)
     store = HustStore(settings, db)
@@ -330,3 +331,115 @@ async def test_no_current_term_never_falls_back_to_history(setup, terms):
         with pytest.raises(RecordsError) as failed:
             await RecordsService(store, client=client, auth_loader=lambda _: auth).query(900)
     assert failed.value.code == "term" and len(seen) == 1
+
+
+def review_job(store, settings, auth, day='2026-11-01', identifier='synthetic-sport-1'):
+    user = store.user(900)
+    with store.db.transaction() as c:
+        job_id = c.execute("INSERT INTO hust_jobs(bot,qq,revision,account,day,state,stage,payload,created,updated) "
+                           "VALUES(?,?,?,?,?,'accepted','main_accepted','{}',?,?)",
+                           (store.bot, 900, user['revision'], user['account'], day, time.time(), time.time())).lastrowid
+    folder = settings.data_dir / 'hustrun' / str(store.bot) / '900' / str(job_id)
+    folder.mkdir(parents=True)
+    (folder / 'session.json').write_text(json.dumps({'sport_id': identifier,
+        'record': {'sport_id': identifier, 'xh': auth.xh, 'coordinate': 'PRIVATE-GPS'}}))
+    return job_id
+
+
+async def test_pending_reviews_refetch_pending_only_and_keep_final_results(setup):
+    from services.hustrun.reviews import ReviewService
+    settings, db, store, auth, _ = setup
+    first = review_job(store, settings, auth)
+    second = review_job(store, settings, auth, '2026-11-02', 'synthetic-sport-2')
+    calls = []
+    pending = [True]
+    def response(request):
+        calls.append(request)
+        assert request.method == 'GET' and request.url.path.endswith('/sportlist')
+        return httpx.Response(200, json={'code': 200, 'data': [
+            row(sportId='synthetic-sport-1'),
+            row(2, sportId='synthetic-sport-2', checkStatus='0' if pending[0] else '1')]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        records = RecordsService(store, client=client, auth_loader=lambda _: auth)
+        service = ReviewService(store, records)
+        result = await service.refresh(900)
+        assert result['pending'] == 2 and result['updated'] == 2
+        assert store.job(900, first)['review']['status'] == 'valid'
+        assert store.job(900, second)['review']['status'] == 'pending'
+        saved = store.job(900, first)['review']
+        pending[0] = False
+        assert (await service.refresh(900))['pending'] == 1  # No five-second cache.
+        assert store.job(900, first)['review'] == saved
+        assert store.job(900, second)['review']['status'] == 'valid'
+        assert (await service.refresh(900))['pending'] == 0 and len(calls) == 2
+    assert all(j['state'] == 'accepted' for j in store.jobs_page(900)['jobs'])
+    with db.transaction() as c:
+        assert c.execute('SELECT count(*) FROM hust_jobs').fetchone()[0] == 2
+    assert 'PRIVATE-GPS' not in json.dumps(store.jobs_page(900))
+    assert 'synthetic-sport' not in json.dumps(store.jobs_page(900))
+
+
+@pytest.mark.parametrize('failure', ['missing', 'duplicate', 'foreign', 'network'])
+async def test_review_failures_never_invent_results_or_replay_upload(setup, failure):
+    from services.hustrun.reviews import ReviewService
+    settings, _, store, auth, _ = setup
+    job = review_job(store, settings, auth)
+    def response(request):
+        assert request.method == 'GET'
+        if failure == 'network':
+            raise httpx.ReadTimeout('synthetic sensitive detail')
+        rows = [] if failure == 'missing' else [row(sportId='synthetic-sport-1')]
+        if failure == 'duplicate':
+            rows *= 2
+        if failure == 'foreign':
+            rows[0]['xh'] = 'OTHER-USER'
+        return httpx.Response(200, json={'code': 200, 'data': rows})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        service = ReviewService(store, RecordsService(store, client=client, auth_loader=lambda _: auth))
+        if failure in {'foreign', 'network'}:
+            with pytest.raises(RecordsError):
+                await service.refresh(900)
+        else:
+            result = await service.refresh(900)
+            assert result['unmatched'] == 1 and result['updated'] == 0
+    assert store.job(900, job)['review'] is None
+    assert store.job(900, job)['state'] == 'accepted'
+
+
+async def test_concurrent_review_refreshes_coalesce_but_next_refresh_is_fresh(setup):
+    from services.hustrun.reviews import ReviewService
+    settings, _, store, auth, _ = setup
+    review_job(store, settings, auth)
+    calls = []
+    async def response(request):
+        calls.append(request)
+        await asyncio.sleep(.02)
+        return httpx.Response(200, json={'code': 200, 'data': [row(sportId='synthetic-sport-1', checkStatus='0')]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        service = ReviewService(store, RecordsService(store, client=client, auth_loader=lambda _: auth))
+        await asyncio.gather(*(service.refresh(900) for _ in range(5)))
+        assert len(calls) == 1
+        await service.refresh(900)
+        assert len(calls) == 2
+
+
+async def test_pending_review_endpoint_uses_personal_session_and_rechecks_revocation(setup, tmp_path, monkeypatch):
+    settings, db, store, _, _ = setup
+    secret = tmp_path / 'secrets/hustrun/service-token'
+    secret.parent.mkdir(parents=True)
+    secret.write_text('synthetic-service-token')
+    monkeypatch.chdir(tmp_path)
+    token = store.capability('session', 900, {'csrf': 'synthetic'})
+    calls = []
+    class Reviews:
+        async def refresh(self, qq):
+            calls.append(qq)
+            store.revoke(900)
+            return {'ok': True, 'private': 'MUST-NOT-LEAK'}
+    app = create_app(settings, db, reviews=Reviews())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        headers = {'Authorization': 'Bearer synthetic-service-token'}
+        assert (await client.post('/reviews', json={'session': token, 'qq': 901}, headers=headers)).status_code == 400
+        r = await client.post('/reviews', json={'session': token}, headers=headers)
+        assert r.status_code == 401 and 'MUST-NOT-LEAK' not in r.text
+        assert calls == [900]

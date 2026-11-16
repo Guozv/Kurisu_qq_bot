@@ -18,6 +18,7 @@ from packages.core.db import Database
 from packages.core.hustrun import HustStore, HustError
 from .runtime import save_login
 from .records import RecordsService, RecordsError
+from .reviews import ReviewService
 from .auth_watch import AuthWatch
 from .login_errors import classify, details, MESSAGES
 
@@ -238,11 +239,12 @@ class Worker:
                     await asyncio.gather(self.active, return_exceptions=True)
 
 
-def create_app(s=None, db=None, *, records=None):
+def create_app(s=None, db=None, *, records=None, reviews=None):
     s = s or Settings()
     db = db or Database(s.database_path)
     worker = Worker(s, db)
     records = records or RecordsService(worker.store)
+    reviews = reviews or ReviewService(worker.store, records)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -318,6 +320,25 @@ def create_app(s=None, db=None, *, records=None):
             entry.answer = data["answer"]
             entry.event.set()
         return entry.public()
+
+    @app.post("/reviews")
+    async def pending_reviews(request: Request):
+        from fastapi.responses import JSONResponse
+
+        data = await request.json()
+        if not isinstance(data, dict) or set(data) != {"session"}:
+            raise HTTPException(400, "查询参数不正确。")
+        try:
+            session = worker.store.session(data.get("session", ""))
+            result = await reviews.refresh(session["qq"])
+            worker.store.session(data.get("session", ""))
+            return result
+        except HustError:
+            return JSONResponse({"code": "web_session_expired", "detail": "网页会话已失效，请重新登录。"}, 401)
+        except RecordsError as exc:
+            status = 409 if exc.code == "auth" else 403 if exc.code in {"access", "scope"} else 502
+            return JSONResponse({"ok": False, "code": "campus_login_required" if exc.code == "auth" else exc.code,
+                                 "detail": str(exc)}, status_code=status)
 
     @app.post("/records")
     async def school_records(request: Request):

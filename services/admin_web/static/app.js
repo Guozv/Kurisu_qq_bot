@@ -89,7 +89,7 @@ async function request(path, options = {}) {
     headers.set("X-CSRF-Token", csrfToken);
   }
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 20000);
+  const timeout = window.setTimeout(() => controller.abort(), path === "/api/login-qr" ? 30000 : 20000);
   try {
     const response = await fetch(path, {
       ...options,
@@ -201,7 +201,8 @@ function renderStatus(data) {
     ? "online"
     : data.status || supervisor.status || "unknown";
   const needsLogin =
-    status === "reauth_required" || status === "session_invalidated";
+    status === "reauth_required" || status === "session_invalidated" || data.login_phase === "waiting_qrcode";
+  const generatingQr = data.login_phase === "generating_qrcode";
   const online = data.ready === true;
   const qqLoggedIn = online || status === "online";
   const warning = [
@@ -231,7 +232,9 @@ function renderStatus(data) {
   const badge = element("login-badge");
   badge.textContent = qqLoggedIn
     ? "已连接"
-    : needsLogin
+    : generatingQr
+      ? "正在生成二维码"
+      : needsLogin
       ? "需要手机确认"
       : "检查连接中";
   badge.className = `badge ${qqLoggedIn ? "online" : warning ? "warning" : ""}`;
@@ -239,7 +242,9 @@ function renderStatus(data) {
     ? "QQ 已登录，聊天与后台通知可继续收发。"
     : qqLoggedIn
       ? "QQ 已登录，正在等待机器人消息连接恢复。"
-      : needsLogin
+      : generatingQr
+        ? "QQ 登录端正在生成二维码。若长时间没有变化，登录端可能卡住，重复点击不会加快生成。"
+        : needsLogin
         ? `请用机器人 QQ ${data.bot_qq || ""} 扫描下方二维码，并在手机确认登录。`
         : "请留意连接状态。需要重新授权时，可在此获取登录二维码。";
   element("qr-placeholder-text").textContent = qqLoggedIn

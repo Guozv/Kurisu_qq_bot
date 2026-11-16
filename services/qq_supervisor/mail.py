@@ -73,7 +73,8 @@ class LoginQR:
             raise ValueError("Invalid QQ login generation time")
 
 
-QR_REASONS = {"already_online", "qr_unavailable", "qr_refresh_failed", "qr_read_failed",
+QR_CAPTURE_TIMEOUT_SECONDS = 25
+QR_REASONS = {"already_online", "qr_unavailable", "qr_generating", "qr_refresh_failed", "qr_read_failed",
               "qr_invalid", "qr_stale", "qr_timeout", "qr_wrong_account", "qr_unauthorized"}
 
 
@@ -312,7 +313,7 @@ class MailDispatcher:
     async def _fresh_qr(self):
         try:
             value = self.qr_provider()
-            qr = await asyncio.wait_for(value, timeout=15) if inspect.isawaitable(value) else value
+            qr = await asyncio.wait_for(value, timeout=QR_CAPTURE_TIMEOUT_SECONDS) if inspect.isawaitable(value) else value
             if not isinstance(qr, LoginQR):
                 raise QrUnavailable("qr_invalid")
             age = self.clock() - qr.generated_at

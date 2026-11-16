@@ -403,7 +403,7 @@ async def test_qr_refresh_is_serialized_limited_and_expires(tmp_path):
 
 
 @pytest.mark.parametrize("reason", ["already_online", "qr_wrong_account", "qr_stale", "qr_unauthorized",
-                                   "qr_refresh_failed", "qr_timeout"])
+                                   "qr_refresh_failed", "qr_timeout", "qr_generating"])
 async def test_qr_failure_produces_safe_actionable_error_and_clears_previous_image(tmp_path, reason):
     async def provider():
         raise QrUnavailable(reason)
@@ -424,6 +424,19 @@ async def test_online_status_clears_qr_before_further_image_requests(tmp_path):
     with pytest.raises(HTTPException) as error:
         backend.qr_image()
     assert error.value.status_code == 404
+
+
+@pytest.mark.parametrize("phase,expected", [("waiting_qrcode", "waiting_qrcode"),
+                                          ("generating_qrcode", "generating_qrcode"),
+                                          ("synthetic-private-value", "unknown")])
+async def test_status_exposes_only_known_login_phases(tmp_path, phase, expected):
+    class PhaseProbe:
+        async def sample(self):
+            return Probe("reconnecting", "native_recovery_in_progress", details={"login_phase": phase})
+    backend, _, _ = make_backend(tmp_path, probe=PhaseProbe())
+    result = await backend.status()
+    assert result["login_phase"] == expected
+    assert "synthetic-private-value" not in json.dumps(result)
 
 
 def test_prepare_credentials_are_private_idempotent_and_resettable(tmp_path):

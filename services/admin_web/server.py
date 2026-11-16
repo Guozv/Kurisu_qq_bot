@@ -111,6 +111,11 @@ class AdminBackend:
                              "websearch": self.db.get_state("features", "websearch", self.settings.websearch_enabled),
                              "speech": self.settings.speech_enabled},
             }
+            phase = sample.details.get("login_phase")
+            self.cached_status["login_phase"] = phase if phase in {
+                "ready", "offline", "waiting_qrcode", "generating_qrcode", "qrcode_scanned",
+                "reconnecting", "quick_login", "quick_logging_in", "logging_in", "initializing",
+            } else "unknown"
             self.checked_at = now
             if sample.kind == "online":
                 self.qr = None
@@ -129,6 +134,9 @@ class AdminBackend:
                 messages = {"already_online": "机器人已登录，正在更新连接状态。",
                             "qr_wrong_account": "当前 QQ 账号与机器人账号不符，请检查服务器配置。",
                             "qr_stale": "登录状态已变化，请稍后重新刷新。",
+                            "qr_generating": "QQ 登录端正在生成二维码，请等待后重试；若长期不变，说明登录端卡住，需要恢复连接端。",
+                            "qr_timeout": "等待 QQ 登录端生成二维码超时，请稍后重试。",
+                            "qr_refresh_failed": "QQ 登录端未返回新的二维码，请稍后重试。",
                             "qr_unauthorized": "登录管理连接失败，请检查服务器配置。"}
                 raise HTTPException(409, messages.get(exc.reason, "暂时无法获取二维码，请稍后刷新。")) from None
             return {"ok": True, "generated_at": self.qr.generated_at, "expires_at": self.qr.generated_at + 120}

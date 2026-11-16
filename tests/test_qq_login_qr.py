@@ -210,3 +210,21 @@ async def test_timeout_discards_private_error_text(tmp_path):
         await provider()
     assert error.value.reason == "qr_timeout"
     assert SECRET not in str(error.value)
+
+
+async def test_native_refresh_waits_longer_than_its_ten_second_generation_window(tmp_path):
+    backend = Backend()
+    result = await make_provider(tmp_path, backend)()
+    assert result.png.startswith(b'\x89PNG')
+    refresh = next(r for r in backend.requests if r.url.path.endswith('/RefreshQRcode'))
+    assert refresh.extensions['timeout']['read'] > 10
+    reads = [r for r in backend.requests if r.url.path.endswith('/CheckLoginStatus')]
+    assert all(r.extensions['timeout']['read'] == 3 for r in reads)
+
+
+async def test_generating_phase_reports_specific_state_without_invalidating_pending_qr(tmp_path):
+    backend = Backend(states=[offline(loginPhase='generating_qrcode')])
+    with pytest.raises(QrUnavailable) as error:
+        await make_provider(tmp_path, backend)()
+    assert error.value.reason == 'qr_generating'
+    assert backend.refresh_calls == 0

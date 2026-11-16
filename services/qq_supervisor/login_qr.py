@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 from dotenv import dotenv_values
 
-from .mail import LoginQR, QrUnavailable
+from .mail import LoginQR, QrUnavailable, QR_CAPTURE_TIMEOUT_SECONDS
 
 LOGIN_HOSTS = {"txz.qq.com", "ptlogin2.qq.com", "ssl.ptlogin2.qq.com", "xui.ptlogin2.qq.com"}
 BUSY_PHASES = {"reconnecting", "quick_login", "quick_logging_in", "logging_in", "initializing",
@@ -79,7 +79,8 @@ class LoginQRProvider:
                     raise QrUnavailable("qr_unauthorized")
                 self._credential = body["data"]["Credential"]
             response = await client.post(endpoint, json={},
-                                         headers={"Authorization": "Bearer " + self._credential})
+                                         headers={"Authorization": "Bearer " + self._credential},
+                                         timeout=15 if endpoint.endswith("RefreshQRcode") else 3)
             try:
                 body = response.json()
             except ValueError:
@@ -112,7 +113,11 @@ class LoginQRProvider:
                     raise QrUnavailable("already_online")
             # An unidentified logged-in account cannot close the expected bot's incident.
             raise QrUnavailable("qr_unavailable")
-        if state.get("qrLoginAccepted") is True or state.get("loginPhase") in BUSY_PHASES:
+        if state.get("qrLoginAccepted") is True:
+            raise QrUnavailable("qr_unavailable")
+        if state.get("loginPhase") == "generating_qrcode":
+            raise QrUnavailable("qr_generating")
+        if state.get("loginPhase") in BUSY_PHASES:
             raise QrUnavailable("qr_unavailable")
         return state
 
@@ -146,7 +151,7 @@ class LoginQRProvider:
 
     async def __call__(self):
         try:
-            async with asyncio.timeout(12):
+            async with asyncio.timeout(QR_CAPTURE_TIMEOUT_SECONDS):
                 return await self._capture()
         except QrUnavailable:
             raise

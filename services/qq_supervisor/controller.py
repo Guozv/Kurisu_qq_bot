@@ -236,7 +236,10 @@ class RecoveryController:
         if age >= self.policy.native_grace and not self.engine.get("reauth_latched"):
             if sample.kind == "transport_down":
                 self._start_action("qqbot", now)
-            elif sample.kind == "core_unhealthy":
+            elif sample.kind == "core_unhealthy" and sample.reason != "qq_network_timeout":
+                # A forced profile lookup can time out while the QQ process and
+                # heartbeat remain alive. It is not sufficient evidence to tear
+                # down the native login session. Keep diagnostics and alerts.
                 self._start_action("napcat", now)
         self._save_engine()
         return self._publish(sample.kind, sample.reason, now, probe_status=sample.kind)

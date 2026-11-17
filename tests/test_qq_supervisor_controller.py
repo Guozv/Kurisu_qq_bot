@@ -392,3 +392,28 @@ async def test_stale_or_future_revocation_events_cannot_override_authenticated_s
     assert "reauth_required" not in [kind for _, kind in mail.queued]
     assert adapter.restarts == []
     await controller.close()
+
+
+async def test_profile_lookup_timeouts_alert_without_restarting_native_session(setup):
+    db, _, adapter, mail, controller = setup
+    for at in (1000, 1015, 1030, 1090, 1120, 1300, 3000):
+        status = await step(setup, at, 'core_unhealthy', 'qq_network_timeout')
+    assert status['status'] == 'core_unhealthy'
+    assert status['reason'] == 'qq_network_timeout'
+    assert adapter.restarts == []
+    assert table(db, 'qq_recovery_events') == []
+    assert [kind for _, kind in mail.queued] == ['offline']
+    await controller.close()
+    restarted = RecoveryController(db, adapter, mail, clock=lambda: 4000)
+    await restarted.tick()
+    await asyncio.sleep(0)
+    assert adapter.restarts == []
+    await restarted.close()
+
+
+async def test_confirmed_native_container_failure_still_recovers(setup):
+    _, _, adapter, _, controller = setup
+    for at in (1000, 1015, 1030, 1090):
+        await step(setup, at, 'core_unhealthy', 'napcat_not_running')
+    assert adapter.restarts == ['napcat']
+    await controller.close()

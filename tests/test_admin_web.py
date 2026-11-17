@@ -479,3 +479,21 @@ async def test_native_online_flag_does_not_claim_business_readiness_when_qr_is_r
     assert failure.value.status_code == 409
     assert '实际消息连接未就绪' in failure.value.detail
     assert '正在更新连接状态' not in failure.value.detail
+
+
+async def test_manual_recovery_route_requires_admin_origin_and_csrf(web):
+    from types import SimpleNamespace
+    app, backend, _ = web
+    calls=[]
+    async def begin():
+        calls.append('explicit')
+        return {'ok':True,'status':'running'}
+    backend.recovery=SimpleNamespace(begin=begin)
+    async with client_for(app) as client:
+        assert (await client.post('/api/recover-qq',headers={'Origin':ORIGIN})).status_code==401
+        csrf=await login(client)
+        assert (await client.post('/api/recover-qq',headers={'Origin':ORIGIN})).status_code==403
+        assert (await client.post('/api/recover-qq',headers={'Origin':'https://evil.example','X-CSRF-Token':csrf})).status_code==403
+        response=await client.post('/api/recover-qq',headers={'Origin':ORIGIN,'X-CSRF-Token':csrf})
+        assert response.status_code==200 and response.json()['status']=='running'
+    assert calls==['explicit']

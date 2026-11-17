@@ -145,6 +145,9 @@ class RecoveryController:
             return
         if self.action_task is not None:
             return
+        manual = self.db.get_state('qq_supervisor', 'manual_recovery', {})
+        if manual and now - manual.get('at', 0) < self.policy.restart_cooldown and (service == 'napcat' or manual.get('status') == 'running'):
+            return
         maintenance = self.db.get_state("qq_supervisor", "maintenance", {})
         if maintenance.get("until", 0) > now:
             return

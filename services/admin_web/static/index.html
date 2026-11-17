@@ -7,7 +7,7 @@
     <meta name="referrer" content="no-referrer" />
     <title>Kurisu · QQ 管理</title>
     <link rel="stylesheet" href="/static/style.css" />
-    <script src="/static/app.js?v=qq-network-state3" defer></script>
+    <script src="/static/app.js?v=manual-recovery1" defer></script>
   </head>
   <body>
     <div class="ambient" aria-hidden="true"></div>
@@ -148,6 +148,9 @@
               获取登录二维码
             </button>
             <p id="qr-message" class="qr-message" role="status" hidden></p>
+            <button id="recover-qq" class="button button-full" type="button" disabled>恢复 QQ 连接端（可能需要重新扫码）</button>
+            <p class="muted">仅在连接端异常时使用。会重启本项目QQ连接，保留登录缓存；1分钟内最多人工恢复一次，处理期间禁止重复操作。</p>
+            <p id="recover-message" class="qr-message" role="status" hidden></p>
             <ol class="scan-steps">
               <li>获取二维码</li>
               <li>用机器人 QQ 扫码</li>

@@ -6,6 +6,7 @@ let authenticated = false;
 let statusPending = false;
 let lastStatus = null;
 let qrRequestPending = false;
+let recoverPending = false;
 let qrExpiryTimer = null;
 
 const states = {
@@ -107,10 +108,10 @@ async function request(path, options = {}) {
       );
     }
     if (!response.ok) {
-      if (response.status === 429) throw new Error("操作较频繁，请稍后再试。");
+      if (response.status === 429 && path !== "/api/recover-qq") throw new Error("操作较频繁，请稍后再试。");
       if (response.status === 403)
         throw new Error("操作验证已过期，请重新登录管理页。");
-      if (path.startsWith("/api/login-qr") || path.startsWith("/api/sports/")) {
+      if (path.startsWith("/api/login-qr") || path.startsWith("/api/sports/") || path === "/api/recover-qq") {
         const failure = await response.json().catch(() => ({}));
         const message =
           typeof failure.detail === "string" && failure.detail.length <= 200
@@ -255,7 +256,14 @@ function renderStatus(data) {
   element("qr-placeholder-text").textContent = qqLoggedIn
     ? "QQ 已登录"
     : "需要登录时，点击下方按钮获取二维码";
-  element("refresh-qr").disabled = qqLoggedIn || qrRequestPending;
+  const recovery = data.manual_recovery || {};
+  const recovering = recoverPending || recovery.status === 'running';
+  element('recover-qq').disabled = recovering || qqLoggedIn || status !== 'core_unhealthy';
+  element('recover-qq').textContent = recovering ? '正在恢复 QQ 连接端…' : '恢复 QQ 连接端（可能需要重新扫码）';
+  if(recovery.status) showMessage('recover-message', recovery.status === 'running' ? '正在重启连接端，请勿重复操作。' :
+    recovery.status === 'completed' ? '上次恢复操作完成于 '+dateTime(recovery.finished_at)+'。当前是否可用请查看连接状态；需要登录时请获取二维码。' :
+    '上次恢复未确认成功，请核对当前连接状态。恢复不会自动重复执行。');
+  element("refresh-qr").disabled = qqLoggedIn || qrRequestPending || recovering;
   element("refresh-qr").textContent = qqLoggedIn
     ? "QQ 已登录"
     : qrRequestPending
@@ -460,3 +468,15 @@ element('sports-feature').onclick=async()=>{
   try{await sportsPost('feature',{enabled:!sportsEnabled});await loadSportsAccounts();sportsMessage('校园跑总开关已更新。');}
   catch(error){if(authenticated)showMessage('sports-admin-error',error.message);}finally{b.disabled=false;}
 };
+
+// Explicit administrator action; never follows a polling failure automatically.
+element('recover-qq').addEventListener('click', async () => {
+  if(recoverPending || !authenticated) return;
+  recoverPending=true; element('recover-qq').disabled=true; clearQr();
+  showMessage('recover-message','正在提交恢复请求…');
+  try {
+    const response=await request('/api/recover-qq',{method:'POST'}); await response.json();
+    showMessage('recover-message','恢复已开始，请等待连接状态更新；需要时再获取二维码。');
+  } catch(error) { if(authenticated) showMessage('recover-message',error.message); }
+  finally { recoverPending=false; await refreshStatus(); }
+});

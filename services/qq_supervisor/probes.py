@@ -344,7 +344,7 @@ class HostProbe:
             return Probe("reconnecting", "qq_temporarily_offline", source_at=last_transport, details=details)
         return Probe("unknown", "login_state_unknown", details=details)
 
-    async def restart(self, service: str) -> bool:
+    async def restart(self, service: str, *, manual_id=None) -> bool:
         if service not in {"qqbot", "napcat"}:
             raise ValueError("Only project qqbot or napcat may be restarted")
         lock = None
@@ -365,6 +365,19 @@ class HostProbe:
             until = _timestamp(maintenance.get("until", 0)) if isinstance(maintenance, dict) else None
             if until is None or until > self.clock():
                 return False
+            manual = self.db.get_state('qq_supervisor', 'manual_recovery', {})
+            if service == 'napcat' and manual and self.clock() - manual.get('at', 0) < 1800:
+                if manual_id is None or manual.get('id') != manual_id:
+                    return False
+            if manual_id is not None:
+                if manual.get('id') != manual_id or manual.get('status') != 'running':
+                    return False
+                login, _ = await self._webui()
+                if login and (login.get('qrLoginAccepted') is True or login.get('loginPhase') in {'qrcode_scanned', 'initializing', 'logging_in'}):
+                    return False
+                live = await self.sample()
+                if live.kind != 'core_unhealthy' or live.details.get('login_phase') in {'qrcode_scanned', 'initializing', 'logging_in'}:
+                    return False
             result = await self.runner(self.compose + ["restart", service], timeout=90)
             return result.returncode == 0
         except (OSError, TimeoutError):

@@ -27,6 +27,7 @@ from services.qq_supervisor.mail import QrUnavailable
 from services.qq_supervisor.probes import HostProbe
 
 from .auth import SESSION_SECONDS, BrowserSessions, LoginBudget, valid_password_hash, verify_password
+from .recovery import ManualRecovery
 
 COOKIE_NAME = "__Host-kurisu_admin"
 STATIC = Path(__file__).with_name("static")
@@ -81,12 +82,13 @@ class AdminBackend:
         self.status_lock, self.qr_lock = asyncio.Lock(), asyncio.Lock()
         self.cached_status, self.checked_at = None, 0
         self.qr, self.last_qr_attempt = None, 0
+        self.recovery = ManualRecovery(db, self.probe, self.status, clock)
 
     async def status(self):
         async with self.status_lock:
             now = self.clock()
             if self.cached_status and 0 <= now - self.checked_at < 5:
-                return self.cached_status
+                return {**self.cached_status, 'manual_recovery': self.recovery.status()}
             sample = await self.probe.sample()
             sup = supervisor_status(self.db)
             if now - sup.get("at", 0) > 60:
@@ -119,7 +121,7 @@ class AdminBackend:
             self.checked_at = now
             if sample.kind == "online":
                 self.qr = None
-            return self.cached_status
+            return {**self.cached_status, 'manual_recovery': self.recovery.status()}
 
     async def refresh_qr(self):
         async with self.qr_lock:
@@ -134,7 +136,7 @@ class AdminBackend:
                 if exc.reason == "already_online":
                     current = await self.status()
                     if not current["ready"]:
-                        raise HTTPException(409, "QQ 本地仍标记为已登录，但实际消息连接未就绪；请查看连接异常原因，等待连接恢复。此时不能重新生成登录二维码。") from None
+                        raise HTTPException(409, "QQ 本地仍标记为已登录，但实际消息连接未就绪；可点击“恢复 QQ 连接端”，恢复后再按提示扫码。此时不能重新生成登录二维码。") from None
                 messages = {"already_online": "机器人已登录，正在更新连接状态。",
                             "qr_wrong_account": "当前 QQ 账号与机器人账号不符，请检查服务器配置。",
                             "qr_stale": "登录状态已变化，请稍后重新刷新。",
@@ -251,6 +253,14 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     @app.post("/api/login-qr", dependencies=[Depends(authenticated)])
     async def login_qr():
         return await backend.refresh_qr()
+
+    @app.post('/api/recover-qq', dependencies=[Depends(authenticated)])
+    async def recover_qq():
+        backend.checked_at = 0
+        result = await backend.recovery.begin()
+        backend.qr = None
+        backend.checked_at = 0
+        return result
 
     @app.get("/api/login-qr.png", dependencies=[Depends(authenticated)])
     async def login_qr_image():

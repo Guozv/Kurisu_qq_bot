@@ -417,3 +417,12 @@ async def test_confirmed_native_container_failure_still_recovers(setup):
         await step(setup, at, 'core_unhealthy', 'napcat_not_running')
     assert adapter.restarts == ['napcat']
     await controller.close()
+
+
+async def test_manual_recovery_budget_blocks_automatic_native_restart(setup):
+    db,_,adapter,_,controller=setup
+    db.set_state('qq_supervisor','manual_recovery',{'at':1000,'status':'running','id':'test'})
+    for at in (1000,1015,1030,1090,1300):
+        await step(setup,at,'core_unhealthy','napcat_not_running')
+    assert adapter.restarts==[]
+    await controller.close()

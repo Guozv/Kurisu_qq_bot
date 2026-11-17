@@ -467,3 +467,23 @@ async def test_symlink_recovery_lock_never_opens_external_target(tmp_path):
     assert await probe.restart("napcat") is False
     assert docker.calls == []
     assert external.read_text() == "leave unchanged"
+
+
+async def test_manual_recovery_lease_blocks_automatic_adapter_restart(tmp_path):
+    probe,docker,db,_,_=make_probe(tmp_path)
+    db.set_state('qq_supervisor','manual_recovery',{'at':NOW,'status':'running','id':'explicit'})
+    assert not await probe.restart('napcat')
+    assert not await probe.restart('napcat',manual_id='wrong')
+    assert not await probe.restart('napcat',manual_id='explicit')  # QQ is now healthy.
+    assert not any('restart' in args for args,_ in docker.calls)
+    docker.onebot={'ready':False,'status':'network_unresponsive','reason':'qq_network_timeout'}
+    assert await probe.restart('napcat',manual_id='explicit')
+    assert sum('restart' in args for args,_ in docker.calls)==1
+
+
+async def test_manual_recovery_checks_native_confirmation_even_if_business_probe_times_out(tmp_path):
+    probe,docker,db,_,_=make_probe(tmp_path,status={'isLogin':False,'coreReady':False,'loginPhase':'qrcode_scanned','qrLoginAccepted':True})
+    docker.onebot={'ready':False,'status':'network_unresponsive','reason':'qq_network_timeout'}
+    db.set_state('qq_supervisor','manual_recovery',{'at':NOW,'status':'running','id':'explicit'})
+    assert not await probe.restart('napcat',manual_id='explicit')
+    assert not any('restart' in args for args,_ in docker.calls)

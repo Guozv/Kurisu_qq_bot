@@ -203,6 +203,7 @@ function renderStatus(data) {
   const needsLogin =
     status === "reauth_required" || status === "session_invalidated" || data.login_phase === "waiting_qrcode";
   const generatingQr = data.login_phase === "generating_qrcode";
+  const networkUnresponsive = !data.ready && data.reason === "qq_network_timeout";
   const online = data.ready === true;
   const qqLoggedIn = online || status === "online";
   const warning = [
@@ -232,7 +233,9 @@ function renderStatus(data) {
   const badge = element("login-badge");
   badge.textContent = qqLoggedIn
     ? "已连接"
-    : generatingQr
+    : networkUnresponsive
+      ? "QQ 收发异常"
+      : generatingQr
       ? "正在生成二维码"
       : needsLogin
       ? "需要手机确认"
@@ -242,7 +245,9 @@ function renderStatus(data) {
     ? "QQ 已登录，聊天与后台通知可继续收发。"
     : qqLoggedIn
       ? "QQ 已登录，正在等待机器人消息连接恢复。"
-      : generatingQr
+      : networkUnresponsive
+        ? "QQ 登录标记仍在，但实际网络请求无响应。需要恢复连接端，此时取码接口可能仍报告已登录。"
+        : generatingQr
         ? "QQ 登录端正在生成二维码。若长时间没有变化，登录端可能卡住，重复点击不会加快生成。"
         : needsLogin
         ? `请用机器人 QQ ${data.bot_qq || ""} 扫描下方二维码，并在手机确认登录。`

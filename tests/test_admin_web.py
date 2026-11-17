@@ -468,3 +468,14 @@ def test_prepare_rejects_symlink_credential_directory(tmp_path):
     (tmp_path / "secrets").symlink_to(destination, target_is_directory=True)
     with pytest.raises(ValueError):
         prepare(tmp_path, ORIGIN)
+
+
+async def test_native_online_flag_does_not_claim_business_readiness_when_qr_is_rejected(tmp_path):
+    async def provider():
+        raise QrUnavailable('already_online')
+    backend, _, _ = make_backend(tmp_path, probe=FakeProbe('core_unhealthy', 'qq_network_timeout'), qr_provider=provider)
+    with pytest.raises(HTTPException) as failure:
+        await backend.refresh_qr()
+    assert failure.value.status_code == 409
+    assert '实际消息连接未就绪' in failure.value.detail
+    assert '正在更新连接状态' not in failure.value.detail

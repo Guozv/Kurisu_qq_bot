@@ -131,6 +131,10 @@ class AdminBackend:
             try:
                 self.qr = await self.qr_provider()
             except QrUnavailable as exc:
+                if exc.reason == "already_online":
+                    current = await self.status()
+                    if not current["ready"]:
+                        raise HTTPException(409, "QQ 本地仍标记为已登录，但实际消息连接未就绪；请查看连接异常原因，等待连接恢复。此时不能重新生成登录二维码。") from None
                 messages = {"already_online": "机器人已登录，正在更新连接状态。",
                             "qr_wrong_account": "当前 QQ 账号与机器人账号不符，请检查服务器配置。",
                             "qr_stale": "登录状态已变化，请稍后重新刷新。",

@@ -60,6 +60,8 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
                     store.login_saved(900, store.user(900)["revision"], "synthetic-account", "U***01", time.time() + 3600)
             image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" if phase[0] == "captcha" else ""
             return httpx.Response(200, json={"status": phase[0], "image": image, "message": ""})
+        if request.url.path == "/availability":
+            return httpx.Response(200, json={"ok": True, "available": True, "record_day": data["record_day"]})
         if request.url.path == "/check":
             return httpx.Response(200, json={"ok": True, "message": "只读自检通过。"})
         if request.url.path == "/reviews":
@@ -168,6 +170,8 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
                 c.execute("UPDATE hust_jobs SET state='accepted',stage='main_accepted' WHERE id=?", (job,))
             page.reload()
             playwright.expect(page.locator('#jobs')).to_contain_text('学校审核：有效')
+            playwright.expect(page.locator('#upload-preview-button')).to_be_enabled()
+            playwright.expect(page.locator('#upload-preview-button')).to_contain_text('核对上传信息')
             assert campus_calls.count('/reviews') == 1
             page.locator('#reviews-refresh').click()
             playwright.expect(page.locator('#reviews-info')).to_contain_text('没有需要重新查询')
@@ -198,7 +202,7 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
             assert friend.evaluate("fetch('/api/sports/users').then(r=>r.status)") == 401
             assert friend.evaluate("fetch('/sports/api/jobs/1').then(r=>r.status)") == 404
             assert not errors, errors
-            assert all(path in {"/login", "/login/state", "/check", "/records", "/reviews"} for path in campus_calls)
+            assert all(path in {"/login", "/login/state", "/check", "/records", "/reviews", "/availability"} for path in campus_calls)
             friend_context.close()
             context.close()
             browser.close()

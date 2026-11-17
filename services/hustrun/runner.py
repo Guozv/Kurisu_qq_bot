@@ -26,6 +26,22 @@ def main():
         store.invalidate_login(user)
         store.finish(job, "failed", "校园登录已失效，请重新登录。")
         return
+    from .availability import check_day
+    from .records import RecordsService, RecordsError
+    import asyncio
+    day = job.get('record_day') or job['day']
+    def available(exclude_id=None):
+        try:
+            result = asyncio.run(check_day(RecordsService(store), job['qq'], day, exclude_id=exclude_id))
+        except RecordsError as exc:
+            store.finish(job, 'failed', '上传前检查失败：' + str(exc))
+            return False
+        if not result['available']:
+            store.finish(job, 'failed', '运动日期 ' + day + ' 在学校已有记录，已停止上传。')
+            return False
+        return True
+    if not available():
+        return
     from hustrun.pipeline import UploadOptions, prepare_route, submit_session
     import hustrun.pipeline as pipeline
 
@@ -70,7 +86,11 @@ def main():
         return
     Path(report.session_path).chmod(0o600)
     # Called by the vendored pipeline immediately before the mutating main POST.
-    pipeline.SUBMIT_CHECKPOINT = lambda: checkpoint("submitting")
+    def before_submit():
+        if not available(report.server_sport_id):
+            raise RuntimeError('Submission stopped by school record check')
+        checkpoint('submitting')
+    pipeline.SUBMIT_CHECKPOINT = before_submit
     pipeline.ACCEPTED_CHECKPOINT = lambda result: checkpoint(
         "main_accepted" if result.is_valid == "1" else "main_invalid"
     )

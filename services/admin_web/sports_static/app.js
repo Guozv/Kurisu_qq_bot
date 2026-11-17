@@ -28,7 +28,7 @@ function showLogin() {
 }
 async function api(path,data) {
   const controller=new AbortController();
-  const timeout=setTimeout(()=>controller.abort(),['check','records','reviews'].includes(path)?85000:15000);
+  const timeout=setTimeout(()=>controller.abort(),['check','records','reviews','availability'].includes(path)?85000:15000);
   try {
     const r=await fetch('/sports/api/'+path,{method:data===undefined?'GET':'POST',credentials:'same-origin',
       headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
@@ -67,7 +67,7 @@ function render(me,fill) {
   }
   const valid=p.token_exp>Date.now()/1000;
   $('summary').textContent='QQ '+me.qq+' · '+(p.masked||'校园账号未登录')+' · 校园认证'+(valid?'未过期，可自检':'需重新登录')+' · 网页会话至 '+when(me.session_expires);
-  $('quota').textContent=me.today.day+'：'+(me.today.occupied?'已有任务 #'+me.today.job.id+'（'+(states[me.today.job.state]||me.today.job.state)+'），当天不会重复提交。':'尚无占用当天额度的任务。');
+  $('quota').textContent=me.today.day+'：'+(me.today.occupied?'已有任务 #'+me.today.job.id+'（'+(states[me.today.job.state]||me.today.job.state)+'）；可选择其他运动日期。':'今日尚无上传任务。');
   $('backend-state').textContent='校园跑后台：'+(me.backend.fresh?'运行中':'状态待确认')+'。QQ 离线不会阻止网页操作。';
   $('feature-alert').hidden=me.enabled; $('campus-alert').hidden=valid;
   $('feature-alert').textContent=me.maintenance?'校园跑正在更新。网页登录仍有效，稍后即可继续操作。':'校园跑功能已由管理员关闭。可查看本地任务及管理网页密码，其他操作暂不可用。';
@@ -76,13 +76,18 @@ function render(me,fill) {
     +(s.planned_at?'；今日计划 '+when(s.planned_at):'')+'；状态：'+({off:'关闭',fixed:'固定时间',pending:'等待执行',queued:'排队中',running:'执行中',handled:'今日已处理',tomorrow:'明日起执行',waiting_plan:'等待生成计划'}[s.today_state]||s.today_state);
   document.querySelectorAll('[data-feature]').forEach(n=>n.disabled=!me.enabled);
   $('old-password-row').hidden=!me.has_password;
-  $('upload-preview-button').disabled=!me.enabled||!valid||!p.configured||me.today.occupied;
+  const uploadBlock=!me.enabled?(me.maintenance?'校园跑正在更新，请稍后再操作。':'校园跑功能已关闭。'):
+    !valid?'校园认证尚未建立或已失效，请先完成下方校园登录。':
+    !p.configured?'请先保存姓名、路线和距离。':'';
+  $('upload-preview-button').disabled=Boolean(uploadBlock);
+  $('upload-preview-button').textContent='核对上传信息';
+  $('upload-block-reason').hidden=!uploadBlock;$('upload-block-reason').textContent=uploadBlock;
   $('check').disabled=!canCampus(); $('records-refresh').disabled=!canCampus()||recordsBusy;
   $('reviews-refresh').disabled=!canCampus()||reviewsBusy;
   if(draft) {
     const seconds=Math.max(0,Math.ceil(draft.expires_at-Date.now()/1000));
     $('preview-deadline').textContent=seconds?'本次预览剩余 '+seconds+' 秒有效。':'本次预览已过期，请重新核对。';
-    $('upload-confirm').disabled=confirming||!seconds||!canCampus()||me.today.occupied;
+    $('upload-confirm').disabled=confirming||!seconds||!canCampus();
   }
 }
 async function loadJobs(page=jobsPage,data=null) {
@@ -92,7 +97,7 @@ async function loadJobs(page=jobsPage,data=null) {
   for(const job of result.jobs) {
     const card=node('article',''); card.className='job-card';
     card.append(node('strong','#'+job.id+' · '+jobLabel(job)));
-    card.append(node('p','提交日 '+job.day+' · '+when(job.created)));
+    card.append(node('p','运动日期 '+(job.record_day||job.day)+' · 提交于 '+when(job.created)));
     if(job.result&&job.result!=='学校审核结果请在校园跑应用查看。') card.append(node('p',job.result));
     if(job.review) {
       card.append(node('p','学校查询时间：'+when(job.review.checked_at)+'（北京时间）'));
@@ -205,6 +210,10 @@ $('check').onclick=async()=>{
 $('upload-form').onsubmit=async e=>{
   e.preventDefault();const b=$('upload-preview-button');b.disabled=true;
   try{
+    const day=$('upload-end').value.slice(0,10)||latestMe.today.day;
+    say('正在检查 '+day+' 是否已有学校记录…');
+    const available=await api('availability',{record_day:day});
+    if(!available.available)throw Error('运动日期 '+day+' 在学校已有记录，不能重复上传。');
     draft=await api('uploads/preview',{end_time:$('upload-end').value});
     $('preview-content').textContent='账号：'+draft.account+'\n提交日：'+draft.submission_day+'（北京时间）\n路线：'+draft.route_label+'\n距离：'+draft.distance+'米\n运动结束时间：'+(draft.end_time||'默认运动记录时间')+'\n确认后立即排队上传。';
     $('upload-preview').hidden=false;render(latestMe,false);say('请核对信息，确认后立即上传。');

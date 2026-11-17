@@ -321,6 +321,23 @@ def create_app(s=None, db=None, *, records=None, reviews=None):
             entry.event.set()
         return entry.public()
 
+    @app.post("/availability")
+    async def availability(request: Request):
+        from .availability import check_day
+        from fastapi.responses import JSONResponse
+        data = await request.json()
+        if not isinstance(data, dict) or set(data) != {"session", "record_day"}:
+            raise HTTPException(400, "查询参数不正确。")
+        try:
+            session = worker.store.session(data.get("session", ""))
+            result = await check_day(records, session['qq'], data['record_day'])
+            worker.store.session(data.get("session", ""))
+            return result
+        except RecordsError as exc:
+            return JSONResponse({'code': 'campus_login_required' if exc.code == 'auth' else exc.code, 'detail': str(exc)}, 409 if exc.code == 'auth' else 502)
+        except (ValueError, TypeError):
+            raise HTTPException(400, "日期或网页会话无效。") from None
+
     @app.post("/reviews")
     async def pending_reviews(request: Request):
         from fastapi.responses import JSONResponse

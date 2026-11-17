@@ -167,6 +167,9 @@ def test_runner_passes_confirmed_end_time_to_upstream_without_network(setup, tmp
         seen.append(options.end_ms)
         return SimpleNamespace(session_path="", result=SimpleNamespace(api_code="", http_status=0))
 
+    async def available(*args, **kwargs):
+        return {'available': True}
+    monkeypatch.setattr('services.hustrun.availability.check_day', available)
     monkeypatch.setattr(runner, "Settings", lambda: s)
     monkeypatch.setattr(runner, "HustStore", lambda *a, **k: st)
     monkeypatch.setattr(runner, "home", lambda *a: credentials)
@@ -187,3 +190,32 @@ def test_confirmation_crossing_midnight_requires_new_preview(setup):
     now[0] += 45
     with pytest.raises(HustError, match="跨日"):
         st.command(900, "确认 " + code)
+
+
+def test_multiple_record_dates_can_be_submitted_on_one_day(setup):
+    _, db, st, _ = setup
+    first = st.enqueue(900, end_ms=parse_end('2026-11-07 18:00', NOW))
+    second = st.enqueue(900, end_ms=parse_end('2026-11-08 18:00', NOW))
+    assert first != second
+    with pytest.raises(HustError, match='运动日期 2026-11-07'):
+        st.enqueue(900, end_ms=parse_end('2026-11-07 19:00', NOW))
+    with db.transaction() as c:
+        rows = c.execute('SELECT day,record_day FROM hust_jobs ORDER BY id').fetchall()
+    assert [r['day'] for r in rows] == ['2026-11-09', '2026-11-09']
+    assert [r['record_day'] for r in rows] == ['2026-11-07', '2026-11-08']
+
+
+def test_record_day_reservations_are_atomic_and_failed_tasks_can_retry(setup):
+    from concurrent.futures import ThreadPoolExecutor
+    _, db, st, _ = setup
+    def attempt(_):
+        try:
+            return st.enqueue(900, end_ms=parse_end('2026-11-08 18:00', NOW))
+        except HustError:
+            return None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(attempt, range(4)))
+    assert sum(r is not None for r in results) == 1
+    with db.transaction() as c:
+        c.execute("UPDATE hust_jobs SET state='failed'")
+    assert st.enqueue(900, end_ms=parse_end('2026-11-08 19:00', NOW))

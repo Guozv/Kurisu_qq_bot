@@ -14,7 +14,6 @@ CREATE TABLE IF NOT EXISTS hust_users(bot INTEGER,qq INTEGER,active INTEGER DEFA
 CREATE UNIQUE INDEX IF NOT EXISTS hust_account ON hust_users(bot,account) WHERE active=1 AND account IS NOT NULL;
 CREATE TABLE IF NOT EXISTS hust_caps(hash TEXT PRIMARY KEY,kind TEXT,bot INTEGER,qq INTEGER,revision INTEGER,payload TEXT,expires REAL);
 CREATE TABLE IF NOT EXISTS hust_jobs(id INTEGER PRIMARY KEY,bot INTEGER,qq INTEGER,revision INTEGER,account TEXT,day TEXT,source TEXT,state TEXT DEFAULT 'queued',stage TEXT DEFAULT 'queued',payload TEXT,result TEXT DEFAULT '',created REAL,updated REAL);
-CREATE UNIQUE INDEX IF NOT EXISTS hust_day ON hust_jobs(bot,account,day) WHERE state IN ('queued','running','accepted','invalid','uncertain','sensor_failed');
 CREATE TABLE IF NOT EXISTS hust_schedule(bot INTEGER,qq INTEGER,day TEXT,PRIMARY KEY(bot,qq,day));
 CREATE TABLE IF NOT EXISTS hust_web_credentials(bot INTEGER,qq INTEGER,revision INTEGER NOT NULL,password_hash TEXT NOT NULL DEFAULT '',version INTEGER NOT NULL DEFAULT 1,locked INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(bot,qq));
 CREATE TABLE IF NOT EXISTS hust_web_failures(bot INTEGER,qq INTEGER,failures INTEGER NOT NULL DEFAULT 0,locked_until REAL NOT NULL DEFAULT 0,updated REAL NOT NULL,PRIMARY KEY(bot,qq));
@@ -24,7 +23,7 @@ ROUTES = {"track": "操场", "stadium": "体育场", "hand": "手绘路线"}
 TERMINAL = {
     "accepted": "提交成功，待学校审核",
     "invalid": "记录无效",
-    "uncertain": "提交结果待确认，请在校园跑应用检查，当天不会再次提交",
+    "uncertain": "提交结果待确认，请在校园跑应用检查，该运动日期不会再次提交",
     "sensor_failed": "主记录成功，传感器补传失败",
     "failed": "明确未提交，可重新确认",
     "cancelled": "已取消",
@@ -53,6 +52,17 @@ class HustStore:
         db.execute_script(SCHEMA)
         scheduling.install(db)
         with db.transaction() as c:
+            if "record_day" not in {r["name"] for r in c.execute("PRAGMA table_info(hust_jobs)")}:
+                c.execute("ALTER TABLE hust_jobs ADD COLUMN record_day TEXT")
+                for row in c.execute("SELECT id,day,payload FROM hust_jobs").fetchall():
+                    payload = json.loads(row['payload'] or '{}')
+                    day = datetime.fromtimestamp(payload['end_ms'] / 1000, scheduling.TZ).date().isoformat() if payload.get('end_ms') is not None else row['day']
+                    c.execute("UPDATE hust_jobs SET record_day=? WHERE id=?", (day, row['id']))
+            index = c.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='hust_day'").fetchone()
+            if index and 'UNIQUE' in index[0].upper():
+                c.execute("DROP INDEX hust_day")
+            c.execute("CREATE INDEX IF NOT EXISTS hust_day ON hust_jobs(bot,account,day)")
+            c.execute("CREATE INDEX IF NOT EXISTS hust_record_day ON hust_jobs(bot,account,record_day,state)")
             if "auth_epoch" not in {r["name"] for r in c.execute("PRAGMA table_info(hust_users)")}:
                 c.execute("ALTER TABLE hust_users ADD COLUMN auth_epoch INTEGER NOT NULL DEFAULT 0")
         self.randbelow = randbelow or secrets.randbelow
@@ -265,9 +275,15 @@ class HustStore:
         if end_ms is not None:
             payload["end_ms"] = end_ms
         day = datetime.fromtimestamp(self.clock(), ZoneInfo("Asia/Shanghai")).date().isoformat()
+        record_day = datetime.fromtimestamp(end_ms / 1000, scheduling.TZ).date().isoformat() if end_ms is not None else day
+        existing = c.execute("SELECT id FROM hust_jobs WHERE bot=? AND account=? AND COALESCE(record_day,day)=? "
+                             "AND state IN ('queued','running','accepted','invalid','uncertain','sensor_failed') LIMIT 1",
+                             (self.bot, user['account'], record_day)).fetchone()
+        if existing:
+            raise HustError(f"运动日期 {record_day} 已有任务 #{existing['id']} 或提交结果待确认，不会重复上传。")
         try:
             cur = c.execute(
-                "INSERT INTO hust_jobs(bot,qq,revision,account,day,source,payload,created,updated,not_after) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO hust_jobs(bot,qq,revision,account,day,source,payload,created,updated,not_after,record_day) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.bot,
                     qq,
@@ -279,6 +295,7 @@ class HustStore:
                     self.clock(),
                     self.clock(),
                     not_after,
+                    record_day,
                 ),
             )
         except Exception as exc:
@@ -416,7 +433,7 @@ class HustStore:
             if not self.user(qq, c):
                 raise HustError("授权已失效。")
             total = c.execute("SELECT count(*) FROM hust_jobs WHERE bot=? AND qq=?", (self.bot, qq)).fetchone()[0]
-            rows = c.execute("SELECT id,state,stage,result,created,updated,source,day FROM hust_jobs WHERE bot=? AND qq=? ORDER BY created DESC,id DESC LIMIT 20 OFFSET ?", (self.bot, qq, (page - 1) * 20)).fetchall()
+            rows = c.execute("SELECT id,state,stage,result,created,updated,source,day,record_day FROM hust_jobs WHERE bot=? AND qq=? ORDER BY created DESC,id DESC LIMIT 20 OFFSET ?", (self.bot, qq, (page - 1) * 20)).fetchall()
             jobs = [self._reviewed_job(row, qq, c) for row in rows]
         return {"jobs": jobs, "page": page, "pages": max(1, (total + 19) // 20), "total": total}
 
@@ -433,7 +450,7 @@ class HustStore:
         with self.db.transaction() as c:
             if not self.user(qq, c):
                 raise HustError("授权已失效。")
-            row = c.execute("SELECT id,state,stage,result,created,updated,source,day FROM hust_jobs WHERE bot=? AND qq=? AND id=?", (self.bot, qq, job_id)).fetchone()
+            row = c.execute("SELECT id,state,stage,result,created,updated,source,day,record_day FROM hust_jobs WHERE bot=? AND qq=? AND id=?", (self.bot, qq, job_id)).fetchone()
             return self._reviewed_job(row, qq, c) if row else None
 
     def preview_upload(self, qq, end="", *, session=None):
@@ -543,7 +560,7 @@ class HustStore:
             return "已解绑，登录凭据将由后台清理。"
         if cmd == "上传":
             draft = self.preview_upload(qq, tail)
-            ending = (f"\n运动结束时间：{draft['end_time']}（北京时间）；确认后立即上传，仍占用提交当天的一次额度。" if draft["end_time"] else "")
+            ending = (f"\n运动结束时间：{draft['end_time']}（北京时间）；确认后立即上传，按运动日期检查已有记录。" if draft["end_time"] else "")
             return (f"账号 {draft['account']}，提交日 {draft['submission_day']}（北京时间），{draft['route_label']}，{draft['distance']}米。"
                     + ending + "\n两分钟内确认：/hustrun 确认 " + draft["confirmation"])
         if cmd == "确认":

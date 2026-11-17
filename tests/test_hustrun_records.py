@@ -443,3 +443,39 @@ async def test_pending_review_endpoint_uses_personal_session_and_rechecks_revoca
         r = await client.post('/reviews', json={'session': token}, headers=headers)
         assert r.status_code == 401 and 'MUST-NOT-LEAK' not in r.text
         assert calls == [900]
+
+
+@pytest.mark.parametrize('kind,status', [(1, '1'), (0, '-1')])
+async def test_availability_blocks_any_existing_target_date_including_history(setup, monkeypatch, kind, status):
+    from services.hustrun.availability import check_day
+    settings, _, store, auth, _ = setup
+    monkeypatch.setattr('services.hustrun.availability.PythonSigner', SignerForAvailability)
+    calls = []
+    def response(request):
+        assert request.method == 'GET'
+        calls.append(int(request.url.params['type']))
+        rows = [row(1, isValid=status)] if int(request.url.params['type']) == kind else []
+        return httpx.Response(200, json={'code': 200, 'data': rows})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        service = RecordsService(store, client=client, auth_loader=lambda _: auth)
+        assert not (await check_day(service, 900, '2026-11-01'))['available']
+    assert calls == ([1] if kind == 1 else [1, 0])
+
+
+class SignerForAvailability:
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        pass
+    def sign(self, secret, target):
+        return '1234567890', 'synthetic-signature'
+
+
+async def test_availability_fails_closed_on_school_errors_and_account_mismatch(setup, monkeypatch):
+    from services.hustrun.availability import check_day
+    _, _, store, auth, _ = setup
+    monkeypatch.setattr('services.hustrun.availability.PythonSigner', SignerForAvailability)
+    for response in [httpx.Response(500), httpx.Response(200, json={'code': 200, 'data': [row(xh='OTHER')]})]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r, result=response: result)) as client:
+            with pytest.raises(RecordsError):
+                await check_day(RecordsService(store, client=client, auth_loader=lambda _: auth), 900, '2026-11-01')

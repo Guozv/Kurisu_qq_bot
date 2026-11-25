@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS pixiv_jobs (
  next_attempt REAL NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0,
  error_code TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}', delivery_key TEXT NOT NULL DEFAULT '',
  delivery_as_file INTEGER NOT NULL DEFAULT 0,
+ original_requested INTEGER NOT NULL DEFAULT 0,
  created_at REAL NOT NULL, updated_at REAL NOT NULL, deadline REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pixiv_jobs_waiting ON pixiv_jobs(state,next_attempt,id);
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS pixiv_tickets (
 """
 
 ERRORS = {
+    "original_static": "-n 原图选项仅用于静态插画和漫画。",
     "qq_media": "QQ内核返回媒体传输失败，原图仍保存在缓存中。",
     "input": "请提供一个有效的 Pixiv PID 或作品链接，可在后面指定页码。",
     "auth": "等待 Pixiv 登录，请由主人更新服务器 Cookie 文件。",
@@ -105,6 +107,22 @@ def parse_source(argument):
     raise PixivError("input")
 
 
+SOURCE_ORIGINAL_VARIANT = "private-original-v1"
+ORIGINAL_OPTION = re.compile(r"(?:^|\s)(?:-n|--原图|--original)(?=\s|$)")
+
+
+def original_option(argument):
+    if not isinstance(argument, str):
+        raise PixivError("input")
+    trimmed = argument.strip()
+    matches = list(ORIGINAL_OPTION.finditer(trimmed))
+    if not matches:
+        return argument, False
+    if len(matches) != 1 or matches[0].end() != len(trimmed):
+        raise PixivError("input")
+    return trimmed[:matches[0].start()].rstrip(), True
+
+
 class PixivJobs:
     def __init__(self, settings, db, *, clock=time.time):
         self.settings, self.db, self.clock = settings, db, clock
@@ -114,6 +132,8 @@ class PixivJobs:
             job_fields = {row["name"] for row in conn.execute("PRAGMA table_info(pixiv_jobs)")}
             if "delivery_as_file" not in job_fields:
                 conn.execute("ALTER TABLE pixiv_jobs ADD COLUMN delivery_as_file INTEGER NOT NULL DEFAULT 0")
+            if "original_requested" not in job_fields:
+                conn.execute("ALTER TABLE pixiv_jobs ADD COLUMN original_requested INTEGER NOT NULL DEFAULT 0")
             fields = {row["name"] for row in conn.execute("PRAGMA table_info(pixiv_cache)")}
             additions = {"variant": "TEXT NOT NULL DEFAULT 'ordinary'", "original_sha256": "TEXT NOT NULL DEFAULT ''",
                          "review_policy": "TEXT NOT NULL DEFAULT ''", "reviewed_at": "REAL NOT NULL DEFAULT 0",
@@ -124,6 +144,11 @@ class PixivJobs:
 
     def enabled(self):
         return self.db.get_state("features", "pixiv", self.settings.pixiv_enabled)
+
+    def original_allowed(self, job):
+        scope = f"{job['bot_id']}:{job['target_kind']}:{job['target_id']}"
+        return (job.get("original_requested") == 1 and job.get("kind", "illust") == "illust"
+                and job.get("scope") == scope and self.permitted(job))
 
     def permitted(self, job):
         if job["bot_id"] != self.settings.bot_qq or not self.enabled():
@@ -145,6 +170,7 @@ class PixivJobs:
                 conn.close()
 
     def submit(self, request, argument):
+        argument, original_requested = original_option(argument)
         pid, page = parse_source(argument)
         scope = f"{request.bot_id}:{request.kind}:{request.target_id}"
         identity = [scope, request.user_id, request.message_id, request.message_time]
@@ -158,8 +184,8 @@ class PixivJobs:
             if prior:
                 return prior["id"]
             self._check_limits(conn, request.user_id)
-            cursor = conn.execute("INSERT INTO pixiv_jobs(request_key,scope,bot_id,user_id,target_kind,target_id,pid,page,created_at,updated_at,deadline) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                                  (key, scope, request.bot_id, request.user_id, request.kind, request.target_id, pid, page, now, now, now + self.settings.pixiv_job_ttl))
+            cursor = conn.execute("INSERT INTO pixiv_jobs(request_key,scope,bot_id,user_id,target_kind,target_id,pid,page,original_requested,created_at,updated_at,deadline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (key, scope, request.bot_id, request.user_id, request.kind, request.target_id, pid, page, int(original_requested), now, now, now + self.settings.pixiv_job_ttl))
             return cursor.lastrowid
 
     def _check_limits(self, conn, user_id, exclude_id=-1):
@@ -338,7 +364,9 @@ class PixivJobs:
             mode = "image" if len(files) == 1 else "image_forward"
             if job.get("delivery_as_file"):
                 mode = "file"
-            if metadata.get("requires_review") and self.settings.pixiv_review_delivery == "file":
+            # Multi-page deliveries are browsable in QQ. Keep the single-page file preference.
+            if (len(files) == 1 and not self.original_allowed(job) and metadata.get("requires_review")
+                    and self.settings.pixiv_review_delivery == "file"):
                 mode = "file"
             self.db.enqueue(key, job["target_kind"], job["target_id"], json.dumps({"job_id": job["id"], "delivery_key": key}),
                             job["deadline"], conn, message_format=mode)
@@ -417,7 +445,12 @@ class PixivJobs:
             if current["delivery_key"] != job["delivery_key"] or current["cancel_requested"] or not self.permitted(current):
                 raise PixivError("cancelled")
             result = []
-            for image in images if images is not None else self.files(job["id"], conn):
+            job_files = self.files(job["id"], conn)
+            for image in images if images is not None else job_files:
+                if image["variant"] == SOURCE_ORIGINAL_VARIANT and (
+                        not self.original_allowed(current)
+                        or not any(file["cache_key"] == image["cache_key"] for file in job_files)):
+                    raise PixivError("cancelled")
                 self.file_path(image)
                 token = secrets.token_urlsafe(32)
                 conn.execute("INSERT INTO pixiv_tickets VALUES(?,?,?,?,?)", (hashlib.sha256(token.encode()).hexdigest(), job["id"], job["delivery_key"], image["cache_key"], min(job["deadline"], self.clock() + 900)))
@@ -439,6 +472,11 @@ class PixivJobs:
             return None
         cached = self.cache(row["cache_key"])
         if cached is None:
+            return None
+        if cached["variant"] == SOURCE_ORIGINAL_VARIANT and (
+                not self.original_allowed(job) or job["state"] != "ready" or job["deadline"] <= self.clock()
+                or job["delivery_key"] != row["delivery_key"]
+                or not any(file["cache_key"] == row["cache_key"] for file in self.files(job["id"]))):
             return None
         if cached["variant"] != "ordinary" and (not self.settings.pixiv_r18_review_enabled
                 or not cached["review_policy"] or cached["reviewed_at"] + self.settings.pixiv_job_ttl <= self.clock()):

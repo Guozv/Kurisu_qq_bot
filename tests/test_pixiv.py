@@ -6,7 +6,6 @@ import os
 import sqlite3
 import threading
 import time
-import zipfile
 
 import httpx
 import numpy as np
@@ -740,7 +739,7 @@ async def test_review_sends_only_isolated_image_to_selected_model(setup, tmp_pat
 
 
 @pytest.mark.parametrize("count,kind", [(1, "private"), (2, "private"), (1, "group"), (2, "group")])
-async def test_approved_reference_is_obfuscated_and_delivered_as_original_file(setup, count, kind):
+async def test_approved_reference_delivery_keeps_single_file_and_forwards_multiple_pages(setup, count, kind):
     active, worker, transport = reviewed_setup(setup, count=count)
     _, db, jobs = active
     req = request() if kind == "private" else request(kind="group", user=901, target=100)
@@ -752,21 +751,27 @@ async def test_approved_reference_is_obfuscated_and_delivered_as_original_file(s
     assert all(image["variant"] == tomato.VERSION and image["review_policy"] == worker.reviewer.policy for image in images)
     assert all(image["relative_path"].endswith(".jpg") for image in images)
     assert list((worker.jobs.root / "tmp").iterdir()) == []
-    assert notice(db, job["delivery_key"])["message_format"] == "file"
+    assert notice(db, job["delivery_key"])["message_format"] == ("file" if count == 1 else "image_forward")
     dispatcher, qq = delivery(active, worker)
     await dispatcher.tick()
     await dispatcher.media_task
     assert notice(db, job["delivery_key"])["status"] == "sent"
+    if count > 1:
+        action, payload = qq.sent[0]
+        assert action == f"/send_{kind}_forward_msg" and not qq.files
+        nodes = payload["messages"]
+        assert len(nodes) == count
+        for page, node in enumerate(nodes, start=1):
+            caption, image = node["data"]["content"]
+            assert caption["data"]["text"].endswith(f"P{page}")
+            assert "小番茄混淆" in caption["data"]["text"]
+            assert image["type"] == "image"
+        assert transport.images == count
+        await dispatcher.close()
+        return
     assert qq.sent[0][0] == f"/upload_{kind}_file"
-    if count == 2:
-        with zipfile.ZipFile(io.BytesIO(qq.files[0])) as archive:
-            assert archive.namelist() == ["1001_P1_tomato.jpg", "1001_P2_tomato.jpg"]
-            for name in archive.namelist():
-                with Image.open(io.BytesIO(archive.read(name))) as image:
-                    assert image.format == "JPEG"
-    else:
-        with Image.open(io.BytesIO(qq.files[0])) as image:
-            assert image.format == "JPEG"
+    with Image.open(io.BytesIO(qq.files[0])) as image:
+        assert image.format == "JPEG"
     caption = notice(db, job["delivery_key"] + ":caption")["body"]
     assert "小番茄混淆" in caption and "pixiv.net/artworks/" not in caption
     assert transport.images == count
@@ -955,7 +960,8 @@ async def test_cancelled_prepare_retains_pid_lock_until_archive_thread_finishes(
     await worker.execute(jobs.claim(worker.worker_id))
     key = jobs.get(identifier)["delivery_key"]
     with db.transaction() as conn:
-        conn.execute("UPDATE outbox SET status='sending' WHERE dedupe_key=?", (key,))
+        # An existing outbox entry may still use the legacy ZIP delivery format.
+        conn.execute("UPDATE outbox SET status='sending',message_format='file' WHERE dedupe_key=?", (key,))
     entered, release = threading.Event(), threading.Event()
     original = worker.archive
 

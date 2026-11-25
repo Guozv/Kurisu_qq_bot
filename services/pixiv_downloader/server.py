@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 
-from packages.core.pixiv import PixivError, PixivJobs
+from packages.core.pixiv import SOURCE_ORIGINAL_VARIANT, PixivError, PixivJobs
 from services.bilibili_downloader.runner import digest_file
 from .client import PixivAPI, validate_image
 from .review import Reviewer
@@ -133,15 +133,23 @@ class Worker:
                 key = hashlib.sha256(f"{stem}:{tomato.VERSION}:{self.reviewer.policy}:{original_digest}".encode()).hexdigest()
                 proof.update(variant=tomato.VERSION, original_sha256=original_digest,
                              review_policy=self.reviewer.policy, reviewed_at=time.time())
-                image = await self.cached(key)
-                if image:
-                    image.update(proof, accessed_at=time.time())
-                    return image
-                await asyncio.to_thread(tomato.obfuscate, normalized, processed)
-                path = processed
-                extension, mime = await asyncio.to_thread(validate_image, path)
-                size = path.stat().st_size
-                digest = await asyncio.to_thread(digest_file, path)
+                if self.jobs.original_allowed(job):
+                    key = hashlib.sha256(f"{stem}:{SOURCE_ORIGINAL_VARIANT}:{job['id']}:{digest}".encode()).hexdigest()
+                    proof.update(variant=SOURCE_ORIGINAL_VARIANT, original_sha256=digest)
+                    image = await self.cached(key)
+                    if image and image["variant"] == SOURCE_ORIGINAL_VARIANT and image["sha256"] == digest:
+                        image.update(proof, accessed_at=time.time())
+                        return image
+                else:
+                    image = await self.cached(key)
+                    if image:
+                        image.update(proof, accessed_at=time.time())
+                        return image
+                    await asyncio.to_thread(tomato.obfuscate, normalized, processed)
+                    path = processed
+                    extension, mime = await asyncio.to_thread(validate_image, path)
+                    size = path.stat().st_size
+                    digest = await asyncio.to_thread(digest_file, path)
             if key in self.jobs.protected_keys():
                 raise PixivError("storage")
             if not 0 < size <= self.settings.pixiv_max_image_bytes:
@@ -171,7 +179,9 @@ class Worker:
             needs_review = metadata.get("requires_review", False)
             if needs_review != previous.get("requires_review", False):
                 raise PixivError("updated")
-            if needs_review and any(image["variant"] != tomato.VERSION or image["review_policy"] != self.reviewer.policy
+            unmodified_source = needs_review and self.jobs.original_allowed(job)
+            variant = SOURCE_ORIGINAL_VARIANT if unmodified_source else tomato.VERSION
+            if needs_review and any(image["variant"] != variant or image["review_policy"] != self.reviewer.policy
                                     or not re.fullmatch(r"[a-f0-9]{64}", image["original_sha256"])
                                     or image["reviewed_at"] + self.settings.pixiv_job_ttl <= time.time() for image in images):
                 raise PixivError("review_expired")
@@ -187,10 +197,12 @@ class Worker:
                 except OSError:
                     raise PixivError("invalid_image") from None
             job = self.jobs.delivery(identifier)
+            if unmodified_source and job["message_format"] == "file":
+                raise PixivError("updated")
             heading = "已审核的成人体态参考" if needs_review else f"{metadata['title']}\n作者 {metadata['author']}"
             caption = (f"Pixiv 任务 #{job['id']} {heading}\n"
                        f"PID {job['pid']} · {len(images)}张 · {sum(image['size'] for image in images) / 1024 ** 2:.1f} MiB\n"
-                       + ("小番茄混淆 · 按原尺寸保存后解混淆\nhttps://xiaofanqiehunxiao.com/" if needs_review else f"https://www.pixiv.net/artworks/{job['pid']}"))
+                       + ("原图 · 未混淆" if unmodified_source else "小番茄混淆 · 按原尺寸保存后解混淆\nhttps://xiaofanqiehunxiao.com/" if needs_review else f"https://www.pixiv.net/artworks/{job['pid']}"))
             if job["message_format"] == "file":
                 if not needs_review:
                     if not job.get("delivery_as_file") or len(images) != 1 or images[0]["variant"] != "ordinary":

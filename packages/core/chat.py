@@ -9,11 +9,11 @@ from zoneinfo import ZoneInfo
 from packages.core.media import MediaService, MediaUnavailable
 from packages.core.outbound_media import StickerHint, extract_sticker_hint
 from packages.core.image_history import ImageHistory
-from packages.core.websearch import SearchClient, SearchUnavailable, should_search
+from packages.core.websearch import SearchClient, SearchUnavailable, should_search, temporal_fact_request
 from packages.core.llm import LLMUnavailable
 from packages.core.refine import needs_refinement, refine_reply
 from packages.core.search_planner import (
-    NO_LIVE_POLICY, SearchPlan, clean_source_footer, fallback_query, plan_search,
+    NO_LIVE_POLICY, SearchPlan, clean_source_footer, explicit_search_request, fallback_query, plan_search,
     search_forbidden, show_sources, simple_chat, supports_exact_entity,
 )
 from packages.core.vision_query import image_observation_request, needs_image_search, query_from_images
@@ -107,21 +107,24 @@ class ChatService:
         if search_forbidden(text):
             return None, None
         enabled = self.db.get_state("features", "websearch", self.settings.websearch_enabled)
-        forced = query is not None or should_search(text, allow_contextual=True)
+        forced = query is not None or explicit_search_request(text)
+        timely = temporal_fact_request(text) and should_search(text, allow_contextual=True)
         # The text-only planner cannot inspect the image. A literal reading task
         # must reach the vision model instead of becoming a missing search topic.
         if images and not forced and image_observation_request(text):
             return None, None
         if not enabled:
-            return None, "联网搜索功能已关闭。" if query is not None or re.search(r"联网|上网|搜索|搜一下|查一下", text) else None
+            return None, "联网搜索功能已关闭。" if forced else None
         if query is None and not self.settings.websearch_auto:
             return None, None
         if not forced and not (self.settings.llm_base_url and self.settings.llm_model):
             return None, None
         if not forced and simple_chat(text):
             return None, None
-        if forced and not self.search.configured:
-            raise SearchUnavailable("not_configured")
+        if not self.search.configured:
+            if forced:
+                raise SearchUnavailable("not_configured")
+            return None, None
         search_text = query if query is not None else text
         async with asyncio.timeout(self.settings.websearch_prepare_timeout_seconds):
             if images and needs_image_search(search_text):
@@ -137,16 +140,18 @@ class ChatService:
                 )
             except (TimeoutError, LLMUnavailable):
                 plan = None
-            if plan is None:
-                if not forced:
+            if plan is None or plan.action == "clarify":
+                if not forced and (plan is not None or not timely):
                     return None, None
-                if needs_search_context(search_text):
+                if needs_search_context(search_text) or (images and image_observation_request(search_text)):
                     resolved = None
                 else:
                     resolved = fallback_query(search_text)
-                plan = SearchPlan("search", (resolved,)) if resolved else SearchPlan("clarify")
-            if plan.action == "clarify":
-                return None, "要查哪个主题？请补充名称或关键词，或者引用前面那条具体问题再让我搜索。"
+                if not resolved:
+                    if forced:
+                        return None, "要查哪个主题？请发 /search 关键词，或者引用前面那条具体问题再让我搜索。"
+                    return None, None
+                plan = SearchPlan("search", (resolved,))
             if plan.action == "direct":
                 return None, None
             for index, candidate in enumerate(plan.queries):

@@ -11,7 +11,7 @@ from packages.core.db import Database
 from packages.core.group_history import GroupContext
 from packages.core.llm import LLMUnavailable
 from packages.core.media import PreparedMedia
-from packages.core.search_planner import _parse_plan, clean_source_footer, show_sources
+from packages.core.search_planner import _parse_plan, clean_source_footer, explicit_search_request, show_sources
 from packages.core.websearch import SearchBundle, SearchResult, SearchUnavailable
 
 PLAN = {"action": "search", "topic": "Python", "queries": ["Python 稳定版 官方发布", "Python release notes"], "reason": "temporal"}
@@ -105,6 +105,45 @@ async def test_ambiguous_subject_asks_without_generating_an_answer(tmp_path):
     chat, model, search, _ = setup(tmp_path, model=Model({"action": "clarify", "topic": None, "queries": [], "reason": "ambiguous"}))
     answer = await chat.reply(ConversationScope(800, "private", 900), 900, "主人", "那你去搜一下")
     assert "主题" in answer and not model.calls and not search.calls
+
+
+CLARIFY = {"action": "clarify", "topic": None, "queries": [], "reason": "ambiguous"}
+
+
+@pytest.mark.parametrize("question", ["我今天上网课", "你会上网吗？", "你觉得呢", "？", "它现在多少钱", "这个最新版本是什么"])
+@pytest.mark.parametrize("kind,target", [("private", 900), ("group", 100)])
+async def test_auto_clarification_never_interrupts_normal_chat(tmp_path, question, kind, target):
+    chat, model, search, _ = setup(tmp_path, model=Model(CLARIFY, answer="正常回答"))
+    assert await chat.reply(ConversationScope(800, kind, target), 900, "测试", question) == "正常回答"
+    assert not search.calls
+    assert "本轮没有联网核实资料" in json.dumps(model.calls[-1][0], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("question,explicit_arg", [
+    ("帮我搜索 Python 官方文档", None), ("Python 官方文档", "Python 官方文档"),
+])
+async def test_named_request_falls_back_even_after_a_model_clarification(tmp_path, question, explicit_arg):
+    chat, _, search, _ = setup(tmp_path, model=Model(CLARIFY))
+    scope = ConversationScope(800, "private", 900)
+    first = await chat.reply(scope, 900, "测试", "你倒是搜一下")
+    assert "要查哪个主题" in first and not search.calls
+    result = await chat.reply(scope, 900, "测试", question, search_query=explicit_arg)
+    assert result == "核实后的自然回答。"
+    assert search.calls == [(scope.key, "Python 官方文档")]
+
+
+@pytest.mark.parametrize("text", ["上网课好无聊", "今天上网速度好慢", "那这怎么办", "搜索功能坏了吗",
+                                  "我在解释怎么上网查资料", "帮我查一下我的DDL列表"])
+def test_mentions_and_personal_queries_are_not_explicit_web_search(text):
+    assert not explicit_search_request(text)
+
+
+@pytest.mark.parametrize("text", ["/search Python token: synthetic-secret", "搜索我的日程", "查一下群友的联系方式"])
+async def test_fallback_cannot_turn_a_clarification_into_a_private_search(tmp_path, text):
+    chat, _, search, _ = setup(tmp_path, model=Model(CLARIFY))
+    scope = ConversationScope(800, "private", 900)
+    await chat.reply(scope, 900, "测试", text, search_query=text)
+    assert not search.calls
 
 
 @pytest.mark.parametrize("failure", ["timeout", "error", "invalid"])

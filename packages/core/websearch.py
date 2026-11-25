@@ -264,6 +264,12 @@ class SearchClient:
         return SearchBundle(query, tuple(results))
 
 
+def temporal_fact_request(text):
+    temporal = re.search(r"今天|今日|现在|目前|最新|最近|实时|本周|本月|\blatest\b|\bcurrent\b|\btoday\b|\brecent\b", text, re.I)
+    facts = re.search(r"天气|气温|汇率|股价|股票价格|比分|赛程|新闻|版本|发布|发行|上市|折扣|优惠|价格|多少钱|票价|营业时间|进展|热点|\bweather\b|\bprice\b|\bversion\b|\brelease\b|\bnews\b", text, re.I)
+    return bool(temporal and facts)
+
+
 def should_search(text, *, allow_contextual=False):
     """Conservative auto-trigger; explicit commands are handled by the router."""
     if not isinstance(text, str):
@@ -283,6 +289,4 @@ def should_search(text, *, allow_contextual=False):
         return False
     if re.search(r"(?:帮我|请|麻烦你?|给我)(?:查一下|查一查|查查|查询|查找)", text):
         return not re.search(r"这(?:个|段).{0,8}(?:代码|问题|公式|报错)|提醒我|提前.{0,8}提醒", text, re.I)
-    temporal = re.search(r"今天|今日|现在|目前|最新|最近|实时|本周|本月|\blatest\b|\bcurrent\b|\btoday\b|\brecent\b", text, re.I)
-    facts = re.search(r"天气|气温|汇率|股价|股票价格|比分|赛程|新闻|版本|发布|发行|上市|折扣|优惠|价格|多少钱|票价|营业时间|进展|热点|\bweather\b|\bprice\b|\bversion\b|\brelease\b|\bnews\b", text, re.I)
-    return bool(temporal and facts)
+    return temporal_fact_request(text)

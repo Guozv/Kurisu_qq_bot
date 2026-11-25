@@ -34,7 +34,8 @@ def safe_details(details):
     allowed = {"napcat_running", "qqbot_running", "qqbot_healthy", "account_matches", "onebot_online",
                "transport_age_seconds", "heartbeat_age_seconds", "napcat_version", "qq_version",
                "login_phase", "core_ready", "native_reconnecting", "login_failure_reason",
-               "webui_available", "onebot_available"}
+               "webui_available", "onebot_available", "qq_native_login", "onebot_status",
+               "napcat_started_at", "napcat_restart_count", "napcat_oom_killed"}
     clean = {}
     for key, value in details.items():
         if key not in allowed:

@@ -35,6 +35,7 @@ class FakeDocker:
         self.ps_error = False
         self.ps_output = None
         self.restart_code = 0
+        self.lifecycle = f"{datetime.fromtimestamp(NOW - 1000, timezone.utc).isoformat()} 0 false"
 
     async def __call__(self, args, *, timeout):
         self.calls.append((args, timeout))
@@ -47,6 +48,9 @@ class FakeDocker:
                 return CommandResult(0, 'const marker = typeof build < "u" && "4.18.42" || "1.0.0-dev";')
             if args[-1] == "/opt/QQ/resources/app/package.json":
                 return CommandResult(0, json.dumps({"version": "3.2.34-53644"}))
+        if args[:2] == ["docker", "inspect"]:
+            assert args[2] == "--format"
+            return CommandResult(0, self.lifecycle)
         if "exec" in args:
             return CommandResult(0, json.dumps(self.onebot)) if self.onebot else CommandResult(1, "raw secret output")
         if "logs" in args:
@@ -115,6 +119,9 @@ async def test_cached_online_webui_cannot_override_dead_business_network(tmp_pat
     result = await probe.sample()
     assert result.kind == "core_unhealthy" and result.reason == "qq_network_timeout"
     assert result.details["napcat_running"] is True
+    assert result.details["qq_native_login"] is True
+    assert result.details["login_phase"] == "ready"
+    assert result.details["onebot_status"] == "network_unresponsive"
 
 
 async def test_rejected_business_probe_remains_unknown_and_does_not_request_restart(tmp_path):
@@ -280,6 +287,29 @@ async def test_static_runtime_versions_are_read_once_for_each_container_id(tmp_p
     assert len(reads) == 4
 
 
+async def test_lifecycle_refreshes_after_online_to_failure_transition(tmp_path):
+    probe, docker, _, _, _ = make_probe(tmp_path)
+    first = await probe.sample()
+    assert first.details["napcat_started_at"] == NOW - 1000
+    assert first.details["napcat_restart_count"] == 0
+    assert first.details["napcat_oom_killed"] is False
+    docker.lifecycle = f"{datetime.fromtimestamp(NOW + 5, timezone.utc).isoformat()} 1 true"
+
+    probe.clock = lambda: NOW + 10
+    assert (await probe.sample()).details["napcat_restart_count"] == 0
+    docker.onebot = {"ready": False, "status": "network_unresponsive", "reason": "qq_network_timeout"}
+    second = await probe.sample()
+    assert second.details["napcat_started_at"] == NOW + 5
+    assert second.details["napcat_restart_count"] == 1
+    assert second.details["napcat_oom_killed"] is True
+    assert (await probe.sample()).details["napcat_restart_count"] == 1
+    assert len([args for args, _ in docker.calls if args[:2] == ["docker", "inspect"]]) == 2
+
+    probe.clock = lambda: NOW + 25
+    await probe.sample()
+    assert len([args for args, _ in docker.calls if args[:2] == ["docker", "inspect"]]) == 3
+
+
 async def test_recovered_session_watermark_filters_previous_kick(tmp_path):
     probe, docker, db, _, _ = make_probe(tmp_path, heartbeat=NOW - 500, status={
         "isLogin": False, "coreReady": False, "loginPhase": "waiting_qrcode",
@@ -399,10 +429,44 @@ async def test_compose_json_lines_format_is_supported(tmp_path):
 @pytest.mark.parametrize("service", ["qqbot", "napcat"])
 async def test_restart_is_fixed_project_and_single_service_only(tmp_path, service):
     probe, docker, _, _, _ = make_probe(tmp_path)
+    if service == "qqbot":
+        docker.onebot = {"ready": False, "status": "transport_stale"}
+    else:
+        docker.onebot = None
+        docker.services[0]["State"] = "exited"
     assert await probe.restart(service)
     args, timeout = docker.calls[-1]
     assert args == ["docker", "compose", "-p", "myllm-qqbot", "-f", str(tmp_path / "compose.yaml"), "restart", service]
     assert timeout == 90
+
+
+@pytest.mark.parametrize("service", ["qqbot", "napcat"])
+async def test_stale_automatic_recovery_evidence_cannot_restart_a_healthy_service(tmp_path, service):
+    probe, docker, _, _, _ = make_probe(tmp_path)
+    if service == "qqbot":
+        docker.onebot = {"ready": False, "status": "transport_stale"}
+        assert (await probe.sample()).kind == "transport_down"
+    else:
+        docker.onebot = None
+        docker.services[0]["State"] = "exited"
+        assert (await probe.sample()).kind == "core_unhealthy"
+    # An automatic action has been queued, but the underlying service recovers
+    # before that action acquires the shared deployment lock.
+    docker.onebot = {"ready": True, "status": "online"}
+    docker.services[0]["State"] = "running"
+    assert await probe.restart(service) is False
+    assert not any("restart" in command for command, _ in docker.calls)
+
+
+async def test_automatic_napcat_restart_refuses_native_recovery_or_network_timeout(tmp_path):
+    probe, docker, _, _, login = make_probe(tmp_path)
+    docker.onebot = {"ready": False, "status": "network_unresponsive", "reason": "qq_network_timeout"}
+    assert await probe.restart("napcat") is False
+
+    login.update(isLogin=False, coreReady=False, loginPhase="qrcode_scanned", qrLoginAccepted=True)
+    docker.onebot = {"ready": False, "status": "onebot_unreachable"}
+    assert await probe.restart("napcat") is False
+    assert not any("restart" in command for command, _ in docker.calls)
 
 
 @pytest.mark.parametrize("service", ["", "other-project", "qqbot; reboot", "qqbot napcat", "maintenance"])
@@ -434,8 +498,26 @@ async def test_queued_recovery_observes_maintenance_registered_before_it_runs(tm
     assert docker.calls == []
 
 
+async def test_recovery_rechecks_maintenance_after_live_probe(tmp_path):
+    probe, docker, db, _, _ = make_probe(tmp_path)
+    docker.onebot = None
+    docker.services[0]["State"] = "exited"
+    sample = probe.sample
+
+    async def sample_during_maintenance():
+        result = await sample()
+        db.set_state("qq_supervisor", "maintenance", {"until": NOW + 600})
+        return result
+
+    probe.sample = sample_during_maintenance
+    assert await probe.restart("napcat") is False
+    assert not any("restart" in args for args, _ in docker.calls)
+
+
 async def test_recovery_holds_shared_lock_during_docker_command_and_releases_it(tmp_path):
-    probe, _, _, _, _ = make_probe(tmp_path)
+    probe, docker, _, _, _ = make_probe(tmp_path)
+    docker.onebot = None
+    docker.services[0]["State"] = "exited"
 
     async def run(args, *, timeout):
         check = os.open(tmp_path / "data" / "deploy.lock", os.O_RDWR)
@@ -444,7 +526,7 @@ async def test_recovery_holds_shared_lock_during_docker_command_and_releases_it(
                 fcntl.flock(check, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(check)
-        return CommandResult(0)
+        return await docker(args, timeout=timeout)
 
     probe.runner = run
     assert await probe.restart("napcat") is True

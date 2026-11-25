@@ -18,6 +18,11 @@ from dotenv import dotenv_values
 
 from .models import Probe
 
+LOGIN_PHASES = {"ready", "offline", "waiting_qrcode", "reconnecting", "quick_login", "quick_logging_in",
+                "logging_in", "initializing", "qrcode_scanned", "generating_qrcode"}
+NATIVE_PROGRESS = LOGIN_PHASES - {"ready", "offline", "waiting_qrcode"}
+SCAN_IN_PROGRESS = {"qrcode_scanned", "initializing", "logging_in"}
+
 
 @dataclass(frozen=True)
 class CommandResult:
@@ -109,6 +114,7 @@ class HostProbe:
         self._last_authenticated_at = 0
         self._metadata_cid = None
         self._metadata = {}
+        self._lifecycle = None
 
     async def _run(self, args, *, timeout):
         process = await asyncio.create_subprocess_exec(
@@ -235,6 +241,33 @@ class HostProbe:
             if event["reason"] == "session_invalidated":
                 self._login_failure["reason"] = "session_invalidated"
 
+    async def _container_lifecycle(self, container, online):
+        cid = container.get("ID", "")
+        if not isinstance(cid, str) or not re.fullmatch(r"[a-f0-9]{12,64}", cid):
+            return {}
+        now = self.clock()
+        if self._lifecycle:
+            previous_cid, at, was_online, details = self._lifecycle
+            if cid == previous_cid and online == was_online and 0 <= now - at < (60 if online else 15):
+                return details
+        details = {}
+        try:
+            sample = await self.runner(["docker", "inspect", "--format",
+                                        "{{.State.StartedAt}} {{.RestartCount}} {{.State.OOMKilled}}", cid], timeout=2)
+            if sample.returncode == 0:
+                started, restarts, oom = sample.stdout.split()
+                stamp = _timestamp(started)
+                if stamp is not None and 0 < stamp <= now + 5:
+                    details["napcat_started_at"] = stamp
+                if re.fullmatch(r"[0-9]{1,9}", restarts):
+                    details["napcat_restart_count"] = int(restarts)
+                if oom in {"true", "false"}:
+                    details["napcat_oom_killed"] = oom == "true"
+        except (OSError, TimeoutError, ValueError):
+            pass
+        self._lifecycle = cid, now, online, details
+        return details
+
     async def sample(self):
         try:
             return await asyncio.wait_for(self._sample(), timeout=14)
@@ -250,18 +283,30 @@ class HostProbe:
         heartbeat = self.db.get_state("diagnostics", "last_transport_event", {})
         last_transport = _timestamp(heartbeat.get("at")) if isinstance(heartbeat, dict) else None
         age = max(0, self.clock() - last_transport) if last_transport is not None else None
-        account_online = bool(onebot and onebot.get("status") in {"online", "transport_stale"})
+        status_code = onebot.get("status") if onebot else None
+        account_online = status_code in {"online", "transport_stale"}
+        phase = webui.get("loginPhase") if webui else None
+        phase = phase if isinstance(phase, str) and phase in LOGIN_PHASES else None
+        native_login = webui.get("isLogin") if webui else None
         details = {"webui_available": webui is not None, "onebot_available": onebot is not None,
                    "heartbeat_age_seconds": age,
                    "account_matches": (account_online if onebot else None),
                    "onebot_online": account_online,
-                   "core_ready": bool(webui and webui.get("coreReady") is True)}
+                   "core_ready": bool(webui and webui.get("coreReady") is True),
+                   "qq_native_login": native_login if isinstance(native_login, bool) else None,
+                   "onebot_status": status_code, "login_phase": phase,
+                   "native_reconnecting": phase in NATIVE_PROGRESS}
         if containers is not None:
             for service in ("napcat", "qqbot"):
                 details[service + "_running"] = containers.get(service, {}).get("State") == "running"
             details["qqbot_healthy"] = containers.get("qqbot", {}).get("Health") == "healthy"
+            lifecycle = self._container_lifecycle(containers.get("napcat", {}), status_code == "online")
             if details["napcat_running"]:
-                details.update(await self._runtime_details(containers["napcat"]))
+                versions, process = await asyncio.gather(self._runtime_details(containers["napcat"]), lifecycle)
+                details.update(versions)
+            else:
+                process = await lifecycle
+            details.update(process)
         if account_online:
             self._login_failure = None
             self._last_authenticated_at = self.clock()
@@ -311,17 +356,7 @@ class HostProbe:
         failure = self._login_failure
         if failure:
             details["login_failure_reason"] = failure["reason"]
-        phase = webui.get("loginPhase")
-        details["login_phase"] = phase if phase in {
-            "ready", "offline", "waiting_qrcode", "reconnecting", "quick_login", "quick_logging_in",
-            "logging_in", "initializing", "qrcode_scanned", "generating_qrcode",
-        } else "unknown"
-        details["native_reconnecting"] = phase in {
-            "reconnecting", "quick_login", "quick_logging_in", "logging_in", "initializing",
-            "qrcode_scanned", "generating_qrcode",
-        }
-        if not account_online and phase in {"reconnecting", "quick_login", "quick_logging_in", "logging_in", "initializing",
-                     "qrcode_scanned", "generating_qrcode"}:
+        if not account_online and phase in NATIVE_PROGRESS:
             return Probe("reconnecting", "native_recovery_in_progress",
                          source_at=failure["at"] if failure else None, details=details)
         if webui.get("isLogin") is True and webui.get("coreReady") is True:
@@ -373,11 +408,23 @@ class HostProbe:
                 if manual.get('id') != manual_id or manual.get('status') != 'running':
                     return False
                 login, _ = await self._webui()
-                if login and (login.get('qrLoginAccepted') is True or login.get('loginPhase') in {'qrcode_scanned', 'initializing', 'logging_in'}):
+                if login and (login.get('qrLoginAccepted') is True or login.get('loginPhase') in SCAN_IN_PROGRESS):
                     return False
-                live = await self.sample()
-                if live.kind != 'core_unhealthy' or live.details.get('login_phase') in {'qrcode_scanned', 'initializing', 'logging_in'}:
+            live = await self.sample()
+            phase = live.details.get("login_phase")
+            if manual_id is not None:
+                if live.kind != "core_unhealthy" or phase in SCAN_IN_PROGRESS:
                     return False
+            else:
+                # The queued probe is not authority to restart after QQ recovered.
+                expected = "core_unhealthy" if service == "napcat" else "transport_down"
+                if (live.kind != expected or live.reason == "qq_network_timeout"
+                        or phase in NATIVE_PROGRESS):
+                    return False
+            maintenance = self.db.get_state("qq_supervisor", "maintenance", {})
+            until = _timestamp(maintenance.get("until", 0)) if isinstance(maintenance, dict) else None
+            if until is None or until > self.clock():
+                return False
             result = await self.runner(self.compose + ["restart", service], timeout=90)
             return result.returncode == 0
         except (OSError, TimeoutError):

@@ -58,7 +58,7 @@ class Search:
 
 def setup(tmp_path, *, model=None, **updates):
     settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900,
-                        allowed_groups="100,200", **updates)
+                        allowed_groups="100,200", refine_enabled=False, **updates)
     db, model, search = Database(settings.database_path), model or Model(), Search()
     chat = ChatService(settings, db, model, search=search)
     return settings, db, model, search, chat

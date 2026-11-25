@@ -8,6 +8,7 @@ class BackgroundTaskSpec:
     name: str
     interval_seconds: float
     callback: object
+    run_when_disabled: bool = False
 
 
 @dataclass(frozen=True)

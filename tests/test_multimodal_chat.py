@@ -185,7 +185,7 @@ async def test_voice_only_transcript_is_owned_by_current_group_speaker(tmp_path)
 
 
 async def test_attachment_preparation_is_serialized_with_later_text_in_same_group(tmp_path):
-    settings, db, llm, _, search, _ = make_chat(tmp_path)
+    settings, db, llm, _, search, _ = make_chat(tmp_path, refine_enabled=False)
     started, release = asyncio.Event(), asyncio.Event()
 
     class SlowMedia(FakeMedia):
@@ -415,7 +415,7 @@ async def test_router_voice_preparation_keeps_fifo_and_transcript_is_not_duplica
 
 async def test_runtime_search_switch_can_enable_a_default_disabled_real_client(tmp_path):
     settings = Settings(_env_file=None, data_dir=tmp_path, owner_qq=900, bot_qq=800,
-                        websearch_enabled=False, websearch_auto=True,
+                        websearch_enabled=False, websearch_auto=True, refine_enabled=False,
                         llm_base_url="https://api.deepseek.com", llm_api_key="synthetic-search-key")
     db, llm = Database(settings.database_path), RecordingLLM()
     router = Router(settings, db, llm)
@@ -441,7 +441,7 @@ async def test_runtime_search_switch_can_enable_a_default_disabled_real_client(t
 
 @pytest.mark.parametrize("voice", [False, True])
 async def test_explicit_search_for_ddl_library_docs_is_not_a_private_deadline(tmp_path, voice):
-    _, _, llm, media, search, router = make_router(tmp_path)
+    _, _, llm, media, search, router = make_router(tmp_path, refine_enabled=False)
     query = "帮我联网查 DDL 库的最新文档"
 
     class Reminder:

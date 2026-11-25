@@ -22,6 +22,9 @@ ALIASES = {
     "pid": "pixiv",
     "小说": "pixiv",
     "搜索": "websearch",
+    "搜图": "imagesearch",
+    "表情": "sticker",
+    "润色": "refine",
     "联网": "websearch",
     "search": "websearch",
     "图片": "multimodal",
@@ -92,7 +95,7 @@ def guide(router, req, argument):
             lines.extend(
                 [
                     "聊天：私聊主人直接发消息；群聊请 @机器人或回复它的消息。",
-                    "已允许群内，-help、/steam、/bili、/pixiv、/pid 可直接发送；其他命令请 @机器人。",
+                    "已允许群内，-help、/steam、/bili、/pixiv、/pid、/表情、/搜图 可直接发送；其他命令请 @机器人。",
                 ]
             )
         lines.append("可用功能（按当前会话权限显示）：")
@@ -118,8 +121,14 @@ def guide(router, req, argument):
         return (
             "聊天使用指南\n私聊主人可直接发送文字，群里请 @机器人或回复它的消息。\n"
             "各群和私聊分别保存上下文；图片可以直接发送、引用原消息，或继续询问本会话历史图片。\n"
-            f"{reset}。\n/search 关键词 — 联网查证后回答，需要链接时可明确说明。\n-help 图片 查看图片和语音是否启用。"
+            f"{reset}。\n/search 关键词 — 联网查证后回答，需要链接时可明确说明。"
+            "\n/搜图 关键词 — 搜索并发送一张图片；-help 表情 查看表情库；-help 润色 查看复核说明。"
+            "\n-help 图片 查看图片理解和语音识别状态。"
         )
+    if topic == "refine":
+        status = "已启用" if enabled(router, "refine") else "已关闭"
+        return (f"复杂回复复核当前{status}。看图、联网查证、详细问题和较长回复可多复核一次。"
+                "复核失败仍使用原回答。主人可用 /feature refine on|off 切换。")
     if topic in {"admin", "gmail"}:
         if not private_owner:
             return "此指南仅供主人在私聊中查看。"

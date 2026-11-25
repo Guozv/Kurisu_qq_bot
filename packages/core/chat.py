@@ -7,9 +7,11 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from packages.core.media import MediaService, MediaUnavailable
+from packages.core.outbound_media import StickerHint, extract_sticker_hint
 from packages.core.image_history import ImageHistory
 from packages.core.websearch import SearchClient, SearchUnavailable, should_search
 from packages.core.llm import LLMUnavailable
+from packages.core.refine import needs_refinement, refine_reply
 from packages.core.search_planner import (
     NO_LIVE_POLICY, SearchPlan, clean_source_footer, fallback_query, plan_search,
     search_forbidden, show_sources, simple_chat, supports_exact_entity,
@@ -161,7 +163,7 @@ class ChatService:
         return None, None
 
     async def reply(self, scope, user_id, name, text, *, attachments=(), search_query=None, prepared_media=None,
-                    attachment_context="", message_id=None, group_context=None):
+                    attachment_context="", message_id=None, group_context=None, sticker_labels=()):
         async with self.lock(scope):
             if group_context is not None:
                 group_context.validate(scope)
@@ -257,9 +259,27 @@ class ChatService:
                                 if display_sources else
                                 "默认不展示来源列表、参考文献、引用编号（例如[1]）或来源网址，也不说‘根据搜索结果’。直接自然回答；用户确实要访问的网址才作为答案内容保留。")
                 request_messages.append({"role": "system", "content": current_time + SEARCH_POLICY + presentation})
+            if sticker_labels and not re.search(r"只(?:输出|返回)|JSON|原样|代码块", effective, re.I):
+                request_messages.append({"role": "system", "content": (
+                    "这次聊天可按语境搭配一张现有表情，严肃问题、事实解释或不合适时不要加。"
+                    "如果适合，先正常写正文，最后单独一行可选写 [[表情:标签]]。"
+                    "标签只能是 " + "、".join(sticker_labels) + " 中的一个。不要解释这个标记，不输出图片链接或文件名。"
+                )})
+            else:
+                sticker_labels = ()
             request_messages.append(api_user_message)
             answer = await self.llm.complete(request_messages,
                                               max_tokens=self.settings.llm_max_tokens, **generation)
+            if (self.db.get_state("features", "refine", self.settings.refine_enabled)
+                    and needs_refinement(effective, answer, has_images=bool(images), searched=bool(bundle))):
+                answer = await refine_reply(
+                    self.llm, request_messages, answer, question=effective, group=scope.kind == "group",
+                    bundle=bundle, timeout=self.settings.refine_timeout_seconds,
+                    max_tokens=self.settings.llm_max_tokens, generation=generation,
+                )
+            answer, mood = extract_sticker_hint(answer, sticker_labels)
+            if not answer:
+                return "没能生成正文，请稍后再试。"
             if scope.kind == "group":
                 answer = normalize_group_reply(answer, scope.bot_id, user_id)
             if bundle and display_sources:
@@ -311,4 +331,4 @@ class ChatService:
                 await asyncio.to_thread(self.image_history.prune, scope, keep_images)
             except MediaUnavailable:
                 answer += "\n\n历史图片缓存清理暂未完成，可稍后重试。"
-            return answer
+            return StickerHint(answer, mood) if mood is not None else answer

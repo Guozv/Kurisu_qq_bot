@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     llm_temperature_enabled: bool = True
     llm_max_tokens: int = Field(default=2048, ge=128, le=16384)
     chat_enabled: bool = True
+    refine_enabled: bool = True
+    refine_timeout_seconds: float = Field(default=8, gt=0, le=8)
+    sticker_enabled: bool = True
+    imagesearch_enabled: bool = True
+    brave_image_api_key: SecretStr = SecretStr("")
+    imagesearch_timeout_seconds: float = Field(default=12, gt=0, le=20)
     chat_keep_turns: int = Field(default=20, ge=1, le=100)
     chat_system_prompt: str = "你是用户的QQ助手，使用中文清晰简洁地回答。你只能聊天，不能访问邮件、提醒、其他会话或执行命令。"
     private_chat_persona: Literal["default", "kurisu"] = "default"

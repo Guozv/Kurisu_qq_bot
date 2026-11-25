@@ -10,6 +10,9 @@ from packages.core.webchat import WebChatClient
 from packages.core.qq_probe import supervisor_status
 from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
 from packages.core.message_images import MessageImageResolver
+from packages.core.image_search import ImageSearchClient, extract_image_query
+from packages.core.outbound_media import StickerHint
+from packages.core.stickers import StickerService
 from packages.core.group_history import GroupHistoryClient
 from packages.core.bilibili import BiliJobs
 from packages.core.pixiv import PixivJobs
@@ -81,6 +84,8 @@ class Router:
         self.plugins = load_plugins()
         self.request_locks = {}
         self.message_images = MessageImageResolver(settings)
+        self.stickers = StickerService(settings, db)
+        self.image_search = ImageSearchClient(settings.model_copy(update={"imagesearch_enabled": True}))
         self.group_history = GroupHistoryClient(settings, db)
 
     @property
@@ -94,7 +99,7 @@ class Router:
         if req.kind == "private":
             sports = re.match(r"^/(?:hustrun|校园跑)(?:\s|$)", req.text.lstrip()) is not None
             return owner or sports or parse_help(req.text) is not None
-        explicit_command = re.match(r"/(?:steam|bili|pixiv|pid)(?:\s|$)", req.text.lstrip()) is not None
+        explicit_command = re.match(r"/(?:steam|bili|pixiv|pid|sticker|表情|imagesearch|搜图)(?:\s|$)", req.text.lstrip()) is not None
         explicit_command = explicit_command or (req.text.lstrip().startswith('-') and parse_help(req.text) is not None)
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
@@ -129,9 +134,10 @@ class Router:
         help_topic = parse_help(text)
         if help_topic is not None:
             return usage_guide(self, req, help_topic)
-        if req.attachments and not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
+        sticker_command = command in {"表情", "sticker"}
+        if req.attachments and not sticker_command and not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
             return "图片和语音聊天功能已关闭。"
-        if req.attachments and web_private:
+        if req.attachments and not sticker_command and web_private:
             return "图片和语音目前通过模型 API 处理，请先发送 /web off 切换聊天通道。"
         if command in {"reset", "memory"} and (command == "reset" or argument == "reset"):
             if web_private:
@@ -148,9 +154,9 @@ class Router:
                 return self.status()
             parts = argument.split()
             if command == "feature":
-                features = {"chat", "gmail", "ddl", "steam"} | {p.name for p in self.plugins}
+                features = {"chat", "gmail", "ddl", "steam", "refine"} | {p.name for p in self.plugins}
                 if len(parts) != 2 or parts[0] not in features or parts[1] not in {"on", "off"}:
-                    return "用法：/feature chat|gmail|ddl|steam|插件名 on|off"
+                    return "用法：/feature chat|gmail|ddl|steam|refine|插件名 on|off"
                 self.db.set_state("features", parts[0], parts[1] == "on")
                 return f"{parts[0]} 已{'开启' if parts[1] == 'on' else '关闭'}。"
             groups = self.groups
@@ -182,6 +188,11 @@ class Router:
                 return "参数不正确，请查看 /help。"
             except LLMUnavailable as exc:
                 return str(exc)
+        image_query = extract_image_query(text)
+        if image_query is not None:
+            if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
+                return "搜图功能已关闭。"
+            return await self.image_search.reply(scope, image_query)
         prepared, attachment_context = None, ""
         intent_text = text
         if req.attachments or req.reply_message_id is not None or req.forward_ids:
@@ -219,7 +230,15 @@ class Router:
                 kwargs["attachment_context"] = attachment_context
             if req.message_id is not None:
                 kwargs["message_id"] = req.message_id
-            return await self.chat.reply(scope, req.user_id, req.nickname, text, **kwargs)
+            labels = self.stickers.labels(req)
+            if labels:
+                kwargs["sticker_labels"] = labels
+            answer = await self.chat.reply(scope, req.user_id, req.nickname, text, **kwargs)
+            if isinstance(answer, StickerHint):
+                if not self._permitted(req):
+                    return None
+                return self.stickers.decorate(req, answer.text, answer.mood)
+            return answer
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             return str(exc)
 

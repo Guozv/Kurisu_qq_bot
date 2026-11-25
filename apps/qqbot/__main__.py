@@ -3,7 +3,7 @@ import time
 
 import nonebot
 from nonebot.adapters import Bot as BaseBot, Event as BaseEvent
-from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent, Message, MessageEvent, MessageSegment
+from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent, MessageEvent
 from nonebot.log import logger
 from nonebot.message import event_preprocessor
 from nonebot.exception import IgnoredException
@@ -13,11 +13,12 @@ from apps.qqbot.router import Request, Router
 from apps.qqbot.background import run_plugin_task
 from packages.core.config import Settings
 from packages.core.db import Database
-from packages.core.napcat import NapCatClient
+from packages.core.napcat import NapCatClient, SendUncertain
 from packages.core.notifications import Dispatcher
 from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
 from packages.core.media import extract_media
 from packages.core.message_images import extract_message_links
+from packages.core.outbound_media import outbound_messages
 from packages.core.qq_probe import probe
 
 
@@ -100,6 +101,11 @@ def main():
                           nickname=event.sender.card or event.sender.nickname or str(event.user_id),
                           message_id=event.message_id, attachments=extract_media(event.message),
                           reply_message_id=reply_id, forward_ids=forward_ids, message_time=event.time)
+            if group:
+                try:
+                    router.stickers.offer(req, event.original_message)
+                except Exception as exc:
+                    logger.warning("Sticker observation failed: {}", type(exc).__name__)
             answer = await router.handle(req)
         except Exception as exc:
             handler_error = type(exc).__name__
@@ -112,15 +118,20 @@ def main():
             return
         owner_phase(db, settings, event, "routed", error_type=handler_error)
         parts_sent = 0
-        parts_total = (len(answer) + 3499) // 3500
+        parts_total = 0
         try:
-            for i in range(0, len(answer), 3500):
+            parts = outbound_messages(answer)
+            parts_total = len(parts)
+            for i, (part, has_media) in enumerate(parts):
                 if req is not None and not router._permitted(req):
                     owner_phase(db, settings, event, "no_reply", parts_sent=parts_sent, parts_total=parts_total)
                     return
                 first_group_part = isinstance(event, GroupMessageEvent) and i == 0
-                await bot.send(event, Message(MessageSegment.text(answer[i:i + 3500])),
-                               reply_message=first_group_part, at_sender=first_group_part)
+                receipt = await bot.send(event, part, reply_message=first_group_part, at_sender=first_group_part)
+                if has_media:
+                    message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+                    if type(message_id) not in (int, str) or not message_id:
+                        raise SendUncertain("QQ media reply receipt was missing")
                 parts_sent += 1
         except Exception as exc:
             # No blind retry: the API response might have been lost after delivery.

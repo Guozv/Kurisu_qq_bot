@@ -11,6 +11,8 @@ from packages.core.qq_probe import supervisor_status
 from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
 from packages.core.message_images import MessageImageResolver
 from packages.core.image_search import ImageSearchClient, extract_image_query
+from packages.core.link_intent import LinkIntentError, extract_link_request
+from packages.core.link_reader import LinkReader
 from packages.core.outbound_media import StickerHint
 from packages.core.stickers import StickerService
 from packages.core.group_history import GroupHistoryClient
@@ -23,6 +25,7 @@ from services.steam_notifier import SteamService
 
 from apps.qqbot.registry import load_plugins
 from apps.qqbot.help import parse_help, guide as usage_guide
+from apps.qqbot.plugins.linkreader import reply as read_webpage
 from packages.core.hustrun import HustStore
 
 
@@ -86,6 +89,7 @@ class Router:
         self.message_images = MessageImageResolver(settings)
         self.stickers = StickerService(settings, db)
         self.image_search = ImageSearchClient(settings.model_copy(update={"imagesearch_enabled": True}))
+        self.link_reader = LinkReader(settings)
         self.group_history = GroupHistoryClient(settings, db)
 
     @property
@@ -99,7 +103,8 @@ class Router:
         if req.kind == "private":
             sports = re.match(r"^/(?:hustrun|校园跑)(?:\s|$)", req.text.lstrip()) is not None
             return owner or sports or parse_help(req.text) is not None
-        explicit_command = re.match(r"/(?:steam|bili|pixiv|pid|sticker|表情|imagesearch|搜图)(?:\s|$)", req.text.lstrip()) is not None
+        explicit_command = re.match(r"/(?:steam|bili|pixiv|pid|sticker|表情|imagesearch|搜图|read|读链接)(?:\s|$)",
+                                    req.text.lstrip()) is not None
         explicit_command = explicit_command or (req.text.lstrip().startswith('-') and parse_help(req.text) is not None)
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
@@ -193,6 +198,13 @@ class Router:
             if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
                 return "搜图功能已关闭。"
             return await self.image_search.reply(scope, image_query)
+        if not req.attachments and not text.startswith("/"):
+            try:
+                webpage = extract_link_request(text)
+            except LinkIntentError as exc:
+                return str(exc)
+            if webpage is not None:
+                return await read_webpage(ctx, webpage)
         prepared, attachment_context = None, ""
         intent_text = text
         if req.attachments or req.reply_message_id is not None or req.forward_ids:

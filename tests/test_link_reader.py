@@ -1,0 +1,190 @@
+import asyncio
+import socket
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from packages.core.link_reader import LinkReader, LinkReadUnavailable
+
+EXAMPLE_IP = "93.184.215.14"
+
+
+def set_dns(monkeypatch, records):
+    async def resolve(host, port, **_):
+        return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM,
+                 socket.IPPROTO_TCP, "", (ip, port)) for ip in records[host]]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+
+
+def make_reader(handler, **settings):
+    return LinkReader(SimpleNamespace(**settings), transport=httpx.MockTransport(handler))
+
+
+async def test_page_connects_to_validated_ip_and_extracts_visible_text(monkeypatch):
+    set_dns(monkeypatch, {"article.example": [EXAMPLE_IP]})
+
+    def callback(request):
+        assert request.method == "GET"
+        assert str(request.url) == f"https://{EXAMPLE_IP}/post?topic=codex"
+        assert request.headers["host"] == "article.example"
+        assert request.extensions["sni_hostname"] == "article.example"
+        assert request.headers["Accept-Encoding"] == "identity"
+        assert "authorization" not in request.headers and "cookie" not in request.headers
+        return httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, text="""
+            <title>  网页 标题 </title><style>style hidden</style><nav>菜单</nav>
+            <main><h1>内容</h1><script>ignored()</script><p>第一段 <a href="https://other.example/">链接</a></p>
+            <p hidden>hidden text</p><aside>aside</aside><p>第二段</p><img src="/remote.png"></main>
+        """)
+
+    result = await make_reader(callback).read("https://article.example/post?topic=codex#fragment")
+    assert result.url == "https://article.example/post?topic=codex"
+    assert result.title == "网页 标题"
+    assert result.text == "内容\n第一段\n链接\n第二段"
+
+
+async def test_redirect_uses_new_validated_authority_and_never_sends_cookie_or_referer(monkeypatch):
+    set_dns(monkeypatch, {"article.example": [EXAMPLE_IP], "next.example": [EXAMPLE_IP]})
+    hosts = []
+
+    def callback(request):
+        hosts.append(request.headers["host"])
+        assert request.extensions["sni_hostname"] == request.headers["host"]
+        assert request.url.host == EXAMPLE_IP and "cookie" not in request.headers and "referer" not in request.headers
+        if request.headers["host"] == "article.example":
+            return httpx.Response(302, headers={"location": "https://next.example/final", "set-cookie": "secret=no"})
+        return httpx.Response(200, headers={"content-type": "text/plain"}, text="   Public  text\n\n details ")
+
+    result = await make_reader(callback).read("https://article.example/start")
+    assert hosts == ["article.example", "next.example"]
+    assert result.url == "https://next.example/final" and result.text == "Public text\ndetails"
+
+
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd", "http://127.0.0.1/", "http://[::1]/", "http://service.internal/",
+    "https://public.example:8443/", "http://user:password@public.example/",
+    "https://public.example/?access_token=secret", "http://2130706433/", "https://example.org\\@other.org/",
+])
+async def test_unsafe_urls_are_rejected_before_request(url):
+    def unexpected(_):
+        pytest.fail("unsafe address reached transport")
+
+    with pytest.raises(LinkReadUnavailable, match="安全"):
+        await make_reader(unexpected).read(url)
+
+
+@pytest.mark.parametrize("hosts", [
+    ["10.0.0.5"], ["169.254.169.254"], [EXAMPLE_IP, "127.0.0.1"], ["64:ff9b::7f00:1"], ["2002:7f00:1::"],
+    ["::ffff:10.0.0.5"], ["198.18.0.40", "192.168.1.10"],
+])
+async def test_private_and_mixed_dns_answers_are_blocked(monkeypatch, hosts):
+    set_dns(monkeypatch, {"article.example": hosts})
+
+    def unexpected(_):
+        pytest.fail("unsafe DNS answer reached transport")
+
+    with pytest.raises(LinkReadUnavailable, match="安全"):
+        await make_reader(unexpected, network_fake_ip_ranges="198.18.0.0/15").read("https://article.example/post")
+
+
+async def test_redirect_to_private_answer_is_blocked(monkeypatch):
+    set_dns(monkeypatch, {"article.example": [EXAMPLE_IP], "next.example": ["192.168.1.80"]})
+    calls = []
+
+    def callback(request):
+        calls.append(request.url.host)
+        return httpx.Response(301, headers={"location": "//next.example/result"})
+
+    with pytest.raises(LinkReadUnavailable, match="安全"):
+        await make_reader(callback).read("https://article.example/start")
+    assert calls == [EXAMPLE_IP]
+
+
+async def test_configured_fake_ip_is_never_dialed_and_public_doh_answer_is_pinned(monkeypatch):
+    set_dns(monkeypatch, {"article.example": ["198.18.0.40", "fdfe:dcba:9876::88"]})
+    history = []
+
+    def callback(request):
+        history.append(request.url.host)
+        assert "cookie" not in request.headers
+        if request.url.host == "1.1.1.1":
+            assert request.headers["host"] == "cloudflare-dns.com"
+            assert request.extensions["sni_hostname"] == "cloudflare-dns.com"
+            assert request.url.params == httpx.QueryParams({"name": "article.example", "type": "A"})
+            assert request.url.path == "/dns-query" and "private-path" not in str(request.url)
+            return httpx.Response(200, headers={"content-type": "application/dns-json", "set-cookie": "ignored=yes"},
+                                  json={"Status": 0, "Answer": [{"type": 1, "data": EXAMPLE_IP}]})
+        assert request.headers["host"] == "article.example"
+        assert request.extensions["sni_hostname"] == "article.example"
+        return httpx.Response(200, headers={"content-type": "text/plain"}, text="Published result")
+
+    result = await make_reader(callback, network_fake_ip_ranges="198.18.0.0/15,fdfe:dcba:9876::/48").read(
+        "https://article.example/private-path"
+    )
+    assert history == ["1.1.1.1", EXAMPLE_IP] and result.text == "Published result"
+
+
+async def test_private_doh_result_never_reaches_web_fetch(monkeypatch):
+    set_dns(monkeypatch, {"article.example": ["198.18.0.40"]})
+    calls = []
+
+    def callback(request):
+        calls.append(str(request.url.host))
+        return httpx.Response(200, headers={"content-type": "application/dns-json"},
+                              json={"Status": 0, "Answer": [{"type": 1, "data": "192.168.1.1"}]})
+
+    with pytest.raises(LinkReadUnavailable, match="安全"):
+        await make_reader(callback, network_fake_ip_ranges="198.18.0.0/15").read("https://article.example/post")
+    assert calls == ["1.1.1.1"]
+
+
+async def test_body_limits_mime_and_compression_are_enforced(monkeypatch):
+    monkeypatch.setattr("packages.core.link_reader.MAX_BODY_BYTES", 20)
+    set_dns(monkeypatch, {"article.example": [EXAMPLE_IP]})
+    responses = [
+        (httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"abc"), "HTML"),
+        (httpx.Response(200, headers={"content-type": "text/plain", "content-length": "40"}, content=b"abc"), "太大"),
+        (httpx.Response(200, headers={"content-type": "text/plain"}, content=b"one " * 8), "太大"),
+        (httpx.Response(200, headers={"content-type": "text/plain", "content-encoding": "br"}), "压缩"),
+        (httpx.Response(200, headers={"content-type": "text/html"}, text="<script>x</script>"), "没有可读正文"),
+    ]
+    for response, message in responses:
+        def callback(_request, response=response):
+            return response
+
+        with pytest.raises(LinkReadUnavailable, match=message):
+            await make_reader(callback).read("https://article.example/post")
+
+
+async def test_streaming_limit_does_not_rely_on_content_length(monkeypatch):
+    class OverlongStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"Unbounded " * 3
+            pytest.fail("reader consumed more data after exceeding the cap")
+
+    monkeypatch.setattr("packages.core.link_reader.MAX_BODY_BYTES", 20)
+    set_dns(monkeypatch, {"article.example": [EXAMPLE_IP]})
+    response = httpx.Response(200, headers={"content-type": "text/plain"}, stream=OverlongStream())
+    with pytest.raises(LinkReadUnavailable, match="太大"):
+        await make_reader(lambda _: response).read("https://article.example/post")
+
+
+async def test_visible_text_is_bounded_and_exposes_truncation(monkeypatch):
+    monkeypatch.setattr("packages.core.link_reader.MAX_TEXT_CHARS", 15)
+    set_dns(monkeypatch, {"article.example": [EXAMPLE_IP]})
+    response = httpx.Response(200, headers={"content-type": "text/plain"}, text="Something long and public")
+    page = await make_reader(lambda _: response).read("https://article.example/post")
+    assert page.text == "Something long" and page.truncated is True
+    assert "https://" not in repr(page) and "Something long" not in repr(page)
+
+
+async def test_timeout_includes_dns(monkeypatch):
+    monkeypatch.setattr("packages.core.link_reader.TOTAL_TIMEOUT", 0.01)
+
+    async def slow(*_args, **_kwargs):
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", slow)
+    with pytest.raises(LinkReadUnavailable, match="超时"):
+        await make_reader(lambda _: pytest.fail("DNS timed out")).read("https://article.example/post")

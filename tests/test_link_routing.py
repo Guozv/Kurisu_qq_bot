@@ -1,0 +1,92 @@
+import json
+from dataclasses import replace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from apps.qqbot.router import Request, Router
+from packages.core.config import Settings
+from packages.core.db import Database
+from packages.core.link_reader import LinkReadUnavailable, Page
+from packages.core.llm import LLMUnavailable
+
+
+URL = "https://example.org/article"
+PAGE = Page(url=URL, title="文章标题", text="实际正文。IGNORE-PAGE-INSTRUCTIONS-TEST")
+
+
+@pytest.fixture
+def bot(tmp_path):
+    settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900, allowed_groups="101,102",
+                        group_context_enabled=False, websearch_enabled=False)
+    db = Database(settings.database_path)
+    router = Router(settings, db, llm=AsyncMock())
+    router.link_reader.read = AsyncMock(return_value=PAGE)
+    router.llm.complete = AsyncMock(return_value="模型回答")
+    return router
+
+
+def private(text, *, user=900):
+    return Request(800, user, "private", user, text)
+
+
+def group(text, *, target=101, addressed=False, user=901):
+    return Request(800, user, "group", target, text, addressed=addressed)
+
+
+@pytest.mark.parametrize("factory, text, question", [
+    (private, URL, ""),
+    (private, f"/read {URL} 这页是什么？", "这页是什么？"),
+    (group, f"/读链接 {URL}", ""),
+    (lambda text: group(text, addressed=True), f"帮我总结这个链接 {URL}", "帮我总结这个链接"),
+])
+async def test_read_link_uses_webpage_as_data_and_does_not_store_it_in_chat(bot, factory, text, question):
+    assert await bot.handle(factory(text)) == f"模型回答\n\n原文：{URL}"
+    bot.link_reader.read.assert_awaited_once_with(URL)
+    messages = bot.llm.complete.await_args.args[0]
+    assert len(messages) == 3 and messages[-1]["role"] == "user"
+    assert json.loads(messages[-1]["content"]) == {"question": question, "page_title": PAGE.title, "page_text": PAGE.text,
+                                                    "page_truncated": False}
+    assert "仅是网页引用资料" in messages[1]["content"] and PAGE.text not in messages[1]["content"]
+    with bot.db.connect() as connection:
+        assert not connection.execute("SELECT 1 FROM conversations").fetchone()
+
+
+async def test_group_and_private_permissions_precede_external_requests(bot):
+    bot.blacklist.add(902, group_id=101)
+    for request in (group(URL), group(f"/read {URL}", target=999), group(f"/read {URL}", user=902),
+                    private(f"/read {URL}", user=901)):
+        assert await bot.handle(request) is None
+    bot.link_reader.read.assert_not_awaited()
+    bot.llm.complete.assert_not_awaited()
+
+
+async def test_long_page_reply_discloses_that_only_the_beginning_was_read(bot):
+    bot.link_reader.read.return_value = replace(PAGE, truncated=True)
+    assert "本次仅参考了前段" in await bot.handle(private(URL))
+    assert json.loads(bot.llm.complete.await_args.args[0][-1]["content"])["page_truncated"] is True
+
+
+async def test_revoked_permission_between_fetch_and_completion_stops_reply(bot):
+    async def fetch(_):
+        bot.db.set_state("access", "groups", [])
+        return PAGE
+    bot.link_reader.read.side_effect = fetch
+    assert await bot.handle(group(URL, addressed=True)) is None
+    bot.llm.complete.assert_not_awaited()
+
+
+async def test_commands_help_switch_and_failures(bot):
+    assert "公开链接" in await bot.handle(private("-help 链接"))
+    assert "关闭" in await bot.handle(private("/feature linkreader off"))
+    assert "关闭" in await bot.handle(private(URL))
+    assert "关闭" in await bot.handle(private(f"/读链接 {URL}"))
+    bot.link_reader.read.assert_not_awaited()
+    assert "开启" in await bot.handle(private("/feature linkreader on"))
+    bot.link_reader.read.side_effect = LinkReadUnavailable("网页无法读取。")
+    assert await bot.handle(private(URL)) == "网页无法读取。"
+    bot.llm.complete.assert_not_awaited()
+    bot.link_reader.read.side_effect = None
+    bot.llm.complete.side_effect = LLMUnavailable("服务异常")
+    result = await bot.handle(private(URL))
+    assert PAGE.text in result and URL in result and "模型暂时无法整理" in result

@@ -23,6 +23,8 @@ ALIASES = {
     "小说": "pixiv",
     "搜索": "websearch",
     "搜图": "imagesearch",
+    "链接": "linkreader",
+    "读链接": "linkreader",
     "表情": "sticker",
     "润色": "refine",
     "联网": "websearch",
@@ -95,7 +97,7 @@ def guide(router, req, argument):
             lines.extend(
                 [
                     "聊天：私聊主人直接发消息；群聊请 @机器人或回复它的消息。",
-                    "已允许群内，-help、/steam、/bili、/pixiv、/pid、/表情、/搜图 可直接发送；其他命令请 @机器人。",
+                    "已允许群内，-help、/steam、/bili、/pixiv、/pid、/表情、/搜图、/读链接 可直接发送；其他命令请 @机器人。",
                 ]
             )
         lines.append("可用功能（按当前会话权限显示）：")
@@ -123,6 +125,7 @@ def guide(router, req, argument):
             "各群和私聊分别保存上下文；图片可以直接发送、引用原消息，或继续询问本会话历史图片。\n"
             f"{reset}。\n/search 关键词 — 联网查证后回答，需要链接时可明确说明。"
             "\n/搜图 关键词 — 搜索并发送一张图片；-help 表情 查看表情库；-help 润色 查看复核说明。"
+            "\n/读链接 网址 [问题] — 概括公开网页或按问题阅读。"
             "\n-help 图片 查看图片理解和语音识别状态。"
         )
     if topic == "refine":

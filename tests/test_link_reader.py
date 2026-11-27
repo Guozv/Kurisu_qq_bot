@@ -101,6 +101,28 @@ async def test_redirect_to_private_answer_is_blocked(monkeypatch):
     assert calls == [EXAMPLE_IP]
 
 
+@pytest.mark.parametrize(("host", "location", "error"), [
+    ("mp.weixin.qq.com", "/mp/wappoc_appmsgcaptcha?poc_token=synthetic", "微信要求在浏览器中完成安全验证"),
+    ("mp.weixin.qq.com", "https://mp.weixin.qq.com:443/mp/wappoc_appmsgcaptcha?poc_token=synthetic",
+     "微信要求在浏览器中完成安全验证"),
+    ("mp.weixin.qq.com", "https://other.example/mp/wappoc_appmsgcaptcha?poc_token=synthetic", "无法安全读取"),
+    ("mp.weixin.qq.com", "/s?poc_token=synthetic", "无法安全读取"),
+    ("other.example", "https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha?poc_token=synthetic", "无法安全读取"),
+])
+async def test_wechat_verification_is_explained_without_following_the_redirect(monkeypatch, host, location, error):
+    set_dns(monkeypatch, {host: [EXAMPLE_IP]})
+    requests = []
+
+    def callback(request):
+        requests.append(request.url.path)
+        return httpx.Response(302, headers={"location": location})
+
+    with pytest.raises(LinkReadUnavailable, match=error) as result:
+        await make_reader(callback).read(f"https://{host}/s?mid=123")
+    assert requests == ["/s"]
+    assert "synthetic" not in str(result.value)
+
+
 async def test_configured_fake_ip_is_never_dialed_and_public_doh_answer_is_pinned(monkeypatch):
     set_dns(monkeypatch, {"article.example": ["198.18.0.40", "fdfe:dcba:9876::88"]})
     history = []

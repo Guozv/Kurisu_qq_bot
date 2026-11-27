@@ -6,7 +6,7 @@ import json
 import re
 import socket
 from dataclasses import dataclass, field
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -34,6 +34,7 @@ UNSAFE_ADDRESS = "这个链接无法安全读取，请使用公开的 HTTP 或 H
 UNREACHABLE = "网页暂时无法访问，请检查链接是否可以公开打开。"
 TOO_LARGE = "网页正文太大，暂时无法读取。"
 UNSUPPORTED = "目前只支持读取公开的 HTML 网页和纯文本链接。"
+WECHAT_VERIFICATION = "微信要求在浏览器中完成安全验证，暂时读不到这篇文章。可以复制正文过来，或发正文截图。"
 
 
 class LinkReadUnavailable(Exception):
@@ -68,6 +69,14 @@ def _validate_url(value: str) -> httpx.URL:
         return httpx.URL(normalize_link_url(value))
     except (LinkIntentError, httpx.InvalidURL, ValueError):
         raise LinkReadUnavailable(UNSAFE_ADDRESS) from None
+
+
+def _is_wechat_verification(source: httpx.URL, destination: str) -> bool:
+    if source.host != "mp.weixin.qq.com":
+        return False
+    target = urlsplit(destination)
+    return (target.scheme == "https" and target.netloc.lower() in {"mp.weixin.qq.com", "mp.weixin.qq.com:443"}
+            and target.path == "/mp/wappoc_appmsgcaptcha")
 
 
 def _content_type(response: httpx.Response) -> str:
@@ -159,7 +168,10 @@ class LinkReader:
                     if "\\" in location or any(ord(c) < 33 or ord(c) == 127 for c in location):
                         raise LinkReadUnavailable(UNSAFE_ADDRESS)
                     # urllib's reference resolution preserves authority syntax for the static guard.
-                    current = _validate_url(urljoin(str(current), location))
+                    target = urljoin(str(current), location)
+                    if _is_wechat_verification(current, target):
+                        raise LinkReadUnavailable(WECHAT_VERIFICATION)
+                    current = _validate_url(target)
                     continue
                 if not response.is_success:
                     raise LinkReadUnavailable(UNREACHABLE)

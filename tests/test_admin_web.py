@@ -481,6 +481,44 @@ async def test_native_online_flag_does_not_claim_business_readiness_when_qr_is_r
     assert '正在更新连接状态' not in failure.value.detail
 
 
+async def test_pending_probe_settles_into_recovery_without_advertising_qr(tmp_path):
+    class PendingProbe:
+        samples = iter([
+            Probe("unknown", "qq_network_check_pending", details={"qq_native_login": True, "login_phase": "ready"}),
+            Probe("core_unhealthy", "qq_network_timeout", details={"qq_native_login": True, "login_phase": "ready"}),
+        ])
+
+        async def sample(self):
+            return next(self.samples)
+
+    backend, _, _ = make_backend(tmp_path, probe=PendingProbe())
+    result = await backend.status()
+    assert result["status"] == "core_unhealthy" and not result["ready"]
+    assert result["recovery_available"] and not result["qr_available"]
+
+
+@pytest.mark.parametrize("kind,reason,phase,hint", [
+    ("unknown", "qq_network_unverified", "ready", "等待页面确认"),
+    ("transport_down", "heartbeat_stale", "ready", "消息连接暂未就绪"),
+    ("core_unhealthy", "qq_network_timeout", "qrcode_scanned", "手机登录确认正在进行"),
+])
+async def test_qr_conflict_only_advertises_an_available_action(tmp_path, kind, reason, phase, hint):
+    class NativeProbe:
+        async def sample(self):
+            return Probe(kind, reason, details={"qq_native_login": True, "login_phase": phase})
+
+    async def provider():
+        raise QrUnavailable("already_online")
+
+    backend, _, _ = make_backend(tmp_path, probe=NativeProbe(), qr_provider=provider)
+    result = await backend.status()
+    assert not result["recovery_available"] and not result["qr_available"]
+    with pytest.raises(HTTPException) as error:
+        await backend.refresh_qr()
+    assert error.value.status_code == 409 and hint in error.value.detail
+    assert "可点击" not in error.value.detail
+
+
 async def test_manual_recovery_route_requires_admin_origin_and_csrf(web):
     from types import SimpleNamespace
     app, backend, _ = web

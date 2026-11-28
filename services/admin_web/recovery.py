@@ -6,6 +6,8 @@ import uuid
 
 from fastapi import HTTPException
 
+from services.qq_supervisor.probes import SCAN_IN_PROGRESS, can_manually_recover
+
 
 class ManualRecovery:
     def __init__(self, db, probe, status_reader, clock):
@@ -29,9 +31,10 @@ class ManualRecovery:
         current = await self.status_reader()
         if current['ready']:
             raise HTTPException(409, 'QQ 当前可用，无需恢复。')
-        if current.get('login_phase') in {'qrcode_scanned','initializing','logging_in'}:
+        phase = current.get('login_phase')
+        if phase in SCAN_IN_PROGRESS:
             raise HTTPException(409, '手机登录确认正在进行，请等待完成。')
-        if current.get('status') != 'core_unhealthy':
+        if not can_manually_recover(current.get('status'), phase):
             raise HTTPException(409, '当前不是已确认的连接端故障；需要登录时请获取二维码。')
         now, identifier = self.clock(), uuid.uuid4().hex
         with self.db.transaction() as conn:

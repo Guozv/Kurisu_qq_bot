@@ -24,6 +24,25 @@ NATIVE_PROGRESS = LOGIN_PHASES - {"ready", "offline", "waiting_qrcode"}
 SCAN_IN_PROGRESS = {"qrcode_scanned", "initializing", "logging_in"}
 
 
+def can_manually_recover(status, login_phase):
+    return status == "core_unhealthy" and login_phase not in SCAN_IN_PROGRESS
+
+
+async def sample_after_network_check(probe):
+    """A concurrent network probe is provisional; briefly wait for its result."""
+    sample = await probe.sample()
+    if sample.reason != "qq_network_check_pending":
+        return sample
+    try:
+        async with asyncio.timeout(4):
+            while sample.reason == "qq_network_check_pending":
+                await asyncio.sleep(0.75)
+                sample = await probe.sample()
+    except TimeoutError:
+        pass
+    return sample
+
+
 @dataclass(frozen=True)
 class CommandResult:
     returncode: int
@@ -410,10 +429,10 @@ class HostProbe:
                 login, _ = await self._webui()
                 if login and (login.get('qrLoginAccepted') is True or login.get('loginPhase') in SCAN_IN_PROGRESS):
                     return False
-            live = await self.sample()
+            live = await sample_after_network_check(self) if manual_id is not None else await self.sample()
             phase = live.details.get("login_phase")
             if manual_id is not None:
-                if live.kind != "core_unhealthy" or phase in SCAN_IN_PROGRESS:
+                if not can_manually_recover(live.kind, phase):
                     return False
             else:
                 # The queued probe is not authority to restart after QQ recovered.

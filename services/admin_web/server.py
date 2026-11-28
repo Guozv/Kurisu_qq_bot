@@ -24,7 +24,7 @@ from packages.core.qq_probe import supervisor_status
 from services.qq_supervisor.controller import safe_code
 from services.qq_supervisor.login_qr import LoginQRProvider
 from services.qq_supervisor.mail import QrUnavailable
-from services.qq_supervisor.probes import HostProbe
+from services.qq_supervisor.probes import SCAN_IN_PROGRESS, HostProbe, can_manually_recover, sample_after_network_check
 
 from .auth import SESSION_SECONDS, BrowserSessions, LoginBudget, valid_password_hash, verify_password
 from .recovery import ManualRecovery
@@ -89,7 +89,7 @@ class AdminBackend:
             now = self.clock()
             if self.cached_status and 0 <= now - self.checked_at < 5:
                 return {**self.cached_status, 'manual_recovery': self.recovery.status()}
-            sample = await self.probe.sample()
+            sample = await sample_after_network_check(self.probe)
             sup = supervisor_status(self.db)
             if now - sup.get("at", 0) > 60:
                 sup = {"status": "stale", "reason": "supervisor_stale", "at": sup.get("at")}
@@ -114,6 +114,10 @@ class AdminBackend:
                              "speech": self.settings.speech_enabled},
             }
             phase = sample.details.get("login_phase")
+            self.cached_status["recovery_available"] = can_manually_recover(sample.kind, phase)
+            self.cached_status["qr_available"] = (sample.kind not in {"online", "wrong_account"}
+                                                   and sample.details.get("qq_native_login") is not True
+                                                   and phase not in SCAN_IN_PROGRESS)
             self.cached_status["login_phase"] = phase if phase in {
                 "ready", "offline", "waiting_qrcode", "generating_qrcode", "qrcode_scanned",
                 "reconnecting", "quick_login", "quick_logging_in", "logging_in", "initializing",
@@ -135,8 +139,16 @@ class AdminBackend:
             except QrUnavailable as exc:
                 if exc.reason == "already_online":
                     current = await self.status()
-                    if not current["ready"]:
+                    if current["recovery_available"]:
                         raise HTTPException(409, "QQ 本地仍标记为已登录，但实际消息连接未就绪；可点击“恢复 QQ 连接端”，恢复后再按提示扫码。此时不能重新生成登录二维码。") from None
+                    if not current["ready"]:
+                        if current["login_phase"] in SCAN_IN_PROGRESS:
+                            detail = "手机登录确认正在进行，请等待完成。"
+                        elif current["status"] == "transport_down":
+                            detail = "QQ 仍已登录，机器人消息连接暂未就绪，请等待连接状态更新。"
+                        else:
+                            detail = "QQ 仍标记为已登录，暂时无法获取二维码。请等待页面确认连接状态。"
+                        raise HTTPException(409, detail) from None
                 messages = {"already_online": "机器人已登录，正在更新连接状态。",
                             "qr_wrong_account": "当前 QQ 账号与机器人账号不符，请检查服务器配置。",
                             "qr_stale": "登录状态已变化，请稍后重新刷新。",

@@ -207,6 +207,7 @@ function renderStatus(data) {
   const networkUnresponsive = !data.ready && data.reason === "qq_network_timeout";
   const online = data.ready === true;
   const qqLoggedIn = online || status === "online";
+  const canRequestQr = data.qr_available !== false && !qqLoggedIn;
   const warning = [
     "reconnecting",
     "suspect",
@@ -240,7 +241,7 @@ function renderStatus(data) {
       ? "正在生成二维码"
       : needsLogin
       ? "需要手机确认"
-      : "检查连接中";
+      : states[status] || "检查连接中";
   badge.className = `badge ${qqLoggedIn ? "online" : warning ? "warning" : ""}`;
   element("login-description").textContent = online
     ? "QQ 已登录，聊天与后台通知可继续收发。"
@@ -252,18 +253,20 @@ function renderStatus(data) {
         ? "QQ 登录端正在生成二维码。若长时间没有变化，登录端可能卡住，重复点击不会加快生成。"
         : needsLogin
         ? `请用机器人 QQ ${data.bot_qq || ""} 扫描下方二维码，并在手机确认登录。`
+        : !canRequestQr
+        ? "已暂停取码，请等待页面更新连接状态。"
         : "请留意连接状态。需要重新授权时，可在此获取登录二维码。";
   element("qr-placeholder-text").textContent = qqLoggedIn
     ? "QQ 已登录"
-    : "需要登录时，点击下方按钮获取二维码";
+    : canRequestQr ? "需要登录时，点击下方按钮获取二维码" : "当前状态无法获取二维码";
   const recovery = data.manual_recovery || {};
   const recovering = recoverPending || recovery.status === 'running';
-  element('recover-qq').disabled = recovering || qqLoggedIn || status !== 'core_unhealthy';
+  element('recover-qq').disabled = recovering || data.recovery_available !== true;
   element('recover-qq').textContent = recovering ? '正在恢复 QQ 连接端…' : '恢复 QQ 连接端（可能需要重新扫码）';
   if(recovery.status) showMessage('recover-message', recovery.status === 'running' ? '正在重启连接端，请勿重复操作。' :
     recovery.status === 'completed' ? '上次恢复操作完成于 '+dateTime(recovery.finished_at)+'。当前是否可用请查看连接状态；需要登录时请获取二维码。' :
     '上次恢复未确认成功，请核对当前连接状态。恢复不会自动重复执行。');
-  element("refresh-qr").disabled = qqLoggedIn || qrRequestPending || recovering;
+  element("refresh-qr").disabled = !canRequestQr || qrRequestPending || recovering;
   element("refresh-qr").textContent = qqLoggedIn
     ? "QQ 已登录"
     : qrRequestPending
@@ -343,7 +346,7 @@ element("logout").addEventListener("click", async () => {
 });
 
 element("refresh-qr").addEventListener("click", async () => {
-  if (qrRequestPending || !authenticated) return;
+  if (qrRequestPending || !authenticated || lastStatus?.qr_available === false || recoverPending) return;
   qrRequestPending = true;
   element("refresh-qr").disabled = true;
   element("refresh-qr").textContent = "正在获取二维码…";
@@ -381,7 +384,7 @@ element("refresh-qr").addEventListener("click", async () => {
   } finally {
     qrRequestPending = false;
     const qqLoggedIn = lastStatus?.ready || lastStatus?.status === "online";
-    element("refresh-qr").disabled = Boolean(qqLoggedIn);
+    element("refresh-qr").disabled = Boolean(qqLoggedIn || lastStatus?.qr_available === false || recoverPending);
     element("refresh-qr").textContent = qqLoggedIn
       ? "QQ 已登录"
       : "获取 / 刷新登录二维码";
@@ -471,7 +474,7 @@ element('sports-feature').onclick=async()=>{
 
 // Explicit administrator action; never follows a polling failure automatically.
 element('recover-qq').addEventListener('click', async () => {
-  if(recoverPending || !authenticated) return;
+  if(recoverPending || !authenticated || lastStatus?.recovery_available !== true) return;
   recoverPending=true; element('recover-qq').disabled=true; clearQr();
   showMessage('recover-message','正在提交恢复请求…');
   try {

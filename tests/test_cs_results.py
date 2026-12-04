@@ -1,10 +1,11 @@
 import json
 from contextlib import closing
+from dataclasses import replace
 
 import pytest
 
 from packages.core.config import Settings
-from packages.core.cs_hltv import HltvCandidate, HltvError, HltvMap, HltvMatch, HltvPlayer
+from packages.core.cs_hltv import HltvCandidate, HltvDetails, HltvDuel, HltvError, HltvMap, HltvMatch, HltvPlayer
 from packages.core.cs_results import CsResults, DELIVERY_SECONDS
 from packages.core.db import Database
 
@@ -172,6 +173,40 @@ async def test_overtime_and_final_map_share_one_series_delivery_per_group_after_
     clock.advance(600)
     await restored.tick()
     assert len(outbox(db)) == 4
+
+
+async def test_extra_stats_and_duels_keep_separate_map_and_series_scopes(data, monkeypatch):
+    cs, db, source, clock = data
+    publish(cs, db)
+    enriched = (
+        replace(STATS[0], player_id=100, opening_kills=4, opening_deaths=2, headshot_pct=37.5, swing=2.1),
+        replace(STATS[1], player_id=200, opening_kills=2, opening_deaths=4, headshot_pct=50.0, swing=-2.1),
+    )
+    map_duels = (HltvDuel(100, 200, 5, 2),)
+    series_duels = (HltvDuel(100, 200, 9, 4),)
+    series_url = "https://www.hltv.org/stats/matches/133508/sample"
+
+    async def map_details(url, **identity):
+        assert url == STATS_URL and identity["score"] == (16, 13)
+        return HltvDetails(enriched, map_duels)
+
+    async def series_details(url, **identity):
+        assert url == series_url and identity["score"] == (1, 0)
+        return HltvDetails(enriched, series_duels)
+
+    monkeypatch.setattr(source, "map_details", map_details, raising=False)
+    monkeypatch.setattr(source, "series_details", series_details, raising=False)
+    await cs.tick()
+    clock.advance(60)
+    source.detail[MATCH_URL] = replace(snapshot(game(stats_url=STATS_URL), state="finished", score=(1, 0),
+                                                best_of=1, stats=STATS), series_stats_url=series_url)
+    await cs.tick()
+    report = cs.report_for_delivery(outbox(db)[0])
+    assert report["maps"][0]["duels"][0]["kills"] == 5
+    assert report["series_duels"][0]["kills"] == 9
+    assert report["maps"][0]["players"][0]["opening_kills"] == 4
+    assert report["series_players"][1]["swing"] == -2.1
+    assert report["maps"][0]["stats_url"] == STATS_URL and report["series_stats_url"] == series_url
 
 
 async def test_initial_scan_skips_recent_finished_matches_and_completed_maps_of_live_matches(data):

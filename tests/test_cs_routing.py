@@ -110,14 +110,14 @@ async def test_dispatcher_sends_score_then_two_png_nodes_and_hltv_source_only_on
     payload = packages[0]
     assert payload["group_id"] == 301
     nodes = [node["data"]["content"][0] for node in payload["messages"]]
-    assert [node["type"] for node in nodes] == ["text", "image", "image", "text"]
+    assert [node["type"] for node in nodes] == ["text", "image", "image", "image", "image", "image", "text"]
     lines = nodes[0]["data"]["text"].splitlines()
     assert lines[0] == "赛果速报" and lines[1] == "Alliance 2-0 magic"
     assert "13-7" in lines[2]
-    for node in nodes[1:3]:
+    for node in nodes[1:-1]:
         raw = node["data"]["file"]
         assert raw.startswith("base64://") and base64.b64decode(raw[9:]).startswith(PNG_PREFIX)
-    assert MATCH_URL in nodes[3]["data"]["text"]
+    assert MATCH_URL in nodes[-1]["data"]["text"]
     with db.connect() as conn:
         assert conn.execute("SELECT status FROM outbox").fetchone()[0] == "sent"
 

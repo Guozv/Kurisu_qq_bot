@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup, Tag
@@ -20,6 +20,10 @@ MAX_RETRY_AFTER = 86400
 _PATHS = {
     "match": re.compile(r"/matches/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "map": re.compile(r"/stats/matches/mapstatsid/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
+    "series_stats": re.compile(r"/stats/matches/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
+    "map_performance": re.compile(r"/stats/matches/performance/mapstatsid/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
+    "series_performance": re.compile(r"/stats/matches/performance/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
+    "player": re.compile(r"/(?:stats/)?players?/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "team": re.compile(r"/team/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "event": re.compile(r"/events/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "stats_team": re.compile(r"/stats/teams/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
@@ -31,6 +35,15 @@ _REMOVED = {"cancelled", "canceled", "deleted", "postponed", "match deleted", "m
 _CHALLENGE_TITLE = re.compile(
     r"<title\b[^>]*>\s*(?:just a moment|attention required|checking your browser)", re.I,
 )
+_TEAM_LOGO_PATH = re.compile(r"/teamlogo/[a-zA-Z0-9_-]{1,180}\.(?:png|svg|gif|webp|jpg)\Z")
+# Keep signed Imgix queries intact. Reject unrelated parameters rather than
+# handing their contents downstream as part of a report.
+_TEAM_LOGO_QUERY = {
+    "ixlib": re.compile(r"[a-zA-Z0-9.-]{1,32}\Z"),
+    "s": re.compile(r"[a-fA-F0-9]{32}\Z"),
+    "w": re.compile(r"[1-9][0-9]{0,3}\Z"),
+    "h": re.compile(r"[1-9][0-9]{0,3}\Z"),
+}
 
 
 class HltvError(RuntimeError):
@@ -61,6 +74,39 @@ class HltvPlayer:
     adr: float | None
     kast: float | None
     rating: float | None
+    swing: float | None = None
+    opening_kills: int | None = None
+    opening_deaths: int | None = None
+    headshot_pct: float | None = None
+    player_id: int | None = None
+    country: str | None = None
+    headshots: int | None = None
+    assists: int | None = None
+    flash_assists: int | None = None
+    traded_deaths: int | None = None
+    multi_kills: int | None = None
+    clutches: int | None = None
+    full_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HltvDuel:
+    """Team 1 player's actual kills and deaths against a team 2 player."""
+
+    player_id: int
+    opponent_id: int
+    kills: int
+    deaths: int
+    opening_kills: int | None = None
+    opening_deaths: int | None = None
+    awp_kills: int | None = None
+    awp_deaths: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HltvDetails:
+    players: tuple[HltvPlayer, ...]
+    duels: tuple[HltvDuel, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +117,7 @@ class HltvMap:
     finished: bool
     stats_url: str | None
     players: tuple[HltvPlayer, ...]
+    duels: tuple[HltvDuel, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +135,9 @@ class HltvMatch:
     series_score: tuple[int, int] | None
     maps: tuple[HltvMap, ...]
     players: tuple[HltvPlayer, ...]
+    duels: tuple[HltvDuel, ...] = ()
+    series_stats_url: str | None = None
+    team_logo_urls: tuple[str | None, str | None] = (None, None)
 
 
 def _parts(value: str, *, relative: bool):
@@ -282,6 +332,39 @@ def _team(node: Tag | None, *, stats=False) -> tuple[int, str] | None:
     return link[0], name
 
 
+def _canonical_team_logo_url(value: str) -> str | None:
+    if not isinstance(value, str) or not 0 < len(value) <= 512 or re.search(r"[\x00-\x20\x7f\\]", value):
+        return None
+    try:
+        url = urlsplit(value)
+        if (url.scheme != "https" or url.netloc != "img-cdn.hltv.org" or url.fragment
+                or not _TEAM_LOGO_PATH.fullmatch(url.path)):
+            return None
+        options = parse_qs(url.query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
+    except ValueError:
+        return None
+    if any(key not in _TEAM_LOGO_QUERY or len(values) != 1 or not _TEAM_LOGO_QUERY[key].fullmatch(values[0])
+           for key, values in options.items()):
+        return None
+    return urlunsplit(("https", "img-cdn.hltv.org", url.path, url.query, ""))
+
+
+def _team_logo(node: Tag, team_id: int) -> str | None:
+    # HLTV emits light and dark assets for some teams. Use the marked dark
+    # variant for our dark report if present, then a regular team logo.
+    groups = (node.select("img.night-only"), node.select("img.team-logo, img.teamLogo"), node.select("img"))
+    images = list(dict.fromkeys(image for group in groups for image in group))
+    for image in images:
+        anchor = image.find_parent("a", href=True)
+        linked = _source_link(anchor.get("href"), "team") if anchor else None
+        if linked and linked[0] != team_id:
+            continue
+        for attribute in ("src", "data-src", "data-original"):
+            if source := _canonical_team_logo_url(image.get(attribute)):
+                return source
+    return None
+
+
 def _format(soup: BeautifulSoup) -> tuple[int | None, str]:
     details = soup.select_one(".veto-box .preformatted-text, .preformatted-text")
     if details is None:
@@ -343,6 +426,26 @@ def _metric_float(value, maximum) -> float | None:
     return parsed if parsed <= maximum else None
 
 
+def _swing(value: str) -> float | None:
+    number = value.replace("−", "-").removesuffix("%").strip()
+    if not re.fullmatch(r"[+-]?[0-9]{1,3}(?:\.[0-9]{1,5})?", number):
+        return None
+    parsed = float(number)
+    return parsed if -100 <= parsed <= 100 else None
+
+
+def _duel_counts(value: str) -> tuple[int, int] | None:
+    pair = re.fullmatch(r"([0-9]{1,3})\s*[-–:/]\s*([0-9]{1,3})", value)
+    return (int(pair[1]), int(pair[2])) if pair else None
+
+
+def _split_metric(value: str) -> tuple[int, int] | None:
+    pair = re.fullmatch(r"([0-9]{1,3})\s*\(\s*([0-9]{1,3})\s*\)", value)
+    if pair and int(pair[2]) <= int(pair[1]):
+        return int(pair[1]), int(pair[2])
+    return None
+
+
 def _first_int(value: str) -> int | None:
     match = re.fullmatch(r"([0-9]{1,3})(?:\s*\([0-9]{1,3}\))?", value)
     return _number(match[1]) if match else None
@@ -354,11 +457,16 @@ def _fields(table: Tag) -> tuple[dict[str, int], bool]:
     rating3 = False
     if row is None:
         return labels, rating3
-    for index, cell in enumerate(row.find_all(["th","td"], recursive=False)):
-        label = _text(cell).casefold()
+    for index, cell in enumerate(row.find_all(["th", "td"], recursive=False)):
+        label = _text(cell).casefold().replace("–", "-")
         aliases = {
-            "player": "name", "players": "name", "kills": "kills", "k": "kills", "k (hs)": "kills",
-            "deaths": "deaths", "d": "deaths", "d (t)": "deaths",
+            "player": "name", "players": "name", "kills": "kills", "k": "kills", "k (hs)": "kills_hs",
+            "deaths": "deaths", "d": "deaths", "d (t)": "deaths_traded", "assists": "assists",
+            "a": "assists", "a (f)": "assists_flash", "headshot %": "headshot_pct", "hs%": "headshot_pct",
+            "headshots": "headshots", "hs": "headshots", "swing": "swing", "round swing": "swing",
+            "op.k-d": "opening", "op. k-d": "opening", "opening k-d": "opening", "opening kills": "opening_kills",
+            "opening deaths": "opening_deaths", "first kills": "opening_kills", "first deaths": "opening_deaths",
+            "mks": "multi_kills", "1vsx": "clutches",
             "adr": "adr", "kast": "kast", "k-d": "kd", "k–d": "kd", "k/d": "kd", "k - d": "kd",
             "rating 3.0": "rating", "3.0 rating": "rating",
         }
@@ -379,6 +487,35 @@ def _column(row: Tag, css: str, indices: dict[str, int], key: str) -> Tag | None
     return cells[index] if index is not None and index < len(cells) else None
 
 
+def _player_country(row: Tag) -> str | None:
+    for flag in row.select("img[src]"):
+        attrs = _parts(flag.get("src"), relative=True)
+        path = attrs.path if attrs else ""
+        code = re.search(r"/flags/(?:[0-9]+x[0-9]+/)?([a-zA-Z]{2})\.(?:svg|png|gif)\Z", path)
+        if code:
+            return code[1].upper()
+    return None
+
+
+def _player_names(player: Tag) -> tuple[str, str | None]:
+    nickname = player.select_one(".player-nick, .player-nickname, .playerNickname, .nickname")
+    nick = _text(nickname, 50) or _clean(player.get("data-nickname") or player.get("data-nick"), 50) or _text(player, 50)
+    cell = player.find_parent("td") or player
+    full = cell.select_one(".player-full-name, .playerFullName, .player-realname, .playerRealName, .full-name")
+    # Source content, not an invented augmentation of a nickname. The title
+    # often preserves typographic quotation marks in a full display name.
+    candidates = [player.get("data-full-name"), player.get("data-player-name"), _text(full, 100),
+                  cell.get("data-full-name"), cell.get("data-player-name"),
+                  nickname.get("data-full-name") if nickname else None, player.get("title"),
+                  nickname.get("title") if nickname else None, player.get("aria-label")]
+    for candidate in candidates:
+        name = _clean(candidate, 100)
+        if (name.casefold() != nick.casefold() and name.casefold() not in _INVALID_TEXT and any(ch.isalpha() for ch in name)
+                and not re.match(r"(?i)(?:click\b|view\b|(?:player )?profile\b|(?:player )?stats\b|go to\b)", name)):
+            return nick, name
+    return nick, None
+
+
 def _player_rows(table: Tag, team_id: int) -> list[HltvPlayer]:
     indices, table_rating3 = _fields(table)
     output = []
@@ -389,16 +526,32 @@ def _player_rows(table: Tag, team_id: int) -> list[HltvPlayer]:
             player = _column(row, ".st-player, .player-name", indices, "name")
         if player is None:
             continue
-        nick = _text(player, 50)
+        nick, full_name = _player_names(player)
         if not nick or nick.casefold() in _INVALID_TEXT or nick.casefold() in names:
             continue
-        kills = _first_int(_text(_column(row, ".st-kills", indices, "kills")))
-        deaths = _first_int(_text(_column(row, ".st-deaths", indices, "deaths")))
-        kd = re.fullmatch(r"([0-9]{1,3})\s*[-–:/]\s*([0-9]{1,3})",
-                          _text(_column(row, ".st-kd, .st-killsdeaths, .st-kills-deaths", indices, "kd")))
+        kill_value = _text(_column(row, ".st-kills", indices, "kills_hs" if "kills_hs" in indices else "kills"))
+        death_value = _text(_column(row, ".st-deaths", indices, "deaths_traded" if "deaths_traded" in indices else "deaths"))
+        assist_value = _text(_column(row, ".st-assists", indices, "assists_flash" if "assists_flash" in indices else "assists"))
+        kills = _first_int(kill_value)
+        deaths = _first_int(death_value)
+        assists = _first_int(assist_value)
+        kd = _duel_counts(_text(_column(row, ".st-kd, .st-killsdeaths, .st-kills-deaths", indices, "kd")))
         if kd:
-            kills = kills if kills is not None else int(kd[1])
-            deaths = deaths if deaths is not None else int(kd[2])
+            kills = kills if kills is not None else kd[0]
+            deaths = deaths if deaths is not None else kd[1]
+        kill_split = _split_metric(kill_value) if "kills_hs" in indices else None
+        death_split = _split_metric(death_value) if "deaths_traded" in indices else None
+        assist_split = _split_metric(assist_value) if "assists_flash" in indices else None
+        headshots = kill_split[1] if kill_split else _first_int(_text(_column(row, ".st-headshots", indices, "headshots")))
+        if kills is not None and headshots is not None and headshots > kills:
+            headshots = None
+        headshot_pct = _metric_float(_text(_column(row, ".st-headshot-percent", indices, "headshot_pct")), 100)
+        if headshot_pct is None and kills and headshots is not None:
+            headshot_pct = round(headshots / kills * 100, 2)
+        opening = _duel_counts(_text(_column(row, ".st-opkd, .st-opening", indices, "opening")))
+        opening_kills = opening[0] if opening else _first_int(_text(_column(row, ".st-opening-kills", indices, "opening_kills")))
+        opening_deaths = opening[1] if opening else _first_int(_text(_column(row, ".st-opening-deaths", indices, "opening_deaths")))
+        swing = _swing(_text(_column(row, ".st-swing, .st-roundswing", indices, "swing")))
         adr = _metric_float(_text(_column(row, ".st-adr", indices, "adr")), 500)
         kast = _metric_float(_text(_column(row, ".st-kast", indices, "kast")), 100)
         rating_node = _column(row, ".st-rating", indices, "rating")
@@ -412,8 +565,18 @@ def _player_rows(table: Tag, team_id: int) -> list[HltvPlayer]:
                 if version is not None:
                     value = " ".join(piece.strip() for piece in rating_node.strings if version not in piece.parents).strip()
                 rating = _metric_float(value, 10)
-        if any(value is not None for value in (kills, deaths, adr, kast, rating)):
-            output.append(HltvPlayer(team_id, nick, kills, deaths, adr, kast, rating))
+        player_link = _linked(player, "player")
+        if any(value is not None for value in (kills, deaths, adr, kast, rating, swing, opening_kills, opening_deaths)):
+            output.append(HltvPlayer(
+                team_id, nick, kills, deaths, adr, kast, rating,
+                swing=swing, opening_kills=opening_kills, opening_deaths=opening_deaths, headshot_pct=headshot_pct,
+                player_id=player_link[0] if player_link else None, country=_player_country(row), headshots=headshots,
+                assists=assists, flash_assists=assist_split[1] if assist_split else None,
+                traded_deaths=death_split[1] if death_split else None,
+                multi_kills=_first_int(_text(_column(row, ".st-mks", indices, "multi_kills"))),
+                clutches=_first_int(_text(_column(row, ".st-clutches", indices, "clutches"))),
+                full_name=full_name,
+            ))
             names.add(nick.casefold())
     return output[:12]
 
@@ -523,12 +686,17 @@ def parse_hltv_match(html: bytes | str, url: str) -> HltvMatch:
     if state == "finished" and series_score == (0, 0):
         series_score = None
     players = _players(sections.get("all"), team_ids, teams) if state == "finished" else ()
+    series_refs = {
+        found[1] for anchor in soup.select("a[href]")
+        if _text(anchor).casefold() == "detailed stats" and (found := _source_link(anchor.get("href"), "series_stats"))
+    } if state == "finished" else set()
     return HltvMatch(match_id, clean_url, state, start_at, event_ref[0] if event_ref else None, event, stage,
-                     best_of, team_ids, teams, series_score, tuple(maps), players)
+                     best_of, team_ids, teams, series_score, tuple(maps), players,
+                     series_stats_url=next(iter(series_refs)) if len(series_refs) == 1 else None,
+                     team_logo_urls=(_team_logo(team_nodes[0], team_ids[0]), _team_logo(team_nodes[1], team_ids[1])))
 
 
-def parse_hltv_map_stats(html: bytes | str, *, match_id=None, team_ids=None, score=None) -> tuple[HltvPlayer, ...]:
-    soup = BeautifulSoup(html, "html.parser")
+def _stats_players(soup: BeautifulSoup, *, match_id=None, team_ids=None, score=None) -> tuple[HltvPlayer, ...]:
     info = soup.select_one(".match-info-box")
     if info is None:
         raise HltvError("invalid")
@@ -548,6 +716,147 @@ def parse_hltv_map_stats(html: bytes | str, *, match_id=None, team_ids=None, sco
         if actual_score != expected:
             raise HltvError("invalid")
     return _players(soup, actual_ids, (first[1], second[1]))
+
+
+def parse_hltv_map_stats(html: bytes | str, *, match_id=None, team_ids=None, score=None) -> tuple[HltvPlayer, ...]:
+    return _stats_players(BeautifulSoup(html, "html.parser"), match_id=match_id, team_ids=team_ids, score=score)
+
+
+def _details_overview(html: bytes | str, kind: str, stats_id: int, match_id: int,
+                      team_ids: tuple[int, int], score: tuple[int, int]) -> tuple[tuple[HltvPlayer, ...], str | None]:
+    soup = BeautifulSoup(html, "html.parser")
+    canonical = soup.select_one('link[rel="canonical"][href]')
+    if canonical:
+        identity = _source_link(canonical.get("href"), kind)
+        if not identity or identity[0] != stats_id:
+            raise HltvError("invalid")
+    players = _stats_players(soup, match_id=match_id, team_ids=team_ids, score=score)
+    perf_kind = "map_performance" if kind == "map" else "series_performance"
+    links = {
+        target[1] for anchor in soup.select("a[href]") if _text(anchor).casefold() == "performance"
+        and (target := _source_link(anchor.get("href"), perf_kind)) and target[0] == stats_id
+    }
+    return players, next(iter(links)) if len(links) == 1 else None
+
+
+def _matrix_scope(table: Tag) -> str | None:
+    # On layouts with three panels the site labels them All, First kills and
+    # AWP kills. Use the panel identity if the markup carries it.
+    for node in (table, *list(table.parents)[:4]):
+        if not isinstance(node, Tag):
+            continue
+        names = " ".join(str(node.get(key, "")) for key in ("id", "class", "data-type", "data-filter", "data-kill-type"))
+        key = re.sub(r"[^a-z0-9 ]+", " ", names.casefold())
+        if re.search(r"\b(?:opening|first\s*kills?|firstkills)\b", key):
+            return "opening"
+        if re.search(r"\bawp(?:\s*kills?)?\b", key):
+            return "awp"
+        if re.search(r"\b(?:all|allkills|all\s*kills?|total)\b", key):
+            return "all"
+    return None
+
+
+def _matrix_tables(soup: BeautifulSoup) -> tuple[list[Tag], bool]:
+    # Interpret table order only inside the real Kill matrix section with all
+    # three documented tabs, not arbitrary tables in the rest of the page.
+    headings = soup.find_all(string=lambda value: isinstance(value, str) and value.strip().casefold() == "kill matrix",
+                             limit=2)
+    if len(headings) != 1 or headings[0].parent.name in {"script", "style"}:
+        return [], False
+    tables = []
+    tabs = set()
+    for element in headings[0].next_elements:
+        if isinstance(element, str):
+            label = element.strip().casefold()
+            if label in {"player performance overview", "navigation"}:
+                break
+            if not tables and label in {"all", "first kills", "awp kills"}:
+                tabs.add(label)
+        elif isinstance(element, Tag) and element.name == "table" and element.find_parent("table") is None:
+            tables.append(element)
+            if len(tables) > 3:
+                return [], False
+    return tables, tabs == {"all", "first kills", "awp kills"}
+
+
+def _read_matrix(table: Tag, sides: tuple[set[int], set[int]]) -> dict[tuple[int, int], tuple[int, int]] | None:
+    rows = table.find_all("tr", limit=16)
+    if len(rows) < 2 or len(rows) > 13:
+        return None
+    header = rows[0].find_all(["th", "td"], recursive=False)
+    if not 2 <= len(header) <= 13:
+        return None
+    columns = [link[0] for cell in header[1:] if (link := _linked(cell, "player")) is not None]
+    if len(columns) != len(header) - 1 or len(set(columns)) != len(columns):
+        return None
+    if set(columns) <= sides[0]:
+        column_side = 0
+    elif set(columns) <= sides[1]:
+        column_side = 1
+    else:
+        return None
+    result = {}
+    seen = set()
+    for row in rows[1:]:
+        cells = row.find_all(["th", "td"], recursive=False)
+        if len(cells) != len(columns) + 1:
+            return None
+        link = _linked(cells[0], "player")
+        if link is None or link[0] not in sides[1 - column_side] or link[0] in seen:
+            return None
+        player_id = link[0]
+        seen.add(player_id)
+        for opponent_id, cell in zip(columns, cells[1:], strict=True):
+            counts = _duel_counts(_text(cell))
+            if counts:
+                if column_side == 1:
+                    result[player_id, opponent_id] = counts
+                else:
+                    result[opponent_id, player_id] = counts[1], counts[0]
+    return result
+
+
+def parse_hltv_kill_matrix(html: bytes | str, *, stats_url: str, team_ids: tuple[int, int],
+                           players: tuple[HltvPlayer, ...]) -> tuple[HltvDuel, ...]:
+    origin = next(((kind, found) for kind in ("map", "series_stats")
+                   if (found := _source_link(stats_url, kind, relative=False))), None)
+    if origin is None:
+        raise HltvError("invalid")
+    kind, overview = origin
+    overview_id = overview[0]
+    perf_kind = "map_performance" if kind == "map" else "series_performance"
+    soup = BeautifulSoup(html, "html.parser")
+    canonical = soup.select_one('link[rel="canonical"][href]')
+    if canonical:
+        identity = _source_link(canonical.get("href"), perf_kind)
+        if not identity or identity[0] != overview_id:
+            raise HltvError("invalid")
+    # The Performance tab links to the corresponding Overview, which was
+    # already checked against the match's backlink, teams and score.
+    if not any(_text(anchor).casefold() == "overview" and (back := _source_link(anchor.get("href"), kind))
+               and back[0] == overview_id for anchor in soup.select("a[href]")):
+        raise HltvError("invalid")
+    sides = tuple({p.player_id for p in players if p.team_id == team_id and p.player_id is not None}
+                  for team_id in team_ids)
+    if len(sides) != 2 or not all(sides) or sides[0] & sides[1]:
+        return ()
+    tables, documented_order = _matrix_tables(soup)
+    matrices = {}
+    for index, table in enumerate(tables):
+        scope = _matrix_scope(table)
+        if scope is None and documented_order and len(tables) == 3:
+            scope = ("all", "opening", "awp")[index]
+        if scope is None or scope in matrices:
+            return ()
+        matrix = _read_matrix(table, sides)
+        if matrix is None:
+            return ()
+        matrices[scope] = matrix
+    return tuple(
+        HltvDuel(*pair, *overall, *matrices.get("opening", {}).get(pair, (None, None)),
+                 *matrices.get("awp", {}).get(pair, (None, None)))
+        for pair, overall in matrices.get("all", {}).items()
+    )
 
 
 def _retry_after(value: str | None) -> float | None:
@@ -623,3 +932,33 @@ class HltvClient:
             raise HltvError("invalid")
         html = await self._download(link[1])
         return await asyncio.to_thread(parse_hltv_map_stats, html, match_id=match_id, team_ids=team_ids, score=score)
+
+    async def _details(self, url: str, kind: str, *, match_id: int, team_ids: tuple[int, int],
+                       score: tuple[int, int]) -> HltvDetails:
+        overview = _source_link(url, kind, relative=False)
+        if overview is None:
+            raise HltvError("invalid")
+        html = await self._download(overview[1])
+        players, performance_url = await asyncio.to_thread(
+            _details_overview, html, kind, overview[0], match_id, team_ids, score)
+        if not performance_url or not players:
+            return HltvDetails(players)
+        try:
+            perf_html = await self._download(performance_url)
+            duels = await asyncio.to_thread(parse_hltv_kill_matrix, perf_html, stats_url=overview[1],
+                                            team_ids=team_ids, players=players)
+        except HltvError as error:
+            if error.code == "rate_limited":
+                raise
+            # Supplementary statistics must not discard confirmed scores or
+            # trigger retry loops on an infrastructure access restriction.
+            duels = ()
+        return HltvDetails(players, duels)
+
+    async def map_details(self, url: str, *, match_id: int, team_ids: tuple[int, int],
+                          score: tuple[int, int]) -> HltvDetails:
+        return await self._details(url, "map", match_id=match_id, team_ids=team_ids, score=score)
+
+    async def series_details(self, url: str, *, match_id: int, team_ids: tuple[int, int],
+                             score: tuple[int, int]) -> HltvDetails:
+        return await self._details(url, "series_stats", match_id=match_id, team_ids=team_ids, score=score)

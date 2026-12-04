@@ -4,12 +4,15 @@ import httpx
 import pytest
 
 from packages.core.cs_hltv import (
-    HLTV_ORIGIN, HltvCandidate, HltvClient, HltvError, HltvPlayer,
-    parse_hltv_list, parse_hltv_map_stats, parse_hltv_match, parse_hltv_subscription_url,
+    HLTV_ORIGIN, HltvCandidate, HltvClient, HltvDuel, HltvError, HltvPlayer,
+    parse_hltv_kill_matrix, parse_hltv_list, parse_hltv_map_stats, parse_hltv_match, parse_hltv_subscription_url,
 )
 
 MATCH = f"{HLTV_ORIGIN}/matches/100/test-match"
 MAP_STATS = f"{HLTV_ORIGIN}/stats/matches/mapstatsid/300/test-match"
+MAP_PERF = f"{HLTV_ORIGIN}/stats/matches/performance/mapstatsid/300/test-match"
+SERIES_STATS = f"{HLTV_ORIGIN}/stats/matches/200/test-match"
+SERIES_PERF = f"{HLTV_ORIGIN}/stats/matches/performance/200/test-match"
 HTTP_HTML = {"content-type": "text/html; charset=UTF-8"}
 START = 1796223600.0
 
@@ -172,8 +175,8 @@ def test_match_id_mismatch_and_final_conflicting_scores_refuse_snapshot():
 
 def test_map_stats_verifies_parent_and_rounds_without_inventing_rating():
     verified = parse_hltv_map_stats(map_stats_page(), match_id=100, team_ids=(11, 12), score=(16, 13))
-    assert verified == (HltvPlayer(11, "Player A", 28, 17, 101.5, 73.5, 1.29),
-                        HltvPlayer(12, "Player B", 23, 20, 101.5, 73.5, None))
+    assert verified == (HltvPlayer(11, "Player A", 28, 17, 101.5, 73.5, 1.29, player_id=11),
+                        HltvPlayer(12, "Player B", 23, 20, 101.5, 73.5, None, player_id=12))
     reversed_order = parse_hltv_map_stats(map_stats_page(score=(13, 16), order=(12, 11)),
                                           match_id=100, team_ids=(11, 12), score=(16, 13))
     assert reversed_order[0].team_id == 12
@@ -243,3 +246,162 @@ async def test_client_reads_known_pages_only_and_cross_validates_map_stats(monke
     monkeypatch.setattr("packages.core.cs_hltv.MAX_HTML_BYTES", 10)
     with pytest.raises(HltvError, match="invalid"):
         await client.list_matches()
+
+
+def detailed_table(team, player, country, opening, kills, assists, deaths, swing):
+    return f"""
+    <table class="stats-table totalstats"><thead><tr>
+      <th class="st-teamname"><a href="/team/{team}/team">Team {team}</a></th>
+      <th>Op.K-D</th><th>MKs</th><th>KAST</th><th>1vsX</th><th>K (hs)</th>
+      <th>A (f)</th><th>D (t)</th><th>ADR</th><th>KAST</th><th>Swing</th><th>Rating 3.0</th>
+    </tr></thead><tbody><tr>
+      <td><img src="/img/static/flags/30x20/{country}.gif"><a href="/stats/players/{player}/nick">Player {player}</a></td>
+      <td>{opening}</td><td>3</td><td>79.0%</td><td>0</td><td>{kills}</td><td>{assists}</td>
+      <td>{deaths}</td><td>90.3</td><td>79.0%</td><td>{swing}</td><td>1.42</td>
+    </tr></tbody></table>
+    """
+
+
+def detailed_overview(*, series=False, perf_url=None, parent=100):
+    stats = map_stats_page(match_id=parent, score=(2, 1) if series else (16, 13))
+    perf_url = perf_url or (SERIES_PERF if series else MAP_PERF)
+    return (
+        stats.split("<table", 1)[0] + f'<a href="{perf_url}">Performance</a>'
+        + detailed_table(11, 101, "TR", "5 : 1", "21 (13)", "9 (4)", "14 (4)", "+10.58%")
+        + detailed_table(12, 201, "PL", "1 : 5", "17 (1)", "5 (2)", "21 (0)", "−2.30%")
+    )
+
+
+def performance_page(*, scope=None, swapped=False, unknown_player=False, series=False, overview=None):
+    overview = overview or (SERIES_STATS if series else MAP_STATS)
+    # Real HLTV lists the second team's player on the row and the first on
+    # the column; validate the reverse layout separately using linked IDs.
+    alt = 999 if unknown_player else 201
+    left, right = (101, alt) if swapped else (alt, 101)
+    values = ("8:2", "3:0", "0:5") if swapped else ("2:8", "0:3", "5:0")
+    tables = "".join(
+        f"""<table {f'data-type="{kind}"' if scope else ''}><thead><tr>
+        <th></th><th><a href="/stats/players/{right}/nick">Col</a></th>
+        </tr></thead><tr>
+        <td><a href="/stats/players/{left}/nick">Row</a></td><td>{value}</td>
+        </tr></table>"""
+        for kind, value in zip(("all", "opening", "awp"), values, strict=True)
+    )
+    return f'<a href="{overview}">Overview</a><h2>Kill matrix</h2><label>All</label><label>First kills</label><label>AWP kills</label>{tables}<h2>Player performance overview</h2>'
+
+
+def test_detailed_stats_use_explicit_headshot_counts_and_signed_swing():
+    one, two = parse_hltv_map_stats(detailed_overview(), match_id=100, team_ids=(11, 12), score=(16, 13))
+    assert (one.player_id, one.country, one.kills, one.headshots, one.headshot_pct) == (101, "TR", 21, 13, 61.90)
+    assert (one.opening_kills, one.opening_deaths, one.swing) == (5, 1, 10.58)
+    assert (one.assists, one.flash_assists, one.traded_deaths, one.multi_kills, one.clutches) == (9, 4, 4, 3, 0)
+    assert (two.player_id, two.country, two.headshot_pct, two.swing) == (201, "PL", 5.88, -2.30)
+    invalid = detailed_overview().replace("21 (13)", "21 (37)").replace("+10.58%", "-inf")
+    corrupt = parse_hltv_map_stats(invalid, team_ids=(11, 12))[0]
+    assert corrupt.headshots is None and corrupt.headshot_pct is None and corrupt.swing is None
+    assert corrupt.opening_kills == 5
+
+
+def test_player_full_display_name_is_separate_from_the_nickname():
+    overview = detailed_overview().replace(
+        '<a href="/stats/players/101/nick">Player 101</a>',
+        '<a title="Yasin ‘xfl0ud’ Koç" href="/stats/players/101/nick"><span class="player-nick">xfl0ud</span></a>',
+    ).replace(
+        '<a href="/stats/players/201/nick">Player 201</a>',
+        '<a title="View profile" href="/stats/players/201/nick">example</a>',
+    )
+    one, two = parse_hltv_map_stats(overview, match_id=100, team_ids=(11, 12), score=(16, 13))
+    assert (one.name, one.full_name) == ("xfl0ud", "Yasin ‘xfl0ud’ Koç")
+    assert (two.name, two.full_name) == ("example", None)
+    # HLTV can render the real-name segment alongside the nickname link.
+    overview = overview.replace(
+        '<a title="View profile" href="/stats/players/201/nick">example</a>',
+        '<span class="playerFullName">Wyatt Earp</span><a href="/stats/players/201/nick">example</a>',
+    )
+    assert parse_hltv_map_stats(overview)[1].full_name == "Wyatt Earp"
+
+
+def test_team_logo_assets_stay_bound_to_own_team_and_signed_official_cdn():
+    a = "https://img-cdn.hltv.org/teamlogo/Safe0123.svg?ixlib=java-2.1.0&s=" + "a" * 32 + "&w=50"
+    b = "https://img-cdn.hltv.org/teamlogo/Other-logo_7.png"
+    html = match_page().replace(
+        'class="teamName">Alpha</a>', f'class="teamName">Alpha<img class="team-logo" src="{a}"></a>',
+    ).replace(
+        'class="teamName">Bravo</a>', f'class="teamName">Bravo<img class="team-logo" data-src="{b}"></a>',
+    )
+    assert parse_hltv_match(html, MATCH).team_logo_urls == (a, b)
+    wrong = html.replace(
+        f'<img class="team-logo" data-src="{b}"></a>',
+        f'</a><a href="/team/11/alpha"><img class="team-logo" data-src="{b}"></a>',
+    )
+    assert parse_hltv_match(wrong, MATCH).team_logo_urls == (a, None)
+    dark = html.replace(f'<img class="team-logo" data-src="{b}">', (
+        f'<img class="team-logo day-only" src="{a}"><img class="team-logo night-only" data-src="{b}">'
+    ))
+    assert parse_hltv_match(dark, MATCH).team_logo_urls == (a, b)
+
+
+@pytest.mark.parametrize("asset", [
+    "http://img-cdn.hltv.org/teamlogo/A.svg",
+    "https://img-cdn.hltv.org.evil.example/teamlogo/A.svg",
+    "https://img-cdn.hltv.org@evil.example/teamlogo/A.svg",
+    "https://img-cdn.hltv.org/playerbodyshot/A.png",
+    "https://img-cdn.hltv.org/teamlogo/%2e%2e/A.png",
+    "https://img-cdn.hltv.org/teamlogo/A.png?w=40&token=private",
+    "https://img-cdn.hltv.org/teamlogo/A.png?w=40&w=50",
+])
+def test_logo_only_accepts_official_teamlogo_paths(asset):
+    html = match_page().replace(
+        'class="teamName">Alpha</a>', f'class="teamName">Alpha<img class="team-logo" src="{asset}"></a>',
+    )
+    assert parse_hltv_match(html, MATCH).team_logo_urls == (None, None)
+
+
+def test_series_stats_link_is_whitelisted_and_scope_bound():
+    scored = match_page(stats=f'<a href="{SERIES_STATS}">Detailed stats</a>')
+    assert parse_hltv_match(scored, MATCH).series_stats_url == SERIES_STATS
+    assert parse_hltv_match(scored.replace(SERIES_STATS, "https://wrong.example/stats/matches/200/test-match"), MATCH).series_stats_url is None
+
+
+@pytest.mark.parametrize("swapped", [True, False])
+@pytest.mark.parametrize("scope", [True, False])
+def test_performance_matrix_uses_real_counts_and_validated_player_orientation(swapped, scope):
+    players = parse_hltv_map_stats(detailed_overview())
+    fields = {"stats_url": MAP_STATS, "team_ids": (11, 12), "players": players}
+    assert parse_hltv_kill_matrix(performance_page(swapped=swapped, scope=scope), **fields) == (
+        HltvDuel(101, 201, 8, 2, 3, 0, 0, 5),
+    )
+    assert parse_hltv_kill_matrix(performance_page(unknown_player=True), **fields) == ()
+    assert parse_hltv_kill_matrix(performance_page().replace("<label>First kills</label>", ""), **fields) == ()
+    with pytest.raises(HltvError, match="invalid"):
+        parse_hltv_kill_matrix(performance_page(overview=SERIES_STATS), **fields)
+
+
+@pytest.mark.parametrize("series", [True, False])
+async def test_client_enhances_map_or_series_only_on_matching_public_paths(series):
+    overview, performance = (SERIES_STATS, SERIES_PERF) if series else (MAP_STATS, MAP_PERF)
+    def mock(req):
+        if str(req.url) == overview:
+            return httpx.Response(200, headers=HTTP_HTML, text=detailed_overview(series=series))
+        assert str(req.url) == performance
+        return httpx.Response(200, headers=HTTP_HTML, text=performance_page(series=series))
+    client = HltvClient(transport=httpx.MockTransport(mock))
+    method = client.series_details if series else client.map_details
+    fields = {"match_id": 100, "team_ids": (11, 12), "score": (2, 1) if series else (16, 13)}
+    details = await method(overview, **fields)
+    assert details.players[0].headshot_pct == 61.90 and details.duels[0].deaths == 2
+    with pytest.raises(HltvError, match="invalid"):
+        await method(performance, **fields)
+
+
+async def test_map_details_keeps_known_players_without_bypassing_optional_block():
+    requests = []
+    def mock(req):
+        requests.append(str(req.url))
+        if str(req.url) == MAP_STATS:
+            return httpx.Response(200, headers=HTTP_HTML, text=detailed_overview())
+        return httpx.Response(403)
+    details = await HltvClient(transport=httpx.MockTransport(mock)).map_details(
+        MAP_STATS, match_id=100, team_ids=(11, 12), score=(16, 13))
+    assert details.players[0].swing == 10.58 and not details.duels
+    assert requests == [MAP_STATS, MAP_PERF]

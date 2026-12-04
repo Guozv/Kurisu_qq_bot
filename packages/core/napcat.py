@@ -88,7 +88,7 @@ class NapCatClient:
         return await self.send_forward("group", group_id, title, nodes, name="Kurisu · Steam")
 
     async def send_cs_result(self, group_id, summary, images, source_url):
-        if (type(group_id) is not int or group_id <= 0 or not isinstance(images, list) or not 1 <= len(images) <= 2
+        if (type(group_id) is not int or group_id <= 0 or not isinstance(images, list) or not 1 <= len(images) <= 5
                 or any(type(image) is not bytes or len(image) > 1024 * 1024
                        or not image.startswith(b"\x89PNG\r\n\x1a\n") for image in images)
                 or not isinstance(source_url, str)

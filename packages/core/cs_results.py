@@ -8,7 +8,8 @@ import time
 from contextlib import closing
 from dataclasses import asdict, replace
 
-from packages.core.cs_hltv import HltvClient, HltvError
+from packages.core.cs_artwork import fetch_cs_artwork
+from packages.core.cs_hltv import HltvClient, HltvError, HltvPlayer
 
 DISCOVERY_SECONDS = 180
 DETAIL_SECONDS = 60
@@ -102,7 +103,24 @@ def _may_be_decider(match, maps):
 
 def _map_payload(game):
     return {"number": game.number, "name": game.name, "score": list(game.score),
-            "players": [asdict(player) for player in game.players]}
+            "players": [asdict(player) for player in game.players], "duels": [asdict(duel) for duel in game.duels],
+            "stats_url": game.stats_url}
+
+
+def _merge_stat_rows(primary, extra):
+    """Keep the main scoreboard and fill absent attributes from the same scope."""
+    missing = (None, "")
+    output = [dict(row) for row in primary]
+    for row in extra:
+        candidates = [item for item in output if item["team_id"] == row["team_id"] and (
+            item["player_id"] == row["player_id"] if item.get("player_id") and row.get("player_id") else
+            item["name"].casefold() == row["name"].casefold())]
+        if len(candidates) == 1:
+            current = candidates[0]
+            current.update({key: value for key, value in row.items() if current.get(key) in missing and value not in missing})
+        elif not candidates and len(output) < 20:
+            output.append(dict(row))
+    return output
 
 
 class CsResults:
@@ -110,6 +128,8 @@ class CsResults:
         self.settings, self.db, self.clock = settings, db, clock
         self.source = HltvClient(settings) if source is None else source
         self.lock = asyncio.Lock()
+        self.extra_cache = {}
+        self.artwork_cache = {}
         self.db.execute_script(SCHEMA)
 
     def _enabled(self, conn):
@@ -252,6 +272,24 @@ class CsResults:
             return [dict(row) for row in candidates if any(
                 _matches_rule(rule, row["event_id"], json.loads(row["team_ids"])) for rule in rules)][:DETAILS_PER_TICK]
 
+    async def _details(self, getter, url, match, score, now):
+        key = (url, match.match_id, tuple(match.team_ids), tuple(score))
+        cached = self.extra_cache.get(key)
+        if cached is not None and now < cached[0]:
+            return cached[1]
+        try:
+            found = await getter(url, match_id=match.match_id, team_ids=match.team_ids, score=score)
+        except HltvError as exc:
+            if exc.code == "rate_limited":
+                raise
+            found = None  # Supplementary pages may not yet be published or accessible.
+        self.extra_cache = {identity: value for identity, value in self.extra_cache.items() if now < value[0]}
+        if len(self.extra_cache) >= 128:
+            self.extra_cache.pop(next(iter(self.extra_cache)))
+        lifetime = 600 if found and found.duels else DETAIL_SECONDS
+        self.extra_cache[key] = (now + lifetime, found)
+        return found
+
     async def _map_stats(self, match, now):
         if match.state not in {"live", "finished"}:
             return match
@@ -259,30 +297,76 @@ class CsResults:
             existing = {row["number"]: row for row in conn.execute(
                 "SELECT number,payload,confirmed_at,baseline FROM cs_maps WHERE match_id=?", (match.match_id,))}
         last_number = max((game.number for game in match.maps if game.finished), default=0)
-        for index, game in enumerate(match.maps):
-            if not (game.finished and _score(game.score) and not game.players and game.stats_url):
+        map_details = getattr(self.source, "map_details", None)
+        maps = list(match.maps)
+        # On a terminal snapshot, enrich the last played map first because it
+        # shares the final package with the full-series table.
+        order = list(enumerate(match.maps))
+        if match.state == "finished":
+            order.sort(key=lambda pair: pair[1].number != last_number)
+        for index, game in order:
+            if not (game.finished and _score(game.score) and game.stats_url):
                 continue
             record = existing.get(game.number)
             if record:
                 previous = json.loads(record["payload"])
-                if previous["players"] and previous["score"] == list(game.score):
+                if previous["score"] == list(game.score) and (previous.get("duels") or not map_details and previous["players"]):
                     continue
                 if (record["baseline"] and game.number != last_number
                         or now >= record["confirmed_at"] + STATS_WAIT_SECONDS):
                     continue
+            if map_details:
+                details = await self._details(map_details, game.stats_url, match, game.score, now)
+                if details is not None:
+                    players = _merge_stat_rows([asdict(player) for player in game.players],
+                                               [asdict(player) for player in details.players])
+                    maps[index] = replace(game, players=tuple(HltvPlayer(**row) for row in players),
+                                          duels=details.duels or game.duels)
+                break
+            if game.players:
+                continue
             try:
                 players = await self.source.map_stats(game.stats_url, match_id=match.match_id,
                                                       team_ids=match.team_ids, score=game.score)
             except HltvError as exc:
                 if exc.code in {"blocked", "rate_limited"}:
                     raise
-                return match
-            maps = list(match.maps)
+                break
             maps[index] = replace(game, players=players)
-            return replace(match, maps=tuple(maps))
+            break
+        match = replace(match, maps=tuple(maps))
+        series_details = getattr(self.source, "series_details", None)
+        if series_details and match.state == "finished" and match.series_stats_url and _score(match.series_score):
+            details = await self._details(series_details, match.series_stats_url, match, match.series_score, now)
+            if details is not None:
+                players = _merge_stat_rows([asdict(player) for player in match.players],
+                                           [asdict(player) for player in details.players])
+                match = replace(match, players=tuple(HltvPlayer(**row) for row in players),
+                                duels=details.duels or match.duels)
         return match
 
-    def _apply(self, watched, match, now):
+    async def _artwork_for(self, match, now):
+        if not (match.state == "finished" or any(game.finished for game in match.maps)):
+            return None
+        players = list(match.players)
+        for game in match.maps:
+            players.extend(game.players)
+        countries = sorted({player.country for player in players if player.country})
+        logos = tuple(match.team_logo_urls)
+        if not countries and not any(logos):
+            return None
+        key = (logos, tuple(countries))
+        saved = self.artwork_cache.get(key)
+        if saved is not None and saved[0] > now:
+            return saved[1]
+        self.artwork_cache = {identity: value for identity, value in self.artwork_cache.items() if value[0] > now}
+        if len(self.artwork_cache) >= 32:
+            self.artwork_cache.pop(next(iter(self.artwork_cache)))
+        artwork = await fetch_cs_artwork(logos, countries)
+        self.artwork_cache[key] = (now + 900, artwork)
+        return artwork
+
+    def _apply(self, watched, match, now, artwork=None):
         if match.match_id != watched["match_id"]:
             raise HltvError("invalid")
         with self.db.transaction() as conn:
@@ -303,10 +387,14 @@ class CsResults:
                 payload = _map_payload(game)
                 old = conn.execute("SELECT payload FROM cs_maps WHERE match_id=? AND number=?",
                                    (match.match_id, game.number)).fetchone()
-                if old and not payload["players"]:
+                if old:
                     previous = json.loads(old["payload"])
                     if previous["score"] == payload["score"]:
-                        payload["players"] = previous["players"]
+                        payload["players"] = _merge_stat_rows(payload["players"], previous["players"])
+                        if not payload["duels"]:
+                            payload["duels"] = previous.get("duels", [])
+                        if not payload["stats_url"]:
+                            payload["stats_url"] = previous.get("stats_url")
                 baseline = bool(watched["baseline_pending"] and (match.state == "live" or game is not current[-1]))
                 conn.execute("INSERT INTO cs_maps VALUES(?,?,?,?,?) ON CONFLICT(match_id,number) DO UPDATE SET "
                              "payload=excluded.payload", (match.match_id, game.number, _json(payload), now, int(baseline)))
@@ -330,7 +418,7 @@ class CsResults:
                 if self._wait_for_stats(game["players"], record["confirmed_at"], now):
                     return
                 self._queue(conn, match, event_id, "map", [game], _count_wins(maps[:index + 1]), (game["number"],),
-                            record["confirmed_at"], rules, now)
+                            record["confirmed_at"], rules, now, artwork)
             if terminal:
                 last_stats_pending = maps and self._wait_for_stats(
                     maps[-1]["players"], stored[-1]["confirmed_at"], now)
@@ -338,14 +426,14 @@ class CsResults:
                     return
                 reserve = (0, maps[-1]["number"]) if maps else (0,)
                 self._queue(conn, match, event_id, "series", maps, list(match.series_score), reserve, terminal_at,
-                            rules, now)
+                            rules, now, artwork)
                 conn.execute("UPDATE cs_watches SET closed=1 WHERE match_id=?", (match.match_id,))
 
     @staticmethod
     def _wait_for_stats(players, first_seen, now):
         return not players and now < first_seen + STATS_WAIT_SECONDS
 
-    def _queue(self, conn, match, event_id, kind, maps, score, markers, confirmed_at, rules, now):
+    def _queue(self, conn, match, event_id, kind, maps, score, markers, confirmed_at, rules, now, artwork=None):
         if now >= confirmed_at + DELIVERY_SECONDS:
             return
         destinations = {rule["group_id"] for rule in rules if rule["created_at"] <= confirmed_at
@@ -358,7 +446,10 @@ class CsResults:
         report = {"kind": kind, "match_id": match.match_id, "source_url": match.url, "team_ids": list(match.team_ids),
                   "team_names": list(match.teams), "series_score": score, "start_at": match.start_at,
                   "event_name": match.event, "stage": match.stage, "maps": maps,
-                  "series_players": [asdict(player) for player in match.players] if kind == "series" else []}
+                  "series_players": [asdict(player) for player in match.players] if kind == "series" else [],
+                  "series_duels": [asdict(duel) for duel in match.duels] if kind == "series" else [],
+                  "series_stats_url": match.series_stats_url if kind == "series" else None,
+                  "artwork": artwork}
         report_id = conn.execute("INSERT INTO cs_reports(match_id,event_id,payload,confirmed_at) VALUES(?,?,?,?)",
                                  (match.match_id, event_id, _json(report), confirmed_at)).lastrowid
         suffix = "series" if kind == "series" else f"map:{markers[0]}"
@@ -383,7 +474,8 @@ class CsResults:
         except HltvError:
             self._apply(row, match, self.clock())
             raise
-        self._apply(row, match, self.clock())
+        artwork = await self._artwork_for(match, now)
+        self._apply(row, match, self.clock(), artwork)
 
     async def tick(self):
         async with self.lock:

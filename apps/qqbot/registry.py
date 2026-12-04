@@ -22,6 +22,7 @@ class PluginSpec:
     config_keys: tuple[str, ...] = ()
     background_tasks: tuple[BackgroundTaskSpec, ...] = ()
     guide: str = ""
+    manage_when_disabled: bool = False
 
 
 def load_plugins():

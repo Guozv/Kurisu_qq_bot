@@ -1,0 +1,245 @@
+from dataclasses import replace
+
+import httpx
+import pytest
+
+from packages.core.cs_hltv import (
+    HLTV_ORIGIN, HltvCandidate, HltvClient, HltvError, HltvPlayer,
+    parse_hltv_list, parse_hltv_map_stats, parse_hltv_match, parse_hltv_subscription_url,
+)
+
+MATCH = f"{HLTV_ORIGIN}/matches/100/test-match"
+MAP_STATS = f"{HLTV_ORIGIN}/stats/matches/mapstatsid/300/test-match"
+HTTP_HTML = {"content-type": "text/html; charset=UTF-8"}
+START = 1796223600.0
+
+# Compact synthetic representations of the documented livescore and result
+# layouts. Use no downloaded HTML, player data, or challenge material.
+LIVE_LIST = """
+<div class="event-filter-popup">
+    <a href="/matches?event=90"><span class="event-name">Grand Cup 2026</span></a>
+</div>
+<section class="liveMatches">
+  <div class="liveMatch-container" team1="11" team2="12">
+    <a class="a-reset" href="/matches/100/test-match"><span class="matchTime matchLive">LIVE</span>
+    <img class="matchEventLogo" title="Grand Cup 2026"></a>
+  </div>
+</section>
+<section class="upcomingMatches">
+  <div class="upcomingMatch" data-event-id="90" team1="11" team2="12">
+    <a class="a-reset" href="/matches/100/test-match"><span class="matchTime" data-unix="1796223600000">19:00</span></a>
+  </div>
+  <div class="upcomingMatch" data-event-id="91" team1="13" team2="14">
+    <a class="a-reset" href="/matches/101/next-match"><span class="matchTime" data-unix="1796223700000">19:01</span></a>
+  </div>
+</section>
+<aside><a href="/matches/1000/advert">not a match card</a></aside>
+"""
+RESULT_LIST = """
+<div class="big-results">
+ <div class="result-con"><a href="/matches/100/test-match">2-0</a></div>
+</div>
+<div class="results-all">
+ <div class="result-con" data-zonedgrouping-entry-unix="1796223600000">
+ <a href="/matches/100/test-match?campaign=synthetic">2-0</a>
+ </div>
+ <div class="result-con"><a href="//999.example.org/matches/203/external">invalid</a></div>
+</div>
+"""
+
+
+def scoreboard(team: int, nickname: str, kills: str, deaths: str, rating="1.29", rating_title="Rating 3.0"):
+    return f"""
+    <table class="stats-table totalstats"><thead><tr>
+      <th class="st-teamname"><a href="/team/{team}/team">{team}</a></th><th>K</th><th>D</th>
+      <th>ADR</th><th>KAST</th><th>{rating_title}</th></tr></thead><tbody>
+      <tr><td class="st-player"><a href="/player/{team}/nick">{nickname}</a></td>
+      <td class="st-kills">{kills}</td><td class="st-deaths">{deaths}</td>
+      <td class="st-adr">101.5</td><td class="st-kast">73.5%</td><td class="st-rating">{rating}</td></tr>
+    </tbody></table>
+    """
+
+
+def map_holder(name, left, right, *, stats="", end="", left_team="Alpha", right_team="Bravo"):
+    return f"""
+    <div class="mapholder" data-status="{end}">
+        <div class="mapname">{name}</div>
+        <div class="results-left"><span class="results-teamname">{left_team}</span>
+          <span class="results-team-score">{left}</span></div>
+        {f'<a class="results-stats" href="{stats}">STATS</a>' if stats else ""}
+        <div class="results-right"><span class="results-teamname">{right_team}</span>
+          <span class="results-team-score">{right}</span></div>
+    </div>"""
+
+
+FIRST_MAP = map_holder("Ancient", 16, 13, end="finished", stats=MAP_STATS)
+SECOND_MAP = map_holder("Inferno", 13, 7)
+UNPLAYED = map_holder("Dust2", "-", "-")
+
+
+def match_page(state="Match over", left=2, right=0, maps=FIRST_MAP + SECOND_MAP + UNPLAYED, *, bo=3, stats=""):
+    return f"""
+    <div class="team1-gradient"><a href="/team/11/alpha" class="teamName">Alpha</a><div class="team-score">{left}</div></div>
+    <div class="team2-gradient"><a href="/team/12/bravo" class="teamName">Bravo</a><div class="team-score">{right}</div></div>
+    <div class="timeAndEvent"><div class="date" data-unix="1796223600000">3rd Dec</div>
+    <div class="event"><a href="/events/90/grand-cup">Grand Cup 2026</a></div><span class="countdown">{state}</span></div>
+    <div class="veto-box"><div class="preformatted-text">Best of {bo} (LAN)<br>* Group B · Round 4</div></div>
+    {maps}
+    {stats}
+    """
+
+
+def map_stats_page(*, match_id=100, score=(16, 13), order=(11, 12)):
+    return f"""
+    <a class="match-page-link" href="/matches/{match_id}/test-match">More info on match page</a>
+    <div class="match-info-box">
+      <div class="team-left"><a href="/stats/teams/{order[0]}/team">
+      <img class="team-logo" title="Team {order[0]}"/></a><span class="bold">{score[0]}</span></div>
+      <div class="team-right"><a href="/stats/teams/{order[1]}/team">
+      <img class="team-logo" title="Team {order[1]}"/></a><span class="bold">{score[1]}</span></div>
+    </div>
+    {scoreboard(order[0], "Player A", "28 (14)", "17 (4)")}
+    {scoreboard(order[1], "Player B", "23", "20", rating="1.22", rating_title="Rating 2.0")}
+    """
+
+
+def test_discovery_uses_stable_site_ids_and_merges_featured_duplicates():
+    matches = parse_hltv_list(LIVE_LIST)
+    assert matches == (HltvCandidate(100, MATCH, "live", START, 90, (11, 12)),
+                       HltvCandidate(101, f"{HLTV_ORIGIN}/matches/101/next-match", "upcoming", START + 100, 91, (13, 14)))
+    assert parse_hltv_list(RESULT_LIST, results=True) == (
+        replace(matches[0], state="finished", event_id=None, team_ids=()),
+    )
+
+
+def test_unrecognized_html_is_not_a_successful_empty_schedule():
+    for html in ("<title>Just a moment...</title>", "<h1>Other page</h1>"):
+        with pytest.raises(HltvError, match="invalid"):
+            parse_hltv_list(html)
+    assert parse_hltv_list('<div class="empty-state">No matches found</div>') == ()
+
+
+def test_live_match_needs_confirmed_map_not_merely_a_valid_round_total():
+    match = parse_hltv_match(match_page("LIVE", 1, 0), MATCH)
+    assert match.state == "live" and match.series_score == (1, 0)
+    assert [item.finished for item in match.maps] == [True, False, False]
+    assert match.maps[0].score == (16, 13) and match.maps[0].stats_url == MAP_STATS
+    assert match.maps[1].score == (13, 7) and match.maps[-1].score is None
+
+
+def test_found_final_uses_map_wins_not_bo1_rounds():
+    match = parse_hltv_match(match_page(left=13, right=7, maps=SECOND_MAP, bo=1), MATCH)
+    assert match.state == "finished" and match.series_score == (1, 0) and match.best_of == 1
+    assert match.maps[0].score == (13, 7) and match.maps[0].finished
+    assert match.start_at == START and match.event_id == 90 and match.event == "Grand Cup 2026"
+    assert match.stage == "Group B · Round 4"
+
+
+@pytest.mark.parametrize("status", ["Match postponed", "Match cancelled", "Match deleted"])
+def test_removed_match_is_not_a_result(status):
+    match = parse_hltv_match(match_page(status, 2, 0), MATCH)
+    assert match.state == "cancelled"
+    assert not any(item.finished for item in match.maps)
+
+
+def test_maps_are_oriented_to_match_order_and_incomplete_maps_stay_unconfirmed():
+    maps = map_holder("Ancient", 12, 13, end="finished") + map_holder(
+        "Inferno", 7, 13, end="finished", left_team="Bravo", right_team="Alpha"
+    ) + map_holder("Nuke", 13, 0, end="finished", left_team="Fake", right_team="Alpha")
+    match = parse_hltv_match(match_page("LIVE", 1, 0, maps=maps), MATCH)
+    assert len(match.maps) == 2
+    assert not match.maps[0].finished
+    assert match.maps[1].score == (13, 7) and match.maps[1].finished
+
+
+def test_series_and_map_stats_do_not_cross_tab_team_or_rating_version():
+    all_stats = scoreboard(11, "Only series A", "40", "30") + scoreboard(12, "Only series B", "22", "40")
+    ancient = scoreboard(12, "Map A", "11", "14", rating_title="Rating 2.0") + scoreboard(11, "Map B", "17", "11")
+    page = match_page(stats=f'<div id="all-content">{all_stats}</div><div class="stats-content" id="anc-content">{ancient}</div>')
+    match = parse_hltv_match(page, MATCH)
+    assert [p.name for p in match.players] == ["Only series A", "Only series B"]
+    assert [p.name for p in match.maps[0].players] == ["Map A", "Map B"]
+    assert match.maps[0].players[0].team_id == 12 and match.maps[0].players[0].rating is None
+    assert match.maps[0].players[1].kast == 73.5 and match.maps[1].players == ()
+
+
+def test_match_id_mismatch_and_final_conflicting_scores_refuse_snapshot():
+    with pytest.raises(HltvError, match="invalid"):
+        parse_hltv_match('<link rel="canonical" href="/matches/999/different">' + match_page(), MATCH)
+    with pytest.raises(HltvError, match="invalid"):
+        parse_hltv_match(match_page(left=2, right=1), MATCH)
+
+
+def test_map_stats_verifies_parent_and_rounds_without_inventing_rating():
+    verified = parse_hltv_map_stats(map_stats_page(), match_id=100, team_ids=(11, 12), score=(16, 13))
+    assert verified == (HltvPlayer(11, "Player A", 28, 17, 101.5, 73.5, 1.29),
+                        HltvPlayer(12, "Player B", 23, 20, 101.5, 73.5, None))
+    reversed_order = parse_hltv_map_stats(map_stats_page(score=(13, 16), order=(12, 11)),
+                                          match_id=100, team_ids=(11, 12), score=(16, 13))
+    assert reversed_order[0].team_id == 12
+    for invalid in (map_stats_page(match_id=900), map_stats_page(score=(13, 7)), map_stats_page(order=(11, 13))):
+        with pytest.raises(HltvError, match="invalid"):
+            parse_hltv_map_stats(invalid, match_id=100, team_ids=(11, 12), score=(16, 13))
+
+
+@pytest.mark.parametrize("url", ["file:///tmp/secret", "http://hltv.org/events/42",
+                                 "https://www.hltv.org.example/events/42", "https://user@hltv.org/events/42",
+                                 "//hltv.org/events/42", "https://hltv.org:80/events/42",
+                                 "https://hltv.org/events/%2E%2E", "https://hltv.org/team/42"])
+def test_subscription_rejects_other_origins_paths_or_kind(url):
+    with pytest.raises(ValueError):
+        parse_hltv_subscription_url(url, "event")
+
+
+def test_subscription_accepts_public_links_and_ignores_origin_tracking_data():
+    assert parse_hltv_subscription_url("https://hltv.org/events/42/cup?campaign=test#info", "event") == 42
+    assert parse_hltv_subscription_url("https://www.hltv.org/team/12/test-team", "team") == 12
+
+
+@pytest.mark.parametrize("status,headers,body,code,retry", [
+    (403, {}, "<html>challenge</html>", "blocked", None),
+    (200, HTTP_HTML | {"cf-mitigated": "challenge"}, LIVE_LIST, "blocked", None),
+    (200, HTTP_HTML, "<title>Just a moment...</title>", "blocked", None),
+    (429, {"retry-after": "183"}, "", "rate_limited", 183),
+    (503, {}, "", "network", None),
+    (200, {"content-type": "application/json"}, "{}", "invalid", None),
+    (302, {"location": "http://127.0.0.1/"}, "", "invalid", None),
+])
+async def test_http_failure_is_typed_and_never_retries_automatically(status, headers, body, code, retry):
+    requests = []
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(status, headers=headers, text=body)
+
+    with pytest.raises(HltvError) as error:
+        await HltvClient(transport=httpx.MockTransport(respond)).list_matches()
+    assert error.value.code == code and error.value.retry_after == retry
+    assert len(requests) == 1 and str(requests[0].url) == f"{HLTV_ORIGIN}/matches"
+    assert "cookie" not in requests[0].headers and "authorization" not in requests[0].headers
+
+
+async def test_client_reads_known_pages_only_and_cross_validates_map_stats(monkeypatch):
+    document = {
+        "/matches": LIVE_LIST,
+        "/results": RESULT_LIST,
+        "/matches/100/test-match": match_page(),
+        "/stats/matches/mapstatsid/300/test-match": map_stats_page(),
+    }
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, headers=HTTP_HTML, text=document[request.url.path])
+
+    client = HltvClient(transport=httpx.MockTransport(respond))
+    assert (await client.list_matches())[0].state == "live"
+    assert (await client.list_results())[0].state == "finished"
+    match = await client.match(MATCH + "?tracking=removed")
+    assert match.state == "finished"
+    assert len(await client.map_stats(MAP_STATS, match_id=100, team_ids=(11, 12), score=(16, 13))) == 2
+    with pytest.raises(HltvError, match="invalid"):
+        await client.match("https://hltv.org.invalid/matches/100/test-match")
+    assert len(requests) == 4 and not requests[2].url.query
+    monkeypatch.setattr("packages.core.cs_hltv.MAX_HTML_BYTES", 10)
+    with pytest.raises(HltvError, match="invalid"):
+        await client.list_matches()

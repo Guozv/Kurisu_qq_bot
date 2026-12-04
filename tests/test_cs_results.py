@@ -1,0 +1,314 @@
+import json
+from contextlib import closing
+
+import pytest
+
+from packages.core.config import Settings
+from packages.core.cs_hltv import HltvCandidate, HltvError, HltvMap, HltvMatch, HltvPlayer
+from packages.core.cs_results import CsResults, DELIVERY_SECONDS
+from packages.core.db import Database
+
+MATCH_URL = "https://www.hltv.org/matches/2397618/alliance-vs-magic-fissure-playground-3"
+OTHER_URL = "https://www.hltv.org/matches/2397619/legacy-test"
+STATS_URL = "https://www.hltv.org/stats/matches/mapstatsid/237648/sample"
+START = 1800000000
+MATCH_ID = 2397618
+STATS = (HltvPlayer(team_id=101, name="Player A", kills=24, deaths=19, adr=89.4, kast=71.4, rating=1.23),
+         HltvPlayer(team_id=102, name="Player B", kills=19, deaths=24, adr=80.2, kast=70.0, rating=0.89))
+
+
+class Clock:
+    def __init__(self):
+        self.now = START
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, value):
+        self.now += value
+
+
+def candidate(match_id=MATCH_ID, *, event_id=10, team_ids=(101, 102), state="live", start_at=START):
+    return HltvCandidate(match_id=match_id, url=MATCH_URL if match_id == MATCH_ID else OTHER_URL, state=state,
+                         start_at=start_at, event_id=event_id, team_ids=team_ids)
+
+
+def snapshot(*maps, state="live", score=(0, 0), best_of=3, stats=(), match_id=MATCH_ID):
+    return HltvMatch(match_id=match_id, url=MATCH_URL if match_id == MATCH_ID else OTHER_URL, state=state,
+                     start_at=START, event_id=10, event="FISSURE", stage="Group B", best_of=best_of,
+                     team_ids=(101, 102), teams=("Alliance", "magic"), series_score=score, maps=tuple(maps),
+                     players=stats)
+
+
+def game(number=1, score=(16, 13), *, name="Ancient", finished=True, stats=STATS, stats_url=None):
+    return HltvMap(number=number, name=name, score=score, finished=finished, stats_url=stats_url, players=stats)
+
+
+class Source:
+    def __init__(self):
+        self.schedule = (candidate(),)
+        self.results = ()
+        self.detail = {MATCH_URL: snapshot()}
+        self.calls = []
+        self.stats = ()
+        self.error = None
+
+    async def list_matches(self):
+        self.calls.append(("schedule",))
+        if self.error:
+            raise self.error
+        return self.schedule
+
+    async def list_results(self):
+        self.calls.append(("results",))
+        return self.results
+
+    async def match(self, url):
+        self.calls.append(("detail", url))
+        result = self.detail[url]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def map_stats(self, url, **kwargs):
+        self.calls.append(("stats", url, kwargs))
+        return self.stats
+
+
+@pytest.fixture
+def data(tmp_path):
+    settings = Settings(_env_file=None, data_dir=tmp_path, allowed_groups="1001,1002")
+    db = Database(settings.database_path)
+    clock, source = Clock(), Source()
+    return CsResults(settings, db, source=source, clock=clock), db, source, clock
+
+
+def publish(cs, db):
+    assert cs.subscribe(1001, "team", 101)
+    db.set_state("features", "cs", True)
+
+
+def outbox(db):
+    with closing(db.connect()) as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM outbox ORDER BY id")]
+
+
+async def test_feature_is_off_by_default_and_idle_never_contacts_hltv(data):
+    cs, db, source, _ = data
+    assert cs.subscribe(1001, "event", 10)
+    assert cs.status()["state"] == await cs.tick() == "disabled"
+    assert source.calls == []
+    db.set_state("features", "cs", True)
+    assert cs.unsubscribe(1001, "event", 10)
+    assert cs.status()["state"] == await cs.tick() == "idle"
+    assert not source.calls
+
+
+async def test_group_rules_are_unique_scoped_and_unsubscribe_is_idempotent(data):
+    cs, db, _, _ = data
+    with pytest.raises(ValueError):
+        cs.subscribe(999, "team", 101)
+    with pytest.raises(ValueError):
+        cs.subscribe(1001, "match", 101)
+    assert cs.subscribe(1001, "team", 101)
+    assert not cs.subscribe(1001, "team", 101)
+    assert cs.subscribe(1002, "event", 10)
+    assert [(item["kind"], item["source_id"]) for item in cs.subscriptions(1002)] == [("event", 10)]
+    assert cs.unsubscribe(1002, "event", 10)
+    assert not cs.unsubscribe(1002, "event", 10)
+    db.set_state("access", "groups", [1002])
+    assert not cs.subscriptions()
+
+
+async def test_overtime_and_final_map_share_one_series_delivery_per_group_after_restarts(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    assert cs.subscribe(1001, "event", 10)  # Match both, but send once per destination.
+    assert cs.subscribe(1002, "event", 10)
+    await cs.tick()
+    assert not outbox(db)
+    assert len(source.calls) == 3
+    clock.advance(59)
+    await cs.tick()
+    assert len(source.calls) == 3
+    clock.advance(1)
+    one = game()
+    two = game(2, (13, 7), name="Inferno")
+    source.detail[MATCH_URL] = snapshot(one, game(2, (13, 11), name="Inferno", finished=False), score=(1, 0))
+    await cs.tick()
+    messages = outbox(db)
+    assert len(messages) == 2
+    assert all(r["message_format"] == "image_forward" and r["target_kind"] == "group" for r in messages)
+    assert messages[0]["expires_at"] == START + 60 + DELIVERY_SECONDS
+    for row in messages:
+        report = cs.report_for_delivery(row)
+        assert report["kind"] == "map" and report["series_score"] == [1, 0]
+        assert [(item["number"], item["score"]) for item in report["maps"]] == [(1, [16, 13])]
+        assert set(json.loads(row["body"])) == {"report_id"}
+
+    clock.advance(60)
+    source.detail[MATCH_URL] = snapshot(one, two, score=(2, 0))
+    await cs.tick()
+    assert len(outbox(db)) == 2  # Decider known, wait for series to finish explicitly.
+
+    clock.advance(60)
+    source.schedule = ()
+    source.results = (candidate(state="finished", event_id=None, team_ids=(), start_at=None),)
+    source.detail[MATCH_URL] = snapshot(one, two, game(3, None, name="Dust II", finished=False),
+                                        state="finished", score=(2, 0), stats=STATS)
+    restored = CsResults(cs.settings, db, source=source, clock=clock)
+    await restored.tick()
+    messages = outbox(db)
+    assert len(messages) == 4
+    for row in messages[-2:]:
+        report = restored.report_for_delivery(row)
+        assert report["kind"] == "series" and report["series_score"] == [2, 0]
+        assert [item["number"] for item in report["maps"]] == [1, 2]
+        assert report["series_players"][0]["rating"] == 1.23
+    with closing(db.connect()) as conn:
+        assert [tuple(row) for row in conn.execute("SELECT group_id,map_number FROM cs_deliveries "
+                                                   "ORDER BY group_id,map_number")] == [(1001, 0), (1001, 1), (1001, 2),
+                                                                                      (1002, 0), (1002, 1), (1002, 2)]
+    clock.advance(600)
+    await restored.tick()
+    assert len(outbox(db)) == 4
+
+
+async def test_initial_scan_skips_recent_finished_matches_and_completed_maps_of_live_matches(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    source.schedule = (candidate(), candidate(2397619))
+    source.results = (candidate(2397619, state="finished"),)
+    source.detail[MATCH_URL] = snapshot(game(), score=(1, 0))
+    await cs.tick()
+    assert outbox(db) == []
+    assert ("detail", OTHER_URL) not in source.calls
+    clock.advance(60)
+    source.detail[MATCH_URL] = snapshot(game(), game(2, (10, 13), name="Inferno"), score=(1, 1))
+    await cs.tick()
+    assert len(outbox(db)) == 1
+    assert cs.report_for_delivery(outbox(db)[0])["maps"][0]["number"] == 2
+
+
+async def test_out_of_order_or_inconsistent_terminal_scores_do_not_become_a_series(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    await cs.tick()
+    clock.advance(60)
+    two = game(2, score=(13, 8), name="Inferno")
+    source.detail[MATCH_URL] = snapshot(two, state="finished", score=(2, 0))
+    await cs.tick()
+    assert not outbox(db)
+    clock.advance(60)
+    source.detail[MATCH_URL] = snapshot(game(), two, state="finished", score=(2, 1))
+    await cs.tick()
+    assert not any(":series:group:" in row["dedupe_key"] for row in outbox(db))
+
+
+@pytest.mark.parametrize("best_of", [1, 3])
+async def test_score_only_after_three_minutes_and_never_creates_fake_stats(data, best_of):
+    cs, db, source, clock = data
+    publish(cs, db)
+    source.detail[MATCH_URL] = snapshot(best_of=best_of)
+    await cs.tick()
+    first = game(stats=())
+    state = "finished" if best_of == 1 else "live"
+    source.detail[MATCH_URL] = snapshot(first, state=state, score=(1, 0), best_of=best_of)
+    clock.advance(60)
+    await cs.tick()
+    clock.advance(120)
+    await cs.tick()
+    assert not outbox(db)
+    clock.advance(60)
+    await cs.tick()
+    messages = outbox(db)
+    assert len(messages) == 1
+    report = cs.report_for_delivery(messages[0])
+    assert report["kind"] == ("series" if best_of == 1 else "map")
+    assert report["maps"][0]["score"] == [16, 13] and not report["maps"][0]["players"]
+    assert not report["series_players"]
+
+
+async def test_per_map_stats_have_source_identity_guard_and_are_persisted(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    await cs.tick()
+    clock.advance(60)
+    source.stats = STATS
+    source.detail[MATCH_URL] = snapshot(game(stats=(), stats_url=STATS_URL), score=(1, 0))
+    await cs.tick()
+    assert len(outbox(db)) == 1
+    assert ("stats", STATS_URL, {"match_id": MATCH_ID, "team_ids": (101, 102), "score": (16, 13)}) in source.calls
+    assert cs.report_for_delivery(outbox(db)[0])["maps"][0]["players"][0]["kills"] == 24
+    clock.advance(60)
+    await cs.tick()
+    assert len([call for call in source.calls if call[0] == "stats"]) == 1
+
+
+async def test_send_time_validation_prevents_cross_group_and_removed_subscription(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    await cs.tick()
+    clock.advance(60)
+    source.detail[MATCH_URL] = snapshot(game(), score=(1, 0))
+    await cs.tick()
+    row = outbox(db)[0]
+    assert cs.delivery_allowed(row)
+    assert not cs.delivery_allowed({**row, "target_id": 1002})
+    assert not cs.delivery_allowed({**row, "dedupe_key": row["dedupe_key"].replace(":map:1:", ":series:")})
+    assert not cs.delivery_allowed({**row, "body": '{"report_id":true}'})
+    cs.unsubscribe(1001, "team", 101)
+    assert not cs.delivery_allowed(row)
+    with pytest.raises(ValueError):
+        cs.report_for_delivery(row)
+    clock.advance(1)
+    cs.subscribe(1001, "team", 101)
+    assert not cs.delivery_allowed(row)
+    cs.unsubscribe_group(1001)
+    assert outbox(db)[0]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("code,delay", [("blocked", 1800), ("rate_limited", 379)])
+async def test_provider_errors_have_distinct_status_and_persisted_backoff(data, code, delay):
+    cs, db, source, clock = data
+    publish(cs, db)
+    source.error = HltvError(code, retry_after=379 if code == "rate_limited" else None)
+    assert await cs.tick() == code
+    assert cs.status()["retry_at"] == START + delay
+    assert cs.status()["state"] == code and cs.status()["last_success_at"] is None
+    assert source.calls == [("schedule",)]
+    restored = CsResults(cs.settings, db, source=source, clock=clock)
+    clock.advance(delay - 1)
+    assert await restored.tick() == code
+    assert source.calls == [("schedule",)] and not outbox(db)
+    clock.advance(1)
+    source.error = None
+    assert await restored.tick() == "ready"
+    assert cs.status()["last_success_at"] == START + delay
+
+
+async def test_one_failed_detail_does_not_starve_another_subscription_match(data):
+    cs, db, source, _ = data
+    publish(cs, db)
+    source.schedule = (candidate(), candidate(2397619))
+    source.detail = {MATCH_URL: HltvError("invalid"), OTHER_URL: snapshot(match_id=2397619)}
+    assert await cs.tick() == "invalid_feed"
+    assert ("detail", OTHER_URL) in source.calls
+
+
+async def test_resuming_after_days_does_not_republish_old_watched_or_unseen_results(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    await cs.tick()
+    db.set_state("features", "cs", False)
+    clock.advance(3 * 86400)
+    assert await cs.tick() == "disabled"
+    db.set_state("features", "cs", True)
+    source.schedule = ()
+    source.results = (candidate(state="finished", start_at=START),
+                      candidate(2397619, state="finished", start_at=START + 3600))
+    source.detail[MATCH_URL] = snapshot(game(), state="finished", score=(1, 0), stats=STATS)
+    await CsResults(cs.settings, db, source=source, clock=clock).tick()
+    assert source.calls.count(("detail", MATCH_URL)) == 1
+    assert ("detail", OTHER_URL) not in source.calls
+    assert not outbox(db)

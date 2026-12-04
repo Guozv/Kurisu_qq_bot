@@ -31,7 +31,7 @@ def main():
     driver = nonebot.get_driver()
     driver.register_adapter(Adapter)
     router = Router(settings, db)
-    dispatcher = Dispatcher(settings, db, NapCatClient(settings))
+    dispatcher = Dispatcher(settings, db, NapCatClient(settings), cs_results=router.cs)
     tasks = []
 
     @driver.on_startup

@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 
+from packages.core.cs_presentation import prepare_cs_package
 from packages.core.napcat import SendRejected, SendUncertain
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs, status_payload
 from packages.core.reply_blacklist import GroupReplyBlacklist
@@ -11,8 +12,9 @@ MEDIA_FORMATS = {"video", "file", "image", "image_forward"}
 
 
 class Dispatcher:
-    def __init__(self, settings, db, client):
+    def __init__(self, settings, db, client, *, cs_results=None):
         self.settings, self.db, self.client = settings, db, client
+        self.cs_results = cs_results
         self.media_task = None
         self.pixiv_client = PixivClient(settings)
         self.blacklist = GroupReplyBlacklist(db, getattr(settings, "bot_qq", 0))
@@ -26,6 +28,8 @@ class Dispatcher:
         feature = row["dedupe_key"].split(":", 1)[0]
         if feature == "hustrun":
             return self.hustrun.notification_allowed(row)
+        if feature == "cs":
+            return self.cs_results is not None and self.cs_results.delivery_allowed(row)
         allowed = self.db.get_state("access", "groups", self.settings.group_ids)
         permitted = ((row["target_kind"] == "private" and row["target_id"] == self.settings.owner_qq)
                      or (row["target_kind"] == "group" and row["target_id"] in allowed and feature in {"steam", "bili", "pixiv"}))
@@ -77,6 +81,7 @@ class Dispatcher:
         try:
             prepared = None
             feature = row["dedupe_key"].split(":", 1)[0]
+            cs_delivery = feature == "cs" and row["message_format"] == "image_forward"
             pixiv_delivery = feature == "pixiv" and row["message_format"] in {"image", "image_forward", "file"}
             if pixiv_delivery:
                 try:
@@ -86,8 +91,11 @@ class Dispatcher:
                 if not isinstance(pixiv_job_id, int) or isinstance(pixiv_job_id, bool) or pixiv_job_id <= 0:
                     raise ValueError("Invalid notification payload")
                 prepared = await self.pixiv_client.prepare(row["id"])
+            elif cs_delivery and self.cs_results is not None:
+                report = self.cs_results.report_for_delivery(row)
+                prepared = await asyncio.to_thread(prepare_cs_package, report, self.settings.timezone)
             elif row["message_format"] in {"image", "image_forward"}:
-                raise ValueError("Image delivery requires a scoped Pixiv job")
+                raise ValueError("Image delivery requires a scoped report or download job")
             await self._reserve_send()
             with self.db.transaction() as conn:
                 current = conn.execute("SELECT status,expires_at FROM outbox WHERE id=?", (row["id"],)).fetchone()
@@ -104,6 +112,8 @@ class Dispatcher:
                 url, name, caption = BiliJobs(self.settings, self.db).media_ticket(row)
                 await self.client.send_media(row["target_kind"], row["target_id"], url, name,
                                              as_file=row["message_format"] == "file")
+            elif cs_delivery:
+                await self.client.send_cs_result(row["target_id"], *prepared)
             elif pixiv_delivery:
                 if row["message_format"] == "file":
                     await self.client.send_media(row["target_kind"], row["target_id"], prepared["file"]["url"], prepared["file"]["name"],

@@ -1,0 +1,429 @@
+"""Persist HLTV watches and reserve each QQ match report exactly once."""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import time
+from contextlib import closing
+from dataclasses import asdict, replace
+
+from packages.core.cs_hltv import HltvClient, HltvError
+
+DISCOVERY_SECONDS = 180
+DETAIL_SECONDS = 60
+STATS_WAIT_SECONDS = 180
+DELIVERY_SECONDS = 6 * 3600
+LOOKAHEAD_SECONDS = 5 * 60
+WATCH_LIFETIME = DELIVERY_SECONDS
+DETAILS_PER_TICK = 4
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cs_subscriptions (
+    group_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('event', 'team')),
+    source_id INTEGER NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY(group_id, kind, source_id)
+);
+CREATE TABLE IF NOT EXISTS cs_watches (
+    match_id INTEGER PRIMARY KEY,
+    url TEXT NOT NULL,
+    event_id INTEGER,
+    team_ids TEXT NOT NULL,
+    next_poll REAL NOT NULL,
+    seen_at REAL NOT NULL,
+    baseline_pending INTEGER NOT NULL DEFAULT 0,
+    terminal_at REAL,
+    closed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS cs_watches_due ON cs_watches(closed, next_poll);
+CREATE TABLE IF NOT EXISTS cs_maps (
+    match_id INTEGER NOT NULL,
+    number INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    confirmed_at REAL NOT NULL,
+    baseline INTEGER NOT NULL,
+    PRIMARY KEY(match_id, number)
+);
+CREATE TABLE IF NOT EXISTS cs_reports (
+    id INTEGER PRIMARY KEY,
+    match_id INTEGER NOT NULL,
+    event_id INTEGER,
+    payload TEXT NOT NULL,
+    confirmed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cs_deliveries (
+    group_id INTEGER NOT NULL,
+    match_id INTEGER NOT NULL,
+    map_number INTEGER NOT NULL,
+    report_id INTEGER NOT NULL,
+    PRIMARY KEY(group_id, match_id, map_number)
+);
+CREATE INDEX IF NOT EXISTS cs_deliveries_report ON cs_deliveries(report_id, group_id);
+"""
+ERROR_STATES = {"blocked": "blocked", "rate_limited": "rate_limited", "invalid": "invalid_feed",
+                "network": "network_error"}
+ERROR_DELAYS = {"blocked": 1800, "rate_limited": 60, "invalid": 180, "network": 60}
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _identifier(value):
+    return type(value) is int and 0 < value < 2 ** 63
+
+
+def _matches_rule(rule, event_id, team_ids):
+    return (rule["source_id"] == event_id if rule["kind"] == "event"
+            else rule["source_id"] in team_ids)
+
+
+def _read_state(conn, namespace, key, default):
+    row = conn.execute("SELECT value FROM state WHERE namespace=? AND key=?", (namespace, key)).fetchone()
+    return json.loads(row[0]) if row else default
+
+
+def _score(value):
+    return (isinstance(value, (tuple, list)) and len(value) == 2
+            and all(type(number) is int and 0 <= number <= 255 for number in value))
+
+
+def _count_wins(maps):
+    return [sum(game["score"][0] > game["score"][1] for game in maps),
+            sum(game["score"][0] < game["score"][1] for game in maps)]
+
+
+def _may_be_decider(match, maps):
+    if match.best_of is None:
+        return True
+    return len(maps) >= match.best_of or max(_count_wins(maps)) >= match.best_of // 2 + 1
+
+
+def _map_payload(game):
+    return {"number": game.number, "name": game.name, "score": list(game.score),
+            "players": [asdict(player) for player in game.players]}
+
+
+class CsResults:
+    def __init__(self, settings, db, *, source=None, clock=time.time):
+        self.settings, self.db, self.clock = settings, db, clock
+        self.source = HltvClient(settings) if source is None else source
+        self.lock = asyncio.Lock()
+        self.db.execute_script(SCHEMA)
+
+    def _enabled(self, conn):
+        return _read_state(conn, "features", "cs", getattr(self.settings, "cs_enabled", False)) is True
+
+    def _allowed_groups(self, conn):
+        groups = _read_state(conn, "access", "groups", self.settings.group_ids)
+        return {item for item in groups if _identifier(item)} if isinstance(groups, (list, tuple)) else set()
+
+    def _rules(self, conn):
+        allowed = self._allowed_groups(conn)
+        return [dict(row) for row in conn.execute("SELECT * FROM cs_subscriptions") if row["group_id"] in allowed]
+
+    def subscribe(self, group_id, kind, source_id):
+        if not _identifier(group_id) or not _identifier(source_id) or kind not in {"team", "event"}:
+            raise ValueError("无效的赛事订阅。")
+        with self.db.transaction() as conn:
+            if group_id not in self._allowed_groups(conn):
+                raise ValueError("群号不在允许名单中。")
+            return bool(conn.execute("INSERT OR IGNORE INTO cs_subscriptions VALUES(?,?,?,?)",
+                                     (group_id, kind, source_id, self.clock())).rowcount)
+
+    def unsubscribe(self, group_id, kind, source_id):
+        if not _identifier(group_id) or not _identifier(source_id) or kind not in {"team", "event"}:
+            raise ValueError("无效的赛事订阅。")
+        with self.db.transaction() as conn:
+            return bool(conn.execute("DELETE FROM cs_subscriptions WHERE group_id=? AND kind=? AND source_id=?",
+                                     (group_id, kind, source_id)).rowcount)
+
+    def unsubscribe_group(self, group_id, conn=None):
+        if conn is None:
+            with self.db.transaction() as tx:
+                return self.unsubscribe_group(group_id, tx)
+        conn.execute("DELETE FROM cs_subscriptions WHERE group_id=?", (group_id,))
+        conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? "
+                     "AND dedupe_key LIKE 'cs:%' AND status='pending'", (group_id,))
+
+    def subscriptions(self, group_id=None):
+        with closing(self.db.connect()) as conn:
+            rules = self._rules(conn)
+        return sorted((r for r in rules if group_id is None or r["group_id"] == group_id),
+                      key=lambda r: (r["group_id"], r["kind"], r["source_id"]))
+
+    def status(self):
+        with closing(self.db.connect()) as conn:
+            rules = self._rules(conn)
+            meta = _read_state(conn, "cs", "polling", {})
+            enabled = self._enabled(conn)
+            tracked = sum(1 for row in conn.execute("SELECT event_id,team_ids FROM cs_watches WHERE closed=0 "
+                                                   "AND seen_at>=?", (self.clock() - WATCH_LIFETIME,))
+                          if any(_matches_rule(rule, row["event_id"], json.loads(row["team_ids"])) for rule in rules))
+        state = ("disabled" if not enabled else "idle" if not rules else
+                 meta.get("state", "awaiting_first_poll"))
+        return {"state": state, "tracked_matches": tracked, "subscriptions": len(rules),
+                "last_success_at": meta.get("last_success_at"), "retry_at": meta.get("retry_at")}
+
+    def _delivery(self, row):
+        if (row["target_kind"] != "group" or row["message_format"] != "image_forward"
+                or not row["dedupe_key"].startswith("cs:")):
+            raise ValueError("Invalid CS delivery")
+        reference = json.loads(row["body"])
+        if not isinstance(reference, dict) or set(reference) != {"report_id"} or not _identifier(reference["report_id"]):
+            raise ValueError("Invalid CS report reference")
+        group = row["target_id"]
+        with closing(self.db.connect()) as conn:
+            if not self._enabled(conn) or group not in self._allowed_groups(conn):
+                raise ValueError("Not an allowed CS group")
+            saved = conn.execute(
+                "SELECT DISTINCT r.match_id,r.event_id,r.payload,r.confirmed_at FROM cs_reports r "
+                "JOIN cs_deliveries d ON d.report_id=r.id AND d.match_id=r.match_id WHERE r.id=? AND d.group_id=?",
+                (reference["report_id"], group)).fetchone()
+            if not saved:
+                raise ValueError("CS report does not belong to this group")
+            report = json.loads(saved["payload"])
+            suffix = "series" if report["kind"] == "series" else f"map:{report['maps'][0]['number']}"
+            if row["dedupe_key"] != f"cs:{saved['match_id']}:{suffix}:group:{group}":
+                raise ValueError("Invalid CS delivery key")
+            subscribed = conn.execute("SELECT kind,source_id FROM cs_subscriptions WHERE group_id=? AND created_at<=?",
+                                       (group, saved["confirmed_at"]))
+            if not any(_matches_rule(rule, saved["event_id"], report["team_ids"]) for rule in subscribed):
+                raise ValueError("CS subscription no longer active")
+        return report
+
+    def delivery_allowed(self, row):
+        try:
+            self._delivery(row)
+        except (ValueError, TypeError, KeyError, IndexError):
+            return False
+        return True
+
+    def report_for_delivery(self, row):
+        return self._delivery(row)
+
+    def _discover(self, schedule, results, now, previous):
+        baseline = previous is None
+        with self.db.transaction() as conn:
+            rules = self._rules(conn)
+            if not rules or not self._enabled(conn):
+                return
+            decided = {candidate.match_id for candidate in results if candidate.state == "finished"}
+            for candidate in (*schedule, *results):
+                known = conn.execute("SELECT * FROM cs_watches WHERE match_id=?", (candidate.match_id,)).fetchone()
+                if known and known["closed"]:
+                    continue
+                if known and candidate.state == "finished" and known["seen_at"] < now - WATCH_LIFETIME:
+                    conn.execute("UPDATE cs_watches SET closed=1 WHERE match_id=?", (candidate.match_id,))
+                    continue
+                teams = candidate.team_ids or (json.loads(known["team_ids"]) if known else ())
+                event = candidate.event_id or (known["event_id"] if known else None)
+                if not any(_matches_rule(rule, event, teams) for rule in rules):
+                    continue
+                if not known:
+                    if candidate.state not in {"upcoming", "live"}:
+                        if (baseline or candidate.start_at is None
+                                or not max(previous, now - DELIVERY_SECONDS) <= candidate.start_at <= now
+                                or not any(_matches_rule(rule, event, teams) and rule["created_at"] <= candidate.start_at
+                                           for rule in rules)):
+                            continue
+                    if candidate.match_id in decided and candidate.state != "finished":
+                        continue
+                if candidate.state not in {"upcoming", "live", "finished"}:
+                    continue
+                next_poll = now
+                if candidate.state == "upcoming" and candidate.start_at is not None:
+                    next_poll = max(now, candidate.start_at - LOOKAHEAD_SECONDS)
+                conn.execute(
+                    "INSERT INTO cs_watches(match_id,url,event_id,team_ids,next_poll,seen_at,baseline_pending) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(match_id) DO UPDATE SET url=excluded.url,event_id=excluded.event_id,"
+                    "team_ids=excluded.team_ids,seen_at=excluded.seen_at,"
+                    "next_poll=CASE WHEN ? THEN MIN(cs_watches.next_poll,excluded.next_poll) ELSE cs_watches.next_poll END",
+                    (candidate.match_id, candidate.url, event, _json(teams), next_poll, now,
+                     int(baseline and candidate.state == "live"), int(candidate.state != "upcoming")),
+                )
+
+    def _due(self, now):
+        with closing(self.db.connect()) as conn:
+            rules = self._rules(conn)
+            candidates = conn.execute("SELECT * FROM cs_watches WHERE closed=0 AND next_poll<=? AND seen_at>=? "
+                                      "ORDER BY next_poll,match_id", (now, now - WATCH_LIFETIME))
+            return [dict(row) for row in candidates if any(
+                _matches_rule(rule, row["event_id"], json.loads(row["team_ids"])) for rule in rules)][:DETAILS_PER_TICK]
+
+    async def _map_stats(self, match, now):
+        if match.state not in {"live", "finished"}:
+            return match
+        with closing(self.db.connect()) as conn:
+            existing = {row["number"]: row for row in conn.execute(
+                "SELECT number,payload,confirmed_at,baseline FROM cs_maps WHERE match_id=?", (match.match_id,))}
+        last_number = max((game.number for game in match.maps if game.finished), default=0)
+        for index, game in enumerate(match.maps):
+            if not (game.finished and _score(game.score) and not game.players and game.stats_url):
+                continue
+            record = existing.get(game.number)
+            if record:
+                previous = json.loads(record["payload"])
+                if previous["players"] and previous["score"] == list(game.score):
+                    continue
+                if (record["baseline"] and game.number != last_number
+                        or now >= record["confirmed_at"] + STATS_WAIT_SECONDS):
+                    continue
+            try:
+                players = await self.source.map_stats(game.stats_url, match_id=match.match_id,
+                                                      team_ids=match.team_ids, score=game.score)
+            except HltvError as exc:
+                if exc.code in {"blocked", "rate_limited"}:
+                    raise
+                return match
+            maps = list(match.maps)
+            maps[index] = replace(game, players=players)
+            return replace(match, maps=tuple(maps))
+        return match
+
+    def _apply(self, watched, match, now):
+        if match.match_id != watched["match_id"]:
+            raise HltvError("invalid")
+        with self.db.transaction() as conn:
+            if not self._enabled(conn):
+                return
+            conn.execute("UPDATE cs_watches SET next_poll=? WHERE match_id=?", (now + DETAIL_SECONDS, match.match_id))
+            if match.state == "cancelled":
+                conn.execute("UPDATE cs_watches SET closed=1 WHERE match_id=?", (match.match_id,))
+                return
+            if match.state not in {"live", "finished"}:
+                return
+            event_id = match.event_id or watched["event_id"]
+            conn.execute("UPDATE cs_watches SET event_id=?, team_ids=?, baseline_pending=0 WHERE match_id=?",
+                         (event_id, _json(match.team_ids), match.match_id))
+            current = sorted((game for game in match.maps if game.finished and _score(game.score)
+                              and game.score[0] != game.score[1]), key=lambda game: game.number)
+            for game in current:
+                payload = _map_payload(game)
+                old = conn.execute("SELECT payload FROM cs_maps WHERE match_id=? AND number=?",
+                                   (match.match_id, game.number)).fetchone()
+                if old and not payload["players"]:
+                    previous = json.loads(old["payload"])
+                    if previous["score"] == payload["score"]:
+                        payload["players"] = previous["players"]
+                baseline = bool(watched["baseline_pending"] and (match.state == "live" or game is not current[-1]))
+                conn.execute("INSERT INTO cs_maps VALUES(?,?,?,?,?) ON CONFLICT(match_id,number) DO UPDATE SET "
+                             "payload=excluded.payload", (match.match_id, game.number, _json(payload), now, int(baseline)))
+            stored = list(conn.execute("SELECT number,payload,confirmed_at,baseline FROM cs_maps "
+                                       "WHERE match_id=? ORDER BY number", (match.match_id,)))
+            if [r["number"] for r in stored] != list(range(1, len(stored) + 1)):
+                return
+            maps = [json.loads(r["payload"]) for r in stored]
+            terminal = (match.state == "finished" and _score(match.series_score) and any(match.series_score)
+                        and (not maps or _count_wins(maps) == list(match.series_score)))
+            terminal_at = watched["terminal_at"]
+            if terminal and terminal_at is None:
+                terminal_at = now
+                conn.execute("UPDATE cs_watches SET terminal_at=? WHERE match_id=?", (terminal_at, match.match_id))
+            rules = self._rules(conn)
+            for index, (record, game) in enumerate(zip(stored, maps, strict=True)):
+                if record["baseline"]:
+                    continue
+                if index == len(maps) - 1 and (match.state == "finished" or _may_be_decider(match, maps)):
+                    break
+                if self._wait_for_stats(game["players"], record["confirmed_at"], now):
+                    return
+                self._queue(conn, match, event_id, "map", [game], _count_wins(maps[:index + 1]), (game["number"],),
+                            record["confirmed_at"], rules, now)
+            if terminal:
+                last_stats_pending = maps and self._wait_for_stats(
+                    maps[-1]["players"], stored[-1]["confirmed_at"], now)
+                if last_stats_pending or self._wait_for_stats(match.players, terminal_at, now):
+                    return
+                reserve = (0, maps[-1]["number"]) if maps else (0,)
+                self._queue(conn, match, event_id, "series", maps, list(match.series_score), reserve, terminal_at,
+                            rules, now)
+                conn.execute("UPDATE cs_watches SET closed=1 WHERE match_id=?", (match.match_id,))
+
+    @staticmethod
+    def _wait_for_stats(players, first_seen, now):
+        return not players and now < first_seen + STATS_WAIT_SECONDS
+
+    def _queue(self, conn, match, event_id, kind, maps, score, markers, confirmed_at, rules, now):
+        if now >= confirmed_at + DELIVERY_SECONDS:
+            return
+        destinations = {rule["group_id"] for rule in rules if rule["created_at"] <= confirmed_at
+                        and _matches_rule(rule, event_id, match.team_ids)}
+        pending = [group for group in sorted(destinations) if not conn.execute(
+            "SELECT 1 FROM cs_deliveries WHERE group_id=? AND match_id=? AND map_number=?",
+            (group, match.match_id, markers[0])).fetchone()]
+        if not pending:
+            return
+        report = {"kind": kind, "match_id": match.match_id, "source_url": match.url, "team_ids": list(match.team_ids),
+                  "team_names": list(match.teams), "series_score": score, "start_at": match.start_at,
+                  "event_name": match.event, "stage": match.stage, "maps": maps,
+                  "series_players": [asdict(player) for player in match.players] if kind == "series" else []}
+        report_id = conn.execute("INSERT INTO cs_reports(match_id,event_id,payload,confirmed_at) VALUES(?,?,?,?)",
+                                 (match.match_id, event_id, _json(report), confirmed_at)).lastrowid
+        suffix = "series" if kind == "series" else f"map:{markers[0]}"
+        for group in pending:
+            if conn.execute(
+                "INSERT OR IGNORE INTO cs_deliveries VALUES(?,?,?,?)",
+                (group, match.match_id, markers[0], report_id),
+            ).rowcount:
+                for marker in markers[1:]:
+                    conn.execute("INSERT OR IGNORE INTO cs_deliveries VALUES(?,?,?,?)",
+                                 (group, match.match_id, marker, report_id))
+                self.db.enqueue(f"cs:{match.match_id}:{suffix}:group:{group}", "group", group,
+                                _json({"report_id": report_id}), confirmed_at + DELIVERY_SECONDS, conn,
+                                message_format="image_forward")
+
+    async def _poll_watch(self, row, now):
+        match = await self.source.match(row["url"])
+        if match.match_id != row["match_id"]:
+            raise HltvError("invalid")
+        try:
+            match = await self._map_stats(match, now)
+        except HltvError:
+            self._apply(row, match, self.clock())
+            raise
+        self._apply(row, match, self.clock())
+
+    async def tick(self):
+        async with self.lock:
+            with closing(self.db.connect()) as conn:
+                if not self._enabled(conn):
+                    return "disabled"
+                if not self._rules(conn):
+                    return "idle"
+                meta = _read_state(conn, "cs", "polling", {})
+            now = self.clock()
+            if now < (meta.get("retry_at") or 0):
+                return meta["state"]
+            try:
+                if now >= meta.get("next_discovery_at", 0):
+                    schedule = await self.source.list_matches()
+                    results = await self.source.list_results()
+                    self._discover(schedule, results, now, meta.get("first_discovery_at"))
+                    meta.update(first_discovery_at=meta.get("first_discovery_at", now),
+                                next_discovery_at=now + DISCOVERY_SECONDS, last_success_at=now)
+                detail_error = None
+                for row in self._due(now):
+                    try:
+                        await self._poll_watch(row, now)
+                    except HltvError as exc:
+                        if exc.code in {"blocked", "rate_limited"}:
+                            raise
+                        detail_error = exc
+                        with self.db.transaction() as conn:
+                            conn.execute("UPDATE cs_watches SET next_poll=? WHERE match_id=?",
+                                         (self.clock() + DETAIL_SECONDS, row["match_id"]))
+                    else:
+                        meta["last_success_at"] = self.clock()
+            except HltvError as exc:
+                delay = ERROR_DELAYS.get(exc.code, ERROR_DELAYS["network"])
+                retry = exc.retry_after
+                if exc.code == "rate_limited" and type(retry) in (int, float) and math.isfinite(retry) and retry > 0:
+                    delay = retry
+                meta.update(state=ERROR_STATES.get(exc.code, "network_error"), retry_at=self.clock() + delay)
+            else:
+                state = ERROR_STATES.get(detail_error.code, "network_error") if detail_error else "ready"
+                meta.update(state=state, retry_at=None)
+            self.db.set_state("cs", "polling", meta)
+            return meta["state"]

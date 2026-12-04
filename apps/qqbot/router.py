@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass, field
 
 from packages.core.chat import ChatService, ConversationScope
+from packages.core.cs_results import CsResults
 from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.webchat import WebChatClient
 from packages.core.qq_probe import supervisor_status
@@ -79,6 +80,7 @@ class Router:
         self.chat = ChatService(settings, db, self.llm)
         self.reminders = ReminderService(settings, db, self.llm)
         self.steam = SteamService(settings, db)
+        self.cs = CsResults(settings, db)
         self.bili = BiliJobs(settings, db)
         self.pixiv = PixivJobs(settings, db)
         self.blacklist = GroupReplyBlacklist(db, settings.bot_qq)
@@ -176,6 +178,7 @@ class Router:
                 groups = [g for g in groups if g != group]
                 self.steam.unsubscribe("group", group)
                 with self.db.transaction() as conn:
+                    self.cs.unsubscribe_group(group, conn)
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? AND status='pending'", (group,))
             self.db.set_state("access", "groups", groups)
             return "已更新群允许名单。"
@@ -185,7 +188,7 @@ class Router:
             if plugin.owner_only and not owner or plugin.private_only and req.kind != "private":
                 return "这个功能仅供主人在私聊中使用。"
             default = getattr(self.settings, plugin.name + "_enabled", True)
-            if not self.db.get_state("features", plugin.name, default):
+            if not plugin.manage_when_disabled and not self.db.get_state("features", plugin.name, default):
                 return "该功能已关闭。"
             try:
                 return await plugin.handler(ctx, command, argument)

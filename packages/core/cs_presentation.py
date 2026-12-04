@@ -55,7 +55,10 @@ _MAP_COLUMNS = (
     ("Op. K-D", 96), ("MKs", 70), ("KAST", 84), ("1vsX", 70), ("K (hs)", 108),
     ("A (f)", 86), ("D (t)", 94), ("ADR", 78), ("Swing", 94), ("Rating 3.0", 96),
 )
-_SERIES_COLUMNS = (("K-D", 150), ("Swing", 140), ("ADR", 140), ("KAST", 140), ("Rating 3.0", 140))
+_SERIES_COLUMNS = (
+    ("K-D", 84), ("Op. K-D", 88), ("MKs", 62), ("KAST", 76), ("1vsX", 62), ("K (hs)", 96),
+    ("A (f)", 76), ("D (t)", 86), ("ADR", 68), ("Swing", 84), ("Rating 3.0", 88),
+)
 
 
 def _text(value: object, limit: int, *, required=False) -> str:
@@ -186,9 +189,15 @@ def _map_cells(item) -> list[tuple[str, str]]:
 def _series_cells(item) -> list[tuple[str, str]]:
     return [
         _kd(item),
-        _swing(item.get("swing")),
-        _decimal(item.get("adr"), 1),
+        _opening(item.get("opening_kills"), item.get("opening_deaths")),
+        _count(item.get("multikills")),
         _decimal(item.get("kast"), 1, "%"),
+        _count(item.get("clutches")),
+        _pair(item.get("kills"), item.get("headshots")),
+        _pair(item.get("assists"), item.get("flash_assists")),
+        _pair(item.get("deaths"), item.get("traded_deaths")),
+        _decimal(item.get("adr"), 1),
+        _swing(item.get("swing")),
         _rating(item.get("rating")),
     ]
 
@@ -288,7 +297,7 @@ def _paint_card(heading: str, matchup: tuple[str, str], scores: tuple[int, int],
                 rows: tuple[list[dict], list[dict]], map_lines: list[str], *,
                 logos: tuple[str, ...] = (), style: str = "map") -> bytes:
     columns = _MAP_COLUMNS if style == "map" else _SERIES_COLUMNS
-    player_width = 290 if style == "map" else 420
+    player_width = 290 if style == "map" else 300
     left = 36 + player_width
     top = 176 + len(map_lines) * 30
     team_rows = [len(entries) for entries in rows]

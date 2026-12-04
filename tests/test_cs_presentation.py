@@ -101,6 +101,12 @@ def test_scorecard_renders_rating_30_detail(report, monkeypatch):
         assert expected in labels
 
 
+def test_scorecard_columns_fit_the_canvas():
+    for columns, player_width in ((cs_presentation._MAP_COLUMNS, 290),
+                                  (cs_presentation._SERIES_COLUMNS, 300)):
+        assert 36 + player_width + sum(width for _, width in columns) <= cs_presentation.WIDTH - 20
+
+
 def test_administrative_series_with_no_confirmed_maps_still_has_a_single_image(report):
     report.update(kind="series", maps=[], start_at=None, stage="", event_name="中文赛事")
     summary, images, _ = cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")

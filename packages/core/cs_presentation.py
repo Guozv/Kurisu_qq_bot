@@ -23,8 +23,10 @@ MAP_NAMES = {
     "ancient": "远古遗迹",
     "overpass": "死亡游乐园",
     "anubis": "阿努比斯",
+    "cache": "死城之谜",
     "dust2": "炙热沙城 II",
     "dust 2": "炙热沙城 II",
+    "train": "列车停放站",
     "vertigo": "殒命大厦",
 }
 _MATCH_PATH = re.compile(r"/matches/([1-9][0-9]{0,11})(?:/[a-z0-9_-]+)?/?\Z")

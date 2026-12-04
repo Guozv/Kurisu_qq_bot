@@ -51,6 +51,7 @@ class Source:
         self.detail = {MATCH_URL: snapshot()}
         self.calls = []
         self.stats = ()
+        self.stats_error = None
         self.error = None
 
     async def list_matches(self):
@@ -72,6 +73,8 @@ class Source:
 
     async def map_stats(self, url, **kwargs):
         self.calls.append(("stats", url, kwargs))
+        if self.stats_error:
+            raise self.stats_error
         return self.stats
 
 
@@ -243,6 +246,23 @@ async def test_per_map_stats_have_source_identity_guard_and_are_persisted(data):
     clock.advance(60)
     await cs.tick()
     assert len([call for call in source.calls if call[0] == "stats"]) == 1
+
+
+async def test_blocked_per_map_endpoint_still_reports_the_confirmed_score(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    await cs.tick()
+    clock.advance(60)
+    source.stats_error = HltvError("blocked")
+    source.detail[MATCH_URL] = snapshot(game(stats=(), stats_url=STATS_URL), score=(1, 0))
+    assert await cs.tick() == "ready"
+    assert not outbox(db)  # Score stored, the stats window is still open.
+    clock.advance(180)
+    assert await cs.tick() == "ready"
+    messages = outbox(db)
+    assert len(messages) == 1
+    report = cs.report_for_delivery(messages[0])
+    assert report["maps"][0]["score"] == [16, 13] and not report["maps"][0]["players"]
 
 
 async def test_send_time_validation_prevents_cross_group_and_removed_subscription(data):

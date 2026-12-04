@@ -273,9 +273,10 @@ class CsResults:
             try:
                 players = await self.source.map_stats(game.stats_url, match_id=match.match_id,
                                                       team_ids=match.team_ids, score=game.score)
-            except HltvError as exc:
-                if exc.code in {"blocked", "rate_limited"}:
-                    raise
+            except HltvError:
+                # Match pages carry the per-map tables. The separate mapstats
+                # endpoint answers bots with a harder challenge, so a missing
+                # table is reported as unavailable instead of stalling the poll.
                 return match
             maps = list(match.maps)
             maps[index] = replace(game, players=players)

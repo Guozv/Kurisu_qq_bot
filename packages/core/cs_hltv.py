@@ -12,11 +12,20 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from bs4 import BeautifulSoup, Tag
 
+try:
+    from curl_cffi.requests import AsyncSession as _BrowserSession
+except ImportError:  # The httpx transport below still works for injected test transports.
+    _BrowserSession = None
+
 HLTV_ORIGIN = "https://www.hltv.org"
 HLTV_HOSTS = {"www.hltv.org", "hltv.org"}
 MAX_HTML_BYTES = 4 * 1024 * 1024
 MAX_LISTED_MATCHES = 350
 MAX_RETRY_AFTER = 86400
+# HLTV answers scripted HTTP clients with a Cloudflare challenge. A browser TLS
+# fingerprint is what gets the real page; Chromium fingerprints stay challenged.
+BROWSER_IMPERSONATE = "safari17_0"
+BROWSER_HEADERS = {"Accept": "text/html, application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9"}
 _PATHS = {
     "match": re.compile(r"/matches/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "map": re.compile(r"/stats/matches/mapstatsid/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
@@ -221,8 +230,12 @@ def _card_event(card: Tag, event_names: dict[str, int]) -> int | None:
 
 
 def _card_live(card: Tag) -> bool:
-    marker = card.select_one(".matchTime.matchLive, .match-time.match-live, .live-status")
-    return (bool({"liveMatch-container", "liveMatch", "live-match"} & set(card.get("class", [])))
+    # Current cards mark live state on the wrapper attribute; older ones use a class.
+    if card.get("live") in {"true", "1"} or card.get("data-livescore-match"):
+        return True
+    marker = card.select_one(".matchTime.matchLive, .match-time.match-live, .live-status, .match-meta-live")
+    return (bool({"liveMatch-container", "liveMatch", "live-match", "live-match-container"}
+                 & set(card.get("class", [])))
             or _text(marker).casefold() in _LIVE or card.get("data-status") in _LIVE)
 
 
@@ -389,19 +402,20 @@ def _player_rows(table: Tag, team_id: int) -> list[HltvPlayer]:
             player = _column(row, ".st-player, .player-name", indices, "name")
         if player is None:
             continue
-        nick = _text(player, 50)
+        nick = (_text(player.select_one(".player-nick, .smartphone-only.statsPlayerName"), 50)
+                or _text(player, 50))
         if not nick or nick.casefold() in _INVALID_TEXT or nick.casefold() in names:
             continue
         kills = _first_int(_text(_column(row, ".st-kills", indices, "kills")))
         deaths = _first_int(_text(_column(row, ".st-deaths", indices, "deaths")))
         kd = re.fullmatch(r"([0-9]{1,3})\s*[-–:/]\s*([0-9]{1,3})",
-                          _text(_column(row, ".st-kd, .st-killsdeaths, .st-kills-deaths", indices, "kd")))
+                          _text(_column(row, ".st-kd, .st-killsdeaths, .st-kills-deaths, td.kd", indices, "kd")))
         if kd:
             kills = kills if kills is not None else int(kd[1])
             deaths = deaths if deaths is not None else int(kd[2])
-        adr = _metric_float(_text(_column(row, ".st-adr", indices, "adr")), 500)
-        kast = _metric_float(_text(_column(row, ".st-kast", indices, "kast")), 100)
-        rating_node = _column(row, ".st-rating", indices, "rating")
+        adr = _metric_float(_text(_column(row, ".st-adr, td.adr", indices, "adr")), 500)
+        kast = _metric_float(_text(_column(row, ".st-kast, td.kast", indices, "kast")), 100)
+        rating_node = _column(row, ".st-rating, td.rating", indices, "rating")
         rating = None
         if rating_node is not None:
             version = rating_node.select_one(".ratingDesc, .rating-description")
@@ -422,7 +436,8 @@ def _table_team(table: Tag, teams: dict[str, int]) -> int | None:
     attr = _id(table.get("data-team-id"))
     if attr:
         return attr
-    heading = table.select_one(".st-teamname") or table.find("thead") or table.find("caption")
+    heading = (table.select_one(".st-teamname") or table.select_one("tr.header-row")
+               or table.find("thead") or table.find("caption"))
     linked = _linked(heading, "team") or _linked(heading, "stats_team")
     if linked:
         return linked[0]
@@ -432,7 +447,7 @@ def _table_team(table: Tag, teams: dict[str, int]) -> int | None:
 def _players(section: Tag | None, team_ids: tuple[int, int], names: tuple[str, str]) -> tuple[HltvPlayer, ...]:
     if section is None:
         return ()
-    tables = section.select("table.stats-table.totalstats")
+    tables = section.select("table.stats-table.totalstats, table.totalstats")
     if not tables:
         tables = section.select("table.stats-table")
     if len(tables) != 2:
@@ -484,8 +499,12 @@ def parse_hltv_match(html: bytes | str, url: str) -> HltvMatch:
     state = _match_state(info, soup, start_at)
     best_of, stage = _format(soup)
     sections = _stat_sections(soup)
+    # Live pages also render the simulated veto as .mapholder nodes; only the
+    # real map list below them is authoritative.
+    real_maps = [holder for holder in soup.select(".mapholder")
+                 if "simulated-map" not in holder.get("class", [])]
     maps = []
-    for index, holder in enumerate(soup.select(".mapholder"), start=1):
+    for index, holder in enumerate(real_maps, start=1):
         if index > 7:
             break
         name = _text(holder.select_one(".mapname"), 80)
@@ -508,7 +527,9 @@ def parse_hltv_match(html: bytes | str, url: str) -> HltvMatch:
             continue
         finished = (state in {"live", "finished"} and _final_round_score(score)
                     and (state == "finished" or explicit_end or signed_result))
-        players = _players(sections.get(_map_key(name)), team_ids, teams) if finished else ()
+        section = sections.get(str(stat_link[0])) if stat_link else None
+        players = (_players(section or sections.get(_map_key(name)), team_ids, teams)
+                   if finished else ())
         maps.append(HltvMap(index, name, score, finished, stat_link[1] if stat_link else None, players))
     total = tuple(sum(1 for item in maps if item.finished and item.score[i] > item.score[1-i]) for i in range(2))
     score_limit = best_of or 5
@@ -565,11 +586,59 @@ def _retry_after(value: str | None) -> float | None:
 
 
 class HltvClient:
-    def __init__(self, settings=None, *, transport=None):
+    def __init__(self, settings=None, *, transport=None, browser=None):
         # Settings is accepted for the same construction pattern as other sources.
-        self.transport = transport
+        # `transport` keeps the httpx path available to tests; production sends a
+        # browser TLS fingerprint so Cloudflare returns the real page.
+        self.transport, self.browser = transport, browser
+        self._session = None
+
+    def _browser(self):
+        if self.browser is not None:
+            return self.browser
+        if self._session is None:
+            if _BrowserSession is None:
+                raise HltvError("network")
+            self._session = _BrowserSession(impersonate=BROWSER_IMPERSONATE, trust_env=False,
+                                            headers=BROWSER_HEADERS)
+        return self._session
 
     async def _download(self, url: str) -> bytes:
+        if self.transport is not None:
+            return await self._download_http(url)
+        return await self._download_browser(url)
+
+    async def _download_browser(self, url: str) -> bytes:
+        content = bytearray()
+        try:
+            async with asyncio.timeout(10):
+                async with self._browser().stream("GET", url, timeout=8.0, allow_redirects=False) as response:
+                    status = response.status_code
+                    if status in (401, 403) or response.headers.get("cf-mitigated", "").casefold() == "challenge":
+                        raise HltvError("blocked")
+                    if status == 429:
+                        raise HltvError("rate_limited", _retry_after(response.headers.get("retry-after")))
+                    if status >= 500:
+                        raise HltvError("network")
+                    if status != 200 or response.headers.get("content-type", "").partition(";")[0].strip().casefold() not in {
+                        "text/html", "application/xhtml+xml",
+                    }:
+                        raise HltvError("invalid")
+                    # curl decompresses transparently, so Content-Encoding is not an invariant here.
+                    async for chunk in response.aiter_content(65536):
+                        if len(content) + len(chunk) > MAX_HTML_BYTES:
+                            raise HltvError("invalid")
+                        content.extend(chunk)
+        except HltvError:
+            raise
+        except (TimeoutError, OSError):
+            # curl_cffi request errors subclass OSError.
+            raise HltvError("network") from None
+        if _CHALLENGE_TITLE.search(content[:8192].decode("utf-8", errors="replace")):
+            raise HltvError("blocked")
+        return bytes(content)
+
+    async def _download_http(self, url: str) -> bytes:
         try:
             async with asyncio.timeout(10):
                 async with httpx.AsyncClient(

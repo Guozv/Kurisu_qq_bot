@@ -243,3 +243,178 @@ async def test_client_reads_known_pages_only_and_cross_validates_map_stats(monke
     monkeypatch.setattr("packages.core.cs_hltv.MAX_HTML_BYTES", 10)
     with pytest.raises(HltvError, match="invalid"):
         await client.list_matches()
+
+
+# --- Current HLTV markup (December 2026) -------------------------------------
+# Live pages now render .mapholder.simulated-map veto cards above the real map
+# list and embed per-map tables as `table.totalstats` with td.kd/td.adr cells.
+def current_scoreboard(team, nickname, kd, *, rating="1.32", rating_version="3.0"):
+    return f"""
+    <table class="table totalstats">
+      <tr class="header-row">
+        <td class="players"><div class="align-logo"><a href="/team/{team}/team" class="teamName team">
+          Team {team}</a></div></td>
+        <td class="kd text-center">K-D</td><td class="adr text-center">ADR</td>
+        <td class="kast text-center">KAST</td>
+        <td class="rating text-center">Rating<span class="ratingDesc">{rating_version}</span></td>
+      </tr>
+      <tr>
+        <td class="players"><div class="flagAlign"><a href="/player/{team}/{nickname}" class="text-ellipsis">
+          <div class="gtSmartphone-only statsPlayerName">Real '<span class="player-nick">{nickname}</span>' Name</div>
+          <div class="smartphone-only statsPlayerName">{nickname}</div></a></div></td>
+        <td class="kd text-center">{kd}</td><td class="adr text-center">85.3</td>
+        <td class="kast text-center">82.6%</td><td class="rating text-center ratingPositive">{rating}</td>
+      </tr>
+    </table>
+    """
+
+
+def simulated_map(name, chance):
+    return f'<div class="mapholder simulated-map standard-box"><div class="mapname">{name} - {chance}%</div></div>'
+
+
+def current_map(name, left, right, *, map_id=None, winner="left", left_team="Alpha", right_team="Bravo"):
+    stats = (f'<div class="results-center"><a href="/stats/matches/mapstatsid/{map_id}/x" '
+             'class="results-stats">STATS</a></div>') if map_id else ""
+    left_class = {"left": "results-left won", "right": "results-left lost"}.get(winner, "results-left")
+    right_class = {"left": "results-right lost", "right": "results-right won"}.get(winner, "results-right")
+    return f"""
+    <div class="mapholder">
+      <div class="played"><div class="map-name-holder"><div class="mapname">{name}</div></div></div>
+      <div class="results played">
+        <div class="{left_class}"><div class="results-teamname">{left_team}</div>
+          <div class="results-team-score">{left}</div></div>
+        {stats}
+        <span class="{right_class}"><div class="results-teamname">{right_team}</div>
+          <div class="results-team-score">{right}</div></span>
+      </div>
+    </div>"""
+
+
+def current_page(maps, *, state="LIVE", sections="", best_of=3):
+    return f"""
+    <div class="team1-gradient"><a href="/team/11/alpha"><div class="teamName">Alpha</div></a></div>
+    <div class="team2-gradient"><a href="/team/12/bravo"><div class="teamName">Bravo</div></a></div>
+    <div class="timeAndEvent"><div class="date" data-unix="1796223600000">4th of December</div>
+      <div class="event text-ellipsis"><a href="/events/90/grand-cup">Grand Cup 2026</a></div>
+      <div class="countdown" data-time-countdown="{state}">{state}</div></div>
+    <div class="veto-box"><div class="padding preformatted-text">Best of {best_of} (LAN)<br>* Group B · Round 4</div></div>
+    {maps}
+    {sections}
+    """
+
+
+def test_current_live_markup_ignores_simulated_veto_and_reads_inline_stats():
+    page = current_page(
+        simulated_map("Dust2", 57) + simulated_map("Nuke", 60) + simulated_map("Ancient", 74)
+        + current_map("Ancient", 13, 2, map_id=300)
+        + current_map("Inferno", 5, 2, map_id=301, winner=None),
+        sections=f'<div class="stats-content" id="300-content">'
+                 f'{current_scoreboard(11, "alpha1", "15-2")}{current_scoreboard(12, "bravo1", "2-15")}</div>',
+    )
+    match = parse_hltv_match(page, MATCH)
+    assert match.state == "live" and match.best_of == 3
+    assert [(item.number, item.name, item.score, item.finished) for item in match.maps] == [
+        (1, "Ancient", (13, 2), True), (2, "Inferno", (5, 2), False)]
+    assert [player.name for player in match.maps[0].players] == ["alpha1", "bravo1"]
+    assert (match.maps[0].players[0].kills, match.maps[0].players[0].deaths) == (15, 2)
+    assert match.maps[0].players[0].adr == 85.3 and match.maps[0].players[0].kast == 82.6
+    assert match.maps[0].players[0].rating == 1.32
+    assert match.maps[1].players == () and match.maps[1].stats_url.endswith("/301/x")
+
+
+def test_current_finished_markup_reads_series_section_but_refuses_rating_20():
+    page = current_page(
+        current_map("Ancient", 13, 10, map_id=300) + current_map("Nuke", 13, 7, map_id=301),
+        state="Match over", best_of=3,
+        sections=f'<div class="stats-content" id="all-content">'
+                 f'{current_scoreboard(11, "alpha1", "40-30", rating_version="2.0")}'
+                 f'{current_scoreboard(12, "bravo1", "30-40")}</div>',
+    )
+    match = parse_hltv_match(page, MATCH)
+    assert match.state == "finished" and match.series_score == (2, 0)
+    assert [player.name for player in match.players] == ["alpha1", "bravo1"]
+    assert match.players[0].rating is None and match.players[1].rating == 1.32
+    assert match.players[0].kills == 40 and match.players[0].deaths == 30
+
+
+def test_current_live_card_wrapper_is_not_mistaken_for_upcoming():
+    html = """
+    <div class="matches-chronologically live-match-container">
+      <section class="liveMatches">
+        <div class="match-wrapper live-match-container" data-match-id="777" data-stars="2"
+             data-event-id="90" live="true" team1="11" team2="12">
+          <a href="/matches/777/alpha-vs-bravo" class="match-top a-reset">
+            <div class="match-event text-ellipsis" data-event-id="90">Grand Cup</div></a>
+          <div class="match-bottom"><div class="match-meta match-meta-live">Live</div></div>
+        </div>
+      </section>
+    </div>
+    <section class="upcomingMatches"><div class="upcomingMatch" data-event-id="91" team1="13" team2="14">
+      <a href="/matches/778/next-match"><span class="matchTime" data-unix="1796223700000">19:01</span></a>
+    </div></section>
+    """
+    items = parse_hltv_list(html)
+    assert [(item.match_id, item.state, item.event_id, item.team_ids) for item in items] == [
+        (777, "live", 90, (11, 12)), (778, "upcoming", 91, (13, 14))]
+
+
+# --- Browser transport --------------------------------------------------------
+class FakeResponse:
+    def __init__(self, status, headers=None, chunks=()):
+        self.status_code, self.headers, self._chunks = status, headers or {}, list(chunks)
+
+    async def aiter_content(self, size):
+        for chunk in self._chunks:
+            yield chunk
+
+
+class FakeBrowser:
+    def __init__(self, response):
+        self.response, self.calls = response, []
+
+    def stream(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        return _ResponseContext(self.response)
+
+
+class _ResponseContext:
+    def __init__(self, response):
+        self.response = response
+
+    async def __aenter__(self):
+        return self.response
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+
+async def test_browser_transport_reads_html_without_plain_http_fingerprint():
+    browser = FakeBrowser(FakeResponse(200, HTTP_HTML, [LIVE_LIST.encode()]))
+    client = HltvClient(browser=browser)
+    assert (await client.list_matches())[0].match_id == 100
+    method, url, options = browser.calls[0]
+    assert (method, url) == ("GET", f"{HLTV_ORIGIN}/matches") and options["allow_redirects"] is False
+
+
+@pytest.mark.parametrize("status,headers,body,code,retry", [
+    (403, {}, "<html>challenge</html>", "blocked", None),
+    (200, HTTP_HTML | {"cf-mitigated": "challenge"}, LIVE_LIST, "blocked", None),
+    (200, HTTP_HTML, "<title>Just a moment...</title>", "blocked", None),
+    (429, {"retry-after": "183"}, "", "rate_limited", 183),
+    (503, {}, "", "network", None),
+    (200, {"content-type": "application/json"}, "{}", "invalid", None),
+    (302, {"location": "http://127.0.0.1/"}, "", "invalid", None),
+])
+async def test_browser_transport_failure_is_typed(status, headers, body, code, retry):
+    client = HltvClient(browser=FakeBrowser(FakeResponse(status, headers, [body.encode()])))
+    with pytest.raises(HltvError) as error:
+        await client.list_matches()
+    assert error.value.code == code and error.value.retry_after == retry
+
+
+async def test_browser_transport_refuses_oversized_page(monkeypatch):
+    monkeypatch.setattr("packages.core.cs_hltv.MAX_HTML_BYTES", 10)
+    client = HltvClient(browser=FakeBrowser(FakeResponse(200, HTTP_HTML, [LIVE_LIST.encode()])))
+    with pytest.raises(HltvError, match="invalid"):
+        await client.list_matches()

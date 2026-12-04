@@ -8,6 +8,7 @@ dependencies = [
   "nonebot-adapter-onebot>=2.4,<3",
   "pydantic-settings>=2.7,<3",
   "httpx>=0.28,<1",
+  "curl_cffi>=0.17,<1",
   "google-auth>=2.38,<3",
   "google-auth-oauthlib>=1.2,<2",
   "requests>=2.32,<3",

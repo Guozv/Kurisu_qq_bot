@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from PIL import Image, ImageDraw, ImageFont
 
 
-WIDTH = 900
+WIDTH = 1080
 MAX_IMAGE_BYTES = 1024 * 1024
 MAX_PLAYERS = 20
 MAP_NAMES = {
@@ -70,10 +70,10 @@ def _source(value: object, match_id: object) -> str:
     return value
 
 
-def _reported_number(value: object, maximum: int, *, whole=False) -> int | float | None:
+def _reported_number(value: object, maximum: int, *, whole=False, minimum: int = 0) -> int | float | None:
     if value is None:
         return None
-    if (type(value) not in ((int,) if whole else (int, float)) or not 0 <= value <= maximum
+    if (type(value) not in ((int,) if whole else (int, float)) or not minimum <= value <= maximum
             or not math.isfinite(value)):
         raise ValueError("Invalid CS player statistic")
     return value
@@ -86,6 +86,19 @@ def _players(value: object, teams: tuple[int, int]) -> tuple[list[tuple[str, ...
     def display(number, style: str, suffix: str = "") -> str:
         return "-" if number is None else format(number, style) + suffix
 
+    def detail(whole, extra) -> str:
+        if whole is None and extra is None:
+            return "-"
+        return f"{-'-' if whole is None else whole} ({'-' if extra is None else extra})"
+
+    def opening(kills, deaths) -> str:
+        if kills is None and deaths is None:
+            return "-"
+        return f"{-'-' if kills is None else kills} : {-'-' if deaths is None else deaths}"
+
+    def swing(value) -> str:
+        return "-" if value is None else f"{value:+.1f}%"
+
     rows: tuple[list[tuple[str, ...]], list[tuple[str, ...]]] = ([], [])
     for item in value:
         if not isinstance(item, dict) or type(item.get("team_id")) is not int or item["team_id"] not in teams:
@@ -96,9 +109,20 @@ def _players(value: object, teams: tuple[int, int]) -> tuple[list[tuple[str, ...
         adr = _reported_number(item.get("adr"), 1000)
         kast = _reported_number(item.get("kast"), 100)
         rating = _reported_number(item.get("rating"), 10)
+        headshots = _reported_number(item.get("headshots"), 10_000, whole=True)
+        assists = _reported_number(item.get("assists"), 10_000, whole=True)
+        flash = _reported_number(item.get("flash_assists"), 10_000, whole=True)
+        traded = _reported_number(item.get("traded_deaths"), 10_000, whole=True)
+        opening_kills = _reported_number(item.get("opening_kills"), 10_000, whole=True)
+        opening_deaths = _reported_number(item.get("opening_deaths"), 10_000, whole=True)
+        multikills = _reported_number(item.get("multikills"), 10_000, whole=True)
+        clutches = _reported_number(item.get("clutches"), 10_000, whole=True)
+        swing_value = _reported_number(item.get("swing"), 1000, minimum=-1000)
         rows[teams.index(item["team_id"])].append((
             name, f"{display(kills, 'd')} / {display(deaths, 'd')}",
-            display(adr, ".1f"), display(kast, ".1f", "%"), display(rating, ".2f"),
+            opening(opening_kills, opening_deaths), display(multikills, "d"), display(clutches, "d"),
+            detail(kills, headshots), detail(assists, flash), detail(deaths, traded),
+            display(adr, ".1f"), display(kast, ".1f", "%"), swing(swing_value), display(rating, ".2f"),
         ))
     return rows
 
@@ -140,19 +164,26 @@ def _paint_card(
     for index, line in enumerate(map_lines):
         draw.text((38, 174 + index * 28), _fit(line, _font(18), WIDTH - 76), font=_font(18), fill=_MUTED)
 
-    columns = (52, 418, 544, 666, 780)
+    columns = (34, 210, 290, 380, 436, 492, 580, 646, 722, 788, 858, 954)
+    widths = (168, 74, 84, 50, 50, 80, 58, 68, 60, 64, 90, 88)
+    labels = ("Player", "K / D", "Op. K-D", "MKs", "1vsX", "K (hs)", "A (f)", "D (t)",
+              "ADR", "KAST", "Swing", "Rating 3.0")
     y = top
     for side, entries in enumerate(rows):
         draw.rounded_rectangle((32, y, WIDTH - 32, y + 65), radius=8, fill=_PANEL)
         draw.text((52, y + 6), _fit(matchup[side], _font(22), WIDTH - 108), font=_font(22),
                   fill=_TEAM_COLORS[side])
-        for x, label in zip(columns, ("Player", "K / D", "ADR", "KAST", "Rating 3.0"), strict=True):
-            draw.text((x, y + 39), label, font=_font(16), fill=_MUTED)
+        for x, label in zip(columns, labels, strict=True):
+            draw.text((x, y + 39), label, font=_font(14), fill=_MUTED)
         y += 65
-        for row_index, entry in enumerate(entries or [("Player statistics not available", "-", "-", "-", "-")]):
+        if not entries:
+            draw.rectangle((32, y, WIDTH - 32, y + 33), fill=_ROW)
+            draw.text((52, y + 7), "Player statistics not available", font=_font(15), fill=_MUTED)
+            y += 34
+        for row_index, entry in enumerate(entries):
             draw.rectangle((32, y, WIDTH - 32, y + 33), fill=_ROW if row_index % 2 == 0 else _PANEL)
-            for x, content, width in zip(columns, entry, (350, 110, 106, 100, 84), strict=True):
-                draw.text((x, y + 7), _fit(content, _font(18), width), font=_font(18), fill=_TEXT)
+            for x, content, width in zip(columns, entry, widths, strict=True):
+                draw.text((x, y + 7), _fit(content, _font(15), width), font=_font(15), fill=_TEXT)
             y += 34
         y += 13
 

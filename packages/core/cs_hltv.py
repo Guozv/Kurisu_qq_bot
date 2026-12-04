@@ -26,6 +26,10 @@ MAX_RETRY_AFTER = 86400
 # fingerprint is what gets the real page; Chromium fingerprints stay challenged.
 BROWSER_IMPERSONATE = "safari17_0"
 BROWSER_HEADERS = {"Accept": "text/html, application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9"}
+# /stats/ pages sit behind an interactive Turnstile challenge that no plain HTTP
+# client passes. FlareSolverr drives a real browser and hands back the HTML.
+SOLVER_TIMEOUT = 120
+_SOLVER_SESSION = "kurisu-hltv"
 _PATHS = {
     "match": re.compile(r"/matches/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "map": re.compile(r"/stats/matches/mapstatsid/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
@@ -70,6 +74,16 @@ class HltvPlayer:
     adr: float | None
     kast: float | None
     rating: float | None
+    # Rating 3.0 detail, published only on the per-map stats page.
+    opening_kills: int | None = None
+    opening_deaths: int | None = None
+    multikills: int | None = None
+    clutches: int | None = None
+    headshots: int | None = None
+    assists: int | None = None
+    flash_assists: int | None = None
+    traded_deaths: int | None = None
+    swing: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +375,22 @@ def _first_int(value: str) -> int | None:
     return _number(match[1]) if match else None
 
 
+def _parenthetical(value: str) -> int | None:
+    """Read the detail count of cells like "16 (12)" (headshots, traded, flash)."""
+    match = re.fullmatch(r"[0-9]{1,4}\s*\(([0-9]{1,4})\)", value)
+    return int(match[1]) if match else None
+
+
+def _opening(value: str) -> tuple[int | None, int | None]:
+    match = re.fullmatch(r"([0-9]{1,3})\s*:\s*([0-9]{1,3})", value)
+    return (int(match[1]), int(match[2])) if match else (None, None)
+
+
+def _percent(value: str) -> float | None:
+    match = re.fullmatch(r"([+-]?[0-9]{1,4}(?:\.[0-9]{1,3})?)%", value)
+    return float(match[1]) if match else None
+
+
 def _fields(table: Tag) -> tuple[dict[str, int], bool]:
     row = table.select_one("thead tr") or table.find("tr")
     labels: dict[str, int] = {}
@@ -427,7 +457,18 @@ def _player_rows(table: Tag, team_id: int) -> list[HltvPlayer]:
                     value = " ".join(piece.strip() for piece in rating_node.strings if version not in piece.parents).strip()
                 rating = _metric_float(value, 10)
         if any(value is not None for value in (kills, deaths, adr, kast, rating)):
-            output.append(HltvPlayer(team_id, nick, kills, deaths, adr, kast, rating))
+            opening_kills, opening_deaths = _opening(_text(_column(row, ".st-opkd", indices, "opening")))
+            output.append(HltvPlayer(
+                team_id=team_id, name=nick, kills=kills, deaths=deaths, adr=adr, kast=kast, rating=rating,
+                opening_kills=opening_kills, opening_deaths=opening_deaths,
+                multikills=_number(_text(_column(row, ".st-mks", indices, "mks")), 99),
+                clutches=_number(_text(_column(row, ".st-clutches", indices, "clutches")), 99),
+                headshots=_parenthetical(_text(_column(row, ".st-kills", indices, "kills"))),
+                assists=_first_int(_text(_column(row, ".st-assists", indices, "assists"))),
+                flash_assists=_parenthetical(_text(_column(row, ".st-assists", indices, "assists"))),
+                traded_deaths=_parenthetical(_text(_column(row, ".st-deaths", indices, "deaths"))),
+                swing=_percent(_text(_column(row, ".st-roundSwing", indices, "swing"))),
+            ))
             names.add(nick.casefold())
     return output[:12]
 
@@ -586,12 +627,16 @@ def _retry_after(value: str | None) -> float | None:
 
 
 class HltvClient:
-    def __init__(self, settings=None, *, transport=None, browser=None):
+    def __init__(self, settings=None, *, transport=None, browser=None, solver=None, solver_transport=None):
         # Settings is accepted for the same construction pattern as other sources.
         # `transport` keeps the httpx path available to tests; production sends a
         # browser TLS fingerprint so Cloudflare returns the real page.
         self.transport, self.browser = transport, browser
+        configured = getattr(settings, "flaresolverr_url", "") or ""
+        self.solver = (solver if solver is not None else configured).rstrip("/")
+        self.solver_transport = solver_transport
         self._session = None
+        self._solver_session = None
 
     def _browser(self):
         if self.browser is not None:
@@ -606,7 +651,52 @@ class HltvClient:
     async def _download(self, url: str) -> bytes:
         if self.transport is not None:
             return await self._download_http(url)
-        return await self._download_browser(url)
+        try:
+            return await self._download_browser(url)
+        except HltvError as exc:
+            # /stats/ pages need an interactive challenge solve; hand those to
+            # the browser service instead of failing the whole poll.
+            if exc.code != "blocked" or not self.solver:
+                raise
+            return await self._download_solved(url)
+
+    async def _solver_request(self, client, endpoint, request):
+        if self._solver_session is None:
+            # A fixed name lets a restarted bot reuse the warm browser. An
+            # already-running session answers with an error we simply ignore.
+            await client.post(endpoint, json={"cmd": "sessions.create", "session": _SOLVER_SESSION})
+            self._solver_session = _SOLVER_SESSION
+        data = (await client.post(endpoint, json={**request, "session": self._solver_session})).json()
+        if data.get("status") == "ok" or "session" not in str(data.get("message", "")).casefold():
+            return data
+        # The service dropped the session; replace it once and retry.
+        await client.post(endpoint, json={"cmd": "sessions.destroy", "session": _SOLVER_SESSION})
+        await client.post(endpoint, json={"cmd": "sessions.create", "session": _SOLVER_SESSION})
+        self._solver_session = _SOLVER_SESSION
+        return (await client.post(endpoint, json={**request, "session": _SOLVER_SESSION})).json()
+
+    async def _download_solved(self, url: str) -> bytes:
+        endpoint = self.solver + "/v1"
+        request = {"cmd": "request.get", "url": url, "maxTimeout": (SOLVER_TIMEOUT - 15) * 1000}
+        try:
+            async with asyncio.timeout(SOLVER_TIMEOUT):
+                async with httpx.AsyncClient(transport=self.solver_transport, trust_env=False,
+                                             timeout=httpx.Timeout(SOLVER_TIMEOUT - 10, connect=5.0)) as client:
+                    data = await self._solver_request(client, endpoint, request)
+        except (TimeoutError, httpx.HTTPError, ValueError):
+            raise HltvError("network") from None
+        if data.get("status") != "ok":
+            message = str(data.get("message", "")).casefold()
+            raise HltvError("blocked" if "challenge" in message or "timeout" in message else "network")
+        body = (data.get("solution") or {}).get("response")
+        if not isinstance(body, str) or not body:
+            raise HltvError("invalid")
+        content = body.encode("utf-8", errors="replace")
+        if len(content) > MAX_HTML_BYTES:
+            raise HltvError("invalid")
+        if _CHALLENGE_TITLE.search(content[:8192].decode("utf-8", errors="replace")):
+            raise HltvError("blocked")
+        return content
 
     async def _download_browser(self, url: str) -> bytes:
         content = bytearray()

@@ -64,6 +64,27 @@ CREATE INDEX IF NOT EXISTS cs_deliveries_report ON cs_deliveries(report_id, grou
 ERROR_STATES = {"blocked": "blocked", "rate_limited": "rate_limited", "invalid": "invalid_feed",
                 "network": "network_error"}
 ERROR_DELAYS = {"blocked": 1800, "rate_limited": 60, "invalid": 180, "network": 60}
+ADVANCED_STATS = ("opening_kills", "opening_deaths", "multikills", "clutches",
+                  "headshots", "assists", "flash_assists", "traded_deaths", "swing")
+
+
+def _series_players(players, maps):
+    """Attach summed Rating 3.0 detail from the per-map stats to the match totals."""
+    rows = [asdict(player) for player in players]
+    totals = {}
+    for game in maps:
+        for item in game.get("players", ()):
+            key = (item.get("team_id"), item.get("name"))
+            sums = totals.setdefault(key, dict.fromkeys(ADVANCED_STATS))
+            for field in ADVANCED_STATS:
+                value = item.get(field)
+                if value is not None:
+                    sums[field] = (sums[field] or 0) + value
+    for row in rows:
+        sums = totals.get((row["team_id"], row["name"]))
+        if sums:
+            row.update({field: value for field, value in sums.items() if value is not None})
+    return rows
 
 
 def _json(value):
@@ -109,6 +130,7 @@ class CsResults:
     def __init__(self, settings, db, *, source=None, clock=time.time):
         self.settings, self.db, self.clock = settings, db, clock
         self.source = HltvClient(settings) if source is None else source
+        self.detailed = bool(getattr(self.source, "solver", ""))
         self.lock = asyncio.Lock()
         self.db.execute_script(SCHEMA)
 
@@ -258,14 +280,21 @@ class CsResults:
         with closing(self.db.connect()) as conn:
             existing = {row["number"]: row for row in conn.execute(
                 "SELECT number,payload,confirmed_at,baseline FROM cs_maps WHERE match_id=?", (match.match_id,))}
+            delivered = {row["map_number"] for row in conn.execute(
+                "SELECT DISTINCT map_number FROM cs_deliveries WHERE match_id=?", (match.match_id,))}
         last_number = max((game.number for game in match.maps if game.finished), default=0)
         for index, game in enumerate(match.maps):
-            if not (game.finished and _score(game.score) and not game.players and game.stats_url):
+            if not (game.finished and _score(game.score) and game.stats_url):
+                continue
+            if game.number in delivered:
+                continue
+            if game.players and all(player.headshots is not None for player in game.players):
                 continue
             record = existing.get(game.number)
             if record:
                 previous = json.loads(record["payload"])
-                if previous["players"] and previous["score"] == list(game.score):
+                if previous["players"] and all(item.get("headshots") is not None
+                                               for item in previous["players"]):
                     continue
                 if (record["baseline"] and game.number != last_number
                         or now >= record["confirmed_at"] + STATS_WAIT_SECONDS):
@@ -328,13 +357,13 @@ class CsResults:
                     continue
                 if index == len(maps) - 1 and (match.state == "finished" or _may_be_decider(match, maps)):
                     break
-                if self._wait_for_stats(game["players"], record["confirmed_at"], now):
+                if self._wait_for_stats(game["players"], record["confirmed_at"], now, self.detailed):
                     return
                 self._queue(conn, match, event_id, "map", [game], _count_wins(maps[:index + 1]), (game["number"],),
                             record["confirmed_at"], rules, now)
             if terminal:
                 last_stats_pending = maps and self._wait_for_stats(
-                    maps[-1]["players"], stored[-1]["confirmed_at"], now)
+                    maps[-1]["players"], stored[-1]["confirmed_at"], now, self.detailed)
                 if last_stats_pending or self._wait_for_stats(match.players, terminal_at, now):
                     return
                 reserve = (0, maps[-1]["number"]) if maps else (0,)
@@ -343,8 +372,15 @@ class CsResults:
                 conn.execute("UPDATE cs_watches SET closed=1 WHERE match_id=?", (match.match_id,))
 
     @staticmethod
-    def _wait_for_stats(players, first_seen, now):
-        return not players and now < first_seen + STATS_WAIT_SECONDS
+    def _wait_for_stats(players, first_seen, now, detailed=False):
+        if now >= first_seen + STATS_WAIT_SECONDS:
+            return False
+        if not players:
+            return True
+        # With the browser solver available, give the Rating 3.0 detail a short
+        # window before publishing a scorecard that only has the basics.
+        return detailed and any(item.get("kills") is not None and item.get("headshots") is None
+                                for item in players)
 
     def _queue(self, conn, match, event_id, kind, maps, score, markers, confirmed_at, rules, now):
         if now >= confirmed_at + DELIVERY_SECONDS:
@@ -359,7 +395,7 @@ class CsResults:
         report = {"kind": kind, "match_id": match.match_id, "source_url": match.url, "team_ids": list(match.team_ids),
                   "team_names": list(match.teams), "series_score": score, "start_at": match.start_at,
                   "event_name": match.event, "stage": match.stage, "maps": maps,
-                  "series_players": [asdict(player) for player in match.players] if kind == "series" else []}
+                  "series_players": _series_players(match.players, maps) if kind == "series" else []}
         report_id = conn.execute("INSERT INTO cs_reports(match_id,event_id,payload,confirmed_at) VALUES(?,?,?,?)",
                                  (match.match_id, event_id, _json(report), confirmed_at)).lastrowid
         suffix = "series" if kind == "series" else f"map:{markers[0]}"

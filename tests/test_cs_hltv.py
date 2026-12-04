@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import httpx
@@ -172,7 +173,7 @@ def test_match_id_mismatch_and_final_conflicting_scores_refuse_snapshot():
 
 def test_map_stats_verifies_parent_and_rounds_without_inventing_rating():
     verified = parse_hltv_map_stats(map_stats_page(), match_id=100, team_ids=(11, 12), score=(16, 13))
-    assert verified == (HltvPlayer(11, "Player A", 28, 17, 101.5, 73.5, 1.29),
+    assert verified == (HltvPlayer(11, "Player A", 28, 17, 101.5, 73.5, 1.29, headshots=14, traded_deaths=4),
                         HltvPlayer(12, "Player B", 23, 20, 101.5, 73.5, None))
     reversed_order = parse_hltv_map_stats(map_stats_page(score=(13, 16), order=(12, 11)),
                                           match_id=100, team_ids=(11, 12), score=(16, 13))
@@ -357,6 +358,86 @@ def test_current_live_card_wrapper_is_not_mistaken_for_upcoming():
     items = parse_hltv_list(html)
     assert [(item.match_id, item.state, item.event_id, item.team_ids) for item in items] == [
         (777, "live", 90, (11, 12)), (778, "upcoming", 91, (13, 14))]
+
+
+# --- Per-map Rating 3.0 page (needs a real browser to clear Cloudflare) ------
+def advanced_table(team, nickname):
+    return f"""
+    <table class="stats-table totalstats"><thead><tr>
+      <th class="st-teamname"><img class="logo" title="Team {team}"/>Team {team}</th>
+      <th class="st-opkd">Op. K-D</th><th class="st-mks">MKs</th><th class="st-kast">KAST</th>
+      <th class="st-clutches">1vsX</th><th class="st-kills">K (hs)</th><th class="st-assists">A (f)</th>
+      <th class="st-deaths">D (t)</th><th class="st-adr">ADR</th><th class="st-roundSwing">Swing</th>
+      <th class="st-rating">Rating 3.0</th></tr></thead><tbody>
+      <tr><td class="st-player"><a href="/stats/players/{team}/{nickname}">{nickname}</a></td>
+      <td class="st-opkd traditional-data">4 : 2</td><td class="st-mks">5</td>
+      <td class="st-kast traditional-data">77.2%</td><td class="st-clutches">1</td>
+      <td class="st-kills traditional-data">21<span> (12)</span></td>
+      <td class="st-assists">4<span> (1)</span></td>
+      <td class="st-deaths traditional-data">15<span> (3)</span></td>
+      <td class="st-adr traditional-data">94.6</td><td class="st-roundSwing won">+7.70%</td>
+      <td class="st-rating ratingPositive">1.24</td></tr>
+    </tbody></table>"""
+
+
+def advanced_page():
+    return f"""
+    <a class="match-page-link" href="/matches/100/test-match">More info on match page</a>
+    <div class="match-info-box">
+      <div class="team-left"><a href="/stats/teams/11/team"><img class="team-logo" title="Team 11"/></a>
+        <span class="bold">16</span></div>
+      <div class="team-right"><a href="/stats/teams/12/team"><img class="team-logo" title="Team 12"/></a>
+        <span class="bold">13</span></div>
+    </div>
+    {advanced_table(11, "alpha1")}
+    {advanced_table(12, "bravo1")}"""
+
+
+def test_advanced_stats_page_reads_rating_30_detail():
+    players = parse_hltv_map_stats(advanced_page(), match_id=100, team_ids=(11, 12), score=(16, 13))
+    assert len(players) == 2
+    first = players[0]
+    assert (first.kills, first.deaths, first.adr, first.kast, first.rating) == (21, 15, 94.6, 77.2, 1.24)
+    assert (first.opening_kills, first.opening_deaths) == (4, 2)
+    assert (first.multikills, first.clutches) == (5, 1)
+    assert (first.headshots, first.assists, first.flash_assists, first.traded_deaths) == (12, 4, 1, 3)
+    assert first.swing == 7.7
+
+
+class FakeSolver:
+    def __init__(self, page, *, fail=False):
+        self.page, self.fail, self.calls = page, fail, []
+
+    def __call__(self, request):
+        self.calls.append(request)
+        body = json.loads(request.content)
+        if body["cmd"] == "sessions.create":
+            return httpx.Response(200, json={"status": "ok"})
+        if self.fail or not self.page:
+            return httpx.Response(200, json={"status": "error",
+                                             "message": "Error: Timeout after 120 seconds."})
+        return httpx.Response(200, json={"status": "ok", "solution": {"response": self.page}})
+
+
+async def test_browser_challenge_is_handed_to_the_browser_service():
+    solver = FakeSolver(advanced_page())
+    client = HltvClient(
+        browser=FakeBrowser(FakeResponse(403, {}, [b"<html>challenge</html>"])),
+        solver="http://solver:8191", solver_transport=httpx.MockTransport(solver),
+    )
+    players = await client.map_stats(MAP_STATS, match_id=100, team_ids=(11, 12), score=(16, 13))
+    assert players[0].headshots == 12 and players[0].swing == 7.7
+    assert [json.loads(call.content)["cmd"] for call in solver.calls] == ["sessions.create", "request.get"]
+    assert json.loads(solver.calls[1].content)["session"] == "kurisu-hltv"
+
+
+async def test_solver_failure_keeps_the_blocked_category():
+    solver = FakeSolver("", fail=True)
+    client = HltvClient(browser=FakeBrowser(FakeResponse(403, {}, [b"challenge"])),
+                        solver="http://solver:8191", solver_transport=httpx.MockTransport(solver))
+    with pytest.raises(HltvError) as error:
+        await client.list_matches()
+    assert error.value.code == "blocked"
 
 
 # --- Browser transport --------------------------------------------------------

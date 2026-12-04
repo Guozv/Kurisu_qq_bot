@@ -59,7 +59,8 @@ def test_last_map_and_series_images_use_final_order_and_real_aggregate_stats(rep
     assert summary.splitlines()[1:3] == ["Alliance 2-0 magic", "炼狱小镇 Alliance 13-7 magic"]
     assert images == [b"Map 2   /   Inferno", b"Match complete"]
     assert observed[0][2:] == ((13, 7), ([], []), [])
-    assert observed[1][2:] == ((2, 0), ([("player_a", "42 / -", "-", "-", "1.37")], []),
+    assert observed[1][2:] == ((2, 0), ([("player_a", "42 / -", "-", "-", "-", "42 (-)", "-", "-",
+                                         "-", "-", "-", "1.37")], []),
                               ["Map 1   Ancient   16 - 13", "Map 2   Inferno   13 - 7"])
 
 
@@ -76,6 +77,25 @@ def test_scorecard_marks_missing_stats_and_does_not_invent_a_rating(report, monk
     assert "21 / 15" in labels and "94.6" in labels and "77.2%" in labels
     assert "Player statistics not available" in labels and "- = Not reported by HLTV" in labels
     assert "1.00" not in labels
+
+
+def test_scorecard_renders_rating_30_detail(report, monkeypatch):
+    report["maps"][0]["players"] = [{
+        "team_id": 1001, "name": "player_a", "kills": 21, "deaths": 15, "adr": 94.6, "kast": 77.2,
+        "rating": 1.24, "opening_kills": 4, "opening_deaths": 2, "multikills": 5, "clutches": 1,
+        "headshots": 12, "assists": 4, "flash_assists": 1, "traded_deaths": 3, "swing": 7.7,
+    }]
+    labels = []
+    original = cs_presentation.ImageDraw.ImageDraw.text
+
+    def record(self, xy, text, *args, **kwargs):
+        labels.append(text)
+        return original(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(cs_presentation.ImageDraw.ImageDraw, "text", record)
+    cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
+    for expected in ("Op. K-D", "1vsX", "4 : 2", "21 (12)", "4 (1)", "15 (3)", "+7.7%", "1.24"):
+        assert expected in labels
 
 
 def test_administrative_series_with_no_confirmed_maps_still_has_a_single_image(report):

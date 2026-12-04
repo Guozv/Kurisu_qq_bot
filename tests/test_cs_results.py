@@ -96,6 +96,19 @@ def outbox(db):
         return [dict(row) for row in conn.execute("SELECT * FROM outbox ORDER BY id")]
 
 
+def test_series_players_receive_summed_rating_30_detail():
+    from packages.core.cs_results import _series_players
+
+    maps = [
+        {"players": [{"team_id": 101, "name": "Player A", "headshots": 5, "swing": 2.5}]},
+        {"players": [{"team_id": 101, "name": "Player A", "headshots": 7, "swing": -1.5}]},
+    ]
+    players = (HltvPlayer(101, "Player A", 40, 30, 80.0, 70.0, 1.2),)
+    rows = _series_players(players, maps)
+    assert rows[0]["headshots"] == 12 and rows[0]["swing"] == 1.0
+    assert rows[0]["kills"] == 40 and rows[0]["adr"] == 80.0
+
+
 async def test_feature_is_off_by_default_and_idle_never_contacts_hltv(data):
     cs, db, source, _ = data
     assert cs.subscribe(1001, "event", 10)

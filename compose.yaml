@@ -51,6 +51,20 @@ services:
       start_period: 30s
       retries: 3
 
+  # HLTV's per-map Rating 3.0 page needs a real browser to clear Cloudflare.
+  flaresolverr:
+    image: ${FLARESOLVERR_IMAGE:-ghcr.io/flaresolverr/flaresolverr:latest}
+    restart: unless-stopped
+    init: true
+    shm_size: 1gb
+    environment:
+      LOG_LEVEL: warning
+      TZ: Asia/Shanghai
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    stop_grace_period: 10s
+
   gmail:
     <<: *runtime
     command: [python, -m, services.gmail_notifier]

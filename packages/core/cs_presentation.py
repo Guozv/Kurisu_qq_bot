@@ -1,4 +1,4 @@
-"""Build the first QQ node and native-resolution CS2 scorecards from a stored report."""
+"""Build the QQ text and HLTV-style scorecards from a stored CS2 report."""
 from __future__ import annotations
 
 import io
@@ -12,10 +12,17 @@ from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageFont
 
+try:  # Team logos are often SVG; rasterising them is optional.
+    import cairosvg
+except ImportError:  # pragma: no cover - the monogram badge fallback still renders.
+    cairosvg = None
 
-WIDTH = 1080
+WIDTH = 1240
 MAX_IMAGE_BYTES = 1024 * 1024
 MAX_PLAYERS = 20
+MAX_ASSET_BYTES = 512 * 1024
+ASSET_HOSTS = {"img-cdn.hltv.org", "www.hltv.org"}
+FLAG_TEMPLATE = "https://www.hltv.org/img/static/flags/30x20/{code}.gif"
 MAP_NAMES = {
     "mirage": "荒漠迷城",
     "inferno": "炼狱小镇",
@@ -31,13 +38,24 @@ MAP_NAMES = {
 }
 _MATCH_PATH = re.compile(r"/matches/([1-9][0-9]{0,11})(?:/[a-z0-9_-]+)?/?\Z")
 
-_BACKGROUND = "#111820"
-_PANEL = "#1c2732"
-_ROW = "#18222d"
-_LINE = "#344251"
-_TEXT = "#eef3fa"
-_MUTED = "#abb9c8"
-_TEAM_COLORS = ("#6be6c9", "#ffbc71")
+# HLTV's scoreboard palette.
+_BG = "#141a21"
+_PANEL = "#232c37"
+_HEADER = "#2f3a48"
+_ROW_A = "#2a3340"
+_ROW_B = "#252e3a"
+_LINE = "#3a4553"
+_TEXT = "#e8eef5"
+_MUTED = "#a8b4c3"
+_WHITE = "#ffffff"
+_GREEN = "#4cd07d"
+_RED = "#ff6b6b"
+
+_MAP_COLUMNS = (
+    ("Op. K-D", 96), ("MKs", 70), ("KAST", 84), ("1vsX", 70), ("K (hs)", 108),
+    ("A (f)", 86), ("D (t)", 94), ("ADR", 78), ("Swing", 94), ("Rating 3.0", 96),
+)
+_SERIES_COLUMNS = (("K-D", 150), ("Swing", 140), ("ADR", 140), ("KAST", 140), ("Rating 3.0", 140))
 
 
 def _text(value: object, limit: int, *, required=False) -> str:
@@ -70,6 +88,22 @@ def _source(value: object, match_id: object) -> str:
     return value
 
 
+def _logos(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)) or len(value) > 2:
+        raise ValueError("Invalid CS team logo list")
+    output = []
+    for url in value:
+        if not isinstance(url, str) or not 1 <= len(url) <= 500 or not url.isascii():
+            raise ValueError("Invalid CS team logo")
+        parts = urlsplit(url)
+        if parts.scheme != "https" or parts.hostname not in ASSET_HOSTS:
+            raise ValueError("Invalid CS team logo")
+        output.append(url)
+    return tuple(output)
+
+
 def _reported_number(value: object, maximum: int, *, whole=False, minimum: int = 0) -> int | float | None:
     if value is None:
         return None
@@ -79,54 +113,104 @@ def _reported_number(value: object, maximum: int, *, whole=False, minimum: int =
     return value
 
 
-def _players(value: object, teams: tuple[int, int]) -> tuple[list[tuple[str, ...]], list[tuple[str, ...]]]:
+def _flag(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) != 2 or not value.isascii() or not value.isalpha():
+        raise ValueError("Invalid CS player flag")
+    return value.upper()
+
+
+# --- cell formatting ---------------------------------------------------------
+def _count(value) -> tuple[str, str]:
+    number = _reported_number(value, 10_000, whole=True)
+    return ("-" if number is None else str(number), _TEXT)
+
+
+def _decimal(value, digits=1, suffix="") -> tuple[str, str]:
+    number = _reported_number(value, 1000)
+    return ("-" if number is None else f"{number:.{digits}f}{suffix}", _TEXT)
+
+
+def _pair(whole, extra) -> tuple[str, str]:
+    first = _reported_number(whole, 10_000, whole=True)
+    second = _reported_number(extra, 10_000, whole=True)
+    if first is None and second is None:
+        return ("-", _TEXT)
+    return (f"{'-' if first is None else first} ({'-' if second is None else second})", _TEXT)
+
+
+def _opening(kills, deaths) -> tuple[str, str]:
+    first = _reported_number(kills, 10_000, whole=True)
+    second = _reported_number(deaths, 10_000, whole=True)
+    if first is None and second is None:
+        return ("-", _TEXT)
+    return (f"{'-' if first is None else first} : {'-' if second is None else second}", _TEXT)
+
+
+def _swing(value) -> tuple[str, str]:
+    number = _reported_number(value, 1000, minimum=-1000)
+    if number is None:
+        return ("-", _TEXT)
+    return (f"{number:+.1f}%", _GREEN if number > 0 else _RED if number < 0 else _TEXT)
+
+
+def _rating(value) -> tuple[str, str]:
+    number = _reported_number(value, 10)
+    if number is None:
+        return ("-", _TEXT)
+    return (f"{number:.2f}", _GREEN if number >= 1.0 else _RED)
+
+
+def _kd(item) -> tuple[str, str]:
+    kills = _reported_number(item.get("kills"), 10_000, whole=True)
+    deaths = _reported_number(item.get("deaths"), 10_000, whole=True)
+    return (f"{'-' if kills is None else kills} / {'-' if deaths is None else deaths}", _TEXT)
+
+
+def _map_cells(item) -> list[tuple[str, str]]:
+    return [
+        _opening(item.get("opening_kills"), item.get("opening_deaths")),
+        _count(item.get("multikills")),
+        _decimal(item.get("kast"), 1, "%"),
+        _count(item.get("clutches")),
+        _pair(item.get("kills"), item.get("headshots")),
+        _pair(item.get("assists"), item.get("flash_assists")),
+        _pair(item.get("deaths"), item.get("traded_deaths")),
+        _decimal(item.get("adr"), 1),
+        _swing(item.get("swing")),
+        _rating(item.get("rating")),
+    ]
+
+
+def _series_cells(item) -> list[tuple[str, str]]:
+    return [
+        _kd(item),
+        _swing(item.get("swing")),
+        _decimal(item.get("adr"), 1),
+        _decimal(item.get("kast"), 1, "%"),
+        _rating(item.get("rating")),
+    ]
+
+
+def _rows(value: object, teams: tuple[int, int], style: str) -> tuple[list[dict], list[dict]]:
     if not isinstance(value, list) or len(value) > MAX_PLAYERS:
         raise ValueError("Invalid CS player list")
-
-    def display(number, style: str, suffix: str = "") -> str:
-        return "-" if number is None else format(number, style) + suffix
-
-    def detail(whole, extra) -> str:
-        if whole is None and extra is None:
-            return "-"
-        return f"{-'-' if whole is None else whole} ({'-' if extra is None else extra})"
-
-    def opening(kills, deaths) -> str:
-        if kills is None and deaths is None:
-            return "-"
-        return f"{-'-' if kills is None else kills} : {-'-' if deaths is None else deaths}"
-
-    def swing(value) -> str:
-        return "-" if value is None else f"{value:+.1f}%"
-
-    rows: tuple[list[tuple[str, ...]], list[tuple[str, ...]]] = ([], [])
+    rows: tuple[list[dict], list[dict]] = ([], [])
     for item in value:
         if not isinstance(item, dict) or type(item.get("team_id")) is not int or item["team_id"] not in teams:
             raise ValueError("Invalid CS player team")
-        name = _text(item.get("name"), 48, required=True)
-        kills = _reported_number(item.get("kills"), 10_000, whole=True)
-        deaths = _reported_number(item.get("deaths"), 10_000, whole=True)
-        adr = _reported_number(item.get("adr"), 1000)
-        kast = _reported_number(item.get("kast"), 100)
-        rating = _reported_number(item.get("rating"), 10)
-        headshots = _reported_number(item.get("headshots"), 10_000, whole=True)
-        assists = _reported_number(item.get("assists"), 10_000, whole=True)
-        flash = _reported_number(item.get("flash_assists"), 10_000, whole=True)
-        traded = _reported_number(item.get("traded_deaths"), 10_000, whole=True)
-        opening_kills = _reported_number(item.get("opening_kills"), 10_000, whole=True)
-        opening_deaths = _reported_number(item.get("opening_deaths"), 10_000, whole=True)
-        multikills = _reported_number(item.get("multikills"), 10_000, whole=True)
-        clutches = _reported_number(item.get("clutches"), 10_000, whole=True)
-        swing_value = _reported_number(item.get("swing"), 1000, minimum=-1000)
-        rows[teams.index(item["team_id"])].append((
-            name, f"{display(kills, 'd')} / {display(deaths, 'd')}",
-            opening(opening_kills, opening_deaths), display(multikills, "d"), display(clutches, "d"),
-            detail(kills, headshots), detail(assists, flash), detail(deaths, traded),
-            display(adr, ".1f"), display(kast, ".1f", "%"), swing(swing_value), display(rating, ".2f"),
-        ))
+        nick = _text(item.get("name"), 48, required=True)
+        full = _text(item.get("full_name") or "", 80)
+        rows[teams.index(item["team_id"])].append({
+            "label": (full or nick) if style == "series" else nick,
+            "flag": _flag(item.get("flag")),
+            "cells": _map_cells(item) if style == "map" else _series_cells(item),
+        })
     return rows
 
 
+# --- assets ------------------------------------------------------------------
 @lru_cache(maxsize=8)
 def _font(size: int):
     # Pillow ships this scalable font, so no OS font assets are required.
@@ -134,7 +218,6 @@ def _font(size: int):
 
 
 def _fit(value: str, font, pixels: int) -> str:
-    """Keep labels inside fixed columns even when the source has a long team name."""
     if font.getlength(value) <= pixels:
         return value
     while value and font.getlength(value + "...") > pixels:
@@ -142,59 +225,150 @@ def _fit(value: str, font, pixels: int) -> str:
     return value + "..."
 
 
-def _paint_card(
-    heading: str,
-    matchup: tuple[str, str],
-    scores: tuple[int, int],
-    rows: tuple[list[tuple[str, ...]], list[tuple[str, ...]]],
-    map_lines: list[str],
-) -> bytes:
-    top = 184 + len(map_lines) * 28
-    height = top + 88 + sum(max(1, len(side)) * 34 + 78 for side in rows)
-    image = Image.new("RGB", (WIDTH, height), _BACKGROUND)
+_ASSETS: dict[tuple[str, int], Image.Image | None] = {}
+
+
+def _safe_asset(url: str) -> bool:
+    if not isinstance(url, str) or not 1 <= len(url) <= 500 or not url.isascii():
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme == "https" and parts.hostname in ASSET_HOSTS
+
+
+def _download_asset(url: str, height: int) -> Image.Image | None:
+    try:
+        from curl_cffi import requests as browser_requests
+
+        response = browser_requests.Session(impersonate="safari17_0", timeout=6).get(
+            url, allow_redirects=False)
+    except Exception:
+        return None
+    if response.status_code != 200 or not response.content or len(response.content) > MAX_ASSET_BYTES:
+        return None
+    content = response.content
+    if "svg" in response.headers.get("content-type", "").casefold() or b"<svg" in content[:300]:
+        if cairosvg is None:
+            return None
+        try:
+            content = cairosvg.svg2png(bytestring=content, output_height=max(height, 16) * 3)
+        except Exception:
+            return None
+    try:
+        return Image.open(io.BytesIO(content)).convert("RGBA")
+    except Exception:
+        return None
+
+
+def _asset(url: str | None, height: int) -> Image.Image | None:
+    if not url or not _safe_asset(url):
+        return None
+    key = (url, height)
+    if key in _ASSETS:
+        return _ASSETS[key]
+    image = _download_asset(url, height)
+    if image is not None:
+        width = max(1, round(image.width * height / image.height))
+        image = image.resize((width, height), Image.LANCZOS)
+    _ASSETS[key] = image
+    return image
+
+
+def _badge(draw: ImageDraw.ImageDraw, x: int, y: int, size: int, label: str):
+    draw.rounded_rectangle((x, y, x + size, y + size), radius=6, fill="#3b4a5d")
+    if label:
+        draw.text((x + size / 2, y + size / 2), label[:2].upper(), font=_font(13),
+                  fill=_WHITE, anchor="mm")
+
+
+# --- card --------------------------------------------------------------------
+def _paint_card(heading: str, matchup: tuple[str, str], scores: tuple[int, int],
+                rows: tuple[list[dict], list[dict]], map_lines: list[str], *,
+                logos: tuple[str, ...] = (), style: str = "map") -> bytes:
+    columns = _MAP_COLUMNS if style == "map" else _SERIES_COLUMNS
+    player_width = 290 if style == "map" else 420
+    left = 36 + player_width
+    top = 176 + len(map_lines) * 30
+    team_rows = [len(entries) for entries in rows]
+    team_height = 46 + 34 + max(1, max(team_rows)) * 36 + 16
+    height = top + team_height * 2 + 52
+
+    image = Image.new("RGB", (WIDTH, height), _BG)
     draw = ImageDraw.Draw(image)
-    draw.text((34, 21), "COUNTER-STRIKE 2   /   HLTV", font=_font(16), fill=_MUTED)
-    draw.text((34, 46), _fit(heading, _font(30), WIDTH - 68), font=_font(30), fill=_TEXT)
-    draw.rounded_rectangle((32, 90, WIDTH - 32, 164), radius=12, fill=_PANEL)
-    draw.text((53, 113), _fit(matchup[0], _font(23), 284), font=_font(23), fill=_TEAM_COLORS[0], anchor="lt")
-    draw.text((WIDTH - 53, 113), _fit(matchup[1], _font(23), 284), font=_font(23),
-              fill=_TEAM_COLORS[1], anchor="rt")
-    draw.text((WIDTH // 2, 104), f"{scores[0]} - {scores[1]}", font=_font(39), fill=_TEXT, anchor="mt")
+
+    draw.text((36, 22), "COUNTER-STRIKE 2   /   HLTV", font=_font(15), fill=_MUTED)
+    draw.text((36, 44), _fit(heading, _font(30), WIDTH - 72), font=_font(30), fill=_WHITE)
+
+    draw.rounded_rectangle((36, 92, WIDTH - 36, 160), radius=12, fill=_PANEL)
+    draw.text((58, 112), _fit(matchup[0], _font(24), 380), font=_font(24), fill=_WHITE)
+    draw.text((WIDTH - 58, 112), _fit(matchup[1], _font(24), 380), font=_font(24),
+              fill=_WHITE, anchor="rt")
+    draw.text((WIDTH // 2, 100), f"{scores[0]} - {scores[1]}", font=_font(40), fill=_WHITE, anchor="mt")
 
     for index, line in enumerate(map_lines):
-        draw.text((38, 174 + index * 28), _fit(line, _font(18), WIDTH - 76), font=_font(18), fill=_MUTED)
+        draw.text((38, 172 + index * 30), _fit(line, _font(17), WIDTH - 76), font=_font(17), fill=_MUTED)
 
-    columns = (34, 210, 290, 380, 436, 492, 580, 646, 722, 788, 858, 954)
-    widths = (168, 74, 84, 50, 50, 80, 58, 68, 60, 64, 90, 88)
-    labels = ("Player", "K / D", "Op. K-D", "MKs", "1vsX", "K (hs)", "A (f)", "D (t)",
-              "ADR", "KAST", "Swing", "Rating 3.0")
     y = top
     for side, entries in enumerate(rows):
-        draw.rounded_rectangle((32, y, WIDTH - 32, y + 65), radius=8, fill=_PANEL)
-        draw.text((52, y + 6), _fit(matchup[side], _font(22), WIDTH - 108), font=_font(22),
-                  fill=_TEAM_COLORS[side])
-        for x, label in zip(columns, labels, strict=True):
-            draw.text((x, y + 39), label, font=_font(14), fill=_MUTED)
-        y += 65
-        if not entries:
-            draw.rectangle((32, y, WIDTH - 32, y + 33), fill=_ROW)
-            draw.text((52, y + 7), "Player statistics not available", font=_font(15), fill=_MUTED)
-            y += 34
-        for row_index, entry in enumerate(entries):
-            draw.rectangle((32, y, WIDTH - 32, y + 33), fill=_ROW if row_index % 2 == 0 else _PANEL)
-            for x, content, width in zip(columns, entry, widths, strict=True):
-                draw.text((x, y + 7), _fit(content, _font(15), width), font=_font(15), fill=_TEXT)
-            y += 34
-        y += 13
+        draw.rounded_rectangle((36, y, WIDTH - 36, y + team_height), radius=10, fill=_PANEL)
+        draw.rounded_rectangle((36, y, WIDTH - 36, y + 46), radius=10, fill=_HEADER)
+        draw.rectangle((36, y + 30, WIDTH - 36, y + 46), fill=_HEADER)
 
-    draw.line((35, y + 6, WIDTH - 35, y + 6), fill=_LINE)
-    draw.text((35, y + 20), "- = Not reported by HLTV", font=_font(16), fill=_MUTED)
+        logo = _asset(logos[side], 26) if side < len(logos) else None
+        name_x = 56
+        if logo is not None:
+            image.paste(logo, (52, y + 10), logo)
+            name_x = 88
+        else:
+            _badge(draw, 52, y + 10, 26, matchup[side])
+            name_x = 88
+        draw.text((name_x, y + 12), _fit(matchup[side], _font(21), WIDTH - name_x - 60),
+                  font=_font(21), fill=_WHITE)
+
+        label_y = y + 46 + 18
+        for label, offset, width in _columns(columns, left):
+            draw.text((offset + width / 2, label_y), label, font=_font(12), fill=_MUTED, anchor="mm")
+
+        row_y = y + 80
+        if not entries:
+            draw.rectangle((36, row_y, WIDTH - 36, row_y + 36), fill=_ROW_A)
+            draw.text((56, row_y + 9), "Player statistics not available", font=_font(16), fill=_MUTED)
+            row_y += 36
+        for index, row in enumerate(entries):
+            draw.rectangle((36, row_y, WIDTH - 36, row_y + 36),
+                           fill=_ROW_A if index % 2 == 0 else _ROW_B)
+            draw.line((36, row_y, WIDTH - 36, row_y), fill=_LINE)
+            flag = _asset(FLAG_TEMPLATE.format(code=row["flag"]), 14) if row["flag"] else None
+            name_x = 56
+            if flag is not None:
+                image.paste(flag, (56, row_y + 11), flag)
+                name_x = 82
+            draw.text((name_x, row_y + 9), _fit(row["label"], _font(16), left - name_x - 24),
+                      font=_font(16), fill=_TEXT)
+            for (_, offset, width), (text, color) in zip(_columns(columns, left), row["cells"],
+                                                         strict=True):
+                draw.text((offset + width / 2, row_y + 11), text, font=_font(15),
+                          fill=color, anchor="mt")
+            row_y += 36
+        y += team_height
+
+    draw.text((36, height - 34), "- = Not reported by HLTV", font=_font(14), fill=_MUTED)
+
     output = io.BytesIO()
     image.save(output, "PNG", optimize=True)
     payload = output.getvalue()
     if not 0 < len(payload) <= MAX_IMAGE_BYTES:
         raise ValueError("CS scorecard exceeds upload limit")
     return payload
+
+
+def _columns(columns, left):
+    offset = left
+    for label, width in columns:
+        yield label, offset, width
+        offset += width
 
 
 def prepare_cs_package(report: dict, timezone: str) -> tuple[str, list[bytes], str]:
@@ -211,6 +385,7 @@ def prepare_cs_package(report: dict, timezone: str) -> tuple[str, list[bytes], s
         raise ValueError("Invalid CS report teams")
     teams = (_text(team_names[0], 64, required=True), _text(team_names[1], 64, required=True))
     series = _int_pair(report.get("series_score"), 9)
+    logos = _logos(report.get("team_logos"))
 
     maps = report.get("maps")
     if not isinstance(maps, list) or len(maps) > 9 or (not maps and not is_series):
@@ -244,9 +419,11 @@ def prepare_cs_package(report: dict, timezone: str) -> tuple[str, list[bytes], s
         number, name, score, players = played[-1]
         label = MAP_NAMES.get(name.casefold(), name)
         line = f"{label} {teams[0]} {score[0]}-{score[1]} {teams[1]}"
-        images.append(_paint_card(f"Map {number}   /   {name}", teams, score, _players(players, team_ids), []))
+        images.append(_paint_card(f"Map {number}   /   {name}", teams, score,
+                                  _rows(players, team_ids, "map"), [], logos=logos, style="map"))
     if is_series:
         map_lines = [f"Map {number}   {name}   {score[0]} - {score[1]}" for number, name, score, _ in played]
-        images.append(_paint_card("Match complete", teams, series, _players(report.get("series_players"), team_ids),
-                                 map_lines))
+        images.append(_paint_card("Match complete", teams, series,
+                                  _rows(report.get("series_players"), team_ids, "series"),
+                                  map_lines, logos=logos, style="series"))
     return "\n".join(("赛果速报", headline, line, f"比赛时间：{started}", f"赛事：{event}")), images, source_url

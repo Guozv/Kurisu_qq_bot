@@ -50,18 +50,21 @@ def test_last_map_and_series_images_use_final_order_and_real_aggregate_stats(rep
                                  "adr": None, "kast": None, "rating": 1.37}]
     observed = []
 
-    def record(heading, team_names, score, players, maps):
-        observed.append((heading, team_names, score, players, maps))
+    def record(heading, team_names, score, rows, maps, **kwargs):
+        observed.append((heading, team_names, score, rows, maps, kwargs))
         return heading.encode()
 
     monkeypatch.setattr(cs_presentation, "_paint_card", record)
     summary, images, _ = cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
     assert summary.splitlines()[1:3] == ["Alliance 2-0 magic", "炼狱小镇 Alliance 13-7 magic"]
     assert images == [b"Map 2   /   Inferno", b"Match complete"]
-    assert observed[0][2:] == ((13, 7), ([], []), [])
-    assert observed[1][2:] == ((2, 0), ([("player_a", "42 / -", "-", "-", "-", "42 (-)", "-", "-",
-                                         "-", "-", "-", "1.37")], []),
-                              ["Map 1   Ancient   16 - 13", "Map 2   Inferno   13 - 7"])
+    assert observed[0][0] == "Map 2   /   Inferno" and observed[0][5]["style"] == "map"
+    assert observed[1][0] == "Match complete" and observed[1][5]["style"] == "series"
+    assert observed[1][2] == (2, 0)
+    assert observed[1][4] == ["Map 1   Ancient   16 - 13", "Map 2   Inferno   13 - 7"]
+    series_row = observed[1][3][0][0]
+    assert series_row["label"] == "player_a" and series_row["cells"][0][0] == "42 / -"
+    assert series_row["cells"][-1][0] == "1.37"
 
 
 def test_scorecard_marks_missing_stats_and_does_not_invent_a_rating(report, monkeypatch):
@@ -74,7 +77,7 @@ def test_scorecard_marks_missing_stats_and_does_not_invent_a_rating(report, monk
 
     monkeypatch.setattr(cs_presentation.ImageDraw.ImageDraw, "text", record)
     cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
-    assert "21 / 15" in labels and "94.6" in labels and "77.2%" in labels
+    assert "21 (-)" in labels and "94.6" in labels and "77.2%" in labels
     assert "Player statistics not available" in labels and "- = Not reported by HLTV" in labels
     assert "1.00" not in labels
 

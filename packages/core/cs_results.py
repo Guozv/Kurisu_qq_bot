@@ -69,9 +69,9 @@ ADVANCED_STATS = ("opening_kills", "opening_deaths", "multikills", "clutches",
 
 
 def _series_players(players, maps):
-    """Attach summed Rating 3.0 detail from the per-map stats to the match totals."""
+    """Attach summed Rating 3.0 detail and identity from the per-map stats."""
     rows = [asdict(player) for player in players]
-    totals = {}
+    totals, extras = {}, {}
     for game in maps:
         for item in game.get("players", ()):
             key = (item.get("team_id"), item.get("name"))
@@ -80,10 +80,18 @@ def _series_players(players, maps):
                 value = item.get(field)
                 if value is not None:
                     sums[field] = (sums[field] or 0) + value
+            for field in ("flag", "full_name"):
+                if item.get(field) and extras.get((key, field)) is None:
+                    extras[(key, field)] = item[field]
     for row in rows:
-        sums = totals.get((row["team_id"], row["name"]))
+        key = (row["team_id"], row["name"])
+        sums = totals.get(key)
         if sums:
             row.update({field: value for field, value in sums.items() if value is not None})
+        for field in ("flag", "full_name"):
+            value = extras.get((key, field))
+            if value and not row.get(field):
+                row[field] = value
     return rows
 
 
@@ -307,6 +315,13 @@ class CsResults:
                 # endpoint answers bots with a harder challenge, so a missing
                 # table is reported as unavailable instead of stalling the poll.
                 return match
+            inline = {player.name: player for player in game.players}
+            players = tuple(
+                replace(player, flag=player.flag or inline[player.name].flag,
+                        full_name=player.full_name or inline[player.name].full_name)
+                if player.name in inline else player
+                for player in players
+            )
             maps = list(match.maps)
             maps[index] = replace(game, players=players)
             return replace(match, maps=tuple(maps))
@@ -393,7 +408,8 @@ class CsResults:
         if not pending:
             return
         report = {"kind": kind, "match_id": match.match_id, "source_url": match.url, "team_ids": list(match.team_ids),
-                  "team_names": list(match.teams), "series_score": score, "start_at": match.start_at,
+                  "team_names": list(match.teams), "team_logos": list(match.team_logos),
+                  "series_score": score, "start_at": match.start_at,
                   "event_name": match.event, "stage": match.stage, "maps": maps,
                   "series_players": _series_players(match.players, maps) if kind == "series" else []}
         report_id = conn.execute("INSERT INTO cs_reports(match_id,event_id,payload,confirmed_at) VALUES(?,?,?,?)",

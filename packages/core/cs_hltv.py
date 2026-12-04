@@ -84,6 +84,8 @@ class HltvPlayer:
     flash_assists: int | None = None
     traded_deaths: int | None = None
     swing: float | None = None
+    flag: str | None = None
+    full_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +113,7 @@ class HltvMatch:
     series_score: tuple[int, int] | None
     maps: tuple[HltvMap, ...]
     players: tuple[HltvPlayer, ...]
+    team_logos: tuple[str, ...] = ()
 
 
 def _parts(value: str, *, relative: bool):
@@ -149,6 +152,43 @@ def _clean(value, limit=160) -> str:
 
 def _text(node: Tag | None, limit=160) -> str:
     return _clean(node.get_text(" ", strip=True), limit) if node is not None else ""
+
+
+_FLAG_SRC = re.compile(r"/img/static/flags/[^/]+/([a-zA-Z]{2})\.(?:gif|png)\Z")
+_ASSET_HOSTS = {"img-cdn.hltv.org", "www.hltv.org"}
+
+
+def _asset_url(value) -> str | None:
+    if not isinstance(value, str) or not 1 <= len(value) <= 500 or not value.isascii():
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if (parts.scheme != "https" or parts.hostname not in _ASSET_HOSTS
+            or parts.username is not None or parts.password is not None):
+        return None
+    return value
+
+
+def _team_logo(node: Tag | None) -> str | None:
+    image = node.select_one("img.logo[src]") if node is not None else None
+    return _asset_url(image.get("src")) if image is not None else None
+
+
+def _flag_code(node: Tag) -> str | None:
+    image = node.select_one("img.flag[src]")
+    match = _FLAG_SRC.search(image.get("src")) if image is not None else None
+    return match[1].upper() if match else None
+
+
+def _full_name(node: Tag) -> str | None:
+    label = node.select_one(".gtSmartphone-only.statsPlayerName")
+    if label is None:
+        return None
+    value = re.sub(r"\s*'\s*([^']*?)\s*'\s*", r" '\1' ", _text(label, 80))
+    value = " ".join(value.split())
+    return value if "'" in value else None
 
 
 def _number(value, limit=999) -> int | None:
@@ -468,6 +508,8 @@ def _player_rows(table: Tag, team_id: int) -> list[HltvPlayer]:
                 flash_assists=_parenthetical(_text(_column(row, ".st-assists", indices, "assists"))),
                 traded_deaths=_parenthetical(_text(_column(row, ".st-deaths", indices, "deaths"))),
                 swing=_percent(_text(_column(row, ".st-roundSwing", indices, "swing"))),
+                flag=_flag_code(row),
+                full_name=_full_name(row),
             ))
             names.add(nick.casefold())
     return output[:12]
@@ -585,8 +627,9 @@ def parse_hltv_match(html: bytes | str, url: str) -> HltvMatch:
     if state == "finished" and series_score == (0, 0):
         series_score = None
     players = _players(sections.get("all"), team_ids, teams) if state == "finished" else ()
+    logos = tuple(logo for node in team_nodes if (logo := _team_logo(node)) is not None)
     return HltvMatch(match_id, clean_url, state, start_at, event_ref[0] if event_ref else None, event, stage,
-                     best_of, team_ids, teams, series_score, tuple(maps), players)
+                     best_of, team_ids, teams, series_score, tuple(maps), players, logos)
 
 
 def parse_hltv_map_stats(html: bytes | str, *, match_id=None, team_ids=None, score=None) -> tuple[HltvPlayer, ...]:

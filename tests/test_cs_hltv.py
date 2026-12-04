@@ -450,6 +450,28 @@ class FakeResponse:
             yield chunk
 
 
+def test_player_identity_reads_flag_and_full_name():
+    from bs4 import BeautifulSoup
+
+    from packages.core.cs_hltv import _player_rows
+
+    table = BeautifulSoup("""
+    <table class="stats-table totalstats"><thead><tr>
+      <th class="st-teamname">Alpha</th><th>K</th><th>D</th><th>ADR</th><th>KAST</th><th>Rating 3.0</th>
+    </tr></thead><tbody><tr>
+      <td class="st-player"><img class="flag" src="/img/static/flags/30x20/UA.gif" title="Ukraine">
+        <a href="/player/18987/b1t"><div class="gtSmartphone-only statsPlayerName">
+          Valeriy '<span class="player-nick">b1t</span>' Vakhovskiy</div>
+          <div class="smartphone-only statsPlayerName">b1t</div></a></td>
+      <td class="st-kills">21 (12)</td><td class="st-deaths">15 (3)</td><td class="st-adr">94.6</td>
+      <td class="st-kast">77.2%</td><td class="st-rating">1.24</td></tr></tbody></table>
+    """, "html.parser").select_one("table")
+    player = _player_rows(table, 11)[0]
+    assert player.flag == "UA"
+    assert player.full_name == "Valeriy 'b1t' Vakhovskiy"
+    assert (player.kills, player.headshots) == (21, 12)
+
+
 class FakeBrowser:
     def __init__(self, response):
         self.response, self.calls = response, []

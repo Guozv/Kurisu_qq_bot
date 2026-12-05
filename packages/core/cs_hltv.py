@@ -493,6 +493,7 @@ def _fields(table: Tag) -> tuple[dict[str, int], bool]:
             "player": "name", "players": "name", "kills": "kills", "k": "kills", "k (hs)": "kills",
             "deaths": "deaths", "d": "deaths", "d (t)": "deaths",
             "adr": "adr", "kast": "kast", "k-d": "kd", "k–d": "kd", "k/d": "kd", "k - d": "kd",
+            "swing": "swing", "round swing": "swing",
             "rating 3.0": "rating", "3.0 rating": "rating",
         }
         if label in aliases:
@@ -557,7 +558,7 @@ def _player_rows(table: Tag, team_id: int) -> list[HltvPlayer]:
                 assists=_first_int(_text(_column(row, ".st-assists", indices, "assists"))),
                 flash_assists=_parenthetical(_text(_column(row, ".st-assists", indices, "assists"))),
                 traded_deaths=_parenthetical(_text(_column(row, ".st-deaths", indices, "deaths"))),
-                swing=_percent(_text(_column(row, ".st-roundSwing", indices, "swing"))),
+                swing=_percent(_text(_column(row, ".st-roundSwing, td.swing", indices, "swing"))),
                 flag=_flag_code(row),
                 full_name=_full_name(row),
             ))
@@ -791,11 +792,17 @@ class HltvClient:
             raise HltvError("blocked")
         return content
 
-    async def _download_browser(self, url: str) -> bytes:
+    async def _download_browser(self, url: str, *, redirects: bool = False) -> bytes:
         content = bytearray()
         try:
             async with asyncio.timeout(10):
-                async with self._browser().stream("GET", url, timeout=8.0, allow_redirects=False) as response:
+                async with self._browser().stream("GET", url, timeout=8.0,
+                                                  allow_redirects=redirects) as response:
+                    if redirects:
+                        landed = _parts(str(response.url), relative=False)
+                        if landed is None or not landed.path.startswith(
+                                ("/ranking", "/search", "/player/", "/team/", "/stats/", "/events")):
+                            raise HltvError("invalid")
                     status = response.status_code
                     if status in (401, 403) or response.headers.get("cf-mitigated", "").casefold() == "challenge":
                         raise HltvError("blocked")
@@ -861,6 +868,22 @@ class HltvClient:
     async def list_results(self) -> tuple[HltvCandidate, ...]:
         html = await self._download(HLTV_ORIGIN + "/results")
         return await asyncio.to_thread(parse_hltv_list, html, results=True)
+
+    async def fetch(self, url: str) -> bytes:
+        """Read one named HLTV page (ranking, search, profile) outside the match path."""
+        parts = _parts(url, relative=False)
+        if parts is None or not parts.path.startswith(
+                ("/ranking", "/search", "/player/", "/team/", "/stats/", "/events")):
+            raise HltvError("invalid")
+        if self.transport is not None:
+            return await self._download_http(url)
+        # /ranking/teams redirects to the current month, so follow redirects here.
+        try:
+            return await self._download_browser(url, redirects=True)
+        except HltvError as exc:
+            if exc.code != "blocked" or not self.solver:
+                raise
+            return await self._download_solved(url)
 
     async def match(self, url: str) -> HltvMatch:
         link = _source_link(url, "match", relative=False)

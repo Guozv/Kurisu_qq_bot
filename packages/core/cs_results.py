@@ -383,7 +383,7 @@ class CsResults:
                     "team_ids=excluded.team_ids,seen_at=excluded.seen_at,"
                     "next_poll=CASE WHEN ? THEN MIN(cs_watches.next_poll,excluded.next_poll) ELSE cs_watches.next_poll END",
                     (candidate.match_id, candidate.url, event, _json(teams), next_poll, now,
-                     int(baseline and candidate.state == "live"), int(candidate.state != "upcoming")),
+                     int(baseline and candidate.state == "live"), int(candidate.state == "upcoming")),
                 )
 
     def _due(self, now):

@@ -77,10 +77,10 @@ class Router:
     def __init__(self, settings, db, llm=None, web=None):
         self.settings, self.db = settings, db
         self.llm = llm or LLMClient(settings)
-        self.chat = ChatService(settings, db, self.llm)
+        self.cs = CsResults(settings, db)
+        self.chat = ChatService(settings, db, self.llm, cs=self.cs)
         self.reminders = ReminderService(settings, db, self.llm)
         self.steam = SteamService(settings, db)
-        self.cs = CsResults(settings, db)
         self.bili = BiliJobs(settings, db)
         self.pixiv = PixivJobs(settings, db)
         self.blacklist = GroupReplyBlacklist(db, settings.bot_qq)
@@ -105,7 +105,7 @@ class Router:
         if req.kind == "private":
             sports = re.match(r"^/(?:hustrun|校园跑)(?:\s|$)", req.text.lstrip()) is not None
             return owner or sports or parse_help(req.text) is not None
-        explicit_command = re.match(r"/(?:steam|bili|pixiv|pid|sticker|表情|imagesearch|搜图|read|读链接|cs)(?:\s|$)",
+        explicit_command = re.match(r"/(?:steam|bili|pixiv|pid|sticker|表情|imagesearch|搜图|read|读链接|cs|hltv)(?:\s|$)",
                                     req.text.lstrip()) is not None
         explicit_command = explicit_command or (req.text.lstrip().startswith('-') and parse_help(req.text) is not None)
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
@@ -245,6 +245,8 @@ class Router:
                 kwargs["attachment_context"] = attachment_context
             if req.message_id is not None:
                 kwargs["message_id"] = req.message_id
+            if req.kind == "group" and req.reply_message_id is not None:
+                kwargs["reply_message_id"] = req.reply_message_id
             labels = self.stickers.labels(req)
             if labels:
                 kwargs["sticker_labels"] = labels
@@ -309,7 +311,8 @@ class Router:
                     return None
             return await self.chat.reply(scope, req.user_id, req.nickname, query,
                                          attachments=req.attachments, search_query=query, prepared_media=prepared,
-                                         attachment_context=context, message_id=req.message_id, group_context=group_context)
+                                         attachment_context=context, message_id=req.message_id, group_context=group_context,
+                                         reply_message_id=req.reply_message_id if req.kind == "group" else None)
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             return str(exc)
 

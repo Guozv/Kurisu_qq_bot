@@ -202,7 +202,7 @@ async def test_dispatcher_cancels_when_subscription_is_removed_while_rendering(s
 
     def render(*_):
         store.allowed = False
-        return "赛事结果", [PNG_PREFIX], MATCH_URL
+        return "赛事结果", [PNG_PREFIX], MATCH_URL, []
 
     def onebot(request):
         assert request.url.path in {"/get_login_info", "/get_status"}

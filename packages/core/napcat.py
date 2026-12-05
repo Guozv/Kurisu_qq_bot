@@ -87,21 +87,22 @@ class NapCatClient:
             raise ValueError("Invalid forward notification")
         return await self.send_forward("group", group_id, title, nodes, name="Kurisu · Steam")
 
-    async def send_cs_result(self, group_id, summary, images, source_url):
-        if (type(group_id) is not int or group_id <= 0 or not isinstance(images, list) or not 1 <= len(images) <= 2
+    async def send_cs_result(self, group_id, summary, images, source_url, player_notes=None):
+        if (type(group_id) is not int or group_id <= 0 or not isinstance(images, list) or not 1 <= len(images) <= 5
                 or any(type(image) is not bytes or len(image) > 1024 * 1024
                        or not image.startswith(b"\x89PNG\r\n\x1a\n") for image in images)
+                or player_notes is not None and (not isinstance(player_notes, list) or len(player_notes) > 2)
                 or not isinstance(source_url, str)
                 or not re.fullmatch(r"https://www\.hltv\.org/matches/[1-9][0-9]{0,11}(?:/[a-zA-Z0-9_-]{1,240})?/?",
                                     source_url)):
             raise ValueError("Invalid CS2 group result payload")
         name = "Kurisu · CS2"
-        nodes = self._forward_messages(summary, [f"数据来源：HLTV\n{source_url}"], name)
+        nodes = self._forward_messages(summary, [*(player_notes or []), f"数据来源：HLTV\n{source_url}"], name)
         image_nodes = [{"type": "node", "data": {"name": name, "uin": str(self.settings.bot_qq), "content": [
             {"type": "image", "data": {"file": "base64://" + base64.b64encode(image).decode("ascii")}},
         ]}} for image in images]
         return await self._media_call("send_group_forward_msg", {"group_id": group_id,
-                                    "messages": [nodes[0], *image_nodes, nodes[-1]]}, timeout=90)
+                                    "messages": [*nodes[:-1], *image_nodes, nodes[-1]]}, timeout=90)
 
     async def send_media(self, kind, target_id, url, name, *, as_file=False, provider="bili"):
         if provider == "bili":
@@ -135,7 +136,7 @@ class NapCatClient:
         if (kind not in {"private", "group"} or type(target_id) is not int or target_id <= 0
                 or not isinstance(images, list) or not 1 <= len(images) <= self.settings.pixiv_max_pages
                 or not isinstance(caption, str) or not 1 <= len(caption) <= 2000 or not self.settings.bot_qq
-                or forward != (len(images) > 1)):
+                or (not forward and len(images) != 1)):
             raise ValueError("Invalid scoped image notification")
         for image in images:
             if (not isinstance(image, dict) or type(image.get("page")) is not int or image["page"] <= 0

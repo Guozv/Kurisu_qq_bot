@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
+import sqlite3
 import time
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from packages.core.cs_hltv import HltvClient, HltvError
+from packages.core.cs_hltv import HltvClient, HltvError, _clean, _source_link
 from packages.core.cs_presentation import prepare_veto_text
 
 DISCOVERY_SECONDS = 180
@@ -25,6 +27,8 @@ STAGE_SECONDS = 300
 STAGE_LIMIT = 8
 STAGE_CONCURRENCY = 3
 VETO_WINDOW = 900
+CHAT_SCHEDULE_LIMIT = 400
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,17 +99,19 @@ CREATE TABLE IF NOT EXISTS cs_veto (
 ERROR_STATES = {"blocked": "blocked", "rate_limited": "rate_limited", "invalid": "invalid_feed",
                 "network": "network_error"}
 ERROR_DELAYS = {"blocked": 1800, "rate_limited": 60, "invalid": 180, "network": 60}
-ADVANCED_STATS = ("opening_kills", "opening_deaths", "multikills", "clutches",
-                  "headshots", "assists", "flash_assists", "traded_deaths", "swing")
+ADVANCED_STATS = ("opening_kills", "opening_deaths", "multikills", "clutches", "flash_assists", "traded_deaths")
+SERIES_COUNT_FIELDS = ("headshots", "assists")
 
 
 def _series_players(players, maps):
-    """Attach summed Rating 3.0 detail and identity from the per-map stats."""
+    """Keep reported series stats, only deriving text counts from complete map coverage."""
     rows = [asdict(player) for player in players]
-    totals, extras = {}, {}
+    totals, extras, per_map = {}, {}, []
     for game in maps:
+        by_player = {}
         for item in game.get("players", ()):
             key = (item.get("team_id"), item.get("name"))
+            by_player[key] = item if key not in by_player else None
             sums = totals.setdefault(key, dict.fromkeys(ADVANCED_STATS))
             for field in ADVANCED_STATS:
                 value = item.get(field)
@@ -114,15 +120,24 @@ def _series_players(players, maps):
             for field in ("flag", "full_name"):
                 if item.get(field) and extras.get((key, field)) is None:
                     extras[(key, field)] = item[field]
+        per_map.append(by_player)
     for row in rows:
         key = (row["team_id"], row["name"])
         sums = totals.get(key)
         if sums:
             row.update({field: value for field, value in sums.items() if value is not None})
+        for field in SERIES_COUNT_FIELDS:
+            if row.get(field) is not None:
+                continue
+            counts = [(game.get(key) or {}).get(field) for game in per_map]
+            if counts and all(type(value) is int and value >= 0 for value in counts):
+                row[field] = sum(counts)
         for field in ("flag", "full_name"):
             value = extras.get((key, field))
             if value and not row.get(field):
                 row[field] = value
+        # Swing is a percentage and cannot be added across maps.
+        row["series_stats_verified"] = True
     return rows
 
 
@@ -344,6 +359,37 @@ class CsResults:
 
     def report_for_delivery(self, row):
         return self._delivery(row)
+
+    def _save_chat_schedule(self, candidates, now):
+        """Copy the verified schedule without fetching or altering discovery state."""
+        with self.db.transaction() as conn:
+            if not self._enabled(conn):
+                return
+            rules = self._rules(conn)
+            if not rules:
+                return
+            matches = {}
+            for candidate in candidates[:CHAT_SCHEDULE_LIMIT]:
+                if candidate.state not in {"upcoming", "live"} or not _identifier(candidate.match_id):
+                    continue
+                link = _source_link(candidate.url, "match", relative=False)
+                if not link or link[0] != candidate.match_id:
+                    continue
+                team_ids = tuple(item for item in candidate.team_ids[:2] if _identifier(item))
+                event_id = candidate.event_id if _identifier(candidate.event_id) else None
+                if not any(_matches_rule(rule, event_id, team_ids) for rule in rules):
+                    continue
+                stamp = candidate.start_at
+                if stamp is not None and (type(stamp) not in (int, float) or not 0 < stamp < 10**11):
+                    continue
+                matches[candidate.match_id] = {
+                    "match_id": candidate.match_id, "event_id": event_id, "team_ids": team_ids,
+                    "teams": tuple(_clean(name, 48) for name in candidate.teams[:2]),
+                    "event_name": _clean(candidate.event_name, 120), "start_at": stamp,
+                    "state": candidate.state, "url": link[1],
+                }
+            conn.execute("INSERT OR REPLACE INTO state VALUES ('cs','chat_schedule',?)",
+                         (_json({"observed_at": now, "matches": list(matches.values())}),))
 
     def _discover(self, schedule, results, now, previous):
         baseline = previous is None
@@ -595,6 +641,10 @@ class CsResults:
             try:
                 if now >= meta.get("next_discovery_at", 0):
                     schedule = await self.source.list_matches()
+                    try:
+                        self._save_chat_schedule(schedule, self.clock())
+                    except sqlite3.Error:
+                        _LOG.warning("Could not update CS group chat schedule snapshot")
                     results = await self.source.list_results()
                     self._discover(schedule, results, now, meta.get("first_discovery_at"))
                     meta.update(first_discovery_at=meta.get("first_discovery_at", now),

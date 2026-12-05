@@ -411,7 +411,38 @@ def prepare_veto_text(match) -> str:
     return "\n".join(lines)
 
 
-def prepare_cs_package(report: dict, timezone: str) -> tuple[str, list[bytes], str]:
+def _player_notes(scope, players, teams, team_ids, *, series=False):
+    """One line per player, without treating absent data as zero."""
+    if not players:
+        return ""
+    columns = "K/D/A · 爆头率 · Swing · Rating 3.0"
+    lines = [f"{scope}战绩", columns]
+    for team_id, team in zip(team_ids, teams, strict=True):
+        squad = [player for player in players if player["team_id"] == team_id]
+        if not squad:
+            continue
+        lines.append(team)
+        for item in squad:
+            nick = _text(item["name"], 48, required=True)
+            kills = item.get("kills")
+            deaths = item.get("deaths")
+            verified = not series or item.get("series_stats_verified") is True
+            assists = item.get("assists") if verified else None
+            headshots = item.get("headshots") if verified else None
+            hs_pct = item.get("headshot_pct") if verified else None
+            if (type(hs_pct) not in (int, float) or not 0 <= hs_pct <= 100):
+                hs_pct = (headshots / kills * 100 if type(kills) is int and type(headshots) is int
+                          and kills > 0 and 0 <= headshots <= kills else None)
+            swing = item.get("swing") if verified else None
+            rating = item.get("rating")
+            kda = "/".join(_count(value)[0] for value in (kills, deaths, assists))
+            hs = "-" if hs_pct is None else f"{hs_pct:.1f}%"
+            swing_text = f"{swing:+.2f}%" if type(swing) in (int, float) and -100 <= swing <= 100 else "-"
+            lines.append(f"{nick}  {kda} · {hs} · {swing_text} · {_rating(rating)[0]}")
+    return "\n".join(lines)
+
+
+def prepare_cs_package(report: dict, timezone: str) -> tuple[str, list[bytes], str, list[str]]:
     """Render the last played map and, for terminal reports, the entire match."""
     if not isinstance(report, dict) or report.get("kind") not in ("map", "series"):
         raise ValueError("Invalid CS report kind")
@@ -455,15 +486,20 @@ def prepare_cs_package(report: dict, timezone: str) -> tuple[str, list[bytes], s
     headline = f"{teams[0]} {series[0]}-{series[1]} {teams[1]}"
     line = "无已确认的地图比分"
     images = []
+    notes = []
     if played:
         number, name, score, players = played[-1]
         label = MAP_NAMES.get(name.casefold(), name)
         line = f"{label} {teams[0]} {score[0]}-{score[1]} {teams[1]}"
         images.append(_paint_card(f"Map {number}   /   {name}", teams, score,
                                   _rows(players, team_ids, "map"), [], logos=logos, style="map"))
+        if note := _player_notes(f"图 {number} · {label} ", players, teams, team_ids):
+            notes.append(note)
     if is_series:
         map_lines = [f"Map {number}   {name}   {score[0]} - {score[1]}" for number, name, score, _ in played]
+        players = report.get("series_players")
         images.append(_paint_card("Match complete", teams, series,
-                                  _rows(report.get("series_players"), team_ids, "series"),
-                                  map_lines, logos=logos, style="series"))
-    return "\n".join(("赛果速报", headline, line, f"比赛时间：{started}", f"赛事：{event}")), images, source_url
+                                  _rows(players, team_ids, "series"), map_lines, logos=logos, style="series"))
+        if note := _player_notes("全场", players, teams, team_ids, series=True):
+            notes.append(note)
+    return "\n".join(("赛果速报", headline, line, f"比赛时间：{started}", f"赛事：{event}")), images, source_url, notes

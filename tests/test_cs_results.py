@@ -107,7 +107,9 @@ def test_series_players_receive_summed_rating_30_detail():
     ]
     players = (HltvPlayer(101, "Player A", 40, 30, 80.0, 70.0, 1.2),)
     rows = _series_players(players, maps)
-    assert rows[0]["headshots"] == 12 and rows[0]["swing"] == 1.0
+    assert rows[0]["headshots"] == 12
+    assert rows[0]["swing"] is None  # a percentage is never added across maps
+    assert rows[0]["series_stats_verified"] is True
     assert rows[0]["kills"] == 40 and rows[0]["adr"] == 80.0
 
 

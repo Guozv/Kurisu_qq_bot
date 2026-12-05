@@ -29,12 +29,13 @@ def report():
 
 
 def test_map_report_uses_verified_scores_and_formats_the_local_start_time(report):
-    description, images, source = cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
+    description, images, source, notes = cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
     assert description.splitlines() == [
         "赛果速报", "Alliance 1-0 magic", "远古遗迹 Alliance 16-13 magic", "比赛时间：09-10 22:10",
         "赛事：FISSURE Playground 3 · Group B lower bracket final",
     ]
     assert source == report["source_url"] and len(images) == 1
+    assert notes and "K/D/A" in notes[0] and "player_a" in notes[0]
     with Image.open(BytesIO(images[0])) as image:
         assert image.format == "PNG"
         assert image.width == cs_presentation.WIDTH and image.height < 1200
@@ -55,7 +56,7 @@ def test_last_map_and_series_images_use_final_order_and_real_aggregate_stats(rep
         return heading.encode()
 
     monkeypatch.setattr(cs_presentation, "_paint_card", record)
-    summary, images, _ = cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
+    summary, images, _, _ = cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
     assert summary.splitlines()[1:3] == ["Alliance 2-0 magic", "炼狱小镇 Alliance 13-7 magic"]
     assert images == [b"Map 2   /   Inferno", b"Match complete"]
     assert observed[0][0] == "Map 2   /   Inferno" and observed[0][5]["style"] == "map"
@@ -109,7 +110,7 @@ def test_scorecard_columns_fit_the_canvas():
 
 def test_administrative_series_with_no_confirmed_maps_still_has_a_single_image(report):
     report.update(kind="series", maps=[], start_at=None, stage="", event_name="中文赛事")
-    summary, images, _ = cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
+    summary, images, _, _ = cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
     assert summary.splitlines()[2:] == ["无已确认的地图比分", "比赛时间：未公布", "赛事：中文赛事"]
     assert len(images) == 1
 

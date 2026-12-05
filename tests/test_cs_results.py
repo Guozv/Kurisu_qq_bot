@@ -136,10 +136,28 @@ async def test_schedule_is_scoped_to_one_group(data):
     cs.subscribe(1001, "event", 10)
     cs.subscribe(1002, "team", 999)
     source.schedule = (candidate(), candidate(2397619, event_id=11))
-    assert [row.match_id for row in await cs.schedule(1001)] == [MATCH_ID]
+    rows = await cs.schedule(1001)
+    assert [row.match_id for row in rows] == [MATCH_ID]
+    assert rows[0].stage == "Group B" and rows[0].best_of == 3
     assert await cs.schedule(1002) == ()
     with pytest.raises(ValueError):
         await cs.schedule(9999)
+
+
+async def test_schedule_caches_the_stage_line_between_queries(data):
+    cs, db, source, _ = data
+    cs.subscribe(1001, "event", 10)
+    await cs.schedule(1001)
+    await cs.schedule(1001)
+    assert [call for call in source.calls if call[0] == "detail"] == [("detail", MATCH_URL)]
+
+
+async def test_schedule_keeps_the_match_when_its_detail_page_fails(data):
+    cs, db, source, _ = data
+    cs.subscribe(1001, "event", 10)
+    source.detail[MATCH_URL] = HltvError("blocked")
+    rows = await cs.schedule(1001)
+    assert [row.match_id for row in rows] == [MATCH_ID] and rows[0].stage == ""
 
 
 async def test_feature_is_off_by_default_and_idle_never_contacts_hltv(data):

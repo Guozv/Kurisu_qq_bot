@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -70,7 +71,8 @@ class ScheduleSource:
         return ()
 
     async def match(self, url):
-        raise AssertionError("the schedule query must not open match details")
+        return SimpleNamespace(stage="Swiss round 3 (teams with a 2-0 record). Winner advances to playoffs.",
+                               best_of=3)
 
     async def map_stats(self, *args, **kwargs):
         raise AssertionError("the schedule query must not fetch map stats")
@@ -89,6 +91,7 @@ async def test_group_schedule_only_lists_that_groups_matches(state):
     answer = await bot.handle(Request(800, 901, "group", 301, "/cs 赛程"))
     assert "今日赛程" in answer and "Alliance vs magic" in answer
     assert "FISSURE Playground 3" in answer and "共 1 场" in answer
+    assert "Swiss round 3" in answer and "赛事：" in answer
     assert "Other" not in answer
     assert "私聊" in await bot.handle(Request(800, 901, "group", 301,
                                              f"/cs 关注 301 赛事 {EVENT_URL}"))

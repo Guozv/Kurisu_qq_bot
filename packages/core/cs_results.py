@@ -6,7 +6,7 @@ import json
 import math
 import time
 from contextlib import closing
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,23 @@ DELIVERY_SECONDS = 6 * 3600
 LOOKAHEAD_SECONDS = 5 * 60
 WATCH_LIFETIME = DELIVERY_SECONDS
 DETAILS_PER_TICK = 4
+STAGE_SECONDS = 300
+STAGE_LIMIT = 8
+STAGE_CONCURRENCY = 3
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleEntry:
+    """One row of a group's today view, with the stage line when it is known."""
+
+    match_id: int
+    url: str
+    state: str
+    start_at: float | None
+    teams: tuple[str, ...]
+    event_name: str
+    stage: str = ""
+    best_of: int | None = None
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cs_subscriptions (
     group_id INTEGER NOT NULL,
@@ -156,6 +173,7 @@ class CsResults:
         self.source = HltvClient(settings) if source is None else source
         self.detailed = bool(getattr(self.source, "solver", ""))
         self.lock = asyncio.Lock()
+        self._stage_cache = {}
         self.db.execute_script(SCHEMA)
 
     def _enabled(self, conn):
@@ -212,6 +230,21 @@ class CsResults:
         return {"state": state, "tracked_matches": tracked, "subscriptions": len(rules),
                 "last_success_at": meta.get("last_success_at"), "retry_at": meta.get("retry_at")}
 
+    async def _stage(self, url, now):
+        cached = self._stage_cache.get(url)
+        if cached is not None and cached[0] > now:
+            return cached[1], cached[2]
+        try:
+            match = await self.source.match(url)
+        except HltvError:
+            # A missing detail page must not hide the match itself.
+            return "", None
+        self._stage_cache[url] = (now + STAGE_SECONDS, match.stage, match.best_of)
+        if len(self._stage_cache) > 200:
+            self._stage_cache = {key: value for key, value in self._stage_cache.items()
+                                 if value[0] > now}
+        return match.stage, match.best_of
+
     async def schedule(self, group_id, now=None):
         """Today's followed matches for one group; only that group's rules apply."""
         now = self.clock() if now is None else now
@@ -222,8 +255,19 @@ class CsResults:
         if not rules:
             return ()
         candidates = await self.source.list_matches()
-        return _today_schedule(candidates, rules, now,
+        rows = _today_schedule(candidates, rules, now,
                                getattr(self.settings, "timezone", "Asia/Hong_Kong"))
+        semaphore = asyncio.Semaphore(STAGE_CONCURRENCY)
+
+        async def entry(index, candidate):
+            stage, best_of = "", None
+            if index < STAGE_LIMIT:
+                async with semaphore:
+                    stage, best_of = await self._stage(candidate.url, now)
+            return ScheduleEntry(candidate.match_id, candidate.url, candidate.state, candidate.start_at,
+                                 candidate.teams, candidate.event_name, stage, best_of)
+
+        return tuple(await asyncio.gather(*(entry(index, row) for index, row in enumerate(rows))))
 
     def _delivery(self, row):
         if (row["target_kind"] != "group" or row["message_format"] != "image_forward"

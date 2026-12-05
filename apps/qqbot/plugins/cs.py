@@ -51,8 +51,10 @@ def _format_schedule(matches, timezone):
                 if item.start_at is not None else "时间待定")
         teams = " vs ".join(item.teams) if item.teams else f"比赛 {item.match_id}"
         note = "（进行中）" if item.state == "live" else ""
-        event = f" · {item.event_name}" if item.event_name else ""
-        lines.append(f"{when} {teams}{note}{event}")
+        lines.append(f"{when}  {teams}{note}")
+        stage = (item.stage or "")[:110]
+        detail = " · ".join(piece for piece in (item.event_name, stage) if piece)
+        lines.append(f"    赛事：{detail or '待确认'}")
     if len(matches) > SCHEDULE_LIMIT:
         lines.append(f"显示前 {SCHEDULE_LIMIT} 场，共 {len(matches)} 场。")
     else:

@@ -1,19 +1,30 @@
 import re
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from apps.qqbot.registry import BackgroundTaskSpec, PluginSpec
 from packages.core.cs_hltv import HltvError, parse_hltv_subscription_url
 
 
 USAGE = (
-    "CS2 赛果速报（仅主人私聊管理）\n"
+    "CS2 赛果速报与今日赛程\n"
+    "/cs 赛程 [群号] · 群里直接发，私聊需带群号\n"
     "/cs 关注 群号 赛事|战队 HLTV链接\n"
     "/cs 取消 群号 赛事|战队 HLTV链接\n"
     "/cs 列表 [群号] · /cs 状态\n"
-    "目标群须先加入允许名单。自动采集默认关闭，由 /feature cs on|off 控制。"
+    "赛程只显示该群关注的比赛。目标群须先加入允许名单；自动采集由 /feature cs on|off 控制。"
 )
 KINDS = {"赛事": "event", "战队": "team"}
 KIND_LABELS = {value: label for label, value in KINDS.items()}
+SCHEDULE_WORDS = {"赛程", "今日"}
+SCHEDULE_LIMIT = 20
+SOURCE_ERRORS = {
+    "blocked": "HLTV 返回验证页，暂时无法查询赛程。",
+    "rate_limited": "HLTV 限流，请稍后再试。",
+    "network": "HLTV 暂时无法访问。",
+    "invalid": "HLTV 页面结构无法确认。",
+}
 STATE_LABELS = {
     "disabled": "自动采集已关闭",
     "idle": "没有生效的群订阅",
@@ -32,9 +43,61 @@ def _group_id(value):
     return int(value)
 
 
+def _format_schedule(matches, timezone):
+    zone = ZoneInfo(timezone)
+    lines = [f"今日赛程（{datetime.now(zone):%m-%d}）"]
+    for item in matches[:SCHEDULE_LIMIT]:
+        when = (datetime.fromtimestamp(item.start_at, zone).strftime("%H:%M")
+                if item.start_at is not None else "时间待定")
+        teams = " vs ".join(item.teams) if item.teams else f"比赛 {item.match_id}"
+        note = "（进行中）" if item.state == "live" else ""
+        event = f" · {item.event_name}" if item.event_name else ""
+        lines.append(f"{when} {teams}{note}{event}")
+    if len(matches) > SCHEDULE_LIMIT:
+        lines.append(f"显示前 {SCHEDULE_LIMIT} 场，共 {len(matches)} 场。")
+    else:
+        lines.append(f"共 {len(matches)} 场。")
+    return "\n".join(lines)
+
+
+async def _schedule(ctx, parts):
+    service = ctx.router.cs
+    if ctx.kind == "group":
+        if len(parts) != 1:
+            return "在群里直接发送 /cs 赛程 即可。"
+        group = ctx.request.target_id
+    else:
+        if len(parts) != 2:
+            return "用法：/cs 赛程 群号"
+        try:
+            group = _group_id(parts[1])
+        except ValueError as exc:
+            return str(exc)
+        if group not in ctx.allowed_groups:
+            return "群号不在允许名单中。"
+    if not service.subscriptions(group):
+        return "这个群还没有关注任何赛事或战队，先让主人添加订阅。"
+    try:
+        matches = await service.schedule(group)
+    except ValueError:
+        return "群号不在允许名单中。"
+    except HltvError as exc:
+        return SOURCE_ERRORS.get(exc.code, "HLTV 暂时无法查询赛程。")
+    if not matches:
+        return "今天没有这个群关注的比赛。"
+    return _format_schedule(matches, ctx.settings.timezone)
+
+
 async def handle(ctx, command, argument):
     service = ctx.router.cs
     parts = argument.split()
+    if parts and parts[0] in SCHEDULE_WORDS:
+        if len(parts) > 2:
+            return "用法：群里 /cs 赛程，私聊 /cs 赛程 群号。"
+        return await _schedule(ctx, parts)
+    owner_private = ctx.user_id == ctx.settings.owner_qq and ctx.kind == "private"
+    if not owner_private:
+        return "这个功能仅供主人在私聊中使用。"
     if parts == ["状态"]:
         status = service.status()
         lines = [STATE_LABELS.get(status["state"], "等待采集"),
@@ -84,8 +147,8 @@ async def collect(router):
 
 
 PLUGIN = PluginSpec(
-    "cs", "CS2 赛果订阅与群播报", {"cs": "管理 HLTV 赛果订阅"}, handle,
-    owner_only=True, private_only=True, config_keys=("CS_ENABLED",),
+    "cs", "CS2 赛果订阅、今日赛程与群播报", {"cs": "查看今日赛程，或管理 HLTV 赛果订阅"}, handle,
+    owner_only=False, private_only=False, config_keys=("CS_ENABLED",),
     background_tasks=(BackgroundTaskSpec("hltv", 5, collect, run_when_disabled=True),),
     guide=USAGE, manage_when_disabled=True,
 )

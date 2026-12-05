@@ -1,5 +1,7 @@
 import json
 from contextlib import closing
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -107,6 +109,37 @@ def test_series_players_receive_summed_rating_30_detail():
     rows = _series_players(players, maps)
     assert rows[0]["headshots"] == 12 and rows[0]["swing"] == 1.0
     assert rows[0]["kills"] == 40 and rows[0]["adr"] == 80.0
+
+
+def test_today_schedule_keeps_only_followed_today_or_live_matches():
+    from packages.core.cs_results import _today_schedule
+
+    zone = ZoneInfo("Asia/Hong_Kong")
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=zone).timestamp()
+    midnight = datetime(2026, 12, 5, 0, 0, tzinfo=zone).timestamp()
+    rows = (
+        HltvCandidate(1, MATCH_URL, "upcoming", midnight + 7 * 3600, 10, (101, 102), ("A", "B"), "Cup"),
+        HltvCandidate(2, MATCH_URL, "live", midnight - 3 * 3600, 10, (101, 102), ("C", "D"), "Cup"),
+        HltvCandidate(3, MATCH_URL, "upcoming", midnight + 86400 + 60, 10, (101, 102)),
+        HltvCandidate(4, MATCH_URL, "upcoming", midnight + 3600, 99, (201, 202)),
+    )
+    event_rule = [{"group_id": 1001, "kind": "event", "source_id": 10}]
+    assert [item.match_id for item in _today_schedule(rows, event_rule, now, "Asia/Hong_Kong")] == [2, 1]
+    team_rule = [{"group_id": 1001, "kind": "team", "source_id": 102}]
+    assert [item.match_id for item in _today_schedule(rows, team_rule, now, "Asia/Hong_Kong")] == [2, 1]
+    unknown = [{"group_id": 1001, "kind": "team", "source_id": 999}]
+    assert _today_schedule(rows, unknown, now, "Asia/Hong_Kong") == ()
+
+
+async def test_schedule_is_scoped_to_one_group(data):
+    cs, db, source, _ = data
+    cs.subscribe(1001, "event", 10)
+    cs.subscribe(1002, "team", 999)
+    source.schedule = (candidate(), candidate(2397619, event_id=11))
+    assert [row.match_id for row in await cs.schedule(1001)] == [MATCH_ID]
+    assert await cs.schedule(1002) == ()
+    with pytest.raises(ValueError):
+        await cs.schedule(9999)
 
 
 async def test_feature_is_off_by_default_and_idle_never_contacts_hltv(data):

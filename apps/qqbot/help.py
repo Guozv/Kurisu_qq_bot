@@ -19,6 +19,7 @@ ALIASES = {
     "cs2": "cs",
     "赛事": "cs",
     "赛果": "cs",
+    "赛程": "cs",
     "b站": "bili",
     "bilibili": "bili",
     "p站": "pixiv",

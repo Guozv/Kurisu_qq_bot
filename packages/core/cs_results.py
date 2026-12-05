@@ -7,6 +7,8 @@ import math
 import time
 from contextlib import closing
 from dataclasses import asdict, replace
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from packages.core.cs_hltv import HltvClient, HltvError
 
@@ -108,6 +110,20 @@ def _matches_rule(rule, event_id, team_ids):
             else rule["source_id"] in team_ids)
 
 
+def _today_schedule(candidates, rules, now, timezone):
+    """Only the followed matches of one group that are live or start today."""
+    start = datetime.fromtimestamp(now, ZoneInfo(timezone)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    begin, end = start.timestamp(), (start + timedelta(days=1)).timestamp()
+    rows = [
+        candidate for candidate in candidates
+        if any(_matches_rule(rule, candidate.event_id, candidate.team_ids) for rule in rules)
+        and (candidate.state == "live"
+             or candidate.start_at is not None and begin <= candidate.start_at < end)
+    ]
+    return tuple(sorted(rows, key=lambda item: (item.start_at is None, item.start_at or 0.0, item.match_id)))
+
+
 def _read_state(conn, namespace, key, default):
     row = conn.execute("SELECT value FROM state WHERE namespace=? AND key=?", (namespace, key)).fetchone()
     return json.loads(row[0]) if row else default
@@ -195,6 +211,19 @@ class CsResults:
                  meta.get("state", "awaiting_first_poll"))
         return {"state": state, "tracked_matches": tracked, "subscriptions": len(rules),
                 "last_success_at": meta.get("last_success_at"), "retry_at": meta.get("retry_at")}
+
+    async def schedule(self, group_id, now=None):
+        """Today's followed matches for one group; only that group's rules apply."""
+        now = self.clock() if now is None else now
+        with closing(self.db.connect()) as conn:
+            if group_id not in self._allowed_groups(conn):
+                raise ValueError("群号不在允许名单中。")
+            rules = [rule for rule in self._rules(conn) if rule["group_id"] == group_id]
+        if not rules:
+            return ()
+        candidates = await self.source.list_matches()
+        return _today_schedule(candidates, rules, now,
+                               getattr(self.settings, "timezone", "Asia/Hong_Kong"))
 
     def _delivery(self, row):
         if (row["target_kind"] != "group" or row["message_format"] != "image_forward"

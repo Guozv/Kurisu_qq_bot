@@ -346,7 +346,12 @@ def test_current_live_card_wrapper_is_not_mistaken_for_upcoming():
         <div class="match-wrapper live-match-container" data-match-id="777" data-stars="2"
              data-event-id="90" live="true" team1="11" team2="12">
           <a href="/matches/777/alpha-vs-bravo" class="match-top a-reset">
-            <div class="match-event text-ellipsis" data-event-id="90">Grand Cup</div></a>
+            <div class="match-event text-ellipsis" data-event-id="90"
+                 data-event-headline="Grand Cup 2026">Grand Cup 2026</div></a>
+          <div class="match-teams">
+            <div class="match-team"><div class="match-teamname">Alpha</div></div>
+            <div class="match-team"><div class="match-teamname">Bravo</div></div>
+          </div>
           <div class="match-bottom"><div class="match-meta match-meta-live">Live</div></div>
         </div>
       </section>
@@ -358,6 +363,7 @@ def test_current_live_card_wrapper_is_not_mistaken_for_upcoming():
     items = parse_hltv_list(html)
     assert [(item.match_id, item.state, item.event_id, item.team_ids) for item in items] == [
         (777, "live", 90, (11, 12)), (778, "upcoming", 91, (13, 14))]
+    assert items[0].teams == ("Alpha", "Bravo") and items[0].event_name == "Grand Cup 2026"
 
 
 # --- Per-map Rating 3.0 page (needs a real browser to clear Cloudflare) ------

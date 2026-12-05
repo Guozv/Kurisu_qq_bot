@@ -105,7 +105,7 @@ class Router:
         if req.kind == "private":
             sports = re.match(r"^/(?:hustrun|校园跑)(?:\s|$)", req.text.lstrip()) is not None
             return owner or sports or parse_help(req.text) is not None
-        explicit_command = re.match(r"/(?:steam|bili|pixiv|pid|sticker|表情|imagesearch|搜图|read|读链接)(?:\s|$)",
+        explicit_command = re.match(r"/(?:steam|bili|pixiv|pid|sticker|表情|imagesearch|搜图|read|读链接|cs)(?:\s|$)",
                                     req.text.lstrip()) is not None
         explicit_command = explicit_command or (req.text.lstrip().startswith('-') and parse_help(req.text) is not None)
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)

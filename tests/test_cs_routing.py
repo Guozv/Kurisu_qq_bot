@@ -10,6 +10,7 @@ import pytest
 
 from apps.qqbot.router import Request, Router
 from packages.core.config import Settings
+from packages.core.cs_hltv import HltvCandidate
 from packages.core.db import Database
 from packages.core.napcat import NapCatClient
 from packages.core.notifications import Dispatcher
@@ -56,6 +57,49 @@ async def test_cs_settings_work_in_owner_private_even_with_collection_disabled(s
     assert "私聊" in await bot.handle(Request(800, 900, "group", 301, "/cs 状态"))
     assert "已取消" in await ask(f"/cs 取消 301 赛事 {EVENT_URL}")
     assert "没有" in await ask("/cs 列表 301")
+
+
+class ScheduleSource:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def list_matches(self):
+        return self.rows
+
+    async def list_results(self):
+        return ()
+
+    async def match(self, url):
+        raise AssertionError("the schedule query must not open match details")
+
+    async def map_stats(self, *args, **kwargs):
+        raise AssertionError("the schedule query must not fetch map stats")
+
+
+async def test_group_schedule_only_lists_that_groups_matches(state):
+    s, db = state
+    bot = Router(s, db)
+    now = time.time()
+    bot.cs.source = ScheduleSource((
+        HltvCandidate(1, MATCH_URL, "upcoming", now, 9999, (21, 22),
+                      ("Alliance", "magic"), "FISSURE Playground 3"),
+        HltvCandidate(2, MATCH_URL, "upcoming", now, 7777, (31, 32), ("Other", "Team"), "Other Cup"),
+    ))
+    assert bot.cs.subscribe(301, "event", 9999)
+    answer = await bot.handle(Request(800, 901, "group", 301, "/cs 赛程"))
+    assert "今日赛程" in answer and "Alliance vs magic" in answer
+    assert "FISSURE Playground 3" in answer and "共 1 场" in answer
+    assert "Other" not in answer
+    assert "私聊" in await bot.handle(Request(800, 901, "group", 301,
+                                             f"/cs 关注 301 赛事 {EVENT_URL}"))
+    assert "用法" in await bot.handle(Request(800, 900, "private", 900, "/cs 赛程"))
+    assert "Alliance" in await bot.handle(Request(800, 900, "private", 900, "/cs 赛程 301"))
+
+
+async def test_group_schedule_explains_missing_subscription(state):
+    s, db = state
+    bot = Router(s, db)
+    assert "还没有关注" in await bot.handle(Request(800, 901, "group", 301, "/cs 赛程"))
 
 
 async def test_removing_group_unsubscribes_and_cancels_pending_results(state):

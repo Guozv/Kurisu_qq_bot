@@ -63,6 +63,8 @@ class HltvCandidate:
     start_at: float | None
     event_id: int | None
     team_ids: tuple[int, ...]
+    teams: tuple[str, ...] = ()
+    event_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +295,30 @@ def _card_live(card: Tag) -> bool:
             or _text(marker).casefold() in _LIVE or card.get("data-status") in _LIVE)
 
 
+def _card_names(card: Tag) -> tuple[str, ...]:
+    """Read the two team names a schedule card shows, when it knows them."""
+    def collect(selector: str) -> list[str]:
+        found = []
+        for node in card.select(selector):
+            name = _text(node, 40)
+            if name and name.casefold() not in _INVALID_TEXT and name not in found:
+                found.append(name)
+        return found
+
+    names = collect(".match-teamname, .match-team-name, .teamName, .team-name")
+    if len(names) < 2:
+        names = collect(".match-team") or names
+    return tuple(names[:2]) if len(names) >= 2 else ()
+
+
+def _card_event_name(card: Tag) -> str:
+    node = card.select_one(".match-event")
+    if node is None:
+        return ""
+    headline = _clean(node.get("data-event-headline"), 80)
+    return headline or _text(node.select_one(".text-ellipsis") or node, 80)
+
+
 def _has_no_listed_matches(soup: BeautifulSoup, *, results: bool) -> bool:
     expected = "no results" if results else "no matches"
     areas = soup.select(".results-all, .results-list, .liveMatches, .upcomingMatches, .match-list, .no-matches, .empty-state")
@@ -317,13 +343,16 @@ def parse_hltv_list(html: bytes | str, *, results=False) -> tuple[HltvCandidate,
         if stamp_node is not None:
             stamp = _timestamp(stamp_node.get("data-unix") or stamp_node.get("data-start-time")) or stamp
         state = "finished" if results else "live" if _card_live(card) else "upcoming"
-        candidate = HltvCandidate(match_id, url, state, stamp, _card_event(card, mapping), _card_teams(card))
+        candidate = HltvCandidate(match_id, url, state, stamp, _card_event(card, mapping), _card_teams(card),
+                                  _card_names(card), _card_event_name(card))
         previous = matches.get(match_id)
         if previous is not None:
             # Featured rows and wrappers may repeat; preserve separately verified metadata.
             candidate = replace(candidate, state="live" if previous.state == "live" else candidate.state,
                                 start_at=candidate.start_at or previous.start_at, event_id=candidate.event_id or previous.event_id,
-                                team_ids=candidate.team_ids or previous.team_ids)
+                                team_ids=candidate.team_ids or previous.team_ids,
+                                teams=candidate.teams or previous.teams,
+                                event_name=candidate.event_name or previous.event_name)
         matches[match_id] = candidate
         if len(matches) >= MAX_LISTED_MATCHES:
             break

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from packages.core.chat import ChatService, ConversationScope
 from packages.core.cs_results import CsResults
+from packages.core.hltv_mcp_client import HltvMcpClient
 from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.webchat import WebChatClient
 from packages.core.qq_probe import supervisor_status
@@ -78,7 +79,8 @@ class Router:
         self.settings, self.db = settings, db
         self.llm = llm or LLMClient(settings)
         self.cs = CsResults(settings, db)
-        self.chat = ChatService(settings, db, self.llm, cs=self.cs)
+        self.chat = ChatService(settings, db, self.llm, cs=self.cs,
+                                hltv_mcp=HltvMcpClient(settings))
         self.reminders = ReminderService(settings, db, self.llm)
         self.steam = SteamService(settings, db)
         self.bili = BiliJobs(settings, db)

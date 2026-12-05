@@ -84,6 +84,7 @@ class Settings(BaseSettings):
     steam_enabled: bool = True
     cs_enabled: bool = False
     flaresolverr_url: str = ""
+    hltv_mcp_url: str = ""
     itad_api_key: SecretStr = SecretStr("")
     steam_country: str = "CN"
     steam_currency: str = "CNY"

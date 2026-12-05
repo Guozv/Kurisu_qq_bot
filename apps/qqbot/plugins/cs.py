@@ -9,7 +9,7 @@ from packages.core.cs_hltv import HltvError, parse_hltv_subscription_url
 
 USAGE = (
     "CS2 赛果速报与今日赛程\n"
-    "/cs 赛程 [群号] · 群里直接发，私聊需带群号\n"
+    "/cs 赛程 [群号] · 群里直接发，私聊需带群号（也可写 /cs 今日赛程）\n"
     "/cs 关注 群号 赛事|战队 HLTV链接\n"
     "/cs 取消 群号 赛事|战队 HLTV链接\n"
     "/cs 列表 [群号] · /cs 状态\n"
@@ -91,6 +91,8 @@ async def _schedule(ctx, parts):
 async def handle(ctx, command, argument):
     service = ctx.router.cs
     parts = argument.split()
+    if parts == ["今日赛程"]:
+        parts = ["赛程"]
     if parts and parts[0] in SCHEDULE_WORDS:
         if len(parts) > 2:
             return "用法：群里 /cs 赛程，私聊 /cs 赛程 群号。"

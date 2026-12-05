@@ -105,6 +105,33 @@ async def test_group_schedule_explains_missing_subscription(state):
     assert "还没有关注" in await bot.handle(Request(800, 901, "group", 301, "/cs 赛程"))
 
 
+async def test_dispatcher_sends_the_veto_text_to_the_group(state):
+    s, db = state
+    bot = Router(s, db)
+    assert bot.cs.subscribe(301, "event", 9999)
+    db.set_state("features", "cs", True)
+    body = "BP 结果 · Alliance vs magic\n1. magic 禁用 Inferno"
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO cs_veto VALUES(?,?,?,?,?,?)",
+                     (2397618, 301, 9999, "[21,22]", body, time.time()))
+        db.enqueue("cs:2397618:veto:group:301", "group", 301, body, time.time() + 60, conn)
+    sent = []
+
+    def onebot(request):
+        if request.url.path == "/send_group_msg":
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"message_id": 7}})
+        return httpx.Response(200, json={"status": "ok", "retcode": 0,
+                                         "data": {"user_id": 800, "online": True}})
+
+    dispatcher = Dispatcher(s, db, NapCatClient(s, transport=httpx.MockTransport(onebot)), cs_results=bot.cs)
+    assert await dispatcher.tick() == "ok"
+    assert sent and sent[0]["group_id"] == 301
+    assert sent[0]["message"][0]["data"]["text"] == body
+    with db.connect() as conn:
+        assert conn.execute("SELECT status FROM outbox").fetchone()[0] == "sent"
+
+
 async def test_removing_group_unsubscribes_and_cancels_pending_results(state):
     s, db = state
     bot = Router(s, db)

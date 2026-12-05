@@ -35,11 +35,11 @@ def candidate(match_id=MATCH_ID, *, event_id=10, team_ids=(101, 102), state="liv
                          start_at=start_at, event_id=event_id, team_ids=team_ids)
 
 
-def snapshot(*maps, state="live", score=(0, 0), best_of=3, stats=(), match_id=MATCH_ID):
+def snapshot(*maps, state="live", score=(0, 0), best_of=3, stats=(), match_id=MATCH_ID, veto=()):
     return HltvMatch(match_id=match_id, url=MATCH_URL if match_id == MATCH_ID else OTHER_URL, state=state,
                      start_at=START, event_id=10, event="FISSURE", stage="Group B", best_of=best_of,
                      team_ids=(101, 102), teams=("Alliance", "magic"), series_score=score, maps=tuple(maps),
-                     players=stats)
+                     players=stats, veto=veto)
 
 
 def game(number=1, score=(16, 13), *, name="Ancient", finished=True, stats=STATS, stats_url=None):
@@ -158,6 +158,36 @@ async def test_schedule_keeps_the_match_when_its_detail_page_fails(data):
     source.detail[MATCH_URL] = HltvError("blocked")
     rows = await cs.schedule(1001)
     assert [row.match_id for row in rows] == [MATCH_ID] and rows[0].stage == ""
+
+
+async def test_veto_is_published_once_per_group(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    source.detail[MATCH_URL] = snapshot(state="upcoming", veto=("1. magic removed Inferno",
+                                                               "2. Alliance picked Ancient"))
+    assert await cs.tick() == "ready"
+    rows = [row for row in outbox(db) if ":veto:" in row["dedupe_key"]]
+    assert len(rows) == 1
+    assert rows[0]["dedupe_key"] == f"cs:{MATCH_ID}:veto:group:1001"
+    assert rows[0]["message_format"] == "text" and rows[0]["target_id"] == 1001
+    assert rows[0]["body"].startswith("BP 结果 · Alliance vs magic")
+    assert "1. magic 禁用 Inferno" in rows[0]["body"]
+    assert "2. Alliance 选择 Ancient" in rows[0]["body"]
+    assert cs.delivery_allowed(rows[0])
+    clock.advance(60)
+    await cs.tick()
+    assert len([row for row in outbox(db) if ":veto:" in row["dedupe_key"]]) == 1
+    cs.unsubscribe(1001, "team", 101)
+    assert not cs.delivery_allowed(rows[0])
+
+
+async def test_veto_is_not_replayed_for_a_match_joined_late(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    source.detail[MATCH_URL] = snapshot(state="live", veto=("1. magic removed Inferno",))
+    clock.advance(3600)
+    await cs.tick()
+    assert [row for row in outbox(db) if ":veto:" in row["dedupe_key"]] == []
 
 
 async def test_feature_is_off_by_default_and_idle_never_contacts_hltv(data):

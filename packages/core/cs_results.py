@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import time
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
@@ -11,17 +12,19 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from packages.core.cs_hltv import HltvClient, HltvError
+from packages.core.cs_presentation import prepare_veto_text
 
 DISCOVERY_SECONDS = 180
 DETAIL_SECONDS = 60
 STATS_WAIT_SECONDS = 180
 DELIVERY_SECONDS = 6 * 3600
-LOOKAHEAD_SECONDS = 5 * 60
+LOOKAHEAD_SECONDS = 30 * 60
 WATCH_LIFETIME = DELIVERY_SECONDS
 DETAILS_PER_TICK = 4
 STAGE_SECONDS = 300
 STAGE_LIMIT = 8
 STAGE_CONCURRENCY = 3
+VETO_WINDOW = 900
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +82,15 @@ CREATE TABLE IF NOT EXISTS cs_deliveries (
     PRIMARY KEY(group_id, match_id, map_number)
 );
 CREATE INDEX IF NOT EXISTS cs_deliveries_report ON cs_deliveries(report_id, group_id);
+CREATE TABLE IF NOT EXISTS cs_veto (
+    match_id INTEGER NOT NULL,
+    group_id INTEGER NOT NULL,
+    event_id INTEGER,
+    team_ids TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY(match_id, group_id)
+);
 """
 ERROR_STATES = {"blocked": "blocked", "rate_limited": "rate_limited", "invalid": "invalid_feed",
                 "network": "network_error"}
@@ -298,10 +310,37 @@ class CsResults:
 
     def delivery_allowed(self, row):
         try:
-            self._delivery(row)
+            if row["message_format"] == "image_forward":
+                self._delivery(row)
+            else:
+                self._veto_delivery(row)
         except (ValueError, TypeError, KeyError, IndexError):
             return False
         return True
+
+    def _veto_delivery(self, row):
+        if row["target_kind"] != "group" or row["message_format"] != "text":
+            raise ValueError("Invalid CS veto delivery")
+        match = re.fullmatch(r"cs:([1-9][0-9]{0,9}):veto:group:([1-9][0-9]{0,18})", row["dedupe_key"])
+        if match is None:
+            raise ValueError("Invalid CS veto delivery")
+        match_id, group = int(match[1]), int(match[2])
+        if group != row["target_id"]:
+            raise ValueError("CS veto target mismatch")
+        with closing(self.db.connect()) as conn:
+            if not self._enabled(conn) or group not in self._allowed_groups(conn):
+                raise ValueError("Not an allowed CS veto group")
+            saved = conn.execute("SELECT event_id,team_ids,text,created_at FROM cs_veto "
+                                 "WHERE match_id=? AND group_id=?", (match_id, group)).fetchone()
+            if saved is None:
+                raise ValueError("CS veto does not belong to this group")
+            if row["body"] != saved["text"]:
+                raise ValueError("Invalid CS veto body")
+            subscribed = conn.execute("SELECT kind,source_id FROM cs_subscriptions "
+                                      "WHERE group_id=? AND created_at<=?", (group, saved["created_at"]))
+            if not any(_matches_rule(rule, saved["event_id"], json.loads(saved["team_ids"]))
+                       for rule in subscribed):
+                raise ValueError("CS subscription no longer active")
 
     def report_for_delivery(self, row):
         return self._delivery(row)
@@ -400,6 +439,36 @@ class CsResults:
             return replace(match, maps=tuple(maps))
         return match
 
+    @staticmethod
+    def _veto_due(match, now):
+        if not match.veto or match.state not in {"upcoming", "live"}:
+            return False
+        if match.state == "upcoming":
+            return True
+        # A veto published just after kickoff is still news; one from a match we
+        # joined late is not.
+        return match.start_at is not None and now <= match.start_at + VETO_WINDOW
+
+    def _queue_veto(self, conn, match, event_id, rules, now):
+        if not self._veto_due(match, now):
+            return
+        destinations = {rule["group_id"] for rule in rules if rule["created_at"] <= now
+                        and _matches_rule(rule, event_id, match.team_ids)}
+        if not destinations:
+            return
+        text = prepare_veto_text(match)
+        if not text:
+            return
+        for group in sorted(destinations):
+            if conn.execute("SELECT 1 FROM cs_veto WHERE match_id=? AND group_id=?",
+                            (match.match_id, group)).fetchone():
+                continue
+            conn.execute("INSERT OR IGNORE INTO cs_veto(match_id,group_id,event_id,team_ids,text,created_at) "
+                         "VALUES(?,?,?,?,?,?)",
+                         (match.match_id, group, event_id, _json(match.team_ids), text, now))
+            self.db.enqueue(f"cs:{match.match_id}:veto:group:{group}", "group", group, text,
+                            now + DELIVERY_SECONDS, conn)
+
     def _apply(self, watched, match, now):
         if match.match_id != watched["match_id"]:
             raise HltvError("invalid")
@@ -410,9 +479,11 @@ class CsResults:
             if match.state == "cancelled":
                 conn.execute("UPDATE cs_watches SET closed=1 WHERE match_id=?", (match.match_id,))
                 return
+            event_id = match.event_id or watched["event_id"]
+            rules = self._rules(conn)
+            self._queue_veto(conn, match, event_id, rules, now)
             if match.state not in {"live", "finished"}:
                 return
-            event_id = match.event_id or watched["event_id"]
             conn.execute("UPDATE cs_watches SET event_id=?, team_ids=?, baseline_pending=0 WHERE match_id=?",
                          (event_id, _json(match.team_ids), match.match_id))
             current = sorted((game for game in match.maps if game.finished and _score(game.score)
@@ -439,7 +510,6 @@ class CsResults:
             if terminal and terminal_at is None:
                 terminal_at = now
                 conn.execute("UPDATE cs_watches SET terminal_at=? WHERE match_id=?", (terminal_at, match.match_id))
-            rules = self._rules(conn)
             for index, (record, game) in enumerate(zip(stored, maps, strict=True)):
                 if record["baseline"]:
                     continue

@@ -456,6 +456,27 @@ class FakeResponse:
             yield chunk
 
 
+def test_countdown_timer_marks_an_upcoming_match():
+    match = parse_hltv_match(match_page("1h : 26m : 58s", 0, 0, maps=""), MATCH)
+    assert match.state == "upcoming" and match.veto == ()
+
+
+def test_match_page_reads_the_published_veto_not_the_simulation():
+    page = current_page(
+        current_map("Ancient", 13, 10, map_id=300),
+        state="LIVE",
+        sections='<div class="standard-box veto-box real-veto-only"><div class="padding">'
+                 '<div>1. Bravo removed Inferno</div><div>2. Alpha removed Nuke</div>'
+                 '<div>3. Bravo picked Ancient</div><div>4. Alpha picked Dust2</div>'
+                 '<div>5. Cache was left over</div></div></div>'
+                 '<div class="standard-box veto-box simulated-veto simulated-veto-only"><div class="padding">'
+                 '<div>1. Alpha removed Mirage</div></div></div>',
+    )
+    match = parse_hltv_match(page, MATCH)
+    assert match.veto == ("1. Bravo removed Inferno", "2. Alpha removed Nuke",
+                          "3. Bravo picked Ancient", "4. Alpha picked Dust2", "5. Cache was left over")
+
+
 def test_player_identity_reads_flag_and_full_name():
     from bs4 import BeautifulSoup
 

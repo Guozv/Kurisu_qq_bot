@@ -380,6 +380,37 @@ def _columns(columns, left):
         offset += width
 
 
+_VETO_ACTION = re.compile(r"([0-9]{1,2})\.\s+(.+?)\s+(removed|picked)\s+(.+?)\Z")
+_VETO_LEFT = re.compile(r"([0-9]{1,2})\.\s+(.+?)\s+was left over\Z")
+_VETO_VERBS = {"removed": "禁用", "picked": "选择"}
+
+
+def prepare_veto_text(match) -> str:
+    """Render the published veto steps as a short group message."""
+    teams = tuple(getattr(match, "teams", ()) or ())
+    headline = (f"BP 结果 · {teams[0]} vs {teams[1]}" if len(teams) == 2
+                else f"BP 结果 · 比赛 {match.match_id}")
+    lines = [headline]
+    context = " · ".join(piece for piece in (getattr(match, "event", ""),
+                                             _text(getattr(match, "stage", ""), 90)) if piece)
+    if context:
+        lines.append(context)
+    for raw in tuple(getattr(match, "veto", ()))[:12]:
+        text = _text(raw, 120)
+        if not text:
+            continue
+        action = _VETO_ACTION.fullmatch(text)
+        if action is not None:
+            lines.append(f"{action[1]}. {action[2]} {_VETO_VERBS[action[3]]} {action[4]}")
+            continue
+        leftover = _VETO_LEFT.fullmatch(text)
+        if leftover is not None:
+            lines.append(f"{leftover[1]}. {leftover[2]} 为剩余地图")
+            continue
+        lines.append(text)
+    return "\n".join(lines)
+
+
 def prepare_cs_package(report: dict, timezone: str) -> tuple[str, list[bytes], str]:
     """Render the last played map and, for terminal reports, the entire match."""
     if not isinstance(report, dict) or report.get("kind") not in ("map", "series"):

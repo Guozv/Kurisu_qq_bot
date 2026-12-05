@@ -116,6 +116,7 @@ class HltvMatch:
     maps: tuple[HltvMap, ...]
     players: tuple[HltvPlayer, ...]
     team_logos: tuple[str, ...] = ()
+    veto: tuple[str, ...] = ()
 
 
 def _parts(value: str, *, relative: bool):
@@ -390,6 +391,23 @@ def _format(soup: BeautifulSoup) -> tuple[int | None, str]:
     return best_of, stage
 
 
+_VETO_STEP = re.compile(r"[0-9]{1,2}\.\s+\S")
+
+
+def _veto_lines(soup: BeautifulSoup) -> tuple[str, ...]:
+    """The published veto steps; the page also renders a simulated veto we must skip."""
+    box = (soup.select_one(".veto-box.real-veto-only")
+           or soup.select_one(".veto-box:not(.simulated-veto)"))
+    if box is None:
+        return ()
+    lines = []
+    for node in box.select(".padding > div"):
+        text = _text(node, 120)
+        if _VETO_STEP.match(text):
+            lines.append(text)
+    return tuple(lines[:12])
+
+
 def _match_state(info: Tag, soup: BeautifulSoup, start_at: float | None) -> str:
     action = info.select_one(".countdown, .match-status")
     if action is None:
@@ -407,6 +425,9 @@ def _match_state(info: Tag, soup: BeautifulSoup, start_at: float | None) -> str:
         return "upcoming"
     # Upcoming snapshots use numerical countdown labels.
     if start_at is not None and re.fullmatch(r"(?:(?:[0-9]+[dhms]|[0-9]+:[0-9]+)\s*){1,4}", value):
+        return "upcoming"
+    # "1h : 26m : 58s" is the same countdown with separators.
+    if start_at is not None and re.fullmatch(r"(?:\s*[0-9]{1,2}\s*[dhms]\s*:?\s*)+", value):
         return "upcoming"
     return "unknown"
 
@@ -658,7 +679,7 @@ def parse_hltv_match(html: bytes | str, url: str) -> HltvMatch:
     players = _players(sections.get("all"), team_ids, teams) if state == "finished" else ()
     logos = tuple(logo for node in team_nodes if (logo := _team_logo(node)) is not None)
     return HltvMatch(match_id, clean_url, state, start_at, event_ref[0] if event_ref else None, event, stage,
-                     best_of, team_ids, teams, series_score, tuple(maps), players, logos)
+                     best_of, team_ids, teams, series_score, tuple(maps), players, logos, _veto_lines(soup))
 
 
 def parse_hltv_map_stats(html: bytes | str, *, match_id=None, team_ids=None, score=None) -> tuple[HltvPlayer, ...]:

@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass, field
 
 from packages.core.chat import ChatService, ConversationScope
+from packages.core.knowledge import COMPLEX
 from packages.core.search_evidence import network_forbidden, observe, turn_deadline
 from packages.core.cs_results import CsResults
 from packages.core.hltv_mcp_client import HltvMcpClient
@@ -117,6 +118,19 @@ class Router:
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
 
+    def _turn_timeout(self, req):
+        if not (req.attachments or req.reply_message_id is not None or req.forward_ids or COMPLEX.search(req.text)):
+            return 35.0
+        # Downloads and speech recognition precede generation and can run sequentially.
+        media = sum(ref.kind in {"image", "audio"} for ref in req.attachments)
+        audio = any(ref.kind == "audio" for ref in req.attachments)
+        if req.reply_message_id is not None or req.forward_ids:
+            media = max(self.settings.media_max_images, media)
+        preparation = media * self.settings.media_timeout_seconds
+        if audio:
+            preparation += self.settings.speech_timeout_seconds
+        return max(60.0, preparation + 20.0)
+
     async def handle(self, req: Request):
         if not self._permitted(req):
             return None
@@ -125,8 +139,7 @@ class Router:
         plugin_commands = {name for plugin in self.plugins for name in plugin.commands}
         api_turn = label not in plugin_commands and not req.text.lstrip().startswith("/")
         if api_turn and not (req.kind == "private" and self.web.enabled):
-            complex_turn = bool(re.search(r"详细|逐项核查|交叉核实", req.text, re.I))
-            seconds = self.settings.search_complex_turn_seconds if complex_turn else self.settings.search_turn_seconds
+            seconds = self._turn_timeout(req)
             started = time.monotonic()
             try:
                 with turn_deadline(seconds):

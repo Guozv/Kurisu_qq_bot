@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -319,6 +320,8 @@ class KnowledgeTurn:
             LIVE_FACT.search(question) or sports_question(question) or sentiment_question(question)
         )
         self.limit = 3 if COMPLEX.search(question) else 2
+        tool_seconds = chat.settings.search_complex_turn_seconds if self.limit == 3 else chat.settings.search_turn_seconds
+        self.tool_deadline = time.monotonic() + tool_seconds
         self.count = 0
         self.queries = set()
         self.sources = {}
@@ -336,6 +339,10 @@ class KnowledgeTurn:
         )
         self.prefer_hltv = bool(re.search(r"优先.{0,4}HLTV|先用.{0,4}HLTV", question, re.I))
         self.want_links = show_sources(question, chat.settings.websearch_show_sources)
+
+    def tool_remaining(self, maximum=float("inf")):
+        # Reserve time for clean synthesis inside the independent router deadline.
+        return max(0.0, min(self.tool_deadline - time.monotonic(), remaining(maximum, 8.0)))
 
     def feature(self, name, default):
         return bool(self.chat.db.get_state("features", name, default))
@@ -385,7 +392,7 @@ class KnowledgeTurn:
         return set()
 
     async def schemas(self):
-        if not self.permitted() or self.coverage.fact:
+        if not self.permitted() or self.coverage.fact or not self.tool_remaining():
             return []
         result = []
         cfg = self.chat.settings
@@ -408,7 +415,7 @@ class KnowledgeTurn:
             and mcp.enabled
         ):
             try:
-                async with asyncio.timeout(remaining(1.0, 1.0)):
+                async with asyncio.timeout(self.tool_remaining(1.0)):
                     schemas = await mcp.tools()
             except Exception:
                 schemas = ()
@@ -542,11 +549,12 @@ class KnowledgeTurn:
         cfg = self.chat.settings
         if (
             not self.permitted()
+            or not self.tool_remaining()
             or not self.chat.link_reader
             or not self.feature("linkreader", cfg.linkreader_enabled)
         ):
             return {"gap": "latest_release_unconfirmed"}
-        async with asyncio.timeout(remaining(3, 1.0)):
+        async with asyncio.timeout(self.tool_remaining(3)):
             page = await self.chat.link_reader.read("https://www.python.org/doc/versions/")
         release = released_version(page, self.question)
         if not release or not self.permitted() or not self.feature("websearch", cfg.websearch_enabled):
@@ -567,6 +575,8 @@ class KnowledgeTurn:
     async def dispatch(self, name, args):
         if not self.permitted():
             return {"status": "denied"}
+        if not self.tool_remaining():
+            return {"gap": "budget_exhausted"}
         cfg = self.chat.settings
         if name in {"web_search", "read_webpage"} and (
             not cfg.websearch_auto or not self.feature("websearch", cfg.websearch_enabled)
@@ -632,7 +642,7 @@ class KnowledgeTurn:
             if registry_lookup and can_use_catalog and self.count >= self.limit:
                 return await self.catalog(topic, query)
             try:
-                async with asyncio.timeout(remaining(2 if registry_lookup else 4, 1.2)):
+                async with asyncio.timeout(self.tool_remaining(2 if registry_lookup else 4)):
                     if isinstance(self.chat.search, SearchClient):
                         found = await self.chat.search.search(
                             self.scope,
@@ -687,7 +697,7 @@ class KnowledgeTurn:
                 url = normalize_link_url(row.url)
             except (LinkIntentError, ValueError):
                 return {"status": "source_not_available"}
-            async with asyncio.timeout(remaining(2, 1.0)):
+            async with asyncio.timeout(self.tool_remaining(2)):
                 page = await self.chat.link_reader.read(url)
             if not self.permitted() or not self.feature("linkreader", cfg.linkreader_enabled):
                 return {"status": "denied"}
@@ -713,7 +723,7 @@ class KnowledgeTurn:
             return {"status": "invalid_public_query"}
         self.hltv_attempted = True
         try:
-            async with asyncio.timeout(remaining(1.2, 1.0)):
+            async with asyncio.timeout(self.tool_remaining(1.2)):
                 result = await self.chat.hltv_mcp.call(name, args, group_id=self.scope.target_id)
         except Exception:
             self.gap = "no_current_domain_evidence"
@@ -851,7 +861,7 @@ class KnowledgeTurn:
     async def final_answer(self, original, gen):
         supported = self.hltv_ok or bool(self.bundle and self.bundle.state == "grounded")
         if not supported:
-            if remaining(2, 0.3) < 0.3:
+            if remaining(self.chat.settings.llm_timeout_seconds) <= 0:
                 return self.finish(self.fallback())
             note = {
                 "role": "system",
@@ -859,7 +869,7 @@ class KnowledgeTurn:
                 + str(self.gap or "没有有效记录"),
             }
             try:
-                async with asyncio.timeout(remaining(2, 0.2)):
+                async with asyncio.timeout(self.chat.settings.llm_timeout_seconds):
                     short = await self.chat.llm.complete(
                         [*original[:-1], note, original[-1]], max_tokens=140, **gen
                     )
@@ -953,7 +963,7 @@ class KnowledgeTurn:
         seen = set()
         corrected = False
         try:
-            while self.count < self.limit and remaining(12, 0.5) > 0:
+            while self.count < self.limit and self.tool_remaining() > 0:
                 offered = tools
                 if self.prefer_hltv and self.hltv_requested and not self.count:
                     offered = list(self.hltv_requested.values())
@@ -979,8 +989,15 @@ class KnowledgeTurn:
                     and not self.strict_hltv
                 ):
                     kw["tool_choice"] = {"type": "function", "function": {"name": "web_search"}}
-                async with asyncio.timeout(remaining(12, 0.6)):
-                    message = await self.chat.llm.complete_message(thread, **kw)
+                # The first response may itself be a slow visual answer. Only subsequent
+                # tool-selection passes consume the remaining acquisition window.
+                model_seconds = (self.tool_remaining() if self.count or corrected
+                                 else remaining(self.chat.settings.llm_timeout_seconds, 8.0))
+                try:
+                    async with asyncio.timeout(model_seconds):
+                        message = await self.chat.llm.complete_message(thread, **kw)
+                except TimeoutError:
+                    break
                 if not isinstance(message, dict):
                     return self.finish(self.fallback())
                 calls = message.get("tool_calls") or []
@@ -1028,7 +1045,7 @@ class KnowledgeTurn:
                     f = call.get("function")
                     name = f.get("name") if isinstance(f, dict) else None
                     result = {"gap": "invalid_call"}
-                    if self.count >= self.limit:
+                    if self.count >= self.limit or not self.tool_remaining():
                         result = {"gap": "budget_exhausted"}
                     elif (
                         self.hltv_attempted

@@ -4,7 +4,7 @@ import time
 
 from packages.core.bilibili import BILI_STAGING, BiliError, BiliJobs
 from packages.core.cs_presentation import prepare_cs_package
-from packages.core.napcat import SendRejected, SendUncertain
+from packages.core.napcat import SendRejected, SendUncertain, TempSessionUnavailable
 from packages.core.pixiv import ERRORS as PIXIV_ERRORS
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs, status_payload
 from packages.core.reply_blacklist import GroupReplyBlacklist
@@ -126,6 +126,18 @@ class Dispatcher:
             if current["expires_at"] is not None and current["expires_at"] <= time.time():
                 raise PixivError("expired")
 
+    def _hust_temporary_groups(self, row):
+        with self.db.transaction() as conn:
+            current = conn.execute("SELECT status,expires_at FROM outbox WHERE id=?", (row["id"],)).fetchone()
+        if (current is None or current["status"] != "sending"
+                or (current["expires_at"] is not None and current["expires_at"] <= time.time())
+                or not self.hustrun.notification_allowed(row)):
+            return ()
+        groups = self.db.get_state("access", "groups", self.settings.group_ids)
+        if not isinstance(groups, (list, tuple)):
+            return ()
+        return tuple(g for g in groups if type(g) is int and g > 0 and not self.blacklist.blocked(g, row["target_id"]))
+
     async def _send(self, row):
         caption = None
         pixiv_error = None
@@ -204,7 +216,11 @@ class Dispatcher:
             elif feature == "steam" and row["target_kind"] == "group":
                 await self.client.send_group_forward(row["target_id"], "Steam 国区播报", [row["body"]])
             else:
-                await self.client.send(row["target_kind"], row["target_id"], _notice_text(row["dedupe_key"], row["body"]))
+                options = {}
+                if (feature == "hustrun" and row["target_kind"] == "private" and row["message_format"] == "text"
+                        and getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet"):
+                    options["temporary_groups"] = lambda: self._hust_temporary_groups(row)
+                await self.client.send(row["target_kind"], row["target_id"], _notice_text(row["dedupe_key"], row["body"]), **options)
         except asyncio.CancelledError:
             with self.db.transaction() as conn:
                 self._recover_sending(conn, row["id"])
@@ -212,10 +228,11 @@ class Dispatcher:
         except SendUncertain as exc:
             error = "qq_media_transfer_failed" if exc.reason == "qq_media_transfer_failed" else "acknowledgement_missing"
             status, next_attempt = "uncertain", 0
-        except SendRejected:
+        except SendRejected as exc:
             attempts = row["attempts"] + 1
             status = "failed" if attempts >= 3 else "pending"
-            error, next_attempt = "onebot_rejected", time.time() + 30 * 2 ** attempts
+            error = "temp_session_unavailable" if isinstance(exc, TempSessionUnavailable) else "onebot_rejected"
+            next_attempt = time.time() + 30 * 2 ** attempts
         except BiliError as exc:
             status = exc.code if exc.code in {"cancelled", "expired"} else "failed"
             error, next_attempt = "bili_" + exc.code, 0

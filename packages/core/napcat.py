@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 import tempfile
+import time
 from pathlib import PurePosixPath
 
 import httpx
@@ -37,6 +38,14 @@ class SendRejected(RuntimeError):
     pass
 
 
+class PrivateRouteRejected(SendRejected):
+    """NeroNet definitively rejected this private destination before delivery."""
+
+
+class TempSessionUnavailable(SendRejected):
+    """The recipient has no usable inbound temporary session for this group."""
+
+
 class SendUncertain(RuntimeError):
     def __init__(self, *args, reason="acknowledgement_missing"):
         super().__init__(*args)
@@ -47,6 +56,8 @@ class NapCatClient:
     def __init__(self, settings, transport=None):
         self.settings = settings
         self.transport = transport
+        self._temp_membership_misses = {}
+        self._temp_lookup_lock = asyncio.Lock()
 
     async def call(self, action, params, *, timeout=20, media=False, max_response_bytes=None, bili_source=False):
         url = self.settings.napcat_http_url.rstrip("/") + "/" + action
@@ -72,6 +83,34 @@ class NapCatClient:
                             raise SendRejected("OneBot response was too large")
                         body.extend(chunk)
                     data = json.loads(body)
+            private_text = (action == "send_private_msg" and not media
+                            and getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet")
+            if private_text:
+                if not isinstance(data, dict) or type(data.get("retcode")) is not int:
+                    raise SendUncertain("Invalid private send acknowledgement")
+                if data.get("status") == "failed" and data["retcode"] != 0:
+                    codes = {v.partition(":")[0] for k in ("message", "wording")
+                             if isinstance(v := data.get(k), str)}
+                    if len({c for c in codes if c.startswith("NERONET_")}) > 1:
+                        raise SendUncertain("Contradictory private send acknowledgement")
+                    if codes & {"NERONET_SEND_TRANSPORT_FAILED", "NERONET_SEND_NO_RESPONSE", "NERONET_SEND_UNCONFIRMED",
+                                "NERONET_SEND_FAILED"}:
+                        raise SendUncertain("Private send outcome not confirmed")
+                    if codes & {"NERONET_ACTION_FORBIDDEN", "NERONET_ACTION_DISABLED"}:
+                        raise SendRejected("Private action not permitted")
+                    if codes & {"NERONET_SEND_REJECTED", "NERONET_TARGET_UNKNOWN", "NERONET_USER_NOT_FOUND"}:
+                        raise PrivateRouteRejected("Private destination rejected")
+                    if "NERONET_TEMP_SESSION_UNKNOWN" in codes:
+                        raise TempSessionUnavailable("No active group temporary session")
+                    if data["retcode"] in (1400, 1404) or "NERONET_ACCOUNT_OR_NETWORK_UNAVAILABLE" in codes:
+                        raise SendRejected("Private action rejected before execution")
+                    # A failed envelope can also report missing wire acknowledgements or post-send faults.
+                    raise SendUncertain("Private send outcome not confirmed")
+                receipt = data.get("data")
+                message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+                if (data.get("status") != "ok" or data["retcode"] != 0
+                        or not re.fullmatch(r"-?[1-9]\d*", str(message_id))):
+                    raise SendUncertain("Missing private message receipt")
             if not isinstance(data, dict) or data.get("status") != "ok" or data.get("retcode") != 0:
                 if media:
                     details = " ".join(value for key in ("message", "wording")
@@ -101,14 +140,50 @@ class NapCatClient:
         except (httpx.HTTPError, ValueError, KeyError, TypeError, SendRejected):
             return False
 
-    async def send(self, kind, target_id, body):
+    async def _shared_group(self, user_id, allowed_groups):
+        # Only read explicitly allowed groups. Cache misses, never use a stale positive as permission.
+        async with self._temp_lookup_lock:
+            now = time.monotonic()
+            misses = self._temp_membership_misses
+            for key in [k for k, expiry in misses.items() if expiry <= now]:
+                del misses[key]
+            for group in allowed_groups():
+                if type(group) is not int or group <= 0 or (group, user_id) in misses or group not in allowed_groups():
+                    continue
+                try:
+                    rows = await self.call("get_group_member_list", {"group_id": group, "no_cache": True},
+                                           timeout=5, max_response_bytes=4 * 1024 * 1024)
+                except (SendRejected, httpx.HTTPError, ValueError, TypeError, TimeoutError):
+                    continue
+                if not isinstance(rows, list):
+                    continue
+                needed = {str(user_id), str(self.settings.bot_qq)}
+                for row in rows:
+                    if isinstance(row, dict) and str(row.get("group_id")) == str(group):
+                        needed.discard(str(row.get("user_id")))
+                        if not needed:
+                            return group
+                misses[group, user_id] = time.monotonic() + 60
+        return None
+
+    async def send(self, kind, target_id, body, *, temporary_groups=None):
         params = {"message": [{"type": "text", "data": {"text": body}}]}
         params["user_id" if kind == "private" else "group_id"] = target_id
         try:
-            return await self.call("send_private_msg" if kind == "private" else "send_group_msg", params)
+            try:
+                return await self.call("send_private_msg" if kind == "private" else "send_group_msg", params)
+            except PrivateRouteRejected:
+                if (kind != "private" or temporary_groups is None or
+                        getattr(self.settings, "qq_protocol_backend", "napcat") != "neronet"):
+                    raise
+                group = await self._shared_group(target_id, temporary_groups)
+                if group is None or group not in temporary_groups():
+                    raise
+                # Keep the private recipient and literal text; never redirect the body to a group.
+                return await self.call("send_private_msg", {**params, "group_id": group})
         except SendRejected:
             raise
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, TimeoutError):
             # No acknowledgement: sending may already have succeeded.
             raise SendUncertain("Missing send acknowledgement") from None
 

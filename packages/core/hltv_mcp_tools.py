@@ -55,7 +55,7 @@ class HltvToolbox:
 
     def _live(self):
         if self.live is None:
-            self.live = LiveHltv(self._settings())
+            self.live = LiveHltv(self._settings(), client=self.client)
         return self.live
 
     def _news(self):

@@ -9,7 +9,7 @@ from packages.core.chat import ChatService, ConversationScope
 from packages.core.knowledge import COMPLEX
 from packages.core.search_evidence import network_forbidden, observe, turn_deadline
 from packages.core.cs_results import CsResults
-from packages.core.hltv_mcp_client import HltvMcpClient
+from packages.core.hltv_mcp_client import hltv_tools
 from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.webchat import WebChatClient
 from packages.core.qq_probe import supervisor_status
@@ -86,7 +86,7 @@ class Router:
         self.llm = llm or LLMClient(settings)
         self.cs = CsResults(settings, db)
         self.chat = ChatService(settings, db, self.llm, cs=self.cs,
-                                hltv_mcp=HltvMcpClient(settings))
+                                hltv_mcp=hltv_tools(settings, self.cs))
         self.reminders = ReminderService(settings, db, self.llm)
         self.steam = SteamService(settings, db)
         self.bili = BiliJobs(settings, db)
@@ -392,7 +392,7 @@ class Router:
     def status(self, optional=None):
         lines = ["服务状态："]
         now = time.time()
-        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "bilibili", "pixiv", "maintenance", "chatgpt_web", "speech", "hustrun"):
+        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "steam_catalog", "bilibili", "pixiv", "maintenance", "chatgpt_web", "speech", "hustrun"):
             if optional is not None and name in optional:
                 if not optional[name]:
                     lines.append(f"{name}: 按需关闭或服务不可达")

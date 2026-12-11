@@ -87,6 +87,7 @@ class Settings(BaseSettings):
     flaresolverr_url: str = ""
     flaresolverr_idle_seconds: int = Field(default=0, ge=0, le=600)
     hltv_mcp_url: str = ""
+    hltv_tool_mode: Literal["local", "remote", "off"] = "remote"
     itad_api_key: SecretStr = SecretStr("")
     steam_country: str = "CN"
     steam_currency: str = "CNY"

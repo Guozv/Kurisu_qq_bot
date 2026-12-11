@@ -113,21 +113,73 @@ class HltvMcpClient:
         tools = await self.tools()
         if name not in {tool["function"]["name"] for tool in tools}:
             raise ValueError("Unknown HLTV tool")
-        payload = dict(arguments or {})
-        # The server toolbox imports chat types. Load group metadata only at dispatch.
-        from packages.core.hltv_mcp_tools import GROUP_TOOLS
-        if name in GROUP_TOOLS:
-            payload["group_id"] = int(group_id)
+        payload = scoped_arguments(name, arguments, group_id)
+        if payload is None:
+            return "工具执行失败。"
 
         async def run(session):
             return await session.call_tool(name, payload)
 
         result = await asyncio.wait_for(self._with_session(run), CALL_TIMEOUT)
-        texts = [block.text for block in result.content
-                 if getattr(block, "type", "") == "text" and getattr(block, "text", "")]
-        text = "\n".join(texts).strip()
         if getattr(result, 'isError', False):
-            return '工具执行失败。'
-        if not text:
-            text = '工具没有返回内容。'
-        return text[:MAX_RESULT]
+            return "工具执行失败。"
+        return tool_text(result.content)
+
+
+def scoped_arguments(name, arguments, group_id):
+    from packages.core.hltv_mcp_tools import GROUP_TOOLS
+
+    payload = dict(arguments or {})
+    if "group_id" in payload:
+        return None
+    if name in GROUP_TOOLS:
+        payload["group_id"] = int(group_id)
+    return payload
+
+
+def tool_text(blocks):
+    text = "\n".join(b.text for b in blocks if getattr(b, "type", None) == "text" and b.text).strip()
+    return text[:MAX_RESULT] or "工具没有返回内容。"
+
+
+class LocalHltvClient:
+    enabled = True
+
+    def __init__(self, toolbox):
+        from packages.core.hltv_tool_registry import create_registry
+
+        self.registry = create_registry(toolbox)
+        self.schemas = {}
+
+    async def tools(self):
+        if not self.schemas:
+            tools = await asyncio.wait_for(self.registry.list_tools(), CONNECT_TIMEOUT)
+            self.schemas = {tool.name: tool for tool in tools}
+        return tuple(openai_tool(tool) for tool in self.schemas.values())
+
+    async def call(self, name, arguments, *, group_id):
+        await self.tools()
+        if name not in self.schemas:
+            raise ValueError("Unknown HLTV tool")
+        payload = scoped_arguments(name, arguments, group_id)
+        if payload is None:
+            return "工具执行失败。"
+
+        async def invoke():
+            try:
+                # The remote FastMCP entry uses the same typed argument validator.
+                result = await self.registry.call_tool(name, payload)
+                return tool_text(result[0] if isinstance(result, tuple) else result)
+            except Exception:
+                return "工具执行失败。"
+
+        return await asyncio.wait_for(invoke(), CALL_TIMEOUT)
+
+
+def hltv_tools(settings, cs):
+    mode = getattr(settings, "hltv_tool_mode", "remote")
+    if mode == "local":
+        from packages.core.hltv_mcp_tools import HltvToolbox
+
+        return LocalHltvClient(HltvToolbox(settings, service=cs, client=cs.source))
+    return HltvMcpClient(settings, url="" if mode == "off" else None)

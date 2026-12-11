@@ -43,19 +43,18 @@ async def test_reminder_follows_memory_and_history_but_precedes_latest_private_i
     await chat.reply(scope, 900, "主人", "哈哈，我好困。", sticker_labels=sticker_labels)
     messages, _ = llm.calls[0]
     reminder = private_role_reminder(settings)
-    assert "1–2句短话" in reminder and "明确要细节、步骤或代码时展开" in reminder
-    assert "把问到的点讲透，不必压成短话" in reminder
-    assert "加粗或列点" in reminder and "别排比" in reminder and "不是……而是……" in reminder
-    assert "别演动作" in reminder and "别用客服话开头" in reminder
+    assert "细节、步骤和代码讲清楚" in reminder
+    assert "嘴硬" in reminder and "真难受就陪他" in reminder
+    assert messages[-2] == {"role": "system", "content": reminder}
     assert messages[0] == {"role": "system", "content": private_system_prompt(settings)}
     assert summary in messages[1]["content"]
     assert messages[2:4] == history
     if sticker_labels:
-        assert messages[-2]["role"] == "system"
-        assert messages[-2]["content"].startswith(reminder.replace("只发正文。", "") + "\n")
-        assert "[[表情包:前:标签]]" in messages[-2]["content"]
+        assert messages[-3]["role"] == "system"
+        assert "[[表情包:前:标签]]" in messages[-3]["content"]
+        assert "找点热的吃" not in messages[-3]["content"]
     else:
-        assert messages[-2] == {"role": "system", "content": reminder}
+        assert all("[[表情包:" not in item["content"] for item in messages)
     assert messages[-1] == {"role": "user", "content": "哈哈，我好困。"}
     with db.transaction() as conn:
         row = conn.execute("SELECT summary,messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()
@@ -129,9 +128,11 @@ async def test_compaction_uses_only_real_dialogue_and_does_not_accumulate_role_r
 
 def test_kurisu_few_shot_replies_model_compact_plain_chat():
     replies = re.findall(r"^红莉栖：(.+)$", KURISU_SYSTEM_PROMPT, re.MULTILINE)
-    assert replies
+    assert 15 <= len(replies) <= 20
     banned = r"\*\*|^#|^\d+[.、]|首先|其次|综上所述|不是.*而是|希望有帮助|^[（(]"
     for reply in replies:
         assert sum(not char.isspace() for char in reply) <= 60
-        assert len(re.findall(r"[。！？!?]+", reply)) <= 2
+        assert len(re.findall(r"[。！？!?]+", reply)) <= 3
         assert not re.search(banned, reply)
+
+    assert not re.search(r"\d+\s*[:：–-]\s*\d+|\bv?\d+\.\d+|单图|总比分|冰箱里还有", "\n".join(replies))

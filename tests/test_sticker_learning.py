@@ -354,8 +354,9 @@ async def test_chat_and_web_stickers_preserve_short_reply_and_block_serious_turn
         assert all("[[表情包:前:标签]]" not in item["content"] for item in calls[-1])
     reply = await router.handle(owner())
     assert reply.text == "哼，我知道啦。" and reply.image and reply.inline[0].face_id == 20
-    assert "[[表情包:前:标签]]" in calls[-1][-2]["content"]
-    assert "1–2句短话" in calls[-1][-2]["content"]
+    assert "[[表情包:前:标签]]" in calls[-1][-3]["content"]
+    assert "牧濑红莉栖" in calls[-1][-2]["content"]
+    assert "闲聊一到三句" in calls[-1][-2]["content"]
     assert calls[-1][-1]["content"] == owner().text
     assert extract_sticker_hint("正文\n[[表情:开心]]\n[[表情:开心]]", ("开心",)) == ("正文", None)
 

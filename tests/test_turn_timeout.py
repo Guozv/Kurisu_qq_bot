@@ -65,7 +65,7 @@ async def test_slow_image_answer_survives_the_search_window(tmp_path):
     assert history(router.db)
 
 
-async def test_soft_expiry_stops_batch_and_completes_clean_synthesis(tmp_path):
+async def test_soft_expiry_stops_batch_and_returns_controlled_gap(tmp_path):
     router, llm = setup(tmp_path, search_turn_seconds=0.17)
     from packages.core.chat import ConversationScope
     from packages.core.cs_memory import CsCoverage
@@ -82,17 +82,11 @@ async def test_soft_expiry_stops_batch_and_completes_clean_synthesis(tmp_path):
 
     router.chat.search.search.side_effect = delayed_search
 
-    async def final(messages, **kwargs):
-        assert all(m["role"] != "tool" and "tool_calls" not in m for m in messages)
-        await asyncio.sleep(0.2)
-        return "目前还没核实。"
-
-    llm.complete.side_effect = final
     with turn_deadline(15):
         answer = await turn.run([{"role": "user", "content": "DemoCam 官方文档支持中文吗"}], {})
     assert answer.text and answer.state != "grounded"
     router.chat.search.search.assert_awaited_once()
-    llm.complete.assert_awaited_once()
+    llm.complete.assert_not_awaited()
 
 
 async def test_hard_timeout_cancels_work_and_does_not_commit_half_turn(tmp_path, monkeypatch):

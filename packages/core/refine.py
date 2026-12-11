@@ -3,6 +3,8 @@ import asyncio
 import json
 import re
 
+from packages.core.personas import KURISU_EDIT_REMINDER
+
 
 REVIEW_POLICY = """CHAT_REFINEMENT_V1：复核对同一条问题的已有草稿，沿用当前人物口吻和当前发言对象。
 检查是否答偏、事实是否有依据、表述是否自然。仅使用已经提供的对话、图片与检索资料，不再检索。
@@ -79,7 +81,7 @@ def _validated_answer(raw, allowed_urls):
     return answer
 
 
-async def refine_reply(llm, messages, draft, *, question, group, bundle, timeout, max_tokens, generation):
+async def refine_reply(llm, messages, draft, *, question, group, bundle, timeout, max_tokens, generation, role_reminder=""):
     """Reuse the draft request and silently retain it if review is unavailable."""
     if bundle and bundle.state=="grounded":
         from packages.core.search_evidence import confirmed_release_date
@@ -88,7 +90,11 @@ async def refine_reply(llm, messages, draft, *, question, group, bundle, timeout
             return verified
     try:
         user = messages[-1]
-        review_messages = [*messages[:-1], {"role": "system", "content": REVIEW_POLICY},
+        review_policy = REVIEW_POLICY
+        if role_reminder and isinstance(user["content"], list):
+            review_policy += " 对照原图，只留能看清的主体、颜色、位置或留白。只问颜色时，一个颜色就够，不评价邻近物体或零部件。别猜角度、拍摄意图或对方说过的话。"
+        review_messages = [*messages[:-1], {"role": "system", "content": review_policy},
+                           *([{"role": "system", "content": KURISU_EDIT_REMINDER}] if role_reminder else []),
                            {**user, "content": _attach_draft(user["content"], draft[:MAX_ANSWER_CHARS], group)}]
         allowed_urls = _urls(draft) | _urls(question)
         if bundle:

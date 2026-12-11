@@ -27,7 +27,7 @@ def test_everyday_chat_has_no_keyword_requirement(text):
 
 
 @pytest.mark.parametrize("text", [
-    "帮我写个Python快排", "服务器 502 报错怎么排查", "原样返回JSON",
+    "真的不要发表情", "不加表情回答我", "帮我写个Python快排", "服务器 502 报错怎么排查", "原样返回JSON",
     "输出为 Markdown 代码块", "这段翻译一下", "教教我部署的步骤", "先总结再回复",
     "https://example.com", "www.example.com", "#feature sticker off", "＃help",
     "跑下 \x60echo hello\x60", "$ ls /tmp", "1. 打开终端", '{"status":"ok"}', '["work", "home"]',
@@ -96,7 +96,7 @@ async def test_verified_text_quotation_keeps_both_emotes(tmp_path, monkeypatch, 
     else:
         async def fake_answer(messages, scope, generation, *, role_reminder):
             assert "刚回来" in messages[-1]["content"]
-            policy.append(role_reminder)
+            policy.append("\n".join(m["content"] for m in messages if m["role"] == "system"))
             return synthetic
         monkeypatch.setattr(router.chat, "_answer", fake_answer)
     answer = await router.handle(req)
@@ -133,7 +133,7 @@ async def test_nonchat_context_remains_plain(tmp_path, monkeypatch, mode):
         url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
         return PreparedMedia(images=({"type":"image_url","image_url":{"url":url}},))
     async def fake_answer(messages, scope, generation, *, role_reminder):
-        calls.append(role_reminder)
+        calls.append("\n".join(m["content"] for m in messages if m["role"] == "system"))
         return "再等一会儿[[qq:微笑]]。\n[[表情包:后:吐槽]]"
     monkeypatch.setattr(router.chat.media, "prepare", mock_prepare)
     monkeypatch.setattr(router.chat, "_answer", fake_answer)
@@ -160,3 +160,13 @@ async def test_image_cooldown_is_thirty_seconds_and_inline_is_independent(tmp_pa
     now += 31
     fourth = await router.handle(req)
     assert fourth.inline and fourth.image is None
+
+
+def test_available_goodnight_picture_matches_a_goodbye_without_forcing_a_marker():
+    from packages.core.outbound_media import sticker_prompt
+
+    text = "先下线了，晚安啦"
+    assert "库里恰好有晚安图" in sticker_prompt(("晚安",), inline=True, text=text)
+    assert "库里恰好有晚安图" not in sticker_prompt(("吐槽",), inline=True, text=text)
+    assert "库里恰好有晚安图" not in sticker_prompt(("晚安",), inline=True, text="晚安是什么意思")
+    assert "独立图" not in sticker_prompt((), inline=True, text=text)

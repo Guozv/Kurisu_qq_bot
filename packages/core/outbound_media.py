@@ -57,7 +57,7 @@ _NO_STICKER = re.compile(
     r"排查|报错|日志|异常|漏洞|蓝屏|宕机|修复|算法|数据库|论文|数学|公式|翻译|总结|输出|返回|原样|"
     r"讲解|解释|用法|运行结果|代码块|伪代码|"
     r"查一下|搜索|联网|新闻|比分|赛程|赔率|起飞时间|天气预报|首都|实时价格|"
-    r"严肃|紧急|危机|病历|病情|诊断|抑郁|生病|病了|发烧|处方|自杀|自残|轻生|想死|不想活|伤害自己|结束生命|跳楼|割腕|"
+    r"(?:别|不要|不准|不许|不用|不加|不发|无需)(?:给我)?(?:发|加|用|带)?(?:任何|小|QQ)?表情|严肃|紧急|危机|病历|病情|诊断|抑郁|生病|病了|发烧|处方|自杀|自残|轻生|想死|不想活|伤害自己|结束生命|跳楼|割腕|"
     r"去世|死亡|葬礼|受伤|事故|车祸|灾难|求救|救命|急救|住院|用药|药量|手术|胸痛|呼吸困难|"
     r"法律|律师|诉讼|起诉|报警|失业|债务|财务|投资|理财|贷款|股票|合规|"
     r"(?<![a-z0-9_])(?:api|sql|json|xml|yaml|python|javascript|docker|k8s|"
@@ -97,21 +97,20 @@ def sticker_answer_ok(text: str) -> bool:
     return _sticker_text_ok(text, 160)
 
 
-def sticker_prompt(labels: tuple[str, ...], *, inline=False) -> str:
-    lines = ["仍像在 QQ 回一两句短话。寒暄、聊吃饭和近况、接梗、关心或道别时，"
-             "有贴切反应就顺手带一个，不必等到明显大笑或庆祝；不强求每轮都加。"
-             "严肃、技术、事实、步骤和指定格式的回答不加。"]
+def sticker_prompt(labels: tuple[str, ...], *, inline=False, text="") -> str:
+    lines = ["这轮闲聊，招呼、接梗、关心、道别都可以顺手带个贴切的表情。严肃、技术、事实或指定格式时不用。"]
     if inline:
-        lines.append("普通闲聊优先用 QQ 小表情，夹在句中或句末，例如「找点热的吃[[qq:微笑]]，别硬扛。」"
-                     "最多一个，标签：" + "、".join(QQ_FACES) + "。")
+        lines.append("话里的一点语气，用一个 QQ 小表情放句中或句末：[[qq:名称]]。可选：" + "、".join(QQ_FACES) + "。")
     if labels:
-        before = next((x for x in ("惊讶", "吐槽", "困惑", "无奈") if x in labels), labels[0])
-        after = next((x for x in ("晚安", "开心", "赞同") if x in labels), labels[0])
-        lines.append("图片表情包是单独一张图。反应图更贴切时，可以替代小表情。"
-                     f"第一行 [[表情包:前:标签]]（如 [[表情包:前:{before}]]）表示先图后话；"
-                     f"末行 [[表情包:后:{after}]] 表示说完补图。标签从" + "、".join(labels) +
-                     "中选一个，别为了用满两种都塞上。")
-    return "\n".join(lines) + "\n标记只给程序，不要在正文解释。"
+        before = next((m for m in ("惊讶", "吐槽", "困惑") if m in labels), labels[0])
+        after = next((m for m in ("晚安", "开心", "赞同") if m in labels), labels[-1])
+        lines.append(f"被逗到、惊到或想补个晚安，合适就发独立反应图。首行 [[表情包:前:标签]]，如 [[表情包:前:{before}]]；"
+                     f"或末行 [[表情包:后:{after}]]。可选：" + "、".join(labels) + "。")
+        if "晚安" in labels and re.search(r"(?:^|[，,。！!\s])晚安(?:[呀啦啊~～，,。！!\s]|$)", text):
+            lines.append("这是在道晚安，库里恰好有晚安图，合意就说完补一张：末行 [[表情包:后:晚安]]。")
+    if inline and labels:
+        lines.append("小表情和独立图挑贴切的一种。")
+    return "\n".join(lines) + "\n留一句聊天正文，标记交给程序。"
 
 
 def strip_reply_controls(text: str) -> str:

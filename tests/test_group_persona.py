@@ -52,9 +52,8 @@ async def test_same_card_in_private_and_two_groups_keeps_histories_and_speakers_
 
     reminder = group_role_reminder(settings)
     assert reminder and reminder != private_role_reminder(settings)
-    assert "1–2句短话" in reminder and "别排比" in reminder and "别用客服话开头" in reminder
-    assert "speaker_id、speaker_name 标识发言者，message 是正文" in reminder
-    assert "只接本群当前发言者和本群历史，不串私聊或别群" in reminder
+    assert "分清是谁说的" in reminder
+    assert "当前 speaker 的 message" in reminder
     for index, (scope, user_id, name, marker) in enumerate(contexts):
         messages, _ = llm.calls[index + 3]
         assert messages[0] == {"role": "system", "content": KURISU_SYSTEM_PROMPT}
@@ -208,6 +207,6 @@ async def test_group_reminder_stays_next_to_latest_speaker_with_stickers_and_too
     messages, kwargs = llm.calls[0]
     assert not kwargs.get("tools")  # A casual invitation does not justify ranking discovery.
     assert messages[-2]["role"] == "system"
-    assert messages[-2]["content"].startswith(group_role_reminder(settings).replace("只发正文。", "") + "\n")
-    assert "[[表情包:前:标签]]" in messages[-2]["content"]
+    assert messages[-2]["content"] == group_role_reminder(settings)
+    assert "[[表情包:前:标签]]" in messages[-3]["content"]
     assert json.loads(messages[-1]["content"]) == {"speaker_id": 901, "speaker_name": "甲", "message": "一起看比赛？"}

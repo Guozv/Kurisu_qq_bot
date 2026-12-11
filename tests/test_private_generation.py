@@ -88,3 +88,34 @@ async def test_private_provider_default_can_adjust_temperature_without_thinking_
 
     assert requests[0]["temperature"] == 0.85
     assert "thinking" not in requests[0]
+
+
+async def test_group_controls_apply_only_to_groups_and_do_not_leak_to_private_or_summaries(tmp_path):
+    settings, requests, client = make_client(
+        tmp_path,
+        private_chat_temperature=0.95,
+        private_chat_thinking="provider_default",
+        group_chat_temperature=0.9,
+        group_chat_thinking="disabled",
+        chat_keep_turns=1,
+    )
+    chat = ChatService(settings, Database(settings.database_path), client)
+    group = ConversationScope(800, "group", 100)
+
+    await chat.reply(ConversationScope(800, "private", 900), 900, "owner", "private hello")
+    await chat.reply(group, 901, "one", "first group turn")
+    await chat.reply(group, 901, "one", "second group turn")
+    await client.summarize("mail body")
+
+    assert len(requests) == 5
+    # Index 0: private turn uses private controls only.
+    assert requests[0]["temperature"] == 0.95
+    assert "thinking" not in requests[0]
+    # Index 1, 2: group turns use group controls.
+    for index in (1, 2):
+        assert requests[index]["temperature"] == 0.9
+        assert requests[index]["thinking"] == {"type": "disabled"}
+    # Index 3, 4: group compaction summary and Gmail summary remain unaffected.
+    for index in (3, 4):
+        assert requests[index]["temperature"] == 0.2
+        assert "thinking" not in requests[index]

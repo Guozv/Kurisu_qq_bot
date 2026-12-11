@@ -241,6 +241,10 @@ class ChatService:
                 generation["temperature"] = self.settings.private_chat_temperature
                 if self.settings.private_chat_thinking != "provider_default":
                     generation["thinking"] = self.settings.private_chat_thinking
+            elif scope.kind == "group":
+                generation["temperature"] = self.settings.group_chat_temperature
+                if self.settings.group_chat_thinking != "provider_default":
+                    generation["thinking"] = self.settings.group_chat_thinking
             request_messages = messages + rendered_history
             if available_images or transcript or (attachment_context and not text_quote_only) or missing_history:
                 request_messages.append({"role": "system", "content": MEDIA_POLICY})

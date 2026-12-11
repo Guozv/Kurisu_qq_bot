@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     websearch_max_results: int = Field(default=5, ge=1, le=5)
     private_chat_temperature: float = Field(default=0.7, ge=0, le=2)
     private_chat_thinking: Literal["provider_default", "enabled", "disabled"] = "provider_default"
+    group_chat_temperature: float = Field(default=0.7, ge=0, le=2)
+    group_chat_thinking: Literal["provider_default", "enabled", "disabled"] = "provider_default"
     gmail_enabled: bool = True
     gmail_query: str = "in:inbox -category:promotions -category:social -in:spam -in:trash"
     gmail_poll_seconds: float = Field(default=60, ge=1)

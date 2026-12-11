@@ -26,7 +26,7 @@ class LLMClient:
             payload["temperature"] = temperature
         if thinking is not None:
             if not isinstance(thinking, str) or thinking not in {"enabled", "disabled"}:
-                raise LLMUnavailable("私聊思考模式配置无效。")
+                raise LLMUnavailable("思考模式配置无效。")
             payload["thinking"] = {"type": thinking}
         if tools:
             payload["tools"] = list(tools)

@@ -73,7 +73,10 @@ async def test_owner_gets_guides_without_model_or_task_side_effects(setup):
 
 async def test_owner_help_aliases_and_native_feature_guides(setup):
     router, _ = setup
-    assert await router.handle(request("-help")) == await router.handle(request("/help"))
+    root = await router.handle(request("-help"))
+    assert root == await router.handle(request("/help"))
+    for alias in ("/search", "/websearch", "/搜 "):
+        assert alias not in root
     steam = await router.handle(request("-help Steam"))
     assert "/steam 史低" in steam and "/steam 新游" in steam
     assert "/bili 状态" in await router.handle(request("-help B站"))

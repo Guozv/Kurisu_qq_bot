@@ -5,7 +5,7 @@ import json
 import pytest
 
 from apps.qqbot.router import Request, Router
-from packages.core.chat import HLTV_TOOL_POLICY, ChatService, ConversationScope
+from packages.core.chat import ChatService, ConversationScope
 from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.personas import (
@@ -14,7 +14,7 @@ from packages.core.personas import (
     group_system_prompt,
     private_role_reminder,
 )
-from packages.core.search_planner import NO_LIVE_POLICY
+from packages.core.knowledge import NO_LIVE_POLICY
 
 
 class RecordingLLM:
@@ -206,8 +206,7 @@ async def test_group_reminder_stays_next_to_latest_speaker_with_stickers_and_too
     assert await chat.reply(ConversationScope(800, "group", 100), 901, "甲", "一起看比赛？",
                             sticker_labels=("无奈",)) == "模型答复。"
     messages, kwargs = llm.calls[0]
-    assert kwargs["tools"][0]["function"]["name"] == "hltv_ranking"
-    assert messages[-3] == {"role": "system", "content": HLTV_TOOL_POLICY}
+    assert not kwargs.get("tools")  # A casual invitation does not justify ranking discovery.
     assert messages[-2]["role"] == "system"
     assert messages[-2]["content"].startswith(group_role_reminder(settings).replace("只发正文。", "") + "\n")
     assert "[[表情包:前:标签]]" in messages[-2]["content"]

@@ -30,15 +30,15 @@ def image_for(number):
 class RecordingLLM:
     def __init__(self):
         self.calls = []
-        self.planner_calls = []
+        self.query=None
+
+    async def complete_message(self,messages,**kwargs):
+        if self.query:
+            self.calls.append((copy.deepcopy(messages),copy.deepcopy(kwargs)))
+            return {"role":"assistant","tool_calls":[{"id":"q"+str(len(self.calls)),"type":"function","function":{"name":"web_search","arguments":json.dumps({"query":self.query})}}]}
+        return {"content":await self.complete(messages,**kwargs)}
 
     async def complete(self, messages, **kwargs):
-        if "SEARCH_PLAN_V1" in messages[0]["content"]:
-            self.planner_calls.append(copy.deepcopy(messages))
-            data = json.loads(messages[-1]["content"])
-            forced = data["force_search"]
-            return json.dumps({"action": "search" if forced else "direct", "topic": data["question"] if forced else None,
-                               "queries": [data["question"]] if forced else [], "reason": "explicit" if forced else "stable"})
         self.calls.append((copy.deepcopy(messages), copy.deepcopy(kwargs)))
         return "我看到了本轮提供的图片资料。"
 
@@ -60,7 +60,7 @@ class RecordingSearch:
 
     async def search(self, scope, query):
         self.calls.append((scope.key, query))
-        return SearchBundle(query, (SearchResult("公开资料", "https://example.com/camera", "相机资料", "2026-11-03"),))
+        return SearchBundle(query, (SearchResult("相机 X100", "https://example.com/camera", "相机 X100 最新价格为 900 元。", "2026-11-03"),))
 
 
 class RecordingResolver:
@@ -278,15 +278,9 @@ async def test_followup_image_search_identifies_cached_image_without_exporting_h
     _, _, llm, _, search, chat = make_chat(tmp_path)
     scope = ConversationScope(800, "private", 900)
     await chat.reply(scope, 900, "主人", "私人背景不得传给搜索 PRIVATE-BACKGROUND", attachments=(MediaRef("image", "10"),))
-    extracts = []
-
-    async def identify(client, settings, text, images):
-        extracts.append((text, images))
-        return "相机 X100 最新价格"
-
-    monkeypatch.setattr("packages.core.chat.query_from_images", identify)
+    llm.query="相机 X100 最新价格"
     await chat.reply(scope, 900, "主人", "帮我联网查图里相机的最新价格")
-    assert extracts == [("帮我联网查图里相机的最新价格", (image_for(10),))]
+    assert any(image_for(10) in all_images(ms) for ms,kw in llm.calls if kw.get("tools"))
     assert search.calls == [(scope.key, "相机 X100 最新价格")]
     assert "PRIVATE-BACKGROUND" not in search.calls[0][1]
     assert image_for(10) in all_images(last_generation(llm))
@@ -323,24 +317,15 @@ async def test_quoted_image_is_downloaded_then_used_with_current_speaker_and_quo
 
 @pytest.mark.parametrize("kind,target,user", [("private", 900, 900), ("group", 100, 901)])
 @pytest.mark.parametrize("question", ["图片说了什么", "请识别截图文字", "这张图片里有什么？"])
-async def test_quote_reading_reaches_vision_even_when_text_only_planner_would_clarify(
+async def test_quote_reading_reaches_vision_in_one_turn_without_retrieval(
         tmp_path, kind, target, user, question):
     _, llm, media, search, router = make_router(
-        tmp_path, llm_base_url="https://models.example.org/v1", llm_model="test", vision_model="test-vision")
+        tmp_path, refine_enabled=False, llm_base_url="https://models.example.org/v1", llm_model="test", vision_model="test-vision")
     router.message_images = RecordingResolver(refs=(MediaRef("image", "31"),), context="引用原图")
-    original_complete = llm.complete
-
-    async def ambiguous_planner(messages, **options):
-        if "SEARCH_PLAN_V1" in messages[0]["content"]:
-            llm.planner_calls.append(messages)
-            return json.dumps({"action": "clarify", "topic": None, "queries": [], "reason": "ambiguous"})
-        return await original_complete(messages, **options)
-
-    llm.complete = ambiguous_planner
     answer = await router.handle(incoming(question, kind=kind, target_id=target, user_id=user,
                                          reply_message_id=123))
     assert "要查哪个主题" not in answer
-    assert llm.planner_calls == search.calls == []
+    assert not search.calls and len(llm.calls) == 1
     assert len(media.calls) == 1
     messages = last_generation(llm)
     assert messages[-1]["content"][1] == image_for(31)
@@ -359,19 +344,13 @@ async def test_forward_only_message_can_start_image_chat_without_plain_text(tmp_
 
 
 async def test_search_command_can_resolve_quoted_image_before_entity_lookup(tmp_path, monkeypatch):
-    _, _, _, search, router = make_router(tmp_path)
+    _, llm, _, search, router = make_router(tmp_path)
     resolver = RecordingResolver(refs=(MediaRef("image", "14"),))
     router.message_images = resolver
-    extracts = []
-
-    async def identify(client, settings, text, images):
-        extracts.append((text, images))
-        return "相机 X100 最新价格"
-
-    monkeypatch.setattr("packages.core.chat.query_from_images", identify)
-    answer = await router.handle(incoming("/search 图里这款相机最新价格", reply_message_id=123))
+    llm.query="相机 X100 最新价格"
+    answer = await router.handle(incoming("查图里这款相机最新价格", reply_message_id=123))
     assert answer and resolver.calls
-    assert extracts == [("图里这款相机最新价格", (image_for(14),))]
+    assert any(image_for(14) in all_images(ms) for ms,kw in llm.calls if kw.get("tools"))
     assert search.calls == [("800:private:900", "相机 X100 最新价格")]
 
 

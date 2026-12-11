@@ -82,17 +82,29 @@ async def test_explicit_detail_or_long_draft_is_eligible(tmp_path, question, dra
     assert llm.complete.await_count == 2
 
 
-async def test_review_uses_existing_search_results_and_program_appends_sources_once(tmp_path):
-    chat, llm, db = make_chat(tmp_path, candidate=json.dumps({"answer": "最新记录仍需要复核。"}))
-    chat._prepare_search = AsyncMock(return_value=(SearchBundle("当前版本", (
-        SearchResult("官方发布记录", "https://example.com/version", "SEARCH-EVIDENCE-MARKER", "2026-11-25"),
-    )), None))
-    answer = await chat.reply(PRIVATE, 900, "主人", "请告知当前版本并提供来源链接")
-    chat._prepare_search.assert_awaited_once()
-    assert llm.complete.await_count == 2
-    review = llm.complete.await_args.args[0]
-    assert "SEARCH-EVIDENCE-MARKER" in json.dumps(review)
-    assert answer.startswith("最新记录仍需要复核。") and answer.count("https://example.com/version") == 1
+async def test_final_synthesis_uses_existing_evidence_and_appends_sources_once(tmp_path):
+    settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900)
+    db = Database(settings.database_path)
+    llm = AsyncMock()
+    evidence_url = "https://example.org/product"
+    llm.complete_message.side_effect = [
+        {"role": "assistant", "tool_calls": [{"id": "lookup", "type": "function", "function": {
+            "name": "web_search", "arguments": json.dumps({"query": "ExampleCam 中文支持"})}}]},
+        {"role": "assistant", "content": "支持中文。[[sources:1]]"},
+    ]
+    llm.complete.return_value = "支持中文。[[sources:1]]"
+    search = AsyncMock()
+    search.configured = True
+    search.search.return_value = SearchBundle("ExampleCam 中文支持", (
+        SearchResult("ExampleCam", evidence_url, "ExampleCam 支持中文。SEARCH-EVIDENCE-MARKER"),
+    ))
+    chat = ChatService(settings, db, llm, search=search)
+    answer = await chat.reply(PRIVATE, 900, "测试者", "ExampleCam 支持中文吗，给我来源")
+    search.search.assert_awaited_once()
+    assert answer.count(evidence_url) == 1 and "支持中文" in answer
+    synthesis = llm.complete.await_args.args[0]
+    assert "SEARCH-EVIDENCE-MARKER" in json.dumps(synthesis)
+    assert all("tool_calls" not in entry and entry["role"] != "tool" for entry in synthesis)
     assert "SEARCH-EVIDENCE-MARKER" not in str(history(db, PRIVATE))
 
 

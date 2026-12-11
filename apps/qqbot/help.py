@@ -25,14 +25,11 @@ ALIASES = {
     "p站": "pixiv",
     "pid": "pixiv",
     "小说": "pixiv",
-    "搜索": "websearch",
     "搜图": "imagesearch",
     "链接": "linkreader",
     "读链接": "linkreader",
     "表情": "sticker",
     "润色": "refine",
-    "联网": "websearch",
-    "search": "websearch",
     "图片": "multimodal",
     "语音": "multimodal",
     "media": "multimodal",
@@ -187,10 +184,6 @@ def guide(router, req, argument):
             USAGE
             + "\n示例：/steam 史低 1245620；/steam 优惠 预算100 中文；/steam 新游。\n价格范围为Steam国区人民币，群里结果以合并转发发送。"
         )
-    if plugin.name == "websearch":
-        native = "联网搜索指南\n/search 关键词，例如 /search 今天的科技新闻。\n时效问题或拿不准的外部事实会按需查证，也可以明确说“帮我联网查一下……”。\n默认直接回答，不列来源；需要原文或链接时请明确说明。不想联网可说“不要搜索”。\n群里请 @机器人或回复它的消息。"
-        if private_owner and router.web.enabled:
-            native += "\n当前使用网页聊天，先发送 /web off 切换模型API通道后再用此搜索功能。"
     if plugin.name == "example":
         native = "/ping — 检查机器人是否能正常回复；收到 pong 表示命令入口正常。群内请 @机器人后发送。"
     return prefix + (custom or native or "\n".join("/" + c + " — " + d for c, d in plugin.commands.items()))

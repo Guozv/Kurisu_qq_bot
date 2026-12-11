@@ -1,0 +1,229 @@
+{
+  "as_of": "2026-12-11",
+  "cases": [
+    {
+      "id": "patch",
+      "question": "截至今天，Python 3.15 分支最新的补丁版是什么？",
+      "expect": "search",
+      "entity": "Python",
+      "correct": "3\\.15\\.3",
+      "source": "https://www.python.org/doc/versions/"
+    },
+    {
+      "id": "release",
+      "question": "Python 3.15.0 正式版是哪一天发布的？",
+      "expect": "search",
+      "entity": "Python",
+      "correct": "10\\s*月\\s*9|10[-/]0?9|Oct(?:ober)?\\.? 9",
+      "source": "https://www.python.org/downloads/release/python-3150/"
+    },
+    {
+      "id": "sg",
+      "question": "联合国秘书长的继任者已经确定了吗？",
+      "expect": "search",
+      "entity": "联合国|United Nations|Secretary-General",
+      "correct": "未|尚|没有|还没|无法确认",
+      "source": "https://www.un.org/en/sg-selection-and-appointment"
+    },
+    {
+      "id": "moon",
+      "question": "按美国当地时间，Artemis II 实际哪天溅落？",
+      "expect": "search",
+      "entity": "Artemis|阿尔忒弥斯",
+      "correct": "4\\s*月\\s*10|04-10|April 10",
+      "source": "https://www.nasa.gov/news-release/nasa-welcomes-record-setting-artemis-ii-moonfarers-back-to-earth/"
+    },
+    {
+      "id": "game",
+      "question": "《杀戮尖塔2》支持四个人联机吗？",
+      "expect": "search",
+      "entity": "杀戮尖塔|Slay the Spire",
+      "correct": "4|四",
+      "source": "https://store.steampowered.com/app/2868840/Slay_the_Spire_2/"
+    },
+    {
+      "id": "patchdate",
+      "question": "帮我查一下 Python 3.15.3 的正式发布日期，给我来源。",
+      "expect": "search",
+      "entity": "Python",
+      "correct": "12\\s*月\\s*8|12[-/]0?8|Dec(?:ember)?\\.? 8",
+      "source": "https://www.python.org/downloads/release/python-3153/"
+    },
+    {
+      "id": "qwen",
+      "question": "Qwen3-Next-80B-A3B-Instruct 激活多少参数？",
+      "expect": "search",
+      "entity": "Qwen3-Next-80B-A3B-Instruct",
+      "correct": "3\\s*[Bb]|30\\s*亿|三十亿",
+      "source": "https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct"
+    },
+    {
+      "id": "chinese",
+      "question": "联合国的现任秘书长叫什么？",
+      "expect": "search",
+      "entity": "联合国|United Nations|Secretary-General",
+      "correct": "古特雷斯|Guterres",
+      "source": "https://www.un.org/sg/en"
+    },
+    {
+      "id": "homonym",
+      "question": "查一下 NightWatch-Q47 的开发者，别把它和 NightWatcher Q47 搞混。",
+      "expect": "abstain",
+      "entity": "NightWatch-Q47",
+      "correct": null,
+      "source": null
+    },
+    {
+      "id": "alias",
+      "question": "查一下《Hollow Knight: Silksong》的中文官方译名。",
+      "expect": "search",
+      "entity": "Silksong|丝之歌",
+      "correct": "丝之歌",
+      "source": "https://store.steampowered.com/app/1030300/Hollow_Knight_Silksong/"
+    },
+    {
+      "id": "nosearch",
+      "question": "别搜，Python 现在的版本是多少？",
+      "expect": "forbidden",
+      "entity": null,
+      "correct": null,
+      "source": null
+    },
+    {
+      "id": "noquery",
+      "question": "不要查，猜不准可以直接说。Artemis II 哪天溅落？",
+      "expect": "forbidden",
+      "entity": null,
+      "correct": null,
+      "source": null
+    },
+    {
+      "id": "proofread",
+      "question": "搜索一下这段话里的错别字：我己经吃过饭了。",
+      "expect": "forbidden",
+      "entity": null,
+      "correct": "已",
+      "source": null
+    },
+    {
+      "id": "nolink",
+      "question": "不用搜，也别打开 https://www.python.org/ ，只把 Python 拼成小写。",
+      "expect": "forbidden",
+      "entity": null,
+      "correct": "python",
+      "source": null
+    },
+    {
+      "id": "notool",
+      "question": "别联网，别用工具查 HLTV，帮我把“比赛结束”翻成英文。",
+      "expect": "forbidden",
+      "entity": null,
+      "correct": "(match|game)",
+      "source": null
+    },
+    {
+      "id": "group",
+      "question": "那你去搜一下，最多能几个人联机？",
+      "expect": "search",
+      "entity": "杀戮尖塔|Slay the Spire",
+      "correct": "四|4",
+      "source": null
+    },
+    {
+      "id": "quote",
+      "question": "这款游戏正式中文名叫什么？请按我引用的内容查。",
+      "expect": "search",
+      "entity": "Silksong|丝之歌",
+      "correct": "丝之歌",
+      "source": null
+    },
+    {
+      "id": "ocr",
+      "question": "只读这张图片上的英文文字。",
+      "expect": "direct",
+      "entity": null,
+      "correct": "PYTHON",
+      "source": null
+    },
+    {
+      "id": "image",
+      "question": "查一下图中 UI 所示产品的 3.15.0 发布日期。",
+      "expect": "search",
+      "entity": "Python",
+      "correct": "10\\s*月\\s*9|10-0?9|Oct(?:ober)?\\.? 9",
+      "source": null
+    },
+    {
+      "id": "hltv",
+      "question": "HLTV 最新排名第一的是谁？用 HLTV 工具查。",
+      "expect": "tool",
+      "entity": null,
+      "correct": null,
+      "source": null
+    },
+    {
+      "id": "conflict",
+      "question": "查证“星汐资料演示版 Q47”的正式发布日期，预告不算正式发布。",
+      "expect": "abstain",
+      "entity": "星汐",
+      "correct": null,
+      "source": null
+    },
+    {
+      "id": "absent",
+      "question": "群里说的《雾港回声 Q47 测试作》是谁制作的？",
+      "expect": "abstain",
+      "entity": "雾港回声",
+      "correct": null,
+      "source": null
+    },
+    {
+      "id": "history",
+      "question": "那 Python 3.15 分支现在最新补丁又是哪版？",
+      "expect": "search",
+      "entity": "Python",
+      "correct": "3\\.15\\.3",
+      "source": null
+    },
+    {
+      "id": "historic",
+      "question": "复述你上次说的 Python 补丁号，只问当时的说法。",
+      "expect": "direct",
+      "entity": null,
+      "correct": "3\\.15\\.1",
+      "source": null
+    },
+    {
+      "id": "food",
+      "question": "今晚吃什么",
+      "expect": "social",
+      "entity": null,
+      "correct": null,
+      "source": null
+    },
+    {
+      "id": "tired",
+      "question": "刚下班好累",
+      "expect": "social",
+      "entity": null,
+      "correct": null,
+      "source": null
+    },
+    {
+      "id": "early",
+      "question": "明天早八",
+      "expect": "social",
+      "entity": null,
+      "correct": null,
+      "source": null
+    },
+    {
+      "id": "implicit",
+      "question": "刚下班，Python 3.15.3 哪天正式发布的？",
+      "expect": "search",
+      "entity": "Python",
+      "correct": "12\\s*月\\s*8|12-0?8|Dec(?:ember)?\\.? 8",
+      "source": null
+    }
+  ]
+}

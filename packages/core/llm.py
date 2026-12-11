@@ -16,7 +16,7 @@ class LLMClient:
     def configured(self):
         return bool(self.settings.llm_base_url and self.settings.llm_model)
 
-    def _payload(self, messages, *, model=None, max_tokens=1024, temperature=0.7, thinking=None, tools=None):
+    def _payload(self, messages, *, model=None, max_tokens=1024, temperature=0.7, thinking=None, tools=None, tool_choice=None):
         payload = {"model": model or self.settings.llm_model, "messages": messages, "stream": False}
         token_key = self.settings.llm_token_parameter
         if token_key not in {"max_tokens", "max_completion_tokens"}:
@@ -30,7 +30,7 @@ class LLMClient:
             payload["thinking"] = {"type": thinking}
         if tools:
             payload["tools"] = list(tools)
-            payload["tool_choice"] = "auto"
+            payload["tool_choice"] = tool_choice or "auto"
         return payload
 
     async def _message(self, payload):
@@ -59,14 +59,14 @@ class LLMClient:
             raise LLMUnavailable("模型服务暂时不可用（Empty）。")
         return content.strip()
 
-    async def complete_message(self, messages, *, tools=None, model=None, max_tokens=1024,
+    async def complete_message(self, messages, *, tools=None, tool_choice=None, model=None, max_tokens=1024,
                                temperature=0.7, thinking: str | None = None):
         """Return the raw assistant message so tool calls can be executed."""
         if not self.configured:
             raise LLMUnavailable("请在配置文件填写 LLM_BASE_URL 和 LLM_MODEL。")
         return await self._message(self._payload(
             messages, model=model, max_tokens=max_tokens, temperature=temperature,
-            thinking=thinking, tools=tools))
+            thinking=thinking, tools=tools, tool_choice=tool_choice))
 
     async def summarize(self, text):
         truncated = len(text) > 20000

@@ -243,6 +243,6 @@ async def test_speaker_history_does_not_cross_group_or_private_boundaries(tmp_pa
     assert "beta-group-only" not in serialized and "private-only" not in serialized
     assert identity_context(group_messages)["current_speaker"]["speaker_id"] == 902
     private_messages, _ = llm.calls[0]
-    assert private_messages[0] == {"role": "system", "content": chat.settings.chat_system_prompt}
-    assert private_messages[-1] == {"role": "user", "content": "private-only"}
-    assert len(private_messages) == 3 and "没有联网核实资料" in private_messages[1]["content"]
+    assert private_messages[0] == {"role":"system","content":chat.settings.chat_system_prompt}
+    assert [m for m in private_messages if m["role"]!="system"] == [{"role":"user","content":"private-only"}]
+    assert "alpha-group-only" not in json.dumps(private_messages) and "beta-group-only" not in json.dumps(private_messages)

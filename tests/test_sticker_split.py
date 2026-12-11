@@ -225,7 +225,7 @@ async def test_wire_payload_sticker_position_body_delivery_and_clean_history(tmp
 
 async def test_tool_backed_answer_strips_controls_even_in_social_turn(tmp_path):
     cfg = Settings(_env_file=None,data_dir=tmp_path,bot_qq=100,owner_qq=200,allowed_groups="300",
-                   websearch_enabled=False,refine_enabled=False)
+                   websearch_enabled=False,refine_enabled=False,cs_enabled=True)
     db = Database(cfg.database_path)
     router = Router(cfg,db)
     with db.transaction() as c:
@@ -233,17 +233,21 @@ async def test_tool_backed_answer_strips_controls_even_in_social_turn(tmp_path):
     class Tool:
         enabled = True
         async def tools(self):
-            return [{"type":"function","function":{"name":"synthetic"}}]
+            return [{"type":"function","function":{"name":"hltv_ranking","parameters":{"type":"object","properties":{}}}}]
+        async def call(self,*a,**kw):
+            return "HLTV 世界排名：#1 FURIA"
     class Client:
         turns = 0
         async def complete_message(self,*a,**kw):
             self.turns += 1
             if self.turns == 1:
-                return {"tool_calls":[{"id":"x","function":{"name":"synthetic","arguments":"{}"}}]}
+                return {"tool_calls":[{"id":"x","type":"function","function":{"name":"hltv_ranking","arguments":"{}"}}]}
             return {"content":"不错[[qq:赞]]。\n[[表情包:前:开心]]"}
+        async def complete(self,*a,**kw):
+            return "不错[[qq:赞]]。\n[[表情包:前:开心]]"
     router.chat.hltv_mcp = Tool()
     router.chat.llm = Client()
-    req = Request(bot_id=100,user_id=201,kind="group",target_id=300,text="哈哈，好耶！",nickname="",addressed=True)
+    req = Request(bot_id=100,user_id=201,kind="group",target_id=300,text="HLTV 排名谁第一？",nickname="",addressed=True)
     assert await router.handle(req) == "不错。"
     with sqlite3.connect(cfg.database_path) as c:
         saved = json.loads(c.execute("SELECT messages FROM conversations").fetchone()[0])

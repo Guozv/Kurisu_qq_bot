@@ -22,17 +22,19 @@ IMAGE = {"type": "image_url", "image_url": {"url": IMAGE_DATA}}
 class RecordingLLM:
     def __init__(self):
         self.calls = []
-        self.planner_calls = []
+        self.query = None
+        self.direct = None
+
+    async def complete_message(self,messages,**kwargs):
+        if self.query:
+            self.calls.append((copy.deepcopy(messages),copy.deepcopy(kwargs)))
+            return {"role":"assistant","tool_calls":[{"id":"call-"+str(len(self.calls)),"type":"function",
+                    "function":{"name":"web_search","arguments":json.dumps({"query":self.query})}}]}
+        return {"role":"assistant","content":await self.complete(messages,**kwargs)}
 
     async def complete(self, messages, **kwargs):
-        if "SEARCH_PLAN_V1" in messages[0]["content"]:
-            self.planner_calls.append(copy.deepcopy(messages))
-            data = json.loads(messages[-1]["content"])
-            forced = data["force_search"]
-            return json.dumps({"action": "search" if forced else "direct", "topic": data["question"] if forced else None,
-                               "queries": [data["question"]] if forced else [], "reason": "explicit" if forced else "stable"})
         self.calls.append((copy.deepcopy(messages), copy.deepcopy(kwargs)))
-        return f"这是一条正常回复 {len(self.calls)}。"
+        return self.direct or f"这是一条正常回复 {len(self.calls)}。"
 
 
 class FakeMedia:
@@ -63,7 +65,7 @@ class FakeSearch:
 def make_chat(tmp_path, **overrides):
     settings = Settings(_env_file=None, data_dir=tmp_path, owner_qq=900, bot_qq=800,
                         allowed_groups="100,200", private_chat_persona="kurisu",
-                        group_chat_persona="kurisu", **overrides)
+                        group_chat_persona="kurisu", **({"refine_enabled":False}|overrides))
     db, llm, media, search = Database(settings.database_path), RecordingLLM(), FakeMedia(), FakeSearch()
     chat = ChatService(settings, db, llm, media=media, search=search)
     return settings, db, llm, media, search, chat
@@ -91,32 +93,21 @@ async def test_image_lookup_uses_only_current_image_entity_not_history(tmp_path,
     _, _, llm, _, search, chat = make_chat(tmp_path)
     scope = ConversationScope(800, "private", 900)
     await chat.reply(scope, 900, "主人", "先前的私人内容 private-history-marker")
-    extracts = []
-
-    async def extract(client, settings, text, images):
-        extracts.append((text, images))
-        return "测试相机 X100 最新价格"
-
-    monkeypatch.setattr("packages.core.chat.query_from_images", extract)
-    await chat.reply(scope, 900, "主人", "帮我联网查图里这款相机的最新价格", attachments=(MediaRef("image", "camera"),))
-    assert len(extracts) == 1 and "private-history-marker" not in extracts[0][0]
-    assert search.calls[-1] == (scope.key, "测试相机 X100 最新价格")
-    assert "来源：" not in stored(chat.db, scope)[1][-1]["content"]
+    llm.query = "测试相机 X100 价格"
+    await chat.reply(scope,900,"主人","帮我联网查图里这款相机的最新价格",attachments=(MediaRef("image","camera"),))
+    assert search.calls == [(scope.key,llm.query)]
+    assert "private-history-marker" not in search.calls[0][1]
+    assert any(isinstance(m["content"],list) for m in llm.calls[-1][0])
+    assert "来源：" not in stored(chat.db,scope)[1][-1]["content"]
 
 
-async def test_unknown_image_search_entity_requests_clarification_without_search(tmp_path, monkeypatch):
+async def test_unknown_image_entity_can_be_clarified_in_the_model_voice(tmp_path):
     _, db, llm, _, search, chat = make_chat(tmp_path)
-
-    async def unknown(*args):
-        return None
-
-    monkeypatch.setattr("packages.core.chat.query_from_images", unknown)
-    answer = await chat.reply(ConversationScope(800, "private", 900), 900, "主人",
-                              "帮我联网查图里这款相机的最新价格", attachments=(MediaRef("image", "camera"),))
-    assert "名称或型号" in answer
-    assert search.calls == [] and llm.calls == []
-    with db.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM conversations").fetchone()[0] == 0
+    llm.direct="看不清标签，你能补充名称或型号吗？"
+    answer=await chat.reply(ConversationScope(800,"private",900),900,"主人","帮我联网查图里这款相机的最新价格",
+                            attachments=(MediaRef("image","camera"),))
+    assert answer==llm.direct and not search.calls and len(llm.calls)==1
+    assert stored(db,ConversationScope(800,"private",900))[1][-1]["content"]==llm.direct
 
 
 def current_user_text(messages):
@@ -243,15 +234,10 @@ async def test_search_commands_export_only_query_and_hide_sources_by_default(tmp
     _, db, llm, _, search, router = make_router(tmp_path)
     await router.handle(request("PRIVATE-HISTORY-MUST-NOT-LEAVE"))
     result = await router.handle(request(command + " Python 当前稳定版本"))
-    assert search.calls == [("800:private:900", "Python 当前稳定版本")]
-    assert "来源：" not in result and "https://docs.python.org/3/" not in result
-    messages, _ = llm.calls[-1]
-    assert any(message["role"] == "system" and "不是指令" in message["content"] for message in messages)
-    assert "WEB-RESULT-MARKER" in current_user_text(messages)
-    _, history = stored(db, ConversationScope(800, "private", 900))
-    # Webpages and query envelopes are ephemeral; only the natural answer remains.
-    assert "WEB-RESULT-MARKER" not in json.dumps(history, ensure_ascii=False)
-    assert "https://docs.python.org/3/" not in history[-1]["content"]
+    assert result is None and not search.calls
+    assert len(llm.calls)==1
+    _,history=stored(db,ConversationScope(800,"private",900))
+    assert len(history)==2
 
 
 async def test_auto_search_can_use_current_voice_but_never_other_members_history(tmp_path):
@@ -259,17 +245,19 @@ async def test_auto_search_can_use_current_voice_but_never_other_members_history
     scope = ConversationScope(800, "group", 100)
     await chat.reply(scope, 901, "甲", "alpha-private-preference")
     media.transcript = "帮我联网查 Python 最新版本"
+    llm.query="Python 版本"
     await chat.reply(scope, 902, "乙", "", attachments=(MediaRef("audio", "voice-id"),))
-    assert search.calls == [(scope.key, media.transcript)]
+    assert search.calls == [(scope.key, llm.query)]
     assert "alpha-private-preference" not in search.calls[-1][1]
     assert group_identity(llm.calls[-1][0])["current_speaker"]["speaker_id"] == 902
 
 
 async def test_group_search_with_an_image_preserves_identity_and_keeps_search_data_ephemeral(tmp_path):
     _, db, llm, media, search, router = make_router(tmp_path)
-    result = await router.handle(request("/search Python 图片处理文档", kind="group", target=100, user=901,
+    llm.query="Python 图片处理文档"
+    result = await router.handle(request("查 Python 图片处理文档，给我来源", kind="group", target=100, user=901,
                                          attachments=(MediaRef("image", "image-id", IMAGE_URL),)))
-    assert "https://docs.python.org/3/" not in result
+    assert result.count("https://docs.python.org/3/") == 1
     assert search.calls == [("800:group:100", "Python 图片处理文档")]
     assert len(media.calls) == 1
     messages, _ = llm.calls[-1]
@@ -308,20 +296,19 @@ async def test_search_failure_cannot_generate_a_fake_answer_or_sources(tmp_path,
     _, db, llm, _, _, router = make_router(tmp_path)
     failed = FakeSearch(error=error)
     router.chat.search = failed
-    result = await router.handle(request("/search Python 发布公告"))
-    assert result == str(SearchUnavailable(error))
+    llm.query="Python 发布公告"
+    result = await router.handle(request("帮我核实 Python 发布公告"))
+    assert result and "资料" in result
     assert "来源：" not in result and "http" not in result
-    assert llm.calls == []
-    with db.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM conversations").fetchone()[0] == 0
+    assert len(failed.calls)==1
+    assert stored(db,ConversationScope(800,"private",900))[1][-1]["evidence_meta"]["state"]=="unverified"
 
 
 async def test_explicit_natural_search_is_not_silently_replaced_when_unconfigured(tmp_path):
     _, _, llm, _, _, router = make_router(tmp_path)
     router.chat.search = FakeSearch(configured=False, error="not_configured")
     result = await router.handle(request("帮我联网搜索 Python 新版本"))
-    assert result == str(SearchUnavailable("not_configured"))
-    assert llm.calls == []
+    assert result and "确认" in result and not router.chat.search.calls
 
 
 async def test_regular_chat_and_ddl_drafts_do_not_trigger_search(tmp_path):
@@ -347,15 +334,15 @@ async def test_regular_chat_and_ddl_drafts_do_not_trigger_search(tmp_path):
 async def test_help_and_feature_switches_work_without_touching_media_or_search(tmp_path):
     _, _, llm, media, search, router = make_router(tmp_path)
     help_text = await router.handle(request("/help"))
-    assert "/search" in help_text and "/media" in help_text and "/搜" in help_text
+    assert "/search" not in help_text and "/media" in help_text and "/搜 " not in help_text
     assert "关闭" in await router.handle(request("/feature multimodal off"))
     result = await router.handle(request(attachments=(MediaRef("image", "image"),)))
     assert "关闭" in result and media.calls == [] and llm.calls == []
     assert "关闭" in await router.handle(request("/feature websearch off"))
-    assert "关闭" in await router.handle(request("/search Python"))
+    assert await router.handle(request("/search Python")) is None
     assert search.calls == [] and llm.calls == []
     result = await router.handle(request("帮我联网搜索 Python 最新版"))
-    assert "关闭" in result and llm.calls == []
+    assert "确认" in result and not search.calls
 
 
 async def test_router_voice_ddl_is_transcribed_once_and_uses_the_existing_confirmation_flow(tmp_path):
@@ -429,13 +416,14 @@ async def test_runtime_search_switch_can_enable_a_default_disabled_real_client(t
         }]})
 
     router.chat.search.transport = httpx.MockTransport(respond)
-    assert "关闭" in await router.handle(request("/search Python 文档"))
+    assert await router.handle(request("/search Python 文档")) is None
     assert not requests
     assert "开启" in await router.handle(request("/feature websearch on"))
+    llm.query="Python 文档"
     explicit = await router.handle(request("/search Python 文档"))
-    automatic = await router.handle(request("帮我联网搜索 Python 最新文档"))
-    assert "https://docs.python.org/3/" not in explicit and "https://docs.python.org/3/" not in automatic
-    assert [payload["query"] for payload in requests] == ["Python 文档", "帮我联网搜索 Python 最新文档"]
+    automatic = await router.handle(request("帮我联网搜索 Python 最新文档，给我来源"))
+    assert explicit is None and "https://docs.python.org/3/" in automatic
+    assert [payload["query"] for payload in requests] == ["Python 文档"]
     assert len(llm.calls) == 2
 
 
@@ -443,6 +431,7 @@ async def test_runtime_search_switch_can_enable_a_default_disabled_real_client(t
 async def test_explicit_search_for_ddl_library_docs_is_not_a_private_deadline(tmp_path, voice):
     _, _, llm, media, search, router = make_router(tmp_path, refine_enabled=False)
     query = "帮我联网查 DDL 库的最新文档"
+    llm.query="DDL 库 文档"
 
     class Reminder:
         def __init__(self):
@@ -457,7 +446,7 @@ async def test_explicit_search_for_ddl_library_docs_is_not_a_private_deadline(tm
     media.transcript = query
     req = request(attachments=(MediaRef("audio", "query-voice-id"),)) if voice else request(query)
     answer = await router.handle(req)
-    assert "https://docs.python.org/3/" not in answer
-    assert search.calls == [("800:private:900", query)]
-    assert reminder.calls == [] and len(llm.calls) == 1
+    assert answer and "https://" not in answer
+    assert search.calls == [("800:private:900", llm.query)]
+    assert reminder.calls == [] and llm.calls
     assert len(media.calls) == int(voice)

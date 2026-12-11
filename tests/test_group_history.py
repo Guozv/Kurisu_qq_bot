@@ -42,11 +42,13 @@ class Model:
 
     async def complete(self, messages, **kwargs):
         self.calls.append((copy.deepcopy(messages), kwargs))
-        if "SEARCH_PLAN_V1" in messages[0]["content"]:
-            return json.dumps({"action": "search", "topic": "无畏契约", "queries": ["无畏契约 新手基础教学"], "reason": "explicit"})
-        if kwargs.get("max_tokens") == 384:
-            return json.dumps({"topic": "无畏契约", "query": "无畏契约 新手基础教学", "needs_clarification": False})
         return "根据群里的共同话题接着回答。"
+
+
+    async def complete_message(self,messages,**kwargs):
+        self.calls.append((copy.deepcopy(messages),kwargs))
+        return {"role":"assistant","tool_calls":[{"id":"g1","type":"function","function":{
+            "name":"web_search","arguments":json.dumps({"query":"无畏契约 新手基础教学"})}}]}
 
 
 class Search:
@@ -57,7 +59,7 @@ class Search:
 
     async def search(self, scope, query):
         self.calls.append((scope.key, query))
-        return SearchBundle(query, (SearchResult("基础教学", "https://example.com/tutorial", "游戏基础教程"),))
+        return SearchBundle(query, (SearchResult(query, "https://example.com/tutorial", "游戏基础教程"),))
 
 
 def make(tmp_path, responses, **overrides):
@@ -223,7 +225,7 @@ async def test_plain_chat_receives_ordinary_members_background_without_archiving
     assert len(qq.calls) == 1
 
 
-@pytest.mark.parametrize("text", ["你不会自己上网搜吗？", "/search 上面说的游戏新手教学"])
+@pytest.mark.parametrize("text", ["你不会自己上网搜吗？", "查一下上面说的游戏新手教学"])
 async def test_a_new_speaker_can_search_the_topic_from_other_members_ordinary_messages(tmp_path, text):
     settings, db, _, client = make(tmp_path, [{"messages": [message(1, "大家在聊无畏契约的新手基础教学"),
                                                           message(2, "对，基础操作怎么练", user_id=903), message(4)]}])
@@ -233,11 +235,10 @@ async def test_a_new_speaker_can_search_the_topic_from_other_members_ordinary_me
     router.chat.search = search
     answer = await router.handle(incoming(text))
     assert "来源：" not in answer and search.calls == [(SCOPE.key, "无畏契约 新手基础教学")]
-    payload = json.loads(model.calls[0][0][-1]["content"])
-    assert payload["current_speaker"] == "current_member"
-    assert payload["recent_group_discussion"][0]["speaker"] == "member_1"
-    assert payload["recent_group_discussion"][1]["speaker"] == "member_2"
-    assert "同名成员" not in json.dumps(payload, ensure_ascii=False)
+    rows=group_background(model.calls[0][0])
+    assert [r["speaker_id"] for r in rows] == [901,903]
+    assert json.loads(model.calls[0][0][-1]["content"])["speaker_id"] == 902
+    assert all("同名成员" not in q for _,q in search.calls)
 
 
 async def test_group_context_cannot_be_injected_into_private_or_another_group(tmp_path):

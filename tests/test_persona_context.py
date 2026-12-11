@@ -10,7 +10,7 @@ from packages.core.chat import ChatService, ConversationScope
 from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.personas import KURISU_SYSTEM_PROMPT, private_role_reminder, private_system_prompt
-from packages.core.search_planner import NO_LIVE_POLICY
+from packages.core.knowledge import NO_LIVE_POLICY
 
 
 class RecordingLLM:

@@ -92,7 +92,7 @@ class FakeMcp:
         self.calls = []
 
     async def tools(self):
-        return ({"type": "function", "function": {"name": "hltv_ranking", "parameters": {}}},)
+        return ({"type": "function", "function": {"name": "hltv_ranking", "parameters": {"type":"object","properties":{"limit":{"type":"integer"}}}}},)
 
     async def call(self, name, arguments, *, group_id):
         self.calls.append((name, arguments, group_id))
@@ -110,7 +110,7 @@ class FakeLLM:
 
     async def complete(self, messages, **kwargs):
         self.messages.append(("plain", messages))
-        return "普通回答"
+        return "现在第一是 FURIA。" if "HLTV 世界排名" in messages[-1]["content"] else "普通回答"
 
 
 async def test_chat_runs_the_tool_call_then_answers(tmp_path):
@@ -123,15 +123,18 @@ async def test_chat_runs_the_tool_call_then_answers(tmp_path):
                          "function": {"name": "hltv_ranking", "arguments": '{"limit":5}'}}]},
         {"role": "assistant", "content": "现在第一是 FURIA。"},
     ])
+    settings.cs_enabled=True
+    settings.allowed_groups="301"
+    settings.websearch_enabled=False
     mcp = FakeMcp()
     chat = ChatService(settings, db, llm, media=object(), search=object(), hltv_mcp=mcp)
-    scope = SimpleNamespace(kind="group", bot_id=800, target_id=301)
-    answer = await chat._answer([{"role": "user", "content": "HLTV 第一是谁"}], scope, {})
+    from packages.core.chat import ConversationScope
+    scope=ConversationScope(800,"group",301)
+    answer = await chat.reply(scope,42,"成员","用 HLTV 工具查世界排名，第一是谁")
     assert answer == "现在第一是 FURIA。"
     assert mcp.calls == [("hltv_ranking", {"limit": 5}, 301)]
-    tool_messages = [message for kind, messages in llm.messages for message in messages
-                     if message.get("role") == "tool"]
-    assert tool_messages and tool_messages[0]["content"].startswith("HLTV 世界排名")
+    final = llm.messages[-1][1]
+    assert "HLTV 世界排名" in final[-1]["content"] and all("tool_calls" not in m for m in final)
 
 
 async def test_chat_falls_back_when_the_tool_server_is_off(tmp_path):

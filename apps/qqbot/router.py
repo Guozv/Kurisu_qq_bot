@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass, field
 
 from packages.core.chat import ChatService, ConversationScope
+from packages.core.search_evidence import network_forbidden, observe, turn_deadline
 from packages.core.cs_results import CsResults
 from packages.core.hltv_mcp_client import HltvMcpClient
 from packages.core.llm import LLMClient, LLMUnavailable
@@ -21,7 +22,7 @@ from packages.core.group_history import GroupHistoryClient
 from packages.core.bilibili import BiliJobs
 from packages.core.pixiv import PixivJobs
 from packages.core.reply_blacklist import GroupReplyBlacklist
-from packages.core.websearch import SearchUnavailable, should_search
+from packages.core.websearch import SearchUnavailable
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
@@ -96,6 +97,7 @@ class Router:
         self.stickers = StickerService(settings, db, blacklist=self.blacklist)
         self.image_search = ImageSearchClient(settings.model_copy(update={"imagesearch_enabled": True}))
         self.link_reader = LinkReader(settings)
+        self.chat.link_reader = self.link_reader
         self.group_history = GroupHistoryClient(settings, db)
 
     @property
@@ -118,9 +120,30 @@ class Router:
     async def handle(self, req: Request):
         if not self._permitted(req):
             return None
+        command = req.text.lstrip().split(maxsplit=1)
+        label = command[0].lstrip("/") if command else ""
+        plugin_commands = {name for plugin in self.plugins for name in plugin.commands}
+        api_turn = label not in plugin_commands and not req.text.lstrip().startswith("/")
+        if api_turn and not (req.kind == "private" and self.web.enabled):
+            complex_turn = bool(re.search(r"详细|逐项核查|交叉核实", req.text, re.I))
+            seconds = self.settings.search_complex_turn_seconds if complex_turn else self.settings.search_turn_seconds
+            started = time.monotonic()
+            try:
+                with turn_deadline(seconds):
+                    async with asyncio.timeout(seconds):
+                        return await self._locked_handle(req)
+            except TimeoutError:
+                return "这次没能在时限内完成，请稍后再试。" if self._permitted(req) else None
+            finally:
+                observe("turn", time.monotonic() - started)
+        return await self._locked_handle(req)
+
+    async def _locked_handle(self, req):
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+        queued = time.monotonic()
         lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
         async with lock:
+            observe('queue', time.monotonic() - queued)
             # Recheck access after earlier requests finish processing.
             if not self._permitted(req):
                 return None
@@ -165,10 +188,12 @@ class Router:
                 return self.status()
             parts = argument.split()
             if command == "feature":
-                features = {"chat", "gmail", "ddl", "steam", "refine"} | {p.name for p in self.plugins}
+                features = {"chat", "gmail", "ddl", "steam", "refine", "websearch"} | {p.name for p in self.plugins}
                 if len(parts) != 2 or parts[0] not in features or parts[1] not in {"on", "off"}:
                     return "用法：/feature chat|gmail|ddl|steam|refine|插件名 on|off"
                 self.db.set_state("features", parts[0], parts[1] == "on")
+                if parts[0] == 'websearch' and hasattr(self.chat.search, 'invalidate'):
+                    self.chat.search.invalidate()
                 return f"{parts[0]} 已{'开启' if parts[1] == 'on' else '关闭'}。"
             groups = self.groups
             if argument == "list":
@@ -186,9 +211,14 @@ class Router:
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? AND status='pending'", (group,))
             self.db.set_state("access", "groups", groups)
             return "已更新群允许名单。"
+        forbidden = network_forbidden(text)
+        if forbidden and web_private:
+            return "当前网页通道无法保证关闭检索。可以切到模型 API 通道后再问。"
         for plugin in self.plugins:
             if command not in plugin.commands:
                 continue
+            if forbidden:
+                return "本轮按要求不使用外部工具。"
             if plugin.owner_only and not owner or plugin.private_only and req.kind != "private":
                 return "这个功能仅供主人在私聊中使用。"
             default = getattr(self.settings, plugin.name + "_enabled", True)
@@ -200,12 +230,14 @@ class Router:
                 return "参数不正确，请查看 /help。"
             except LLMUnavailable as exc:
                 return str(exc)
+        if text.startswith("/"):
+            return None
         image_query = extract_image_query(text)
-        if image_query is not None:
+        if image_query is not None and not forbidden:
             if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
                 return "搜图功能已关闭。"
             return await self.image_search.reply(scope, image_query)
-        if not req.attachments and not text.startswith("/"):
+        if not forbidden and not req.attachments and not text.startswith("/"):
             try:
                 webpage = extract_link_request(text)
             except LinkIntentError as exc:
@@ -222,8 +254,10 @@ class Router:
             if prepared.transcript:
                 intent_text = (text + "\n\n语音转写：" + prepared.transcript) if text else prepared.transcript
         personal_ddl = re.search(r"(?:我的|我们|咱们).{0,12}(?:DDL|截止日期|待办|提醒)", intent_text, re.I)
-        network_intent = should_search(intent_text) and not personal_ddl
-        natural_ddl = not network_intent and ("提醒我" in intent_text or "ddl" in intent_text.lower() or
+        ddl_action = re.search(r"(?:添加|创建|设置|删除|取消|查看|列出|还有|记录).{0,12}DDL|DDL.{0,8}(?:列表|提醒|截止)",intent_text,re.I)
+        technical_ddl = re.search(r"文档|数据库|SQL|语法|代码|函数|库的|教程|API|是什么",intent_text,re.I)
+        ddl_subject = bool(re.search(r"\bddl\b",intent_text,re.I) and not technical_ddl)
+        natural_ddl = (personal_ddl or "提醒我" in intent_text or ddl_action or ddl_subject or
                        (re.search(r"明天|后天|下周|本周|周[一二三四五六日天]|\d+[月日号]", intent_text)
                         and re.search(r"交|提交|完成|截止|提醒", intent_text)))
         if private_owner and not web_private and natural_ddl and self.db.get_state("features", "ddl", self.settings.ddl_enabled):
@@ -238,6 +272,8 @@ class Router:
                       and (prepared is None or prepared.text_quote_only))
         labels = self.stickers.labels(req) if use_emotes else ()
         emotes = {"inline_faces": True, "sticker_labels": labels} if use_emotes else {}
+        if web_private and network_forbidden(intent_text):
+            return '当前网页通道无法保证关闭检索。可以切到模型 API 通道后再问。'
         if web_private:
             answer = await self.web.reply(text, bot_id=req.bot_id, message_id=req.message_id, **emotes)
             return self._decorate_chat(req, answer)
@@ -257,7 +293,8 @@ class Router:
                 kwargs["message_id"] = req.message_id
             if req.kind == "group" and req.reply_message_id is not None:
                 kwargs["reply_message_id"] = req.reply_message_id
-            answer = await self.chat.reply(scope, req.user_id, req.nickname, text, **kwargs, **emotes)
+            answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
+                                           authorize_tools=lambda: self._permitted(req), **kwargs, **emotes)
             return self._decorate_chat(req, answer)
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             return str(exc)
@@ -316,29 +353,6 @@ class Router:
                 notes += ("本轮图片较多，先读取其中四张；其余图片可分次引用询问。",)
         prepared = await self.chat.media.prepare(scope, refs) if refs else PreparedMedia()
         return PreparedMedia(prepared.images, prepared.transcript, prepared.notes + notes, text_quote_only), context
-
-    async def search_chat(self, req, query):
-        if req.kind == "private" and self.web.enabled:
-            return "联网搜索聊天目前通过模型 API 处理，请先发送 /web off 切换聊天通道。"
-        if not query.strip():
-            return "用法：/search 搜索词，例如 /search Python 最新版本"
-        try:
-            scope = ConversationScope(req.bot_id, req.kind, req.target_id)
-            prepared, context = (await self.prepare_request_media(req, scope)
-                                 if req.attachments or req.reply_message_id is not None or req.forward_ids
-                                 else (None, ""))
-            group_context = None
-            if req.kind == "group" and self.group_history.configured:
-                group_context = await self.group_history.fetch(scope, message_id=req.message_id,
-                                                               message_time=req.message_time)
-                if not self._permitted(req):
-                    return None
-            return await self.chat.reply(scope, req.user_id, req.nickname, query,
-                                         attachments=req.attachments, search_query=query, prepared_media=prepared,
-                                         attachment_context=context, message_id=req.message_id, group_context=group_context,
-                                         reply_message_id=req.reply_message_id if req.kind == "group" else None)
-        except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
-            return str(exc)
 
     def status(self):
         lines = ["服务状态："]

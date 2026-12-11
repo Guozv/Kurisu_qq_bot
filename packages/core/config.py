@@ -64,8 +64,8 @@ class Settings(BaseSettings):
     websearch_enabled: bool = True
     websearch_auto: bool = True
     websearch_show_sources: bool = False
-    websearch_planner_timeout_seconds: float = Field(default=8, gt=0, le=30)
-    websearch_prepare_timeout_seconds: float = Field(default=35, gt=0, le=120)
+    search_turn_seconds: float = Field(default=12, gt=0, le=120)
+    search_complex_turn_seconds: float = Field(default=20, gt=0, le=180)
     websearch_api_url: str = "https://api.deepseek.com/v1/tools/search"
     websearch_api_key: SecretStr = SecretStr("")
     websearch_timeout_seconds: float = Field(default=20, gt=0, le=60)

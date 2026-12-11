@@ -5,9 +5,13 @@ import math
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from packages.core.competition import (
+    CS_DOMAIN, LOCAL_RECORD, MAJOR, TEAM_ALIASES, cs_question, dated_recent, edition_matches, sports_question, team_aliases,
+)
 from packages.core.cs_hltv import _source_link
 from packages.core.cs_presentation import MAP_NAMES, _text
 
@@ -22,12 +26,6 @@ TIME_ASK = r"(?:什么(?:时候|时间)|啥(?:时候|时间)|几点(?:钟)?|几�
 MATCH_WORD = r"(?:比赛|对阵|对局|这场|那场|下一场)"
 MATCH_TIME = re.compile(rf"{MATCH_WORD}.{{0,10}}{TIME_ASK}|{TIME_ASK}.{{0,10}}{MATCH_WORD}")
 TEAM_TIME = re.compile(rf"{TIME_ASK}(?:\s*(?:开打|开赛|上场|出场|开播|开|打|端上来|开始))?(?:[呢啊呀？?。！!~～\s]*$)")
-TEAM_ALIASES = {
-    "falcons": ("Falcons", "Team Falcons", "猎鹰"),
-    "spirit": ("Spirit", "Team Spirit", "绿龙"),
-    "vitality": ("Vitality", "Team Vitality", "小蜜蜂"),
-    "mouz": ("MOUZ", "mousesports", "老鼠队"),
-}
 _TEAM_ALIASES_BY_NAME = {alias.casefold(): names for names in TEAM_ALIASES.values() for alias in names}
 _TEAM_ALIAS_FORMS = tuple(alias for names in TEAM_ALIASES.values() for alias in names)
 RESULT = re.compile(r"赛果|战绩|比分|战报|谁(?:赢|输)|打得怎样|赢了|输了|几比几|爆头|助攻|击杀|首杀|首死|rating|swing|K/D|谁(?:最|发挥|打得|数据)|MVP|数据怎么样|打得|发挥", re.I)
@@ -124,6 +122,7 @@ def _snapshot(service, group_id, now):
                                _matches(r, row["event_id"], report.get("team_ids")) for r in rules)):
                 continue
             report["confirmed_at"] = row["confirmed_at"]
+            report["event_id"] = row["event_id"]
             group = played.setdefault(row["match_id"], {"map": [], "series": None})
             if report["kind"] == "map":
                 group["map"].append(report)
@@ -263,7 +262,7 @@ def _instances(played, query, zone, include_stats, detail_limit, targeted):
         main = series or available["map"][0]
         names = _team_names(main.get("team_names"))
         ids = main.get("team_ids", [])
-        match = {"match_id": match_id, "teams": names,
+        match = {"match_id": match_id, "teams": names, "event_id": main.get("event_id"),
                  "team_ids": ids[:2] if isinstance(ids, list) else [], "event": _clean(main.get("event_name")),
                  "stage": _clean(main.get("stage")), "start_at": _when(main.get("start_at"), zone),
                  "confirmed_at": _when(main.get("confirmed_at"), zone), "source": _url(main.get("source_url"), match_id),
@@ -289,7 +288,7 @@ def _instances(played, query, zone, include_stats, detail_limit, targeted):
         yield match, _stamp(main.get("start_at"))
 
 
-def load_cs_group_context(service, scope, query, *, history=(), group_context=None, quote="", now=None):
+def _load_context(service, scope, query, *, history=(), group_context=None, quote="", now=None):
     """Return a bounded group-only fact block; never contact an external source."""
     if (scope.kind != "group" or scope.bot_id != service.settings.bot_qq or not _integer(scope.target_id)
             or not isinstance(query, str) or not query.strip() or len(query) > 6000 or query.startswith("/")):
@@ -300,8 +299,9 @@ def load_cs_group_context(service, scope, query, *, history=(), group_context=No
     match_time = bool(MATCH_TIME.search(query))
     alias_asked = any(_mentions(query, alias) for alias in _TEAM_ALIAS_FORMS)
     alias_time = alias_asked and bool(TEAM_TIME.search(query))
+    outlook = sports_question(query)
     if not (strong or RESULT.search(query) or SCHEDULE.search(query) or FOLLOW_UP.search(query)
-            or QUESTIONS.search(query) or LOCAL_MATCHES.search(query) or match_time or alias_time):
+            or QUESTIONS.search(query) or LOCAL_MATCHES.search(query) or match_time or alias_time or outlook):
         return ""
     now = service.clock() if now is None else now
     if _stamp(now) is None:
@@ -328,7 +328,7 @@ def load_cs_group_context(service, scope, query, *, history=(), group_context=No
     schedule_ask = bool(SCHEDULE.search(query) or LOCAL_MATCHES.search(query) or match_time
                         or (identified or alias_asked) and TEAM_TIME.search(query))
     result_ask = bool(RESULT.search(query))
-    if not (schedule_ask or exact_match or identified and (result_ask or follow_up or QUESTIONS.search(query))
+    if not ((outlook and (identified or alias_asked or strong or MAJOR.search(query))) or schedule_ask or exact_match or identified and (result_ask or follow_up or QUESTIONS.search(query))
             or result_ask and (LOCAL.search(query) or strong and MATCH_CUE.search(query))
             or in_topic and (follow_up or result_ask)):
         return ""
@@ -357,12 +357,13 @@ def load_cs_group_context(service, scope, query, *, history=(), group_context=No
             continue
         state = ("采集时进行中" if live and now - observed <= LIVE_TTL else "直播状态未确认" if live else
                  "开赛状态待确认" if start and start < now else "计划开赛")
-        output["schedule"].append({"match_id": item["match_id"], "teams": _team_names(item.get("teams")),
+        output["schedule"].append({"match_id": item["match_id"], "event_id": item.get("event_id"),
+                                   "team_ids": item["team_ids"][:2] if isinstance(item.get("team_ids"), list) else [], "teams": _team_names(item.get("teams")),
                                    "event": _clean(item.get("event_name")), "start_at": _when(start, zone),
                                    "state": state, "source": _url(item.get("url"), item["match_id"])})
         if len(output["schedule"]) == 6:
             break
-    include_stats = not schedule_ask or bool(RESULT.search(current))
+    include_stats = (not schedule_ask or bool(RESULT.search(current))) and not outlook
     for match, start in _instances(played, query, zone, include_stats, detail_limit=4, targeted=targeted):
         if day is not None and (not start or datetime.fromtimestamp(start, zone).date() != day):
             continue
@@ -371,7 +372,7 @@ def load_cs_group_context(service, scope, query, *, history=(), group_context=No
             break
     if not output["schedule"] and not output["results"]:
         output["notice"] = "没有找到可确认的本群关注比赛资料，不能据此断定没有比赛。"
-    while len(payload := json.dumps(output, ensure_ascii=False, separators=(",", ":"))) > CONTEXT_LIMIT:
+    while len(json.dumps(output, ensure_ascii=False, separators=(",", ":"))) > CONTEXT_LIMIT:
         results = output["results"]
         schedule = output["schedule"]
         if len(results) > 1:
@@ -389,4 +390,100 @@ def load_cs_group_context(service, scope, query, *, history=(), group_context=No
         else:
             break
         output["notice"] = "资料因大小限制有所省略，未提供的数据不可编造。"
-    return POLICY + payload
+    return output
+
+
+@dataclass(frozen=True)
+class CsCoverage:
+    """Scope-limited records plus the specific fact they can establish for this question."""
+    context: str = ""
+    status: str = "missing"
+    gap: str = "no_records"
+    event: str = ""
+    match: dict = dataclass_field(default_factory=dict)
+    team_id: int | None = None
+    fact: str = ""
+    project_hint: str = ""
+
+
+def _selected_side(query, teams):
+    selected = team_aliases(query)
+    indexes = [i for i, name in enumerate(teams)
+               if _mentions(query, name) or (selected and name.casefold() in {a.casefold() for a in selected})]
+    return indexes[0] if len(indexes) == 1 else None
+
+
+def _terminal_fact(match, side):
+    score, stage = match.get("score"), match.get("stage", "")
+    if (match.get("scope") != "已结束全场" or not score or score[side] >= score[1-side]
+            or not match.get("source") or re.search(r"upper bracket|胜者组|drops? to|败者组再战", stage, re.I)
+            or not re.search(r"(?:losing team|loser)\s+(?:is|will be)\s+eliminated|败者淘汰|负者淘汰", stage, re.I)):
+        return ""
+    teams = match["teams"]
+    time = datetime.fromisoformat(match["start_at"])
+    record = re.search(r"Swiss round \d+ \(teams with a[n]? (\d+)-(\d+) record\)", stage, re.I)
+    standing = f"，瑞士轮 {record[1]} 胜 {int(record[2])+1} 负" if record else ""
+    return (f"这届已经出局了。{time.month} 月 {time.day} 日，{teams[side]} "
+            f"{score[side]}–{score[1-side]} 输给 {teams[1-side]}{standing}。")
+
+
+def load_cs_coverage(service, scope, query, *, history=(), group_context=None, quote="", now=None):
+    now = service.clock() if now is None else now
+    if scope.kind == "group" and isinstance(query, str) and team_aliases(query) and not CS_DOMAIN.search(query):
+        anchor = _quote_text(quote) or _previous_user(history, group_context, scope, now)
+        other = OTHER_SPORT.search(anchor)
+        if other and (quote or team_aliases(anchor) == team_aliases(query)):
+            return CsCoverage(gap="different_game", project_hint=other[0])
+    payload = _load_context(service, scope, query, history=history, group_context=group_context, quote=quote, now=now)
+    if not payload:
+        return CsCoverage()
+    context = POLICY + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    results, schedule = payload["results"], payload["schedule"]
+    if not sports_question(query):
+        if not results and not schedule:
+            return CsCoverage(context)
+        # A generic non-empty block must not veto the web path. Only identify
+        # a covered concrete local lookup (recent schedule, addressed match/score).
+        local_ask = bool(LOCAL_RECORD.search(query) or MATCH_QUERY.search(query) or SCHEDULE.search(query)
+                         or MATCH_TIME.search(query) or TEAM_TIME.search(query) or RESULT.search(query))
+        if SCHEDULE.search(query) or MATCH_TIME.search(query) or TEAM_TIME.search(query):
+            covered = bool(schedule)
+        elif RESULT.search(query):
+            covered = any(r.get("scope") == "已结束全场" or MAP_QUERY.search(query) for r in results)
+        else:
+            covered = bool(results or schedule)
+        covered = local_ask and covered
+        return CsCoverage(context, "covered" if covered else "partial", "" if covered else "attribute")
+    today = datetime.fromtimestamp(now, ZoneInfo(service.settings.timezone)).date()
+    # Refuse to infer a current title race from a previous season, a future
+    # game, a different event family, or one of several plausible editions.
+    rows = [r for r in (*results, *schedule) if edition_matches(query, r["event"])
+            and _selected_side(query, r["teams"]) is not None and
+            (dated_recent(r.get("start_at"), today) or r in schedule)]
+    identities = {(r.get("event_id"), r["event"]) for r in rows if r.get("event_id") and r.get("event")}
+    if len(identities) != 1:
+        return CsCoverage(context, "partial", "edition")
+    _, event = identities.pop()
+    for row in rows:
+        if row["event"] != event or not row.get("confirmed_at") or len(row["teams"]) != 2:
+            continue
+        side = _selected_side(query, row["teams"])
+        if side is None:
+            continue
+        ids = row.get("team_ids", [])
+        team_id = ids[side] if len(ids) == 2 else None
+        is_event_ask = bool(MAJOR.search(query) or event.casefold() in query.casefold() or "本届" in query)
+        specific = (is_event_ask and re.search(r"夺冠|卫冕|夺得|出局|晋级|淘汰|几强|希望", query)
+                    and not ("赛季" in query and not MAJOR.search(query)))
+        fact = _terminal_fact(row, side) if specific and team_id and (
+            cs_question(query) or team_aliases(query)) else ""
+        if fact:
+            return CsCoverage(context, "terminal", "", event, row, team_id, fact)
+        return CsCoverage(context, "partial", "tournament_status", event, row, team_id)
+    scheduled = next((r for r in rows if r.get("event") == event), {})
+    return CsCoverage(context, "partial", "tournament_status", event, scheduled)
+
+
+def load_cs_group_context(service, scope, query, **kwargs):
+    """Existing callers receive the original bounded untrusted context string."""
+    return load_cs_coverage(service, scope, query, **kwargs).context

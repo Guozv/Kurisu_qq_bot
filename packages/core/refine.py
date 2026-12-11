@@ -29,7 +29,10 @@ MAX_ANSWER_CHARS = 12_000
 def needs_refinement(question, draft, *, has_images, searched):
     if not isinstance(draft, str) or not draft.strip():
         return False
-    return bool(has_images or searched or len(draft.strip()) > 450 or _DETAIL_REQUEST.search(question))
+    if searched:
+        return bool(_DETAIL_REQUEST.search(question) or re.search(r"冲突|交叉核实|多方核实|逐项核查", question)
+                    or len(set(re.findall(r"\d+(?:[.-]\d+)*", draft))) >= 4)
+    return bool(has_images or len(draft.strip()) > 450 or _DETAIL_REQUEST.search(question))
 
 
 def _attach_draft(content, draft, group):
@@ -78,6 +81,11 @@ def _validated_answer(raw, allowed_urls):
 
 async def refine_reply(llm, messages, draft, *, question, group, bundle, timeout, max_tokens, generation):
     """Reuse the draft request and silently retain it if review is unavailable."""
+    if bundle and bundle.state=="grounded":
+        from packages.core.search_evidence import confirmed_release_date
+        verified,_=confirmed_release_date(question,bundle.results,bundle.support)
+        if verified:
+            return verified
     try:
         user = messages[-1]
         review_messages = [*messages[:-1], {"role": "system", "content": REVIEW_POLICY},
@@ -88,7 +96,28 @@ async def refine_reply(llm, messages, draft, *, question, group, bundle, timeout
                 allowed_urls.update(_urls(result.url))
         async with asyncio.timeout(min(8, timeout)):
             candidate = await llm.complete(review_messages, max_tokens=max_tokens, **generation)
-        return _validated_answer(candidate, allowed_urls) or draft
+        revised = _validated_answer(candidate, allowed_urls)
+        if bundle and revised:
+            rows = json.loads(bundle.context())["results"]
+            material = " ".join(str(r["text"]) + " " + str(r["title"]) for r in rows
+                                if r["source"] in bundle.support)
+            evidence = (draft + " " + material).casefold()
+            names = re.findall(r"[《「“]([^》」”]{2,60})[》」”]", revised)
+            if any(value.casefold() not in evidence for value in names):
+                return draft
+            tokens = re.findall(r"\d+(?:[.-]\d+)*|[A-Za-z][A-Za-z0-9_.-]{2,}", revised)
+            if any(t.casefold() not in evidence for t in tokens):
+                return draft
+            # Keep an already grounded short answer when a rewrite adds unsupported new clauses.
+            if len(revised) > len(draft) + 80:
+                return draft
+            # A revision may delete or rephrase claims. Newly introduced Chinese
+            # factual phrases need direct lexical support in the same evidence.
+            novel = {revised[i:i + 4] for i in range(len(revised) - 3)
+                     if re.fullmatch(r"[\u3400-\u9fff]{4}", revised[i:i + 4])}
+            if any(part not in draft and part not in material for part in novel):
+                return draft
+        return revised or draft
     except Exception:
         # A failed optional pass must not discard a completed reply. Cancellation still propagates.
         return draft

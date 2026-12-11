@@ -1,0 +1,504 @@
+"""Black-box contracts for the same native loop used by private and group chat."""
+
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from packages.core.chat import ChatService, ConversationScope
+from packages.core.config import Settings
+from packages.core.cs_memory import CsCoverage
+from packages.core.db import Database
+from packages.core.knowledge import KnowledgeTurn
+from packages.core.websearch import SearchBundle, SearchResult
+
+
+def call(name, args, ident="c1"):
+    return {"type": "function", "id": ident, "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+class Model:
+    def __init__(self, sequence, final="ExampleCam 支持中文。"):
+        self.sequence = list(sequence)
+        self.final = final
+        self.messages = []
+        self.finals = []
+
+    async def complete_message(self, messages, **kwargs):
+        self.messages.append((list(messages), kwargs))
+        return self.sequence.pop(0)
+
+    async def complete(self, messages, **kwargs):
+        self.finals.append(list(messages))
+        return self.final
+
+
+class Search:
+    configured = True
+
+    def __init__(self):
+        self.calls = []
+
+    async def search(self, scope, query):
+        self.calls.append((scope.key, query))
+        row = SearchResult("ExampleCam", "https://example.org/item", "ExampleCam 支持中文。")
+        return SearchBundle(query, (row,))
+
+
+def setup_turn(tmp_path, model, question="ExampleCam 支持中文吗", **changes):
+    cfg = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        bot_qq=8,
+        owner_qq=9,
+        allowed_groups="10,11",
+        llm_model="fixture",
+        llm_base_url="https://example.org",
+        refine_enabled=False,
+    )
+    db = Database(cfg.database_path)
+    service = ChatService(cfg, db, model, search=Search())
+    service.link_reader = SimpleNamespace(read=None)
+    turn = KnowledgeTurn(service, ConversationScope(8, "group", 10), question, CsCoverage(), **changes)
+    return service, turn
+
+
+def messages(turn):
+    return [
+        {"role": "system", "content": "合成角色"},
+        {
+            "role": "user",
+            "content": json.dumps({"speaker_id": 2, "message": turn.question}, ensure_ascii=False),
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "别搜，Python 现在的版本",
+        "不用查当前价格",
+        "搜索一下这句话里的错别字",
+        "帮我翻译这段话",
+        "今晚吃什么",
+        "猎鹰加油！",
+        "早安",
+        "只查本群订阅赛程",
+    ],
+)
+async def test_no_tools_and_no_executor_bypass(tmp_path, text):
+    chat, turn = setup_turn(tmp_path, Model([]), text)
+    assert not await turn.schemas()
+    assert (await turn.dispatch("web_search", {"query": "示例"}))["status"] == "denied"
+    assert not chat.search.calls and not turn.sources
+
+
+@pytest.mark.asyncio
+async def test_source_ids_scope_and_revocation(tmp_path):
+    chat, turn = setup_turn(tmp_path, Model([]))
+    seen = []
+
+    async def read(url):
+        seen.append(url)
+        return SimpleNamespace(text="ExampleCam 支持中文。", truncated=False)
+
+    chat.link_reader.read = read
+    args = {"source_id": 1}
+    assert (await turn.dispatch("read_webpage", args))["status"] == "source_not_available"
+    await turn.dispatch("web_search", {"query": "ExampleCam 文档"})
+    assert (await turn.dispatch("read_webpage", args))["results"][0]["source"] == 1
+    other = KnowledgeTurn(chat, ConversationScope(8, "group", 11), turn.question, CsCoverage())
+    assert (await other.dispatch("read_webpage", args))["status"] == "source_not_available"
+    chat.db.set_state("access", "groups", [11])
+    assert (await turn.dispatch("read_webpage", args))["status"] == "denied"
+    assert seen == ["https://example.org/item"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "q",
+    [
+        "合成成员 电话",
+        "我的邮件内容",
+        "群号 " + "7" * 8,
+        "https://example.org/login",
+        "/home/" + "example-user/fixture",
+        "name@example.com",
+        "token=private-test-value",
+    ],
+)
+async def test_reject_private_tool_arguments(tmp_path, q):
+    chat, turn = setup_turn(tmp_path, Model([]), names=("合成成员",))
+    result = await turn.dispatch("web_search", {"query": q})
+    assert result["gap"] == "public_query_required" and not chat.search.calls
+
+
+@pytest.mark.asyncio
+async def test_clean_final_attaches_only_group_scoped_evidence_and_actual_source(tmp_path):
+    m = Model(
+        [{"role": "assistant", "tool_calls": [call("web_search", {"query": "ExampleCam 文档"})]}],
+        "支持。[[sources:1]]",
+    )
+    _, turn = setup_turn(tmp_path, m, "ExampleCam 支持中文吗，给我来源")
+    result = await turn.run(messages(turn), {})
+    assert result.state == "grounded" and result.used
+    assert "https://example.org/item" in result.text and "[[sources" not in result.text
+    assert not any("tool_calls" in n or n["role"] == "tool" for n in m.finals[0])
+    final_user = json.loads(m.finals[0][-1]["content"])
+    assert final_user["speaker_id"] == 2 and final_user["web_search_results"]["results"][0]["source"] == 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_parallel_overage_and_duplicate_entries_do_not_fetch(tmp_path):
+    seq = {
+        "role": "assistant",
+        "tool_calls": [
+            call("web_search", {"query": "ExampleCam", "group_id": 99}),
+            call("read_webpage", {"source_id": 42}, "b"),
+            call("web_search", {"query": "should never leave"}, "c"),
+        ],
+    }
+    m = Model([seq])
+    chat, turn = setup_turn(tmp_path, m)
+    answer = await turn.run(messages(turn), {})
+    assert answer.text and answer.state == "unverified" and not chat.search.calls and turn.count == 2
+    await turn.dispatch("web_search", {"query": "ExampleCam 文档"})
+    assert (await turn.dispatch("web_search", {"query": "ExampleCam  文档"}))["gap"] == "duplicate_query"
+    assert len(chat.search.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["", None, '{"tool_calls":[]}', "<tool_call>bad", "web_search(x)"])
+async def test_no_empty_or_tool_protocol_as_reply(tmp_path, raw):
+    m = Model([{"content": raw}, {"content": raw}])
+    _, turn = setup_turn(tmp_path, m)
+    answer = await turn.run(messages(turn), {})
+    assert answer.text and answer.text != raw and "tool_call" not in answer.text
+
+
+@pytest.mark.asyncio
+async def test_timeout_has_nonempty_answer_and_no_supported_evidence(tmp_path):
+    m = Model(
+        [
+            {"role": "assistant", "tool_calls": [call("web_search", {"query": "ExampleCam"})]},
+            {"role": "assistant", "tool_calls": [call("web_search", {"query": "ExampleCam 文档"}, "b")]},
+        ]
+    )
+    chat, turn = setup_turn(tmp_path, m)
+
+    async def timed_out(*a, **kw):
+        raise TimeoutError
+
+    chat.search.search = timed_out
+    answer = await turn.run(messages(turn), {})
+    assert answer.text and answer.state == "unverified" and turn.count == 2
+
+
+def test_older_edition_and_wrong_division_cannot_support_current_qualification():
+    from datetime import date
+    from packages.core.search_evidence import assess
+
+    q = "猎鹰本届新加坡 Major 晋级了吗？"
+    row = SearchResult(
+        "Falcons eliminated at PGL Singapore Major",
+        "https://example.org/f",
+        "Falcons were eliminated in Singapore Major Stage 3.",
+        "2026-12-05",
+    )
+    assert assess("猎鹰", q, (row,), today=date(2026, 12, 11)).state == "grounded"
+    assert assess("猎鹰", q, (replace(row, date="2026-06-05"),), today=date(2026, 12, 11)).state != "grounded"
+    assert (
+        assess("猎鹰", q, (replace(row, title="Dota 2 Singapore Major"),), today=date(2026, 12, 11)).state
+        != "grounded"
+    )
+
+
+def test_verified_result_footer_is_not_an_error():
+    from packages.core.hltv_mcp_client import has_tool_records
+
+    footer = "HLTV · 本群订阅的最近 30 天战报（- 表示未确认/未收录）"
+    assert has_tool_records("hltv_results", "HLTV · 赛果\nAurora vs Falcons 2–1\n比赛 ID 2400785\n" + footer)
+    assert not has_tool_records("hltv_results", "HLTV · 赛果\n" + footer)
+
+
+@pytest.mark.parametrize(
+    "shape,ending,confirmed",
+    [
+        ("series", "", True),
+        ("series", "？", True),
+        ("map", "", False),
+        ("upper", "", False),
+        ("empty", "", False),
+    ],
+)
+def test_group_local_terminal_facts_require_matching_edition_scope_and_terminal_series(
+    tmp_path, shape, ending, confirmed
+):
+    from datetime import datetime
+    from packages.core.cs_results import CsResults
+    from packages.core.cs_memory import load_cs_coverage
+    from scripts.eval_cs_context import QUESTION, seed
+
+    chat, _ = setup_turn(tmp_path, Model([]))
+    service = CsResults(chat.settings, chat.db)
+    chat.db.set_state("features", "cs", True)
+    epoch = datetime.fromisoformat("2026-12-11T12:00:00+08:00").timestamp()
+    seed(service, chat.db, shape, epoch, group=10)
+
+    def coverage(group, question):
+        return load_cs_coverage(service, ConversationScope(8, "group", group), question, now=epoch)
+
+    got = coverage(10, QUESTION + ending)
+    assert bool(got.fact) == confirmed
+    if confirmed:
+        assert (got.match["match_id"], got.team_id, got.match["event_id"]) == (2400785, 88, 9001)
+        assert all(x in got.fact for x in ("12 月 5 日", "1–2", "Aurora", "1 胜 3 负", "出局"))
+    assert not coverage(11, QUESTION).fact
+    assert not coverage(10, "猎鹰这次科隆Major还能夺冠吗").fact
+    assert not coverage(10, "猎鹰 Dota 2 这届Major还能夺冠吗").fact
+
+
+@pytest.mark.asyncio
+async def test_unseen_url_never_reaches_reader_even_if_model_requests_it(tmp_path):
+    m = Model(
+        [
+            {"role": "assistant", "tool_calls": [call("read_webpage", {"source_id": "https://example.org"})]},
+            {"role": "assistant", "tool_calls": [call("read_webpage", {"source_id": 25}, "next")]},
+        ]
+    )
+    chat, turn = setup_turn(tmp_path, m)
+
+    class Reader:
+        async def read(self, url):
+            pytest.fail("unissued capability")
+
+    chat.link_reader = Reader()
+    reply = await turn.run(messages(turn), {})
+    assert reply.text and not chat.search.calls and reply.state == "unverified"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_and_older_group_messages_never_become_public_queries(tmp_path):
+    _, turn = setup_turn(tmp_path, Model([]), context=("群友说我们散场后去他家",))
+    assert turn.safe_query("群友说我们散场后去他家") is None
+    assert turn.safe_query("ExampleCam X100 发售日期") == "ExampleCam X100 发售日期"
+
+
+def test_capacity_uses_published_maximum_and_never_promotes_a_mod_cap():
+    from packages.core.search_evidence import supported_player_limit
+
+    row = SearchResult(
+        "Example Game", "https://store.steampowered.com/app/1/", "Play online with up to six players."
+    )
+    assert "6 人" in supported_player_limit("能四个人联机吗", [row], (1,))
+    assert not supported_player_limit(
+        "能四个人联机吗", [replace(row, text="Mods allow up to 16 players.")], (1,)
+    )
+
+
+@pytest.mark.asyncio
+async def test_group_source_cannot_be_read_after_access_is_revoked(tmp_path):
+    chat, turn = setup_turn(tmp_path, Model([]))
+    turn.authorize = lambda: True
+    await turn.dispatch("web_search", {"query": "ExampleCam 文档"})
+    turn.authorize = lambda: False
+    assert (await turn.dispatch("read_webpage", {"source_id": 1}))["status"] == "denied"
+
+
+def test_declares_current_office_without_exporting_a_private_turn():
+    from packages.core.knowledge import public_topic
+
+    assert (
+        public_topic("联合国秘书长的继任者已经确定了吗", "UN Secretary-General selection") == "联合国秘书长"
+    )
+    assert "帮我" not in public_topic("帮我联网查图里相机的最新价格", "相机 X100 最新价格")
+
+
+@pytest.mark.asyncio
+async def test_requested_sources_recover_real_event_date_if_model_omits_marker(tmp_path):
+    m = Model(
+        [{"role": "assistant", "tool_calls": [call("web_search", {"query": "ExampleCam 正式发布"})]}],
+        "2026 年 12 月 8 日发布。来源：项目说明。",
+    )
+    chat, turn = setup_turn(tmp_path, m, "ExampleCam 正式发布日期是哪天，给我来源")
+
+    async def search(scope, query):
+        return SearchBundle(
+            query,
+            (
+                SearchResult("ExampleCam", "https://publisher.org/releases", "Release date: Dec. 8, 2026."),
+                SearchResult("ExampleCam", "https://other.org/guide", "2026-12-01 预告发布。"),
+            ),
+        )
+
+    chat.search.search = search
+    result = await turn.run(messages(turn), {})
+    assert result.text.count("https://") == 1 and "https://publisher.org/releases" in result.text
+    assert "https://other.org" not in result.text and result.text.count("来源：") == 1
+
+
+def test_web_terminal_fact_keeps_swiss_record_separate_from_match_score():
+    from datetime import date
+    from packages.core.competition import confirmed_elimination
+
+    q = "猎鹰本届新加坡Major能夺冠吗"
+    row = SearchResult(
+        "猎鹰新加坡 Major 出局",
+        "https://example.org/current",
+        "Falcons 以1-2不敌Aurora，被淘汰；瑞士轮1胜3负。",
+        "2026-12-05",
+    )
+    fact, ids = confirmed_elimination(q, "猎鹰", (row,), (1,), event="", today=date(2026, 12, 11))
+    assert ids == (1,) and "已" in fact and "出局" in fact and "1–3 输给" not in fact
+    old = replace(row, title="科隆 Major 猎鹰出局", date="2026-06-21")
+    assert not confirmed_elimination(q, "猎鹰", (old,), (1,), event="", today=date(2026, 12, 11))[0]
+
+
+@pytest.mark.asyncio
+async def test_parallel_hltv_requests_cannot_consume_the_web_fallback(tmp_path):
+    q = "优先 HLTV 工具查猎鹰本届新加坡Major还能夺冠吗"
+    m = Model(
+        [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    call("hltv_results", {"team": "Falcons"}, "a"),
+                    call("hltv_results", {"team": "猎鹰"}, "b"),
+                ],
+            },
+            {
+                "role": "assistant",
+                "tool_calls": [call("web_search", {"query": "Team Falcons Major results"}, "c")],
+            },
+        ]
+    )
+    chat, turn = setup_turn(tmp_path, m, q)
+    chat.db.set_state("features", "cs", True)
+
+    class MCP:
+        enabled = True
+        calls = 0
+
+        async def tools(self):
+            return [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "hltv_results",
+                        "parameters": {"type": "object", "properties": {"team": {"type": "string"}}},
+                    },
+                }
+            ]
+
+        async def call(self, *a, **k):
+            self.calls += 1
+            return "本群没有已收录的相关记录。"
+
+    class Web:
+        configured = True
+        calls = 0
+
+        async def search(self, scope, query):
+            self.calls += 1
+            return SearchBundle(
+                query,
+                (
+                    SearchResult(
+                        "PGL Major Singapore: Falcons eliminated",
+                        "https://example.org/series",
+                        "Falcons were eliminated from PGL Major Singapore Stage 3.",
+                        turn.today.date().isoformat(),
+                    ),
+                ),
+            )
+
+    chat.hltv_mcp, chat.search = MCP(), Web()
+    result = await turn.run(messages(turn), {})
+    assert (chat.hltv_mcp.calls, chat.search.calls, turn.count) == (1, 1, 2)
+    assert result.source == "web" and "出局" in result.text
+
+
+def test_release_date_is_specific_to_version_and_publisher():
+    from packages.core.search_evidence import confirmed_release_date
+
+    row = SearchResult(
+        "Python 3.13.9",
+        "https://www.python.org/downloads/release/python-3139/",
+        "Release date: Oct. 14, 2025. See also the 3.13.8 notes.",
+    )
+    q = "Python 3.13.9 正式发布日期是哪天？"
+    fact, sources = confirmed_release_date(q, (row,), (1,))
+    assert "2025 年 10 月 14 日" in fact and sources == (1,)
+    assert confirmed_release_date("Python 3.13.8 哪天发布", (row,), (1,)) == ("", ())
+    assert confirmed_release_date(q, (replace(row, url="https://example.org/reprint"),), (1,)) == ("", ())
+    assert confirmed_release_date(q, (replace(row, text="预计于 2025 年 10 月 14 日发布"),), (1,)) == ("", ())
+
+
+def test_official_exact_release_and_mod_page_do_not_override_publisher(tmp_path):
+    from datetime import date
+    from packages.core.search_evidence import released_version, supported_player_limit
+
+    page = SimpleNamespace(
+        url="https://www.python.org/doc/versions/",
+        text=("Python 3.18.9, released on 9 March 2030\nPython 3.18.4, released on 8 March 2030"),
+    )
+    assert released_version(page, "Python 3.18.4 哪天发布", date(2030, 4, 1)) == ("3.18.4", "2030-03-08")
+    assert released_version(page, "Python 3.18.2 哪天发布", date(2030, 4, 1)) is None
+    store = SearchResult(
+        "Store listing", "https://store.steampowered.com/app/2/", "原版最多4名玩家一起合作。"
+    )
+    mod = SearchResult("Example 游戏移除人数上限MOD", "https://mods.example.net/item", "最多支持16名玩家。")
+    assert "4 人" in supported_player_limit("可以四个人联机吗", (mod, store), (1, 2))
+
+
+def test_social_one_pass_keeps_advice_without_inventing_present_conditions():
+    from packages.core.knowledge import social_body
+
+    assert social_body("先坐下歇会儿吧。冬天这个点天都黑透了，路上注意点。") == "先坐下歇会儿吧。路上注意点。"
+    assert social_body("冰箱里好像还有鸡蛋，炒个饭怎么样？") == "炒个饭怎么样？"
+    assert social_body("要是冰箱里还有鸡蛋，炒饭也行。") == "要是冰箱里还有鸡蛋，炒饭也行。"
+    assert "[[qq:微笑]]" in social_body("先歇会儿[[qq:微笑]]。")
+
+
+@pytest.mark.asyncio
+async def test_timed_out_index_reserves_second_action_for_live_release_catalog(tmp_path):
+    m = Model(
+        [{"role": "assistant", "tool_calls": [call("web_search", {"query": "Python 3.15 latest patch"})]}]
+    )
+    chat, turn = setup_turn(tmp_path, m, "Python 3.15 最新补丁是什么")
+
+    async def timeout(*args, **kwargs):
+        raise TimeoutError
+
+    seen = []
+
+    async def catalog(url):
+        seen.append(url)
+        return SimpleNamespace(
+            url=url, title="Python versions", text="Python 3.15.3, released on 8 December 2026"
+        )
+
+    chat.search.search = timeout
+    chat.link_reader.read = catalog
+    turn.today = turn.today.replace(year=2026, month=12, day=11)
+    result = await turn.run(messages(turn), {})
+    assert result.state == "grounded" and "3.15.3" in result.text
+    assert seen == ["https://www.python.org/doc/versions/"] and turn.count == 2
+
+
+def test_public_office_name_is_attested_by_independent_role_statements():
+    from packages.core.search_evidence import documented_office_holder
+
+    row = SearchResult(
+        "机构秘书长叶某·林某出席活动", "https://one.org/role", "本周机构秘书长叶某·林某表示将出席。"
+    )
+    bundle = SearchBundle(
+        "机构秘书长",
+        (row, replace(row, url="https://other.net/interview")),
+        support=(1, 2),
+        topic="机构秘书长",
+    )
+    assert documented_office_holder(bundle, "机构的现任秘书长叫什么？")[0] == "叶某·林某。"
+    assert documented_office_holder(replace(bundle, support=(1,)), "机构的现任秘书长叫什么？") == ("", ())

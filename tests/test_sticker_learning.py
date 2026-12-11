@@ -342,16 +342,12 @@ async def test_chat_and_web_stickers_preserve_short_reply_and_block_serious_turn
     service.clock.add(VISION_INTERVAL)
     await service.tick()
 
-    async def no_search(*args, **kwargs):
-        return None, None
-
     calls = []
 
     async def answer(messages, scope, generation, *, role_reminder):
         calls.append(messages)
         return "哼[[qq:偷笑]]，我知道啦。\n[[表情:开心]]"
 
-    monkeypatch.setattr(router.chat, "_prepare_search", no_search)
     monkeypatch.setattr(router.chat, "_answer", answer)
     for prompt in ("哈哈，请解释 Docker 报错。", "哈哈，我朋友出事故了。", "如何修复蓝屏？"):
         assert await router.handle(owner(prompt)) == "哼，我知道啦。"

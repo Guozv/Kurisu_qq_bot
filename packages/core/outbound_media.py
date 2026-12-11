@@ -126,7 +126,7 @@ def sticker_prompt(labels: tuple[str, ...], *, inline=False, text="") -> str:
         elif loud:
             lines.append(f"这句可以先甩个反应图接梗，选图时首行写 [[表情包:前:{before}]]，再说你的吐槽。要是文字就能接住，这一轮就纯文字。")
     if inline and teased and not (loud or milestone or goodnight):
-        lines.append("这句本来就带了打趣，反问或找补已经说得出那层语气，就留纯文字。只有那点没说出口的小尴尬才需内联小脸，不上大图。")
+        lines.append("这句带着打趣。被当面说中而嘴硬时，可以用一个小脸补那点尴尬；话里已经带笑就用文字。不上大图。")
     return "\n".join(lines) + "\n两个标记不叠，正文照常写。严肃、技术、事实或指定格式全用纯文字。"
 
 

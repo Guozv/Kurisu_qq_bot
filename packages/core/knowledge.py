@@ -27,7 +27,7 @@ from packages.core.link_intent import LinkIntentError, normalize_link_url
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.llm import LLMUnavailable
 from packages.core.outbound_media import sticker_chat_ok, strip_reply_controls
-from packages.core.personas import KURISU_FACT_REMINDER, quiet_company, self_contained_example
+from packages.core.personas import KURISU_FACT_REMINDER, casual_reply, company_reply, quiet_company, self_contained_example
 from packages.core.qq_commands import retired_search_command
 from packages.core.search_evidence import (
     NAME_POLICY,
@@ -351,6 +351,7 @@ class KnowledgeTurn:
             or LOCAL_EDIT.search(question) or PRIVATE_SUBJECT.search(question)
         )
         self.local_only = bool(LOCAL_RECORD.search(question))
+        self.company = quiet_company(question)
         self.social = simple_chat(question)
         self.meal_choice = bool(MEAL_CHOICE.search(question))
         self.farewell = bool(FAREWELL.fullmatch(question.strip()))
@@ -394,6 +395,8 @@ class KnowledgeTurn:
         return bool(self.chat.db.get_state("features", name, default))
 
     def permitted(self):
+        if self.voice_enabled and self.company and not (self.risk or self.observation):
+            return False
         if self.authorize is not None and not self.authorize():
             return False
         if (
@@ -480,7 +483,7 @@ class KnowledgeTurn:
 
     def policy(self):
         if self.duel == "prediction":
-            return "问看法就自然亮出自己的选择，可以说我押哪队。成绩由程序附在正文，不推断状态或比分。"
+            return "先选一边，说自己的看法。只有队名就凭直觉押；有已核实的成绩可以顺口带一句。别编近况，不用写注释。"
         if self.local_only:
             return "只用本群记录。有哪一项就答哪一项，不访问外部工具。"
         if not self.allowed:
@@ -893,10 +896,8 @@ class KnowledgeTurn:
             # A standalone goodbye has no past exchange to tease the speaker about.
             text = social_body(text, self.question if self.voice_enabled else "",
                                farewell=self.voice_enabled and self.farewell and not (self.private_fragments or self.context))
-        if self.voice_enabled and not self.count and not self.risk and quiet_company(self.question) and re.search(
-            r"我(?:就|会|也|一直|只)?(?:在这(?:里|儿)?|陪你)?坐着|(?:可以|干脆|懒得|我就)不理你|别来烦|没救|无可救药|矫情|活该|灯我(?:给你)?留着|我.{0,6}(?:留盏灯|倒杯水|把灯调暗)|我.{0,12}(?:正好|正在|还要).{0,12}(?:整理?数据|实验|写报告)|我这边正好也有", text
-        ):
-            text = "你要是不想说话，咱们就安静待会儿呗。"
+        if self.voice_enabled and self.company and not (self.observation or self.risk):
+            text = company_reply(text)
         if (self.voice_enabled and self.allowed and not (self.count or self.risk or self.observation or self.recall or self.coverage.context)
                 and sticker_chat_ok(self.question) and not re.search(r"只回|只发|只说|照抄|照念|逐字|原文|引用|标点|复述|翻译|格式", self.question)):
             # Touch only a conversational lead-in. Preserve quotes, code, evidence and decoration positions.
@@ -905,7 +906,8 @@ class KnowledgeTurn:
                 r"(?P<lead>在|行|好|去吧|给我|不忙|可以|嗯|哦|坐着吧|说吧|念吧)。(?!$)",
                 r"\g<tag>\g<lead>，", text, count=1,
             )
-            if re.match(r"克里斯蒂娜[，,。！？!?、~～：:\s]", self.question):
+            text = casual_reply(text, self.question, self.context)
+            if re.match(r"克里斯蒂娜[，,。！？!?、…~～：:\s]", self.question):
                 text = re.sub(r"^((?:(?:都说了|明明|我明明|我的名字|我)[，, ]*)?(?:是|叫))克里斯蒂娜", r"\1红莉栖", text)
             if re.search(r"听我(?:念|读)|念.{0,6}台词|读给你听", self.question):
                 text = re.sub(r"(?<=[呀呗吧啦了])[，,]我(?:这边)?(?:在听|听着)(?:呢|呀|啦)?(?=[，,。！!?？]|$)", "", text)
@@ -938,15 +940,17 @@ class KnowledgeTurn:
         if self.duel == "prediction" and not (self.observation or self.recall):
             from packages.core.cs_prediction import pick_text
 
-            text = pick_text(text, self.duel_teams)
             fact = self.form_fact
-            if fact and (self.authorize is None or self.authorize()):
+            if fact:
                 feature = "websearch" if self.form_source == "web" else "cs"
-                if self.feature(feature, getattr(self.chat.settings, feature + "_enabled")):
-                    text += fact.sentence
-                    if self.want_links:
-                        text += "\n" + fact.source
-                    state, source, as_of = "grounded", self.form_source, fact.day
+                if ((self.authorize is not None and not self.authorize())
+                        or not self.feature(feature, getattr(self.chat.settings, feature + "_enabled"))):
+                    fact = None
+            text = pick_text(text, self.duel_teams, fact, self.today.date()) or "刚才那句没说清选哪边。"
+            if fact:
+                if self.want_links:
+                    text += "\n" + fact.source
+                state, source, as_of = "grounded", self.form_source, fact.day
         return TurnReply(
             text or self.fallback(),
             state,
@@ -1069,6 +1073,22 @@ class KnowledgeTurn:
                 text = await self.chat._answer(initial, self.scope, gen, role_reminder=role_reminder)
             except (LLMUnavailable, TimeoutError):
                 text = "刚才那句没接上，你再说一遍呗？"
+            if self.duel == "prediction" and not (self.observation or self.recall):
+                from packages.core.cs_prediction import selected_pick
+                if not selected_pick(text, self.duel_teams)[0]:
+                    choices = "、".join(team[0] for team in self.duel_teams)
+                    try:
+                        async with asyncio.timeout(remaining(4.0, .3)):
+                            label = await self.chat.llm.complete([
+                                {"role":"system","content": "下文是预测草稿，仅回它明确选择的一个队名，勿改选。"
+                                 "只有草稿没有表态时才自行选一队。有效队名：" + choices},
+                                {"role":"user","content": text[:400]}], max_tokens=28, **gen)
+                        for team in self.duel_teams:
+                            if label.strip().strip("。.!！").casefold() in {v.casefold() for v in team}:
+                                text = "我押" + team[-1] + "。"
+                                break
+                    except (LLMUnavailable, TimeoutError):
+                        pass
             if self.risk and self.duel != "prediction" and not (
                 self.local_followup or self.coverage.fact or self.coverage.status == "covered"
             ):

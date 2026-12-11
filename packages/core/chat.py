@@ -26,12 +26,12 @@ from packages.core.group_view import GroupView, RULES
 from packages.core.personas import (
     code_review_hint,
     KURISU_COMPANY_REMINDER,
+    KURISU_COMPANY_PROMPT,
     turn_role_cue,
     group_role_reminder,
     group_system_prompt,
     private_role_reminder,
     private_system_prompt,
-    quiet_company,
     self_contained_example,
 )
 
@@ -219,6 +219,10 @@ class ChatService:
             current = GroupLine(user_id, name[:100], effective)
             system_prompt = (private_system_prompt(self.settings) if scope.kind == "private"
                              else group_system_prompt(self.settings))
+            reminder = (private_role_reminder(self.settings) if scope.kind == "private"
+                        else group_role_reminder(self.settings))
+            if reminder and turn.company and not (turn.risk or turn.observation):
+                system_prompt = KURISU_COMPANY_PROMPT
             messages = [{"role": "system", "content": system_prompt}]
             if summary:
                 memory = (group_view.summary(summary, effective) if group_view else
@@ -260,10 +264,8 @@ class ChatService:
             if (not sticker_chat_ok(effective) or cs_context or turn.duel
                     or ((prepared is not None or attachment_context) and not text_quote_only)):
                 sticker_labels, inline_faces = (), False
-            reminder = (private_role_reminder(self.settings) if scope.kind == "private"
-                        else group_role_reminder(self.settings))
             review_example = bool(reminder and self_contained_example(effective))
-            if reminder and quiet_company(effective):
+            if reminder and turn.company:
                 reminder = KURISU_COMPANY_REMINDER
             elif review_example:
                 reminder = code_review_hint(effective)
@@ -281,7 +283,7 @@ class ChatService:
             if result.used:
                 sticker_labels, inline_faces = (), False
             review_seconds = self.settings.refine_timeout_seconds if review_example else 2
-            if (not result.used and not turn.duel and not turn.risk and not turn.social
+            if (not result.used and not turn.duel and not turn.risk and not turn.social and not (turn.company and reminder)
                     and self.db.get_state("features","refine",self.settings.refine_enabled)
                     and (review_example or needs_refinement(effective,answer,has_images=bool(images),searched=False))
                     and remaining(review_seconds,.3) >= .25):

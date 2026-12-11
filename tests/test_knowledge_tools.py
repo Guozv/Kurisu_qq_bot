@@ -571,8 +571,9 @@ async def test_explicit_request_for_company_does_not_get_a_rejection_or_invented
     model = Model([], final="我这边正好也有些数据要整，可以不理你。")
     chat = ChatService(s, Database(s.database_path), model)
     reply = await chat.reply(ConversationScope(8, "private", 9), 9, "小鱼", "别教我，陪我坐会儿就好。")
-    assert reply == "你要是不想说话，咱们就安静待会儿呗。"
-    assert "想缓一缓" in model.finals[0][-2]["content"]
+    assert reply == "好，那就一起待一会儿。"
+    assert "不追问，不支招" in model.finals[0][-2]["content"]
+    assert "对照组" not in model.finals[0][0]["content"]
 
 @pytest.mark.parametrize(("question","draft","expected"), [
     ("忙吗？", "在。你说呀", "在，你说呀"),

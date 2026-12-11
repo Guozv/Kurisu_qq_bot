@@ -13,6 +13,7 @@ import httpx
 
 from packages.core.config import Settings
 from packages.core.db import Database
+from .board import SCHEMA as BOARD_SCHEMA
 from .intros import GameIntros
 from .catalog import SteamRateLimitWait, retry_after_seconds
 from .pricing import classify_price, money, price_cents
@@ -86,7 +87,7 @@ class SteamService:
         self.settings = settings
         self.db = db
         self.client = client
-        self.db.execute_script(SCHEMA)
+        self.db.execute_script(SCHEMA + BOARD_SCHEMA)
         self.intros = intros or GameIntros(settings, db)
         self.queries = SteamQueries(settings, db, self.intros, client)
         if isinstance(self.intros, GameIntros):

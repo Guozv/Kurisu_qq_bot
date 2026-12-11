@@ -182,7 +182,7 @@ def guide(router, req, argument):
 
         native = (
             USAGE
-            + "\n示例：#steam 史低 1245620；#steam 优惠 预算100 中文；#steam 新游。\n价格范围为Steam国区人民币，群里结果以合并转发发送。"
+            + "\n示例：#steam 史低 1245620；#steam 优惠 预算100 中文；#steam 新游。\n价格范围为Steam国区人民币，优惠和史低用单张六列图，查单款直接发详情。"
         )
     if plugin.name == "example":
         native = "#ping — 检查机器人是否能正常回复；收到 pong 表示命令入口正常。群内请 @机器人后发送。"

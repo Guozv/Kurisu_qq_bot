@@ -4,6 +4,7 @@ import time
 from packages.core.config import Settings
 from packages.core.worker import serve
 from services.steam_notifier import SteamService
+from services.steam_notifier.board_data import publish_if_due
 
 
 def task(settings, db):
@@ -13,6 +14,8 @@ def task(settings, db):
         status = await service.tick()
         if status in {"ok", "awaiting_configuration", "rate_limited"}:
             catalog = await service.queries.warm()
+            if catalog in {"ok", "partial"}:
+                await publish_if_due(service)
             if catalog in {"disabled", "not_configured"}:
                 db.set_state("health", "steam_catalog", {"at": time.time(), "status": catalog})
         else:

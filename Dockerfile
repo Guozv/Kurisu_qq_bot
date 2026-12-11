@@ -13,4 +13,5 @@ COPY apps ./apps
 COPY services ./services
 COPY packages ./packages
 COPY scripts ./scripts
+RUN python -c "from services.steam_notifier.cards import check_font; check_font()"
 CMD ["python", "-m", "apps.qqbot"]

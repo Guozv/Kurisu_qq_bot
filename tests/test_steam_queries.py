@@ -497,19 +497,16 @@ async def test_public_search_reviews_work_when_review_endpoint_redirects(world):
     assert not any(request.url.path.startswith("/appreviews/") for request in api.calls)
 
 
-async def test_real_router_entrypoints_group_forward_private_text_and_blacklist(world):
+async def test_real_router_entrypoints_group_and_private_short_detail(world):
     settings, db, _, service, _ = world
     router = Router(settings, db)
     router.steam = service
-    req = Request(800, 901, "group", 100, "#steam 史低 101", addressed=False, message_id=33)
-    assert await router.handle(req) is None
-    assert await router.handle(req) is None
+    for user, kind, target in [(901, "group", 100), (900, "private", 900)]:
+        answer = await router.handle(Request(800, user, kind, target, "#steam 史低 101", addressed=False))
+        assert "¥10.00" in answer and "https://steamdb.info/app/101/" in answer
+        assert 2 <= len(answer.splitlines()) <= 3
     with db.transaction() as conn:
-        rows = conn.execute("SELECT * FROM outbox WHERE dedupe_key LIKE 'steam:query:%'").fetchall()
-    assert len(rows) == 1 and rows[0]["message_format"] == "forward"
-    assert "¥10.00" in json.loads(rows[0]["body"])["nodes"][0]
-    answer = await router.handle(Request(800, 900, "private", 900, "#steam 查询 101"))
-    assert "史低" in answer and "¥10.00" in answer
+        assert conn.execute("SELECT count(*) FROM outbox WHERE dedupe_key LIKE 'steam:query:%'").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("scope,user_id", [(ConversationScope(801, "private", 900), 900),

@@ -212,7 +212,7 @@ async def test_pending_download_notification_checks_original_requester(router, f
     assert router.blacklist.notification_allowed(f"{feature}:999999999999999999:result:test", 100)
 
 
-async def test_blocklist_added_during_steam_preparation_prevents_enqueue(router):
+async def test_blocklist_added_during_steam_preparation_prevents_enqueue(router, monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def slow_query(*args):
@@ -220,8 +220,8 @@ async def test_blocklist_added_during_steam_preparation_prevents_enqueue(router)
         await release.wait()
         return SteamResult("test", [{"title": "test"}])
 
-    router.steam.queries.query = slow_query
-    task = asyncio.create_task(router.handle(group("#steam")))
+    monkeypatch.setattr("apps.qqbot.plugins.steam.cold_lookup", slow_query)
+    task = asyncio.create_task(router.handle(group("#steam 101")))
     await asyncio.wait_for(entered.wait(), 1)
     await router.handle(private("#blacklist add 901"))
     release.set()

@@ -196,6 +196,7 @@ class MediaReply:
     face_id: int | None = None
     position: str = "after"
     inline: tuple[InlineFace, ...] = ()
+    rejected_text: str = ""
 
     def __post_init__(self):
         if not isinstance(self.text, str):
@@ -272,6 +273,16 @@ class OutboundPart:
     media: bool = False
     optional: bool = False
     body: bool = True
+
+
+def rejected_image_fallback(answer, part, error):
+    """Only a definitive OneBot rejection can authorize a second, text-only send."""
+    from nonebot.adapters.onebot.v11.exception import ActionFailed
+    if (isinstance(error, ActionFailed) and error.info.get("status") == "failed"
+            and type(error.info.get("retcode")) is int and error.info["retcode"] != 0 and part.media
+            and isinstance(answer, MediaReply) and answer.rejected_text):
+        return outbound_plan(answer.rejected_text)
+    return []
 
 
 def outbound_plan(reply: str | MediaReply) -> list[OutboundPart]:

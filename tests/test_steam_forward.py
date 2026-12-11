@@ -13,7 +13,6 @@ from packages.core.db import Database
 from packages.core.napcat import NapCatClient
 from packages.core.notifications import Dispatcher
 from services.steam_notifier import SteamService
-from services.steam_notifier.queries import SteamResult
 
 NOW = datetime.now(UTC)
 
@@ -121,27 +120,29 @@ async def test_long_new_low_bulletins_split_only_between_games_and_keep_valid_js
     ("#steam\t游戏1", 1), ("#steam\n游戏1", 1), ("#steam\u3000游戏1", 1),
     ("#steam 查询", 2), ("#steam 查询 游戏1", 1), ("#steam 查询\t游戏1", 1),
 ])
-async def test_group_query_is_enqueued_and_deduplicated_while_private_query_returns_text(tmp_path, command, node_count):
+async def test_group_and_private_queries_reply_directly_without_queuing(tmp_path, command, node_count, monkeypatch):
     settings, db, _, service = setup(tmp_path)
-    await service.tick(NOW)
     router = Router(settings, db)
     router.steam = service
+    from packages.core.outbound_media import MediaReply
+    from services.steam_notifier.board import Board
 
-    async def query(request):
-        rows = service.cached(query=request.selector)
-        games = [{**row, "appid": index + 1, "positive": 900, "review_count": 1000,
-                  "free": False, "historical_low_at": None} for index, row in enumerate(rows)]
-        return SteamResult("Steam 国区查询", games)
+    def prepared(self, query):
+        if query.mode == "lookup":
+            assert query.selector == "游戏1"
+            return "游戏1 ¥100.00"
+        return MediaReply(text="本期 2 款", image=b"png")
 
-    service.queries.query = query
+    monkeypatch.setattr(Board, "respond", prepared)
     request = Request(800, 901, "group", 100, command, addressed=False, message_id=123, message_time=1000)
-    assert await router.handle(request) is None
-    assert await router.handle(request) is None
-    rows = queued(db, "steam:query:%")
-    assert len(rows) == 1 and rows[0]["message_format"] == "forward"
-    assert len(json.loads(rows[0]["body"])["nodes"]) == node_count
+    answer = await router.handle(request)
+    if node_count == 2:
+        assert isinstance(answer, MediaReply) and answer.image
+    else:
+        assert answer == "游戏1 ¥100.00"
+    assert not queued(db, "steam:query:%")
     answer = await router.handle(Request(800, 900, "private", 900, "#steam"))
-    assert "探索地图" in answer and "¥100.00" in answer
+    assert isinstance(answer, MediaReply) and "2 款" in answer.text
 
 
 @pytest.mark.parametrize("text", ["/steamx", "//steam", "steam", "大家看看 #steam", "/help", "#status", "#feature steam off"])

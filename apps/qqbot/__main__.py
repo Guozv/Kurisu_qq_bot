@@ -18,7 +18,7 @@ from packages.core.notifications import Dispatcher
 from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
 from packages.core.media import extract_media
 from packages.core.message_images import CHAT_SEGMENT_TYPES, extract_message_links, plain_quote_text
-from packages.core.outbound_media import outbound_plan
+from packages.core.outbound_media import outbound_plan, rejected_image_fallback
 from packages.core.qq_probe import probe
 
 
@@ -149,6 +149,15 @@ def main():
                     quoted |= quote
                     parts_sent += 1
                 except Exception as exc:
+                    fallbacks = rejected_image_fallback(answer, part, exc)
+                    if fallbacks:
+                        for fallback in fallbacks:
+                            if not router._permitted(req):
+                                return
+                            await bot.send(event, fallback.message, reply_message=quote, at_sender=quote)
+                            quote = False
+                        parts_sent += 1
+                        continue
                     if not part.optional:
                         raise
                     # Never retry an uncertain image send. A failed optional

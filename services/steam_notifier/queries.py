@@ -27,7 +27,9 @@ GENRES = {"动作": "1", "action": "1", "策略": "2", "strategy": "2",
 USAGE = ("#steam 史低 游戏名、AppID或Steam链接\n#steam 史低 — 当前史低精选\n"
          "#steam 优惠 — 好评折扣推荐\n#steam 新游 — 近30天已发售推荐\n"
          "筛选示例 #steam 优惠 预算100 类型RPG 单人 中文 页2\n"
-         "支持 单人、联机、中文（简体），每页最多10款。\n"
+         "优惠/史低每页最多16款，一张价格表；新游每页最多10款。\n"
+         "#steam 优惠 50元以内 联机 按现价；#steam 史低 价格20-80\n"
+         "#steam 详情 1、#steam 下一页、#steam 换一批、#steam 文字（本人10分钟内）。\n"
          "类型支持 动作、策略、RPG、休闲、竞速、体育、独立、冒险、模拟。\n"
          "旧用法 #steam 游戏名、#steam 查询 游戏名 可继续查价。")
 
@@ -39,6 +41,8 @@ class SteamFilters:
     single: bool = False
     online: bool = False
     chinese: bool = False
+    minimum: int = 0
+    order: str = "price"
 
 
 @dataclass(frozen=True)
@@ -80,16 +84,31 @@ def parse_query(scope, user_id, argument):
         return SteamQuery(scope, user_id)
     parts = argument.split(maxsplit=1)
     head, tail = parts[0], parts[1].strip() if len(parts) == 2 else ""
+    if head == "详情":
+        if not re.fullmatch(r"[1-9]\d?", tail):
+            raise ValueError("用法：#steam 详情 1")
+        return SteamQuery(scope, user_id, "detail", tail)
+    if head in {"下一页", "换一批", "文字"} and not tail:
+        return SteamQuery(scope, user_id, {"下一页": "next", "换一批": "swap", "文字": "text"}[head])
     if head == "查询":
         return SteamQuery(scope, user_id, "lookup", tail) if tail else SteamQuery(scope, user_id)
-    if head == "史低" and tail and not re.match(r"^(?:预算|类型|单人|联机|中文|页)", tail):
+    if head == "史低" and tail and not re.match(r"^(?:预算|价格|类型|单人|联机|中文|页|按现价|按热度|按折扣|\d+(?:\.\d+)?元以内)", tail):
         return SteamQuery(scope, user_id, "lookup", tail)
     if head not in {"史低", "优惠", "新游"}:
         return SteamQuery(scope, user_id, "lookup", argument)
     mode = {"史低": "low", "优惠": "deals", "新游": "new"}[head]
     values, page = {}, 1
     for token in tail.split():
-        if re.fullmatch(r"预算\d{1,6}(?:\.\d{1,2})?", token):
+        amount = r"(\d{1,6}(?:\.\d{1,2})?)"
+        if match := re.fullmatch(amount + "元以内", token):
+            values["budget"] = int(Decimal(match[1]) * 100)
+        elif match := re.fullmatch("价格" + amount + "[-~至]" + amount, token):
+            values["minimum"], values["budget"] = (int(Decimal(x) * 100) for x in match.groups())
+            if values["minimum"] > values["budget"]:
+                raise ValueError("最低价格不能超过最高价格。")
+        elif token in {"按现价", "按热度", "按折扣"}:
+            values["order"] = {"按现价": "price", "按热度": "rank", "按折扣": "discount"}[token]
+        elif re.fullmatch(r"预算\d{1,6}(?:\.\d{1,2})?", token):
             values["budget"] = int(Decimal(token[2:]) * 100)
         elif token.startswith("类型") and token[2:].casefold() in GENRES:
             values["genre"] = GENRES[token[2:].casefold()]

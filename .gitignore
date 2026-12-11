@@ -12,3 +12,5 @@ __pycache__/
 *.db*
 dist/
 *.tar.gz
+
+deploy/production/pointers.json

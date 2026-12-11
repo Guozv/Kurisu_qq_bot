@@ -85,6 +85,7 @@ class Settings(BaseSettings):
     steam_enabled: bool = True
     cs_enabled: bool = False
     flaresolverr_url: str = ""
+    flaresolverr_idle_seconds: int = Field(default=0, ge=0, le=600)
     hltv_mcp_url: str = ""
     itad_api_key: SecretStr = SecretStr("")
     steam_country: str = "CN"

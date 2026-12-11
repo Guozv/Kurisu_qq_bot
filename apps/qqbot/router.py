@@ -1,6 +1,7 @@
 import re
 import time
 import asyncio
+from urllib.parse import urlsplit
 import json
 from dataclasses import dataclass, field
 
@@ -204,7 +205,7 @@ class Router:
             if not private_owner:
                 return "请由主人在私聊中使用管理命令。"
             if command == "status":
-                return self.status()
+                return self.status(await self.optional_health())
             parts = argument.split()
             if command == "feature":
                 features = {"chat", "gmail", "ddl", "steam", "refine", "websearch"} | {p.name for p in self.plugins}
@@ -372,10 +373,33 @@ class Router:
         prepared = await self.chat.media.prepare(scope, refs) if refs else PreparedMedia()
         return PreparedMedia(prepared.images, prepared.transcript, prepared.notes + notes, text_quote_only), context
 
-    def status(self):
+    async def optional_health(self):
+        async def reachable(url):
+            endpoint = urlsplit(url)
+            try:
+                async with asyncio.timeout(0.8):
+                    _, writer = await asyncio.open_connection(endpoint.hostname, endpoint.port)
+                    writer.close()
+                    await writer.wait_closed()
+                    return True
+            except (TimeoutError, OSError, ValueError):
+                return False
+
+        web, speech = await asyncio.gather(reachable(self.settings.chatgpt_web_url),
+                                          reachable(self.settings.speech_url))
+        return {"chatgpt_web": web, "speech": speech}
+
+    def status(self, optional=None):
         lines = ["服务状态："]
         now = time.time()
-        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "bilibili", "pixiv", "maintenance", "chatgpt_web", "hustrun"):
+        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "bilibili", "pixiv", "maintenance", "chatgpt_web", "speech", "hustrun"):
+            if optional is not None and name in optional:
+                if not optional[name]:
+                    lines.append(f"{name}: 按需关闭或服务不可达")
+                    continue
+                if name == "speech":
+                    lines.append("speech: 服务已启动")
+                    continue
             row = self.db.get_state("health", name)
             lines.append(f"{name}: {row.get('status', 'unknown')}（{int(now - row['at'])}秒前）" if row else f"{name}: 尚未启动")
         with self.db.transaction() as conn:

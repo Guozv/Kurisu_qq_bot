@@ -2,6 +2,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PYTHON_BIN=${PYTHON_BIN:-.venv/bin/python}
+if [[ "${1:-}" == "--check" ]]; then
+    shift
+    exec "$PYTHON_BIN" deploy/manifest.py rollback-check "$@"
+fi
+if [[ -f deploy/production/pointers.json ]]; then
+    exec "$PYTHON_BIN" deploy/manifest.py rollback "$@"
+fi
 release_tag=${1:?Provide a saved release tag}
 shift
 if [[ ! "$release_tag" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
@@ -12,7 +19,7 @@ test -f "data/releases/$release_tag/source.tar.gz"
 targets=("$@")
 stop_downloads=()
 if [ "${#targets[@]}" -eq 0 ]; then
-    targets=(qqbot gmail ddl steam maintenance chatgpt-web)
+    targets=(qqbot gmail ddl steam maintenance)
     for service in bilibili pixiv hustrun; do
         if docker image inspect "kurisu-$service:$release_tag" >/dev/null 2>&1; then
             targets+=("$service")

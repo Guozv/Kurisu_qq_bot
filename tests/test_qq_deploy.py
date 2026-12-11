@@ -120,7 +120,7 @@ def test_release_targets_only_selected_app_and_always_clears_maintenance(tmp_pat
     ups = [c for c in commands if c[0:3] == ["docker", "compose", "up"]]
     assert len(ups) == 1 and ups[0][-1] == "qqbot"
     assert all("napcat" not in c for c in commands if c[0] == "docker")
-    assert ["docker", "compose", "build", "qqbot", "chatgpt-web"] in commands
+    assert ["docker", "compose", "build", "qqbot"] in commands
     maintenance = [c for c in commands if c[0:4] == ["python", "-m", "scripts.manage", "qq-maintenance"]]
     assert "--seconds" in maintenance[0] and "--clear" in maintenance[-1]
     assert f"RELEASE_TAG={previous}" not in (project / ".env").read_text()
@@ -149,7 +149,7 @@ def test_rollback_default_explicitly_lists_application_services_without_napcat(t
     commands = records(log)
     ups = [c for c in commands if c[:3] == ["docker", "compose", "up"]]
     assert len(ups) == 1
-    assert ups[0][-9:] == ["qqbot", "gmail", "ddl", "steam", "maintenance", "chatgpt-web", "bilibili", "pixiv", "hustrun"]
+    assert ups[0][-8:] == ["qqbot", "gmail", "ddl", "steam", "maintenance", "bilibili", "pixiv", "hustrun"]
     assert "napcat" not in ups[0]
     assert any(c[:4] == ["python", "-m", "scripts.manage", "qq-maintenance"] and "--clear" in c for c in commands)
 
@@ -168,7 +168,7 @@ def test_bilibili_release_waits_for_bot_migration_before_worker_start(tmp_path):
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     commands = records(log)
-    assert ["docker", "compose", "build", "qqbot", "chatgpt-web", "bilibili"] in commands
+    assert ["docker", "compose", "build", "qqbot", "bilibili"] in commands
     ups = [c for c in commands if c[:3] == ["docker", "compose", "up"]]
     assert len(ups) == 2 and ups[0][-1] == "qqbot" and ups[1][-1] == "bilibili"
     assert all("napcat" not in c for c in commands if c[0] == "docker")
@@ -227,7 +227,7 @@ def test_pixiv_release_waits_for_bot_before_starting_download_service(tmp_path):
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     commands = records(log)
-    assert ["docker", "compose", "build", "qqbot", "chatgpt-web", "pixiv"] in commands
+    assert ["docker", "compose", "build", "qqbot", "pixiv"] in commands
     ups = [c for c in commands if c[:3] == ["docker", "compose", "up"]]
     assert [c[-1] for c in ups] == ["qqbot", "pixiv"]
     assert all("napcat" not in c for c in commands if c[0] == "docker")

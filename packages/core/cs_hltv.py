@@ -7,10 +7,13 @@ import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup, Tag
+
+from packages.core import solver_budget
 
 try:
     from curl_cffi.requests import AsyncSession as _BrowserSession
@@ -29,7 +32,6 @@ BROWSER_HEADERS = {"Accept": "text/html, application/xhtml+xml", "Accept-Languag
 # /stats/ pages sit behind an interactive Turnstile challenge that no plain HTTP
 # client passes. FlareSolverr drives a real browser and hands back the HTML.
 SOLVER_TIMEOUT = 120
-_SOLVER_SESSION = "kurisu-hltv"
 _PATHS = {
     "match": re.compile(r"/matches/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "map": re.compile(r"/stats/matches/mapstatsid/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
@@ -730,7 +732,8 @@ class HltvClient:
         self.solver = (solver if solver is not None else configured).rstrip("/")
         self.solver_transport = solver_transport
         self._session = None
-        self._solver_session = None
+        self._solver_dir = Path(getattr(settings, "data_dir", "data")) / "solver-runtime"
+        self._solver_idle = getattr(settings, "flaresolverr_idle_seconds", 0)
 
     def _browser(self):
         if self.browser is not None:
@@ -754,30 +757,25 @@ class HltvClient:
                 raise
             return await self._download_solved(url)
 
-    async def _solver_request(self, client, endpoint, request):
-        if self._solver_session is None:
-            # A fixed name lets a restarted bot reuse the warm browser. An
-            # already-running session answers with an error we simply ignore.
-            await client.post(endpoint, json={"cmd": "sessions.create", "session": _SOLVER_SESSION})
-            self._solver_session = _SOLVER_SESSION
-        data = (await client.post(endpoint, json={**request, "session": self._solver_session})).json()
-        if data.get("status") == "ok" or "session" not in str(data.get("message", "")).casefold():
-            return data
-        # The service dropped the session; replace it once and retry.
-        await client.post(endpoint, json={"cmd": "sessions.destroy", "session": _SOLVER_SESSION})
-        await client.post(endpoint, json={"cmd": "sessions.create", "session": _SOLVER_SESSION})
-        self._solver_session = _SOLVER_SESSION
-        return (await client.post(endpoint, json={**request, "session": _SOLVER_SESSION})).json()
-
     async def _download_solved(self, url: str) -> bytes:
         endpoint = self.solver + "/v1"
         request = {"cmd": "request.get", "url": url, "maxTimeout": (SOLVER_TIMEOUT - 15) * 1000}
-        try:
+        if self._solver_idle:
+            request["session"] = solver_budget.WARM_SESSION
+
+        async def fetch():
             async with asyncio.timeout(SOLVER_TIMEOUT):
                 async with httpx.AsyncClient(transport=self.solver_transport, trust_env=False,
                                              timeout=httpx.Timeout(SOLVER_TIMEOUT - 10, connect=5.0)) as client:
-                    data = await self._solver_request(client, endpoint, request)
-        except (TimeoutError, httpx.HTTPError, ValueError):
+                    response = await client.post(endpoint, json=request)
+                    return response.json()
+
+        try:
+            data = await solver_budget.limited(self._solver_dir, (endpoint, url, self._solver_idle),
+                                               SOLVER_TIMEOUT, self._solver_idle, fetch)
+        except solver_budget.Busy:
+            raise HltvError("rate_limited", 5) from None
+        except (TimeoutError, httpx.HTTPError, OSError, ValueError):
             raise HltvError("network") from None
         if data.get("status") != "ok":
             message = str(data.get("message", "")).casefold()

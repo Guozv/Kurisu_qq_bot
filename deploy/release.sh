@@ -2,23 +2,28 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PYTHON_BIN=${PYTHON_BIN:-.venv/bin/python}
+case "${1:-}" in
+    --stage|--adopt|--activate|--check)
+        operation=${1#--}
+        shift
+        exec "$PYTHON_BIN" deploy/manifest.py "$operation" "$@" ;;
+esac
+if [[ -f deploy/production/pointers.json ]]; then
+    exec "$PYTHON_BIN" deploy/manifest.py start "$@"
+fi
 targets=("$@")
 if [ "${#targets[@]}" -eq 0 ]; then
-    targets=(qqbot gmail ddl steam maintenance chatgpt-web hustrun)
+    targets=(qqbot gmail ddl steam maintenance hustrun hltv-mcp flaresolverr)
     if [ "$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().bili_enabled else "false")')" = true ]; then
         targets+=(bilibili)
     fi
     if [ "$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().pixiv_enabled else "false")')" = true ]; then
         targets+=(pixiv)
     fi
-    speech_default=$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().speech_enabled else "false")')
-    if [ "$speech_default" = true ]; then
-        targets+=(speech)
-    fi
 fi
 for service in "${targets[@]}"; do
     case "$service" in
-        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv|hustrun) ;;
+        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv|hustrun|hltv-mcp|flaresolverr) ;;
         *) echo "Unsupported application service: $service" >&2; exit 2 ;;
     esac
 done
@@ -46,9 +51,9 @@ trap cleanup EXIT
 maintenance_pid=$!
 "$PYTHON_BIN" -m scripts.manage prepare
 "$PYTHON_BIN" -m scripts.manage backup
-build_targets=(qqbot chatgpt-web)
+build_targets=(qqbot)
 for service in "${targets[@]}"; do
-    if [ "$service" = bilibili ] || [ "$service" = pixiv ] || [ "$service" = hustrun ]; then
+    if [ "$service" = chatgpt-web ] || [ "$service" = bilibili ] || [ "$service" = pixiv ] || [ "$service" = hustrun ]; then
         build_targets+=("$service")
     fi
 done

@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -433,8 +434,21 @@ async def test_browser_challenge_is_handed_to_the_browser_service():
     )
     players = await client.map_stats(MAP_STATS, match_id=100, team_ids=(11, 12), score=(16, 13))
     assert players[0].headshots == 12 and players[0].swing == 7.7
-    assert [json.loads(call.content)["cmd"] for call in solver.calls] == ["sessions.create", "request.get"]
-    assert json.loads(solver.calls[1].content)["session"] == "kurisu-hltv"
+    assert [json.loads(call.content)["cmd"] for call in solver.calls] == ["request.get"]
+    assert "session" not in json.loads(solver.calls[0].content)
+
+
+async def test_warm_mode_sets_only_the_managed_session_and_arms_reaper(tmp_path):
+    from packages.core.solver_budget import WARM_SESSION
+
+    solver = FakeSolver(advanced_page())
+    settings = SimpleNamespace(data_dir=tmp_path, flaresolverr_idle_seconds=30)
+    client = HltvClient(settings, solver="http://solver:8191", solver_transport=httpx.MockTransport(solver))
+    await client._download_solved(MAP_STATS)
+    assert len(solver.calls) == 1
+    assert json.loads(solver.calls[0].content)["session"] == WARM_SESSION
+    state = json.loads((tmp_path / "solver-runtime/state.json").read_text())
+    assert state["idle"] > 0 and state["fence"] == 0
 
 
 async def test_solver_failure_keeps_the_blocked_category():

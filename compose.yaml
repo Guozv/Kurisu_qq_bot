@@ -24,6 +24,7 @@ x-runtime: &runtime
 
 services:
   napcat:
+    profiles: [legacy-napcat]
     image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
     restart: unless-stopped
     environment:
@@ -53,10 +54,22 @@ services:
 
   # HLTV's per-map Rating 3.0 page needs a real browser to clear Cloudflare.
   flaresolverr:
-    image: ${FLARESOLVERR_IMAGE:-ghcr.io/flaresolverr/flaresolverr:latest}
+    image: ghcr.io/flaresolverr/flaresolverr@sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767
     restart: unless-stopped
     init: true
     shm_size: 1gb
+    mem_limit: 2560m
+    cpus: 1.5
+    pids_limit: 384
+    volumes:
+      - ./data/solver-runtime:/run/kurisu-solver:ro
+      - ./packages/core/solver_budget.py:/opt/kurisu/solver_health.py:ro
+    healthcheck:
+      test: [CMD, python, -B, /opt/kurisu/solver_health.py, /run/kurisu-solver]
+      interval: 15s
+      timeout: 12s
+      start_period: 45s
+      retries: 3
     environment:
       LOG_LEVEL: warning
       TZ: Asia/Shanghai
@@ -212,6 +225,7 @@ services:
       retries: 3
 
   speech:
+    profiles: [speech]
     image: kurisu-speech:${RELEASE_TAG:-local}
     build:
       context: .
@@ -244,6 +258,7 @@ services:
       retries: 3
 
   chatgpt-web:
+    profiles: [webchat]
     image: kurisu-chatgpt-web:${RELEASE_TAG:-local}
     build:
       context: .

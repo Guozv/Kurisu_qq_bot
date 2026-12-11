@@ -1,6 +1,5 @@
 """Cover the live HLTV ranking/search readers and their plugin output."""
 
-import asyncio
 from types import SimpleNamespace
 
 import pytest

@@ -1,4 +1,4 @@
-"""Scoped Pixiv requests, image references and persistent delivery records."""
+"""Scoped Pixiv illustration, ugoira and novel requests with persistent delivery records."""
 from __future__ import annotations
 
 import hashlib
@@ -15,7 +15,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS pixiv_jobs (
  id INTEGER PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, scope TEXT NOT NULL,
  bot_id INTEGER NOT NULL, user_id INTEGER NOT NULL, target_kind TEXT NOT NULL, target_id INTEGER NOT NULL,
- pid TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued',
+ pid TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'illust', page INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued',
  attempts INTEGER NOT NULL DEFAULT 0, worker_id TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0,
  next_attempt REAL NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0,
  error_code TEXT NOT NULL DEFAULT '', metadata TEXT NOT NULL DEFAULT '{}', delivery_key TEXT NOT NULL DEFAULT '',
@@ -45,23 +45,25 @@ CREATE TABLE IF NOT EXISTS pixiv_tickets (
 ERRORS = {
     "original_static": "-n 原图选项仅用于静态插画和漫画。",
     "qq_media": "QQ内核返回媒体传输失败，原图仍保存在缓存中。",
-    "input": "请提供一个有效的 Pixiv PID 或作品链接，可在后面指定页码。",
+    "input": "请提供一个有效的 Pixiv PID、小说ID或作品链接，可在后面指定页码。",
     "auth": "等待 Pixiv 登录，请由主人更新服务器 Cookie 文件。",
     "restricted": "该作品分级受限，超出当前配置的处理范围。",
+    "review_denied": "图片未通过非色情成人体态参考审核。",
+    "review_uncertain": "无法确认图片符合非色情成人体态参考要求，请使用内容更明确的参考图。",
+    "review_unavailable": "图片审核服务暂时不可用，请稍后重新提交。",
+    "review_expired": "图片需要重新审核，请使用 /pixiv 重发 任务号。",
     "unknown_rating": "无法确认作品分级，暂不获取图片。",
     "nonpublic": "该作品当前不属于可下载的公开作品。",
-    "unsupported": "该作品是动图或其他类型，首版支持静态插画与漫画。",
+    "unsupported": "该作品类型暂不支持。",
     "many_pages": "作品页数超过下载上限，请使用 /pixiv PID 页码 下载指定页。",
+    "many_frames": "动图帧数超过下载上限，暂不获取该作品。",
+    "novel_too_long": "小说正文超过下载上限，暂不获取该作品。",
     "page": "指定页码不在作品范围内。", "network": "Pixiv 网络暂时异常，可稍后重试。",
     "unavailable": "作品不存在、已删除或当前无法访问。", "too_large": "图片或作品合计大小超过下载上限。",
     "invalid_image": "图片格式、尺寸或完整性未通过校验。", "updated": "作品原图已更新，请重新提交 PID。",
     "timeout": "图片下载超过时间上限。", "storage": "图片缓存空间暂时不足。",
     "cancelled": "任务已取消。", "expired": "任务已过期。", "internal": "Pixiv 下载服务暂时异常。",
     "busy": "Pixiv 下载队列已满，请稍后提交。", "user_busy": "你的 Pixiv 排队或处理中任务已达到上限，可用 /pixiv 状态 查看，或 /pixiv 取消 任务号。",
-    "review_denied": "图片未通过非色情成人体态参考审核。",
-    "review_uncertain": "无法确认图片符合非色情成人体态参考要求，请使用内容更明确的参考图。",
-    "review_unavailable": "图片审核服务暂时不可用，请稍后重新提交。",
-    "review_expired": "图片需要重新审核，请使用 /pixiv 重发 任务号。",
 }
 
 
@@ -71,15 +73,33 @@ class PixivError(ValueError):
         super().__init__(ERRORS.get(code, ERRORS["input"]))
 
 
+UGOIRA_VARIANT = "ugoira-gif-v1"
+NOVEL_VARIANT = "novel-v1"
+
+
 def status_payload(job_id, text):
     """Build a merged-forward card for an asynchronous Pixiv status notice."""
     return json.dumps({"title": f"Pixiv 任务 #{job_id}", "nodes": [text]}, ensure_ascii=False)
 
 
 def parse_source(argument):
+    kind, pid, page = parse_work_source(argument)
+    if kind != "illust":
+        raise PixivError("input")
+    return pid, page
+
+
+def parse_work_source(argument, *, default_kind="illust"):
+    if default_kind not in {"illust", "novel"}:
+        raise PixivError("input")
     if not isinstance(argument, str) or not 1 <= len(argument.strip()) <= 6000:
         raise PixivError("input")
     value = argument.strip()
+    kind = default_kind
+    prefix = re.match(r"(?:novel|小说)\s+", value, re.I)
+    if prefix:
+        kind = "novel"
+        value = value[prefix.end():]
     parts = value.rsplit(maxsplit=1)
     page = 0
     if len(parts) == 2 and re.fullmatch(r"[+-]?[0-9]+", parts[1]):
@@ -87,7 +107,9 @@ def parse_source(argument):
             raise PixivError("input")
         value, page = parts[0], int(parts[1])
     if re.fullmatch(r"[1-9][0-9]{0,19}", value):
-        return value, page
+        if kind == "novel" and page:
+            raise PixivError("input")
+        return kind, value, page
     urls = list(dict.fromkeys(re.findall(r"https?://[^\s<>\"'，。！？、）)]+", value)))
     if len(urls) != 1:
         raise PixivError("input")
@@ -98,10 +120,25 @@ def parse_source(argument):
             raise PixivError("input")
         match = re.fullmatch(r"/(?:[a-z]{2}/)?artworks/([1-9][0-9]{0,19})/?", url.path)
         if match:
-            return match[1], page
+            if kind == "novel":
+                raise PixivError("input")
+            return "illust", match[1], page
+        novel = re.fullmatch(r"/(?:[a-z]{2}/)?novel/([1-9][0-9]{0,19})/?", url.path)
+        if novel:
+            if page:
+                raise PixivError("input")
+            return "novel", novel[1], 0
+        if url.path.rstrip("/").endswith("/novel/show.php"):
+            identifiers = parse_qs(url.query).get("id", [])
+            if len(identifiers) == 1 and re.fullmatch(r"[1-9][0-9]{0,19}", identifiers[0]):
+                if page:
+                    raise PixivError("input")
+                return "novel", identifiers[0], 0
         old = parse_qs(url.query).get("illust_id", [])
         if url.path == "/member_illust.php" and len(old) == 1 and re.fullmatch(r"[1-9][0-9]{0,19}", old[0]):
-            return old[0], page
+            if kind == "novel":
+                raise PixivError("input")
+            return "illust", old[0], page
     except ValueError:
         pass
     raise PixivError("input")
@@ -130,6 +167,8 @@ class PixivJobs:
         db.execute_script(SCHEMA)
         with db.transaction() as conn:
             job_fields = {row["name"] for row in conn.execute("PRAGMA table_info(pixiv_jobs)")}
+            if "kind" not in job_fields:
+                conn.execute("ALTER TABLE pixiv_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'illust'")
             if "delivery_as_file" not in job_fields:
                 conn.execute("ALTER TABLE pixiv_jobs ADD COLUMN delivery_as_file INTEGER NOT NULL DEFAULT 0")
             if "original_requested" not in job_fields:
@@ -169,13 +208,15 @@ class PixivJobs:
             if owned:
                 conn.close()
 
-    def submit(self, request, argument):
+    def submit(self, request, argument, *, default_kind="illust"):
         argument, original_requested = original_option(argument)
-        pid, page = parse_source(argument)
+        kind, pid, page = parse_work_source(argument, default_kind=default_kind)
         scope = f"{request.bot_id}:{request.kind}:{request.target_id}"
         identity = [scope, request.user_id, request.message_id, request.message_time]
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest() if request.message_id is not None else secrets.token_hex(24)
         target = {"bot_id": request.bot_id, "user_id": request.user_id, "target_kind": request.kind, "target_id": request.target_id}
+        if original_requested and kind != "illust":
+            raise PixivError("original_static")
         if not self.permitted(target):
             raise PixivError("cancelled")
         now = self.clock()
@@ -184,8 +225,8 @@ class PixivJobs:
             if prior:
                 return prior["id"]
             self._check_limits(conn, request.user_id)
-            cursor = conn.execute("INSERT INTO pixiv_jobs(request_key,scope,bot_id,user_id,target_kind,target_id,pid,page,original_requested,created_at,updated_at,deadline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                                  (key, scope, request.bot_id, request.user_id, request.kind, request.target_id, pid, page, int(original_requested), now, now, now + self.settings.pixiv_job_ttl))
+            cursor = conn.execute("INSERT INTO pixiv_jobs(request_key,scope,bot_id,user_id,target_kind,target_id,pid,kind,page,original_requested,created_at,updated_at,deadline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (key, scope, request.bot_id, request.user_id, request.kind, request.target_id, pid, kind, page, int(original_requested), now, now, now + self.settings.pixiv_job_ttl))
             return cursor.lastrowid
 
     def _check_limits(self, conn, user_id, exclude_id=-1):
@@ -211,14 +252,23 @@ class PixivJobs:
         for job in jobs:
             if job is None:
                 continue
-            label = deliveries.get(job["delivery_status"], "图片已准备") if job["state"] == "ready" else states[job["state"]]
+            kind = job.get("kind") or "illust"
+            ready = {"novel": "小说已准备", "ugoira": "动图已准备"}.get(kind, "图片已准备")
+            label = deliveries.get(job["delivery_status"], ready) if job["state"] == "ready" else states[job["state"]]
             if job["delivery_status"] == "uncertain" and job["error_code"] == "qq_media":
                 label = "QQ媒体传输失败"
             if job["state"] == "queued" and job["error_code"] == "auth":
                 label = "等待 Pixiv 登录"
             if job["cancel_requested"] and job["state"] == "downloading":
                 label = "正在取消"
-            page = f"P{job['page']}" if job["page"] else "全部页"
+            if kind == "novel":
+                page = "小说"
+            elif kind == "ugoira":
+                page = "动图"
+            elif job["page"]:
+                page = f"P{job['page']}"
+            else:
+                page = "全部页"
             lines.append(f"Pixiv 任务 #{job['id']} {label}｜PID {job['pid']} {page}" +
                          (f"\n{ERRORS[job['error_code']]}" if job["error_code"] in ERRORS else ""))
         return "\n\n".join(lines) or "当前会话未找到对应 Pixiv 任务。"
@@ -254,7 +304,7 @@ class PixivJobs:
                 return "该功能或当前会话权限已关闭。"
             files = self.files(identifier, conn)
             if not files:
-                return "原图片缓存已不可用，请重新提交 PID。"
+                return "作品缓存已不可用，请重新提交。"
             metadata = json.loads(job["metadata"])
             if as_file and (len(files) != 1 or files[0]["variant"] != "ordinary"
                             or metadata.get("requires_obfuscation") or metadata.get("requires_review")):
@@ -299,7 +349,13 @@ class PixivJobs:
         with self.db.transaction() as conn:
             self.heartbeat(job, conn)
             conn.execute("DELETE FROM pixiv_job_files WHERE job_id=?", (job["id"],))
-            conn.execute("UPDATE pixiv_jobs SET metadata=? WHERE id=?", (json.dumps(metadata, ensure_ascii=False), job["id"]))
+            kind = metadata.get("kind")
+            if kind in {"illust", "ugoira", "novel"}:
+                conn.execute("UPDATE pixiv_jobs SET kind=?,metadata=? WHERE id=?",
+                             (kind, json.dumps(metadata, ensure_ascii=False), job["id"]))
+            else:
+                conn.execute("UPDATE pixiv_jobs SET metadata=? WHERE id=?",
+                             (json.dumps(metadata, ensure_ascii=False), job["id"]))
 
     def cache(self, key, conn=None):
         owned = conn is None
@@ -312,7 +368,7 @@ class PixivJobs:
                 conn.close()
 
     def file_path(self, cached):
-        if not re.fullmatch(r"cache/[1-9][0-9]{0,19}-[a-f0-9]{64}\.(?:jpg|png|webp|gif|zip)", cached["relative_path"]):
+        if not re.fullmatch(r"cache/[1-9][0-9]{0,19}-[a-f0-9]{64}\.(?:jpg|png|webp|gif|zip|txt)", cached["relative_path"]):
             raise PixivError("invalid_image")
         path = self.root.absolute() / cached["relative_path"]
         if any(parent.is_symlink() for parent in (path, *path.parents)):
@@ -323,6 +379,10 @@ class PixivJobs:
             if cached["mime"] != "application/zip" or cached["variant"] != "tomato-archive-v1" or cached["page"] != 0:
                 raise PixivError("invalid_image")
             limit = self.settings.pixiv_max_job_bytes + 65536
+        elif cached["relative_path"].endswith(".txt"):
+            if cached["mime"] != "text/plain" or cached["variant"] != NOVEL_VARIANT:
+                raise PixivError("invalid_image")
+            limit = self.settings.pixiv_novel_max_bytes
         if not stat.S_ISREG(info.st_mode) or info.st_size != cached["size"] or not 0 < info.st_size <= limit:
             raise PixivError("invalid_image")
         return path
@@ -352,22 +412,35 @@ class PixivJobs:
         with self.db.transaction() as conn:
             self.heartbeat(job, conn)
             files = self.files(job["id"], conn)
-            if not 1 <= len(files) <= self.settings.pixiv_max_pages:
-                raise PixivError("invalid_image")
-            if sum(image["size"] for image in files) > self.settings.pixiv_max_job_bytes:
-                raise PixivError("too_large")
             key = f"pixiv:{job['id']}:result:{secrets.token_hex(8)}"
             metadata = json.loads(self.get(job["id"], conn=conn)["metadata"])
             if job.get("delivery_as_file") and (len(files) != 1 or files[0]["variant"] != "ordinary"
                                                   or metadata.get("requires_obfuscation") or metadata.get("requires_review")):
                 raise PixivError("updated")
-            mode = "image" if len(files) == 1 else "image_forward"
-            if job.get("delivery_as_file"):
+            kind = metadata.get("kind") or job.get("kind") or "illust"
+            if kind == "novel":
+                if (len(files) != 1 or files[0]["variant"] != NOVEL_VARIANT
+                        or not 0 < files[0]["size"] <= self.settings.pixiv_novel_max_bytes):
+                    raise PixivError("invalid_image")
                 mode = "file"
-            # Multi-page deliveries are browsable in QQ. Keep the single-page file preference.
-            if (len(files) == 1 and not self.original_allowed(job) and metadata.get("requires_review")
-                    and self.settings.pixiv_review_delivery == "file"):
-                mode = "file"
+            elif kind == "ugoira":
+                if len(files) != 1 or files[0]["variant"] != UGOIRA_VARIANT:
+                    raise PixivError("invalid_image")
+                if sum(image["size"] for image in files) > self.settings.pixiv_max_image_bytes:
+                    raise PixivError("too_large")
+                mode = "image_forward"
+            else:
+                if not 1 <= len(files) <= self.settings.pixiv_max_pages:
+                    raise PixivError("invalid_image")
+                if sum(image["size"] for image in files) > self.settings.pixiv_max_job_bytes:
+                    raise PixivError("too_large")
+                mode = "image_forward"
+                if job.get("delivery_as_file"):
+                    mode = "file"
+                # Multi-page deliveries are browsable in QQ. Keep the single-page file preference.
+                if (len(files) == 1 and not self.original_allowed(job) and metadata.get("requires_review")
+                        and self.settings.pixiv_review_delivery == "file"):
+                    mode = "file"
             self.db.enqueue(key, job["target_kind"], job["target_id"], json.dumps({"job_id": job["id"], "delivery_key": key}),
                             job["deadline"], conn, message_format=mode)
             conn.execute("UPDATE pixiv_jobs SET state='ready',worker_id='',lease_until=0,error_code='',delivery_key=?,updated_at=? WHERE id=?", (key, self.clock(), job["id"]))
@@ -382,7 +455,9 @@ class PixivJobs:
             cursor = conn.execute("UPDATE pixiv_jobs SET state=?,worker_id='',lease_until=0,error_code=?,next_attempt=?,updated_at=? WHERE id=? AND worker_id=?",
                                   (state, code, self.clock() + 30 * job["attempts"], self.clock(), job["id"], job["worker_id"]))
             if cursor.rowcount and state == "failed" and self.permitted(job):
-                self.db.enqueue(f"pixiv:{job['id']}:error:{secrets.token_hex(8)}", job["target_kind"], job["target_id"], f"Pixiv 任务 #{job['id']} 结束。{ERRORS.get(code, ERRORS['internal'])}", job["deadline"], conn)
+                text = f"Pixiv 任务 #{job['id']} 结束。{ERRORS.get(code, ERRORS['internal'])}"
+                self.db.enqueue(f"pixiv:{job['id']}:error:{secrets.token_hex(8)}", job["target_kind"], job["target_id"],
+                                status_payload(job["id"], text), job["deadline"], conn, message_format="forward")
 
     def reconcile(self):
         conn = self.db.connect()
@@ -402,7 +477,9 @@ class PixivJobs:
                     state = "expired" if code == "expired" else "cancelled" if code == "cancelled" else "failed"
                     write.execute("UPDATE pixiv_jobs SET state=?,worker_id='',lease_until=0,error_code=?,cancel_requested=1 WHERE id=?", (state, code, identifier))
                     if state == "failed" and self.permitted(job):
-                        self.db.enqueue(f"pixiv:{identifier}:error:{secrets.token_hex(8)}", job["target_kind"], job["target_id"], f"Pixiv 任务 #{identifier} 结束。{ERRORS[code]}", job["deadline"], write)
+                        text = f"Pixiv 任务 #{identifier} 结束。{ERRORS[code]}"
+                        self.db.enqueue(f"pixiv:{identifier}:error:{secrets.token_hex(8)}", job["target_kind"], job["target_id"],
+                                        status_payload(identifier, text), job["deadline"], write, message_format="forward")
 
     def protected_keys(self, conn=None):
         owned = conn is None
@@ -478,8 +555,10 @@ class PixivJobs:
                 or job["delivery_key"] != row["delivery_key"]
                 or not any(file["cache_key"] == row["cache_key"] for file in self.files(job["id"]))):
             return None
-        if cached["variant"] != "ordinary" and (not self.settings.pixiv_r18_review_enabled
-                or not cached["review_policy"] or cached["reviewed_at"] + self.settings.pixiv_job_ttl <= self.clock()):
+        if cached["variant"] not in {"ordinary", UGOIRA_VARIANT, NOVEL_VARIANT} and (
+                not self.settings.pixiv_r18_review_enabled
+                or not cached["review_policy"] or cached["reviewed_at"] + self.settings.pixiv_job_ttl <= self.clock()
+                or not re.fullmatch(r"[a-f0-9]{64}", cached["original_sha256"])):
             return None
         try:
             return self.file_path(cached), cached["mime"]

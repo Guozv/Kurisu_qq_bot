@@ -140,6 +140,11 @@ class Settings(BaseSettings):
     pixiv_job_ttl: int = Field(default=6 * 3600, ge=600)
     pixiv_cache_ttl: int = Field(default=86400, ge=60)
     pixiv_cache_max_bytes: int = Field(default=1024 ** 3, ge=1024)
+    pixiv_ugoira_max_frames: int = Field(default=240, ge=1, le=1000)
+    pixiv_ugoira_max_side: int = Field(default=800, ge=64, le=2000)
+    pixiv_ugoira_max_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
+    pixiv_novel_max_chars: int = Field(default=500_000, ge=1000, le=2_000_000)
+    pixiv_novel_max_bytes: int = Field(default=8 * 1024 * 1024, ge=1024)
     pixiv_r18_review_enabled: bool = False
     pixiv_review_model: str = ""
     pixiv_review_delivery: Literal["file", "image"] = "file"

@@ -1,4 +1,4 @@
-"""Cookie-isolated Pixiv website access and bounded original-image downloads."""
+"""Cookie-isolated Pixiv website access, ugoira archives and novel text retrieval."""
 from __future__ import annotations
 
 import hashlib
@@ -11,6 +11,7 @@ import warnings
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+from bs4 import BeautifulSoup
 from PIL import Image
 
 from packages.core.media import _resolve_public_host
@@ -19,7 +20,11 @@ from packages.core.pixiv import PixivError
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.pixiv.net/"}
 
 
-def ordinary_metadata(body, pid, *, allow_review=False):
+def clean_text(value, limit):
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(value))[:limit]
+
+
+def work_metadata(body, pid, *, allow_review=False):
     if not isinstance(body, dict) or str(body.get("id")) != pid:
         raise PixivError("unavailable")
     rating = body.get("xRestrict")
@@ -27,7 +32,7 @@ def ordinary_metadata(body, pid, *, allow_review=False):
         raise PixivError("unknown_rating")
     if rating == 2:
         raise PixivError("restricted")
-    needs_review = rating == 1
+    r18 = rating == 1
     tags = body.get("tags", {}).get("tags") if isinstance(body.get("tags"), dict) else None
     if not isinstance(tags, list) or any(not isinstance(tag, dict) or not isinstance(tag.get("tag"), str) for tag in tags):
         raise PixivError("unknown_rating")
@@ -36,30 +41,86 @@ def ordinary_metadata(body, pid, *, allow_review=False):
         normalized = re.sub(r"[\s_\-‐‑‒–—−]", "", normalized)
         if re.search(r"(?<![A-Z0-9])R18G(?![A-Z0-9])", normalized):
             raise PixivError("restricted")
-        needs_review |= bool(re.search(r"(?<![A-Z0-9])R18(?![A-Z0-9])", normalized))
-    if needs_review and not allow_review:
+        r18 |= bool(re.search(r"(?<![A-Z0-9])R18(?![A-Z0-9])", normalized))
+    if r18 and not allow_review:
         raise PixivError("restricted")
     if type(body.get("restrict")) is not int or body["restrict"] != 0:
         raise PixivError("nonpublic")
-    if type(body.get("illustType")) is not int or body["illustType"] not in {0, 1}:
+    if type(body.get("illustType")) is not int or body["illustType"] not in {0, 1, 2}:
         raise PixivError("unsupported")
     if type(body.get("pageCount")) is not int or not 1 <= body["pageCount"] <= 10000:
         raise PixivError("unavailable")
-    return {**body, "_requires_review": needs_review}
+    kind = "ugoira" if body["illustType"] == 2 else "illust"
+    # Animated works stay ordinary-rated: obfuscating frames is not supported.
+    if kind == "ugoira" and r18:
+        raise PixivError("restricted")
+    if kind == "ugoira" and body["pageCount"] != 1:
+        raise PixivError("unavailable")
+    return {**body, "_requires_review": r18, "_kind": kind}
+
+
+def ordinary_metadata(body, pid, *, allow_review=False):
+    metadata = work_metadata(body, pid, allow_review=allow_review)
+    if metadata["_kind"] != "illust":
+        raise PixivError("unsupported")
+    return metadata
+
+
+def novel_metadata(body, novel_id):
+    if not isinstance(body, dict) or str(body.get("id")) != novel_id:
+        raise PixivError("unavailable")
+    rating = body.get("xRestrict")
+    if type(rating) is not int or rating not in {0, 1, 2}:
+        raise PixivError("unknown_rating")
+    if rating != 0:
+        raise PixivError("restricted")
+    tags = body.get("tags", {}).get("tags") if isinstance(body.get("tags"), dict) else None
+    if not isinstance(tags, list) or any(not isinstance(tag, dict) or not isinstance(tag.get("tag"), str) for tag in tags):
+        raise PixivError("unknown_rating")
+    for tag in tags:
+        normalized = unicodedata.normalize("NFKC", tag["tag"]).upper()
+        normalized = re.sub(r"[\s_\-‐‑‒–—−]", "", normalized)
+        if re.search(r"(?<![A-Z0-9])R18", normalized):
+            raise PixivError("restricted")
+    content = body.get("content")
+    if content is not None and not isinstance(content, str):
+        raise PixivError("unavailable")
+    restrict = body.get("restrict")
+    if restrict is not None and restrict != 0:
+        raise PixivError("nonpublic")
+    metadata = {"title": clean_text(body.get("title") or f"Novel {novel_id}", 200),
+                "author": clean_text(body.get("userName") or "未知作者", 100),
+                "pid": novel_id, "kind": "novel", "requires_obfuscation": False}
+    return metadata, content or ""
+
+
+def plain_text(html):
+    """Convert Pixiv novel HTML to bounded plain text without scripts or styles."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    for tag in soup(["script", "style", "iframe", "object", "embed", "noscript"]):
+        tag.decompose()
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+    for tag in soup.find_all(["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "tr"]):
+        tag.append("\n")
+    text = soup.get_text().replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def source_hash(url):
     return hashlib.sha256(url.encode()).hexdigest()
 
 
-def validate_image(path):
+def validate_image(path, *, allow_animated=False):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(path) as image:
                 if image.width * image.height > 40_000_000 or image.width <= 0 or image.height <= 0:
                     raise PixivError("invalid_image")
-                if getattr(image, "is_animated", False):
+                if getattr(image, "is_animated", False) and not allow_animated:
                     raise PixivError("unsupported")
                 formats = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"),
                            "WEBP": ("webp", "image/webp"), "GIF": ("gif", "image/gif")}
@@ -147,8 +208,28 @@ class PixivAPI:
 
     async def work(self, pid, selected_page):
         await self.ensure_login()
-        body = ordinary_metadata(await self._json("/ajax/illust/" + pid), pid,
-                                 allow_review=self.settings.pixiv_r18_review_enabled)
+        body = work_metadata(await self._json("/ajax/illust/" + pid), pid,
+                             allow_review=self.settings.pixiv_r18_review_enabled)
+        if body["_kind"] == "ugoira":
+            if selected_page not in {0, 1}:
+                raise PixivError("page")
+            meta = await self._json(f"/ajax/illust/{pid}/ugoira_meta")
+            if not isinstance(meta, dict):
+                raise PixivError("unavailable")
+            url = meta.get("originalSrc") or meta.get("src")
+            self._image_url(url)
+            frames = meta.get("frames")
+            if not isinstance(frames, list) or not 1 <= len(frames) <= self.settings.pixiv_ugoira_max_frames:
+                raise PixivError("many_frames" if isinstance(frames, list) else "invalid_image")
+            if any(not isinstance(frame, dict) or not isinstance(frame.get("file"), str)
+                   or type(frame.get("delay")) is not int or not 0 <= frame["delay"] <= 60000 for frame in frames):
+                raise PixivError("invalid_image")
+            metadata = {"title": clean_text(body.get("illustTitle") or body.get("title") or pid, 200),
+                        "author": clean_text(body.get("userName") or "未知作者", 100), "pid": pid,
+                        "kind": "ugoira", "page_count": 1, "pages": [1], "frame_count": len(frames),
+                        "requires_obfuscation": False}
+            return metadata, [{"page": 1, "url": url, "source_hash": source_hash(url),
+                               "frames": [{"file": frame["file"], "delay": frame["delay"]} for frame in frames]}]
         count = body["pageCount"]
         if selected_page > count:
             raise PixivError("page")
@@ -167,13 +248,39 @@ class PixivAPI:
             url = entry.get("urls", {}).get("original") if isinstance(entry, dict) and isinstance(entry.get("urls"), dict) else None
             self._image_url(url)
             originals.append({"page": number, "url": url, "source_hash": source_hash(url)})
-        def clean(text, limit):
-            return re.sub(r"[\x00-\x1f\x7f]", " ", str(text))[:limit]
-        metadata = {"title": clean(body.get("illustTitle") or body.get("title") or pid, 200),
-                    "author": clean(body.get("userName") or "未知作者", 100), "pid": pid,
-                    "page_count": count, "rating": int(body["_requires_review"]), "pages": selected,
+        metadata = {"title": clean_text(body.get("illustTitle") or body.get("title") or pid, 200),
+                    "author": clean_text(body.get("userName") or "未知作者", 100), "pid": pid,
+                    "kind": "illust",
+                    "page_count": count, "pages": selected,
                     "requires_review": body["_requires_review"]}
         return metadata, originals
+
+    async def novel(self, novel_id):
+        await self.ensure_login()
+        body = await self._json("/ajax/novel/" + novel_id)
+        metadata, content = novel_metadata(body, novel_id)
+        raw = content or (body.get("text") if isinstance(body.get("text"), str) else "")
+        if not raw.strip():
+            for endpoint in (f"/ajax/novel/{novel_id}/text", f"/ajax/novel/{novel_id}/content"):
+                try:
+                    extra = await self._json(endpoint)
+                except PixivError as exc:
+                    if exc.code == "auth":
+                        raise
+                    continue
+                if isinstance(extra, dict):
+                    raw = extra.get("text") or extra.get("content") or ""
+                elif isinstance(extra, str):
+                    raw = extra
+                if raw.strip():
+                    break
+        text = plain_text(raw)
+        if not text:
+            raise PixivError("unavailable")
+        if len(text) > self.settings.pixiv_novel_max_chars:
+            raise PixivError("novel_too_long")
+        metadata.update(chars=len(text), requires_obfuscation=False)
+        return metadata, text
 
     def _image_url(self, url):
         try:
@@ -189,8 +296,9 @@ class PixivAPI:
                 raise
             raise PixivError("unavailable") from None
 
-    async def download(self, entry, destination, heartbeat):
+    async def download(self, entry, destination, heartbeat, *, limit=None):
         current = entry["url"]
+        limit = limit or self.settings.pixiv_max_image_bytes
         try:
             async with httpx.AsyncClient(headers=HEADERS, timeout=10, follow_redirects=False,
                                          trust_env=False, transport=self.transport) as client:
@@ -214,7 +322,7 @@ class PixivAPI:
                                     heartbeat()
                                     last_heartbeat = time.monotonic()
                                 size += len(block)
-                                if size > self.settings.pixiv_max_image_bytes:
+                                if size > limit:
                                     raise PixivError("too_large")
                                 output.write(block)
                                 digest.update(block)

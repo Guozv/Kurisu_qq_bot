@@ -183,8 +183,13 @@ class Dispatcher:
             updated = conn.execute("UPDATE outbox SET status=?,last_error=?,next_attempt=? WHERE id=? AND status='sending'",
                                    (status, error, next_attempt, row["id"]))
             if status == "sent" and caption:
-                self.db.enqueue(row["dedupe_key"] + ":caption", row["target_kind"], row["target_id"], caption,
-                                row["expires_at"], conn)
+                if pixiv_delivery:
+                    self.db.enqueue(row["dedupe_key"] + ":caption", row["target_kind"], row["target_id"],
+                                    status_payload(pixiv_job_id, caption), row["expires_at"], conn,
+                                    message_format="forward")
+                else:
+                    self.db.enqueue(row["dedupe_key"] + ":caption", row["target_kind"], row["target_id"], caption,
+                                    row["expires_at"], conn)
             if status == "sent" and pixiv_delivery:
                 conn.execute("UPDATE pixiv_jobs SET error_code='' WHERE delivery_key=?", (row["dedupe_key"],))
             if status == "uncertain" and pixiv_delivery and updated.rowcount and error == "qq_media_transfer_failed":
@@ -208,8 +213,10 @@ class Dispatcher:
                 if pixiv_error == "auth":
                     conn.execute("UPDATE outbox SET attempts=MAX(0,attempts-1) WHERE id=?", (row["id"],))
                 if status == "failed" and self.permitted(row):
+                    text = f"Pixiv 图片交付结束。{PixivError(pixiv_error)}"
                     self.db.enqueue(row["dedupe_key"] + ":error", row["target_kind"], row["target_id"],
-                                    f"Pixiv 图片交付结束。{PixivError(pixiv_error)}", row["expires_at"], conn)
+                                    status_payload(pixiv_job_id, text), row["expires_at"], conn,
+                                    message_format="forward")
 
     async def close(self):
         if self.media_task:

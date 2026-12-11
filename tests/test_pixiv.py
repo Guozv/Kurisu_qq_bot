@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 import time
+import zipfile
 
 import httpx
 import numpy as np
@@ -21,6 +22,9 @@ from packages.core.notifications import Dispatcher
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs, parse_source
 from services.pixiv_downloader.client import PixivAPI, ordinary_metadata, validate_image
 from services.pixiv_downloader.server import Worker, create_app
+from services.pixiv_downloader import animation
+from services.pixiv_downloader.client import work_metadata, novel_metadata, plain_text
+from packages.core.pixiv import ERRORS, NOVEL_VARIANT, SCHEMA as PIXIV_SCHEMA
 from services.pixiv_downloader.review import Reviewer
 from services.pixiv_downloader import tomato
 
@@ -71,6 +75,21 @@ def work_body(pid="1001", count=1):
             "urls": {"original": f"https://i.pximg.net/test/{pid}_p0.png"}}
 
 
+def novel_body(novel_id="2001", content="<p>第一段</p><p>第二段<br>第三段</p>"):
+    return {"id": novel_id, "xRestrict": 0, "title": "测试小说", "userName": "作者",
+            "tags": {"tags": [{"tag": "日常"}]}, "content": content}
+
+
+def ugoira_zip_bytes(count=2):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as archive:
+        for number in range(count):
+            frame = io.BytesIO()
+            Image.new("RGB", (8, 8), (number * 40, 60, 90)).save(frame, format="JPEG")
+            archive.writestr(f"{number:06d}.jpg", frame.getvalue())
+    return output.getvalue()
+
+
 class PixivTransport:
     def __init__(self, count=1):
         self.body = work_body(count=count)
@@ -79,6 +98,8 @@ class PixivTransport:
         self.logged_in = True
         self.requests = []
         self.failure = None
+        self.ugoira_frames = 2
+        self.novel = novel_body()
 
     def __call__(self, req):
         self.requests.append(req)
@@ -89,8 +110,20 @@ class PixivTransport:
             return httpx.Response(200 if self.logged_in else 400, json={"error": not self.logged_in, "body": {"following": 1}})
         if req.url.host == "i.pximg.net":
             assert "cookie" not in req.headers and "authorization" not in req.headers
+            if req.url.path.endswith(".zip"):
+                return httpx.Response(200, content=ugoira_zip_bytes(self.ugoira_frames),
+                                      headers={"Content-Type": "application/zip"})
             self.images += 1
             return httpx.Response(200, content=PNG, headers={"Content-Type": "image/png"})
+        if req.url.path == "/ajax/novel/2001":
+            return httpx.Response(200, json={"error": False, "body": self.novel})
+        if req.url.path == "/ajax/novel/2001/text":
+            return httpx.Response(200, json={"error": False, "body": {"text": self.novel.get("text") or self.novel["content"]}})
+        if req.url.path.endswith("/ugoira_meta"):
+            return httpx.Response(200, json={"error": False, "body": {
+                "originalSrc": "https://i.pximg.net/test/ugoira.zip",
+                "frames": [{"file": f"{number:06d}.jpg", "delay": 100} for number in range(self.ugoira_frames)],
+            }})
         if req.url.path.endswith("/pages"):
             return httpx.Response(200, json={"error": False, "body": [
                 {"urls": {"original": f"https://i.pximg.net/test/1001_p{number}.png"}}
@@ -146,7 +179,7 @@ def test_invalid_sources_rejected(argument):
     ({"xRestrict": None}, "unknown_rating"), ({"xRestrict": False}, "unknown_rating"),
     ({"xRestrict": "0"}, "unknown_rating"), ({"tags": None}, "unknown_rating"),
     ({"tags": {"tags": [{}]}}, "unknown_rating"), ({"restrict": 1}, "nonpublic"),
-    ({"restrict": None}, "nonpublic"), ({"illustType": 2}, "unsupported"),
+    ({"restrict": None}, "nonpublic"), ({"illustType": 3}, "unsupported"),
 ])
 async def test_rating_and_access_fail_before_downloading_any_image(setup, change, code):
     _, _, jobs = setup
@@ -172,7 +205,8 @@ async def test_direct_group_commands_alias_help_and_scope(setup):
     router = Router(settings, db)
     for command in ("pixiv", "pid"):
         answer = await router.handle(request(f"/{command} 1001", user=901, kind="group", target=100))
-        assert "已加入队列" in answer
+        assert answer is None
+        assert jobs.get(1)["state"] == "queued"
     assert "/pixiv" in await router.handle(request("/help", kind="group", user=901, target=100, addressed=True))
     assert "未找到" in await router.handle(request("/pixiv 状态 1", kind="group", user=901, target=200))
     assert "发起者" in await router.handle(request("/pixiv 取消 1", kind="group", user=902, target=100))
@@ -216,7 +250,7 @@ async def test_single_and_multi_page_cache_reuse_and_page_selection(setup):
     second = jobs.submit(request(kind="group", user=901, target=100), "1001 2")
     await worker.execute(jobs.claim(worker.worker_id))
     assert jobs.get(second)["state"] == "ready" and transport.images == 2
-    assert notice(db, jobs.get(second)["delivery_key"])["message_format"] == "image"
+    assert notice(db, jobs.get(second)["delivery_key"])["message_format"] == "image_forward"
     assert [image["page"] for image in jobs.files(second)] == [2]
     assert jobs.get(first)["delivery_key"] != jobs.get(second)["delivery_key"]
     assert jobs.files(first)[1]["cache_key"] == jobs.files(second)[0]["cache_key"]
@@ -403,17 +437,14 @@ async def test_complete_private_and_group_image_delivery_and_forward_nodes(setup
     assert notice(db, key)["status"] == "sent"
     assert transport.metadata_calls == 2
     action, payload = qq.sent[0]
+    assert action == f"/send_{kind}_forward_msg"
     assert payload["user_id" if kind == "private" else "group_id"] == (900 if kind == "private" else 100)
-    if count == 2:
-        assert action == f"/send_{kind}_forward_msg"
-        assert len(payload["messages"]) == 2
-        assert all(node["data"]["uin"] == "800" for node in payload["messages"])
-        assert payload["messages"][1]["data"]["content"][0]["data"]["text"].endswith("P2")
-    else:
-        assert action == f"/send_{kind}_msg" and payload["message"][0]["type"] == "image"
-        await dispatcher.tick()
-        assert notice(db, key + ":caption")["status"] == "sent"
-        assert "PID 1001" in qq.sent[1][1]["message"][0]["data"]["text"]
+    assert len(payload["messages"]) == count
+    assert all(node["data"]["uin"] == "800" for node in payload["messages"])
+    assert payload["messages"][0]["data"]["content"][0]["data"]["text"].endswith("P1")
+    assert payload["messages"][-1]["data"]["content"][0]["data"]["text"].endswith(f"P{count}")
+    with db.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM outbox WHERE dedupe_key=?", (key + ":caption",)).fetchone()[0] == 0
     await dispatcher.close()
 
 
@@ -787,7 +818,11 @@ async def test_failed_review_never_persists_or_delivers_original(setup, code):
     assert list((worker.jobs.root / "cache").iterdir()) == []
     assert list((worker.jobs.root / "tmp").iterdir()) == []
     with db.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM outbox WHERE message_format!='text'").fetchone()[0] == 0
+        notices = list(conn.execute("SELECT message_format,body FROM outbox"))
+        assert len(notices) == 1 and notices[0]["message_format"] == "forward"
+        card = json.loads(notices[0]["body"])
+        assert set(card) == {"title", "nodes"} and len(card["nodes"]) == 1
+        assert card["nodes"] == [f"Pixiv 任务 #{identifier} 结束。" + ERRORS[jobs.get(identifier)["error_code"]]]
 
 
 async def test_cached_reference_is_reviewed_again_for_each_request(setup):
@@ -820,7 +855,11 @@ async def test_all_selected_pages_must_pass_before_a_gallery_is_deliverable(setu
     assert jobs.get(identifier)["state"] == "failed"
     assert len(jobs.files(identifier)) == 1
     with db.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM outbox WHERE message_format!='text'").fetchone()[0] == 0
+        notices = list(conn.execute("SELECT message_format,body FROM outbox"))
+        assert len(notices) == 1 and notices[0]["message_format"] == "forward"
+        card = json.loads(notices[0]["body"])
+        assert set(card) == {"title", "nodes"} and len(card["nodes"]) == 1
+        assert card["nodes"] == [f"Pixiv 任务 #{identifier} 结束。" + ERRORS[jobs.get(identifier)["error_code"]]]
 
 
 async def test_missing_review_model_blocks_before_fetching_rated_image(setup):
@@ -923,12 +962,12 @@ async def test_approved_reference_can_use_explicit_chat_image_mode(setup):
     _, db, jobs = active
     identifier = jobs.submit(request(), "1001")
     await worker.execute(jobs.claim(worker.worker_id))
-    assert notice(db, jobs.get(identifier)["delivery_key"])["message_format"] == "image"
+    assert notice(db, jobs.get(identifier)["delivery_key"])["message_format"] == "image_forward"
     dispatcher, qq = delivery(active, worker)
     await dispatcher.tick()
     await dispatcher.media_task
     assert notice(db, jobs.get(identifier)["delivery_key"])["status"] == "sent"
-    assert qq.sent[0][1]["message"][0]["type"] == "image"
+    assert qq.sent[0][1]["messages"][0]["data"]["content"][1]["type"] == "image"
 
 
 async def test_zip_reserves_capacity_atomically_and_releases_failed_reservation(setup, monkeypatch):
@@ -986,3 +1025,125 @@ async def test_cancelled_prepare_retains_pid_lock_until_archive_thread_finishes(
     lock.close()
     with db.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM pixiv_tickets").fetchone()[0] == 0
+
+
+def test_animation_builds_gif_with_per_frame_delays(tmp_path):
+    source, output = tmp_path / "ugoira.zip", tmp_path / "ugoira.gif"
+    source.write_bytes(ugoira_zip_bytes(2))
+    animation.build_gif(source, [{"file": "000000.jpg", "delay": 50},
+                                 {"file": "000001.jpg", "delay": 250}], output,
+                        max_side=8, max_bytes=1024 * 1024)
+    with Image.open(output) as gif:
+        assert gif.format == "GIF" and gif.n_frames == 2
+        assert gif.info["duration"] == 50
+        gif.seek(1)
+        assert gif.info["duration"] == 250
+
+
+def test_animation_rejects_missing_or_unsafe_frame_names(tmp_path):
+    source, output = tmp_path / "ugoira.zip", tmp_path / "ugoira.gif"
+    source.write_bytes(ugoira_zip_bytes(1))
+    for name in ("../000000.jpg", "/000000.jpg", "missing.jpg"):
+        with pytest.raises(PixivError) as error:
+            animation.build_gif(source, [{"file": name, "delay": 100}], output)
+        assert error.value.code == "invalid_image"
+
+
+def test_plain_text_removes_scripts_and_keeps_blocks():
+    assert plain_text("<p>第一段</p><script>bad()</script><p>第二段</p>") == "第一段\n第二段"
+
+
+def test_novel_metadata_and_plain_text():
+    metadata, content = novel_metadata(novel_body(), "2001")
+    assert metadata["kind"] == "novel" and metadata["title"] == "测试小说"
+    assert plain_text(content) == "第一段\n第二段\n第三段"
+    body = novel_body()
+    body["xRestrict"] = 1
+    with pytest.raises(PixivError) as error:
+        novel_metadata(body, "2001")
+    assert error.value.code == "restricted"
+
+
+def test_ugoira_metadata_marks_kind_and_rejects_r18():
+    body = work_body()
+    body["illustType"] = 2
+    body["pageCount"] = 1
+    assert work_metadata(body, "1001")["_kind"] == "ugoira"
+    body["xRestrict"] = 1
+    with pytest.raises(PixivError) as error:
+        work_metadata(body, "1001", allow_review=True)
+    assert error.value.code == "restricted"
+
+
+async def test_ugoira_download_builds_and_delivers_gif(setup):
+    _, db, jobs = setup
+    worker, transport = worker_for(setup)
+    transport.body.update({"illustType": 2, "pageCount": 1})
+    identifier = jobs.submit(request(), "1001")
+    await worker.execute(jobs.claim(worker.worker_id))
+    job = jobs.get(identifier)
+    assert job["kind"] == "ugoira" and job["state"] == "ready"
+    files = jobs.files(identifier)
+    assert len(files) == 1 and files[0]["variant"] == animation.VERSION and files[0]["mime"] == "image/gif"
+    assert notice(db, job["delivery_key"])["message_format"] == "image_forward"
+    dispatcher, qq = delivery(setup, worker)
+    await dispatcher.tick()
+    await dispatcher.media_task
+    assert qq.sent[0][0] == "/send_private_forward_msg"
+    assert qq.sent[0][1]["messages"][0]["data"]["content"][1]["type"] == "image"
+    await dispatcher.close()
+
+
+async def test_novel_downloads_txt_and_delivers_file_then_forward_status(setup):
+    _, db, jobs = setup
+    worker, transport = worker_for(setup)
+    transport.novel = novel_body()
+    identifier = jobs.submit(request(), "2001", default_kind="novel")
+    await worker.execute(jobs.claim(worker.worker_id))
+    job = jobs.get(identifier)
+    assert job["kind"] == "novel" and job["state"] == "ready"
+    files = jobs.files(identifier)
+    assert len(files) == 1 and files[0]["variant"] == NOVEL_VARIANT and files[0]["mime"] == "text/plain"
+    assert notice(db, job["delivery_key"])["message_format"] == "file"
+    dispatcher, qq = delivery(setup, worker)
+    await dispatcher.tick()
+    await dispatcher.media_task
+    assert qq.sent[0][0] == "/upload_private_file"
+    assert qq.files[0].decode() == "第一段\n第二段\n第三段"
+    await dispatcher.tick()
+    assert qq.sent[-1][0] == "/send_private_forward_msg"
+    assert "小说" in qq.sent[-1][1]["messages"][1]["data"]["content"][0]["data"]["text"]
+    await dispatcher.close()
+
+
+async def test_novel_group_delivery_uses_group_file_and_forward(setup):
+    _, _, jobs = setup
+    worker, transport = worker_for(setup)
+    transport.novel = novel_body()
+    req = request(kind="group", user=901, target=100)
+    identifier = jobs.submit(req, "2001", default_kind="novel")
+    await worker.execute(jobs.claim(worker.worker_id))
+    assert jobs.get(identifier)["state"] == "ready"
+    dispatcher, qq = delivery(setup, worker)
+    await dispatcher.tick()
+    await dispatcher.media_task
+    assert qq.sent[0][0] == "/upload_group_file"
+    assert qq.sent[0][1]["group_id"] == 100
+    await dispatcher.tick()
+    assert qq.sent[-1][0] == "/send_group_forward_msg"
+    await dispatcher.close()
+
+
+def test_legacy_pixiv_jobs_table_gains_kind_column(tmp_path):
+    settings = Settings(_env_file=None, data_dir=tmp_path)
+    old_schema = PIXIV_SCHEMA.replace(
+        " pid TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'illust', page INTEGER NOT NULL DEFAULT 0",
+        " pid TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 0")
+    assert ", kind TEXT" not in old_schema
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.executescript(old_schema)
+        conn.execute("INSERT INTO pixiv_jobs(request_key,scope,bot_id,user_id,target_kind,target_id,pid,page,created_at,updated_at,deadline) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                     ("legacy", "800:private:900", 800, 900, "private", 900, "1001", 0, 1, 1, 9_999_999_999))
+    jobs = PixivJobs(settings, Database(settings.database_path))
+    assert jobs.get(1)["kind"] == "illust"

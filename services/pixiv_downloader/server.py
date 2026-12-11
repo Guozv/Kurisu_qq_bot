@@ -1,4 +1,4 @@
-"""Durable image downloads and authenticated, freshly checked QQ deliveries."""
+"""Durable Pixiv image, ugoira and novel downloads with authenticated QQ deliveries."""
 from __future__ import annotations
 
 import asyncio
@@ -17,11 +17,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 
-from packages.core.pixiv import SOURCE_ORIGINAL_VARIANT, PixivError, PixivJobs
+from packages.core.pixiv import NOVEL_VARIANT, SOURCE_ORIGINAL_VARIANT, PixivError, PixivJobs
 from services.bilibili_downloader.runner import digest_file
 from .client import PixivAPI, validate_image
+from . import animation, tomato
 from .review import Reviewer
-from . import tomato
 
 
 class Worker:
@@ -65,21 +65,35 @@ class Worker:
             directory.mkdir(mode=0o700)
             async with asyncio.timeout(self.settings.pixiv_download_timeout):
                 self.jobs.heartbeat(job)
-                metadata, originals = await self.api.work(job["pid"], job["page"])
-                if job.get("delivery_as_file") and (metadata.get("requires_obfuscation") or metadata.get("requires_review")
-                        or metadata.get("kind", "illust") != "illust" or len(originals) != 1):
-                    raise PixivError("updated")
-                self.jobs.set_work(job, metadata)
-                total, input_total = 0, 0
-                for entry in originals:
-                    self.jobs.heartbeat(job)
-                    cached = await self.image(job, entry, metadata, directory)
-                    total += cached["size"]
-                    input_total += cached.get("input_size") or cached["size"]
-                    if max(total, input_total) > self.settings.pixiv_max_job_bytes:
-                        raise PixivError("too_large")
+                if job["kind"] == "novel":
+                    metadata, text = await self.api.novel(job["pid"])
+                    self.jobs.set_work(job, metadata)
+                    cached = await asyncio.to_thread(self.save_novel, job, text)
                     self.jobs.pin(job, cached)
-                self.jobs.finish(job)
+                    self.jobs.finish(job)
+                else:
+                    metadata, originals = await self.api.work(job["pid"], job["page"])
+                    if job.get("delivery_as_file") and (metadata.get("requires_obfuscation") or metadata.get("requires_review")
+                            or metadata.get("kind", "illust") != "illust" or len(originals) != 1):
+                        raise PixivError("updated")
+                    self.jobs.set_work(job, metadata)
+                    if metadata.get("kind") == "ugoira":
+                        if job.get("original_requested"):
+                            raise PixivError("original_static")
+                        cached = await self.render_animation(job, originals[0], directory)
+                        self.jobs.pin(job, cached)
+                        self.jobs.finish(job)
+                    else:
+                        total, input_total = 0, 0
+                        for entry in originals:
+                            self.jobs.heartbeat(job)
+                            cached = await self.image(job, entry, metadata, directory)
+                            total += cached["size"]
+                            input_total += cached.get("input_size") or cached["size"]
+                            if max(total, input_total) > self.settings.pixiv_max_job_bytes:
+                                raise PixivError("too_large")
+                            self.jobs.pin(job, cached)
+                        self.jobs.finish(job)
         except PixivError as exc:
             if exc.code == "storage":
                 self.jobs.defer(job, "storage", 30)
@@ -167,66 +181,172 @@ class Worker:
             for path in (original, normalized, processed):
                 path.unlink(missing_ok=True)
 
+    async def render_animation(self, job, entry, directory):
+        key = hashlib.sha256(f"ugoira:{job['pid']}:{entry['source_hash']}:{animation.VERSION}".encode()).hexdigest()
+        cached = await self.cached(key)
+        if cached:
+            cached["accessed_at"] = time.time()
+            return cached
+        archive = directory / "ugoira.zip"
+        gif = directory / "ugoira.gif"
+        input_size, _ = await self.api.download(entry, archive, lambda: self.jobs.heartbeat(job),
+                                                limit=self.settings.pixiv_ugoira_max_bytes)
+        await asyncio.to_thread(animation.build_gif, archive, entry["frames"], gif,
+                                max_side=self.settings.pixiv_ugoira_max_side,
+                                max_bytes=self.settings.pixiv_max_image_bytes)
+        extension, mime = await asyncio.to_thread(validate_image, gif, allow_animated=True)
+        if extension != "gif":
+            raise PixivError("invalid_image")
+        size = gif.stat().st_size
+        digest = await asyncio.to_thread(digest_file, gif)
+        if key in self.jobs.protected_keys():
+            raise PixivError("storage")
+        relative = f"cache/{job['pid']}-{key}.{extension}"
+        target = self.jobs.root.absolute() / relative
+        os.replace(gif, target)
+        target.chmod(0o600)
+        now = time.time()
+        return {"cache_key": key, "pid": job["pid"], "page": 1, "source_hash": entry["source_hash"],
+                "relative_path": relative, "sha256": digest, "size": size, "mime": mime,
+                "created_at": now, "accessed_at": now, "expires_at": now + self.settings.pixiv_cache_ttl,
+                "variant": animation.VERSION, "original_sha256": "", "input_size": input_size}
+
+    def save_novel(self, job, text):
+        data = text.encode("utf-8")
+        source_hash = hashlib.sha256(data).hexdigest()
+        key = hashlib.sha256(f"novel:{job['pid']}:{source_hash}:{NOVEL_VARIANT}".encode()).hexdigest()
+        cached = self.jobs.cache(key)
+        if cached:
+            try:
+                if digest_file(self.jobs.file_path(cached)) == cached["sha256"]:
+                    cached.update(accessed_at=time.time())
+                    return cached
+            except (OSError, PixivError):
+                pass
+        if len(data) > self.settings.pixiv_novel_max_bytes:
+            raise PixivError("novel_too_long")
+        if key in self.jobs.protected_keys() or shutil.disk_usage(self.jobs.root).free < len(data) + 64 * 1024 ** 2:
+            raise PixivError("storage")
+        relative = f"cache/{job['pid']}-{key}.txt"
+        target = self.jobs.root.absolute() / relative
+        temporary = self.jobs.root.absolute() / "tmp" / f"novel-{secrets.token_hex(16)}.txt"
+        now = time.time()
+        try:
+            temporary.write_bytes(data)
+            temporary.chmod(0o600)
+            os.replace(temporary, target)
+            target.chmod(0o600)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return {"cache_key": key, "pid": job["pid"], "page": 0, "source_hash": source_hash,
+                "relative_path": relative, "sha256": source_hash, "size": len(data), "mime": "text/plain",
+                "created_at": now, "accessed_at": now, "expires_at": now + self.settings.pixiv_cache_ttl,
+                "variant": NOVEL_VARIANT, "original_sha256": "", "input_size": len(data)}
+
     async def prepare(self, identifier):
         job = self.jobs.delivery(identifier)
         lock = self.lock(job["pid"])
         if lock is None:
             raise PixivError("network")
         try:
-            metadata, originals = await self.api.work(job["pid"], job["page"])
-            images = self.jobs.files(job["id"])
             previous = json.loads(job["metadata"])
-            needs_review = metadata.get("requires_review", False)
-            if needs_review != previous.get("requires_review", False):
+            if job["kind"] == "novel":
+                return await self.prepare_novel(job, previous, identifier)
+            metadata, originals = await self.api.work(job["pid"], job["page"])
+            if metadata.get("kind") != previous.get("kind", "illust"):
                 raise PixivError("updated")
-            unmodified_source = needs_review and self.jobs.original_allowed(job)
-            variant = SOURCE_ORIGINAL_VARIANT if unmodified_source else tomato.VERSION
-            if needs_review and any(image["variant"] != variant or image["review_policy"] != self.reviewer.policy
-                                    or not re.fullmatch(r"[a-f0-9]{64}", image["original_sha256"])
-                                    or image["reviewed_at"] + self.settings.pixiv_job_ttl <= time.time() for image in images):
-                raise PixivError("review_expired")
-            if not needs_review and any(image["variant"] != "ordinary" for image in images):
-                raise PixivError("updated")
-            expected = {entry["page"]: entry["source_hash"] for entry in originals}
-            if len(images) != len(originals) or any(expected.get(image["page"]) != image["source_hash"] for image in images):
-                raise PixivError("updated")
-            for image in images:
-                try:
-                    if await asyncio.to_thread(digest_file, self.jobs.file_path(image)) != image["sha256"]:
-                        raise PixivError("invalid_image")
-                except OSError:
-                    raise PixivError("invalid_image") from None
-            job = self.jobs.delivery(identifier)
-            if unmodified_source and job["message_format"] == "file":
-                raise PixivError("updated")
-            heading = "已审核的成人体态参考" if needs_review else f"{metadata['title']}\n作者 {metadata['author']}"
-            caption = (f"Pixiv 任务 #{job['id']} {heading}\n"
-                       f"PID {job['pid']} · {len(images)}张 · {sum(image['size'] for image in images) / 1024 ** 2:.1f} MiB\n"
-                       + ("原图 · 未混淆" if unmodified_source else "小番茄混淆 · 按原尺寸保存后解混淆\nhttps://xiaofanqiehunxiao.com/" if needs_review else f"https://www.pixiv.net/artworks/{job['pid']}"))
-            if job["message_format"] == "file":
-                if not needs_review:
-                    if not job.get("delivery_as_file") or len(images) != 1 or images[0]["variant"] != "ordinary":
-                        raise PixivError("invalid_image")
-                    asset = images[0]
-                    extension = self.jobs.file_path(asset).suffix
-                    file = self.jobs.tickets(job, [asset])[0]
-                    return {"file": {"url": file["url"], "name": f"Pixiv_{job['pid']}_P{asset['page']}{extension}"},
-                            "caption": caption}
-                asset = images[0]
-                name = f"Pixiv_{job['pid']}_P{asset['page']}_tomato.jpg"
-                if len(images) > 1:
-                    build = asyncio.create_task(asyncio.to_thread(self.archive, job, images))
-                    try:
-                        asset = await asyncio.shield(build)
-                    except asyncio.CancelledError:
-                        await asyncio.gather(build, return_exceptions=True)
-                        raise
-                    name = f"Pixiv_{job['pid']}_tomato.zip"
-                file = self.jobs.tickets(job, [asset])[0]
-                return {"file": {"url": file["url"], "name": name}, "caption": caption}
-            return {"images": self.jobs.tickets(job), "caption": caption}
+            images = self.jobs.files(job["id"])
+            if metadata.get("kind") == "ugoira":
+                return await self.prepare_ugoira(job, metadata, originals, images, identifier)
+            return await self.prepare_images(job, metadata, originals, images, identifier)
         finally:
             lock.close()
+
+    async def verified(self, image):
+        try:
+            if await asyncio.to_thread(digest_file, self.jobs.file_path(image)) != image["sha256"]:
+                raise PixivError("invalid_image")
+        except OSError:
+            raise PixivError("invalid_image") from None
+
+    async def prepare_images(self, job, metadata, originals, images, identifier):
+        previous = json.loads(job["metadata"])
+        needs_review = metadata.get("requires_review", False)
+        if needs_review != previous.get("requires_review", False):
+            raise PixivError("updated")
+        unmodified_source = needs_review and self.jobs.original_allowed(job)
+        variant = SOURCE_ORIGINAL_VARIANT if unmodified_source else tomato.VERSION
+        if needs_review and any(image["variant"] != variant or image["review_policy"] != self.reviewer.policy
+                                or not re.fullmatch(r"[a-f0-9]{64}", image["original_sha256"])
+                                or image["reviewed_at"] + self.settings.pixiv_job_ttl <= time.time() for image in images):
+            raise PixivError("review_expired")
+        if not needs_review and any(image["variant"] != "ordinary" for image in images):
+            raise PixivError("updated")
+        expected = {entry["page"]: entry["source_hash"] for entry in originals}
+        if len(images) != len(originals) or any(expected.get(image["page"]) != image["source_hash"] for image in images):
+            raise PixivError("updated")
+        for image in images:
+            try:
+                if await asyncio.to_thread(digest_file, self.jobs.file_path(image)) != image["sha256"]:
+                    raise PixivError("invalid_image")
+            except OSError:
+                raise PixivError("invalid_image") from None
+        job = self.jobs.delivery(identifier)
+        if unmodified_source and job["message_format"] == "file":
+            raise PixivError("updated")
+        heading = "已审核的成人体态参考" if needs_review else f"{metadata['title']}\n作者 {metadata['author']}"
+        caption = (f"Pixiv 任务 #{job['id']} {heading}\n"
+                   f"PID {job['pid']} · {len(images)}张 · {sum(image['size'] for image in images) / 1024 ** 2:.1f} MiB\n"
+                   + ("原图 · 未混淆" if unmodified_source else "小番茄混淆 · 按原尺寸保存后解混淆\nhttps://xiaofanqiehunxiao.com/" if needs_review else f"https://www.pixiv.net/artworks/{job['pid']}"))
+        if job["message_format"] == "file":
+            if not needs_review:
+                if not job.get("delivery_as_file") or len(images) != 1 or images[0]["variant"] != "ordinary":
+                    raise PixivError("invalid_image")
+                asset = images[0]
+                extension = self.jobs.file_path(asset).suffix
+                file = self.jobs.tickets(job, [asset])[0]
+                return {"file": {"url": file["url"], "name": f"Pixiv_{job['pid']}_P{asset['page']}{extension}"},
+                        "caption": caption}
+            asset = images[0]
+            name = f"Pixiv_{job['pid']}_P{asset['page']}_tomato.jpg"
+            if len(images) > 1:
+                build = asyncio.create_task(asyncio.to_thread(self.archive, job, images))
+                try:
+                    asset = await asyncio.shield(build)
+                except asyncio.CancelledError:
+                    await asyncio.gather(build, return_exceptions=True)
+                    raise
+                name = f"Pixiv_{job['pid']}_tomato.zip"
+            file = self.jobs.tickets(job, [asset])[0]
+            return {"file": {"url": file["url"], "name": name}, "caption": caption}
+        return {"images": self.jobs.tickets(job), "caption": caption}
+    async def prepare_ugoira(self, job, metadata, originals, images, identifier):
+        if (job["message_format"] != "image_forward" or len(images) != 1 or len(originals) != 1
+                or images[0]["variant"] != animation.VERSION
+                or images[0]["source_hash"] != originals[0]["source_hash"]):
+            raise PixivError("updated")
+        await self.verified(images[0])
+        caption = (f"Pixiv 任务 #{job['id']} 动图\n{metadata['title']}\n作者 {metadata['author']}\n"
+                   f"PID {job['pid']} · {metadata.get('frame_count', 0)}帧 · "
+                   f"{images[0]['size'] / 1024 ** 2:.1f} MiB\nhttps://www.pixiv.net/artworks/{job['pid']}")
+        return {"images": self.jobs.tickets(job), "caption": caption}
+
+    async def prepare_novel(self, job, previous, identifier):
+        if job["message_format"] != "file" or previous.get("kind") != "novel":
+            raise PixivError("updated")
+        metadata, text = await self.api.novel(job["pid"])
+        images = self.jobs.files(job["id"])
+        source_hash = hashlib.sha256(text.encode()).hexdigest()
+        if (len(images) != 1 or images[0]["variant"] != NOVEL_VARIANT
+                or images[0]["source_hash"] != source_hash):
+            raise PixivError("updated")
+        await self.verified(images[0])
+        job = self.jobs.delivery(identifier)
+        caption = (f"Pixiv 任务 #{job['id']} 小说\n{metadata['title']}\n作者 {metadata['author']}\n"
+                   f"PID {job['pid']} · {metadata.get('chars', 0)}字 · "
+                   f"{images[0]['size'] / 1024 ** 2:.1f} MiB\nhttps://www.pixiv.net/novel/show.php?id={job['pid']}")
+        file = self.jobs.tickets(job, [images[0]])[0]
+        return {"file": {"url": file["url"], "name": f"Pixiv_Novel_{job['pid']}.txt"}, "caption": caption}
 
     def archive(self, job, images):
         source = ":".join(image["sha256"] for image in images)
@@ -317,7 +437,7 @@ class Worker:
                         path = self.jobs.root / image["relative_path"]
                     if not invalid and image["expires_at"] > now and total <= budget:
                         continue
-                    if re.fullmatch(r"cache/[1-9][0-9]{0,19}-[a-f0-9]{64}\.(?:jpg|png|webp|gif|zip)", image["relative_path"]) and not path.is_symlink():
+                    if re.fullmatch(r"cache/[1-9][0-9]{0,19}-[a-f0-9]{64}\.(?:jpg|png|webp|gif|zip|txt)", image["relative_path"]) and not path.is_symlink():
                         path.unlink(missing_ok=True)
                     conn.execute("DELETE FROM pixiv_cache WHERE cache_key=?", (image["cache_key"],))
                     total -= image["size"]
@@ -331,8 +451,10 @@ class Worker:
                 shutil.rmtree(path, ignore_errors=True)
             elif re.fullmatch(r"bundle-[a-f0-9]{32}\.zip", path.name) and not path.is_symlink() and path.stat().st_mtime < now - 300:
                 path.unlink(missing_ok=True)
+            elif re.fullmatch(r"novel-[a-f0-9]{32}\.txt", path.name) and not path.is_symlink() and path.stat().st_mtime < now - 300:
+                path.unlink(missing_ok=True)
         for path in (self.jobs.root / "cache").iterdir():
-            match = re.fullmatch(r"([1-9][0-9]{0,19})-([a-f0-9]{64})\.(?:jpg|png|webp|gif|zip)", path.name)
+            match = re.fullmatch(r"([1-9][0-9]{0,19})-([a-f0-9]{64})\.(?:jpg|png|webp|gif|zip|txt)", path.name)
             if not match or path.is_symlink() or path.stat().st_mtime > now - 300:
                 continue
             lock = self.lock(match[1])

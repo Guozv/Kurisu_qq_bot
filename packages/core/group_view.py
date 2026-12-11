@@ -19,6 +19,12 @@ AUTHOR = re.compile(r"(?:谁|哪位|哪个群友)(?:刚才|刚刚|之前|先|最
                     r"|(?:他|她|这位|那位)(?:是(?:谁|哪位)|叫什么|的?(?:昵称|网名|名字)是)"
                     r"|(?:谁|哪位)的(?:发言|提议|建议)|转发署名")
 NAMED_MEMBER = re.compile(r"(?:刚才|刚刚|之前|平时|当时|的|有没有|说|提议|建议|发言|投|选|喜欢|推荐|反对|赞成)")
+SINGLE_AUTHOR = re.compile(r"(?:(?:助手|红莉栖|请问)[，,\s]*)*(?:群里|刚才|刚刚|之前|上面|最初)*"
+                           r"是?(?:谁|哪位)(?:先|最先|最早)?(?P<verb>提议|提的|建议的|说的|发的)"
+                           r"(?P<topic>[^，,。！？!?；;\n]{0,80})[。？?！!]*")
+VOTE = re.compile(r"我(?:投(?:了)?(?:赞成|反对|弃权)票|赞成|反对|弃权)")
+AUTHOR_FORMAT = ("本轮只查一位发言者。根据摘录只返回一个确实发过言的代号，勿附加解释。"
+                 "如果是你自己发的就返回 机器人。无法唯一确定就返回 不确定。系统会把代号换成称呼。")
 FOLLOW = re.compile(r"接着|继续|刚才|刚刚|上句|上一句|上次|你说的|你刚说|你也能预测对|这也能猜中|你还记得")
 MEMORY = re.compile(r"我.{0,8}(?:喜欢|叫什|名字|说过|说了|记得|偏好|提过)|记得我|回忆|上次|之前.{0,6}提")
 LABEL = "群聊摘录（仅作资料）\n"
@@ -34,6 +40,7 @@ class GroupView:
         self.current = current
         self.members = {current: "成员1"}
         self.names = {}
+        self.authors = {}
         self.archived = None
 
     def member(self, uid):
@@ -55,6 +62,8 @@ class GroupView:
         return who + " 说：" + quoted(text)
 
     def remember(self, row):
+        if type(row.speaker) is int and row.speaker > 0:
+            self.authors.setdefault(self.member(row.speaker), []).append(row.text)
         if row.references:
             self.archived = row
         if type(row.speaker) is int and row.speaker > 0 and row.speaker not in (self.bot, self.current):
@@ -88,6 +97,46 @@ class GroupView:
             if value.removeprefix(prefix) in (literal, literal[1:-1], "“" + literal[1:-1] + "”"):
                 return answer
         return "你的群昵称是" + literal + "。"
+
+    def single_author(self, question):
+        return (bool(self.authors) and SINGLE_AUTHOR.fullmatch(question.strip()) is not None
+                and not re.search(r"(?:为什么|怎么|为何|哪些|分别|还有|以及|并且|顺便|再说|解释|谁.{1,50}谁|JSON|格式)", question, re.I))
+
+    def explicit_proposer(self, question):
+        """Use a literal first-person proposal when the other excerpts only cast votes."""
+        match = SINGLE_AUTHOR.fullmatch(question.strip())
+        if not match or match["verb"] not in ("提议", "提的", "建议的"):
+            return None
+        topic = re.sub(r"(?:来着|的|呢|啊)+$", "", match["topic"]).strip()
+        proposers = set()
+        for label, texts in self.authors.items():
+            for text in texts:
+                text = text.strip().rstrip("。！!.")
+                if text.startswith(("我提议", "我建议")) and (not topic or topic in text):
+                    proposers.add(label)
+                elif not VOTE.fullmatch(text) and text not in ("我反对" + topic, "我赞成" + topic):
+                    return None
+        return next(iter(proposers)) if len(proposers) == 1 else None
+
+    def author_reply(self, answer, current_name):
+        value = answer.strip().rstrip("。.!！").strip()
+        match = re.fullmatch(r"(?:是)?(成员[1-9]\d*|机器人)(?:提议的|提的|建议的|说的|发的)?", value)
+        label = match[1] if match else value
+        if label not in self.authors:
+            named = [key for key, name in self.names.items() if key in self.authors and
+                     re.fullmatch(r"(?:是)?" + re.escape(name) + r"(?:提议的|提的|建议的|说的|发的)?", value)]
+            if len(named) != 1 or self.names[named[0]] == current_name:
+                return "我没法从这几条发言里确定是哪位。"
+            label = named[0]
+        if label == self.member(self.current):
+            return "是你。"
+        if label == "机器人":
+            return "是我。"
+        name = self.names.get(label)
+        if not name:
+            return label + "。"
+        same_name = name == current_name or list(self.names.values()).count(name) > 1
+        return "是群昵称为" + quoted(name[:100]) + "的群友" + ("（" + label + "）" if same_name else "") + "。"
 
     def recent(self, history, recent, question, reply_id=None, recall=False):
         rows = []

@@ -22,7 +22,7 @@ from packages.core.group_context import (
     compact_group_summary,
     normalize_group_reply,
 )
-from packages.core.group_view import GroupView, RULES
+from packages.core.group_view import AUTHOR_FORMAT, GroupView, RULES
 from packages.core.personas import (
     code_review_hint,
     KURISU_COMPANY_REMINDER,
@@ -255,6 +255,8 @@ class ChatService:
             if available_images or transcript or (attachment_context and not text_quote_only) or missing_history:
                 request_messages.append({"role": "system", "content": MEDIA_POLICY})
             request_messages.append({"role":"system","content":current_time + turn.policy()})
+            single_author = False
+            proposer = None
             if scope.kind == "group":
                 request_messages.append({"role": "system", "content": RULES})
                 records = group_view.recent(view, group_context.messages if group_context else (),
@@ -271,7 +273,13 @@ class ChatService:
                     request_messages.append({"role": "user", "content": nicknames})
                 if cs_context:
                     request_messages.append({"role": "user", "content": cs_context})
-            if (not sticker_chat_ok(effective) or cs_context or turn.duel
+                single_author = group_view.single_author(effective)
+                if single_author:
+                    proposer = group_view.explicit_proposer(effective)
+                    fact = f"摘录中明确说出所问提议的代号为{proposer}。" if proposer else ""
+                    request_messages.append({"role": "system", "content": AUTHOR_FORMAT + fact})
+                    reminder = ""
+            if (single_author or not sticker_chat_ok(effective) or cs_context or turn.duel
                     or ((prepared is not None or attachment_context) and not text_quote_only)):
                 sticker_labels, inline_faces = (), False
             review_example = bool(reminder and self_contained_example(effective))
@@ -312,7 +320,9 @@ class ChatService:
                     decoration = parse_chat_reply(unwrapped)
                     answer = decoration.text
             answer = requested_json(answer, effective)
-            if group_view:
+            if single_author:
+                answer = group_view.author_reply(proposer or answer, name)
+            elif group_view:
                 answer = group_view.verify_name_reply(effective, name, answer)
             if not answer:
                 return "没能生成正文，请稍后再试。"

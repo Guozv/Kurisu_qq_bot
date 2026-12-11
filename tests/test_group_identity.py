@@ -9,6 +9,8 @@ from packages.core.chat import ChatService, ConversationScope
 from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.group_history import GroupContext
+from packages.core.group_view import GroupView
+from packages.core.group_context import GroupLine
 
 
 class RecordingLLM:
@@ -116,6 +118,30 @@ async def test_attribution_keeps_members_mentions_and_forward_signatures_separat
     addressed = llm.calls[-1][0]
     assert any('成员2 的显示名 = "纸舟"' in m["content"] for m in addressed)
     assert "外部署名" not in str(addressed)
+
+
+def test_single_author_lookup_renders_only_a_verified_speaker_and_keeps_same_names_distinct():
+    view = GroupView(800, 901)
+    view.remember(GroupLine(901, "青竹", "我反对。"))
+    view.remember(GroupLine(902, "青竹", "我提议。"))
+    view.remember(GroupLine(800, "", "之前我说的。"))
+    assert view.single_author("助手，刚才是谁提议给成功的那次颁奖来着？")
+    assert not view.single_author("谁提议的，为什么要这样做？")
+    assert view.author_reply("成员2。", "青竹") == '是群昵称为"青竹"的群友（成员2）。'
+    assert view.author_reply("成员1", "青竹") == "是你。"
+    assert view.author_reply("机器人", "青竹") == "是我。"
+    for invalid in ("成员3", "青竹", "成员2和成员1", "成员2，我投的反对票。"):
+        assert "没法" in view.author_reply(invalid, "青竹")
+
+
+def test_literal_proposal_requires_an_uncontested_speaker_and_matching_subject():
+    view = GroupView(800, 901)
+    view.remember(GroupLine(901, "青竹", "我提议周日颁奖。"))
+    view.remember(GroupLine(902, "纸舟", "我反对。"))
+    assert view.explicit_proposer("刚才是谁提议颁奖的？") == "成员1"
+    assert view.explicit_proposer("刚才是谁提议取消活动的？") is None
+    view.remember(GroupLine(903, "其他人", "我提议周日颁奖。"))
+    assert view.explicit_proposer("刚才是谁提议颁奖的？") is None
 
 
 async def test_same_nickname_different_ids_keep_current_speaker_and_reply_targets(tmp_path):

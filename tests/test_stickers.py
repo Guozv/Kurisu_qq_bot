@@ -1,4 +1,3 @@
-import base64
 import io
 from types import SimpleNamespace
 
@@ -12,12 +11,12 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.media import MediaRef
 from packages.core.message_images import ResolvedMessageImages
-from packages.core.outbound_media import MediaReply, outbound_messages
+from packages.core.outbound_media import MediaReply
 from packages.core.stickers import AUTO_COOLDOWN, AUTO_TTL, QUEUE_LIMIT, StickerError, StickerService
 
 
 def make_image(color="red", *, animated=False):
-    image = Image.new("RGB", (12, 12), color)
+    image = Image.new("RGB", (64, 64), color)
     buffer = io.BytesIO()
     if animated:
         second = Image.new("RGB", image.size, "blue")
@@ -33,14 +32,14 @@ class DummyMedia:
         self.response = make_image()
         self.on_download = None
 
-    async def _image(self, ref):
+    async def _image_bytes(self, ref, *, limit, fallback_to_file=False):
         self.refs.append(ref)
         if self.on_download:
             self.on_download()
-        return {"image_url": {"url": "base64://" + base64.b64encode(self.response).decode("ascii")}}
+        return self.response, "image/gif" if self.response.startswith(b"GIF") else "image/png"
 
 
-def request(text="", *, group=101, user=900, bot=800, attachments=(), reply=None):
+def request(text="哈哈，好耶！", *, group=101, user=900, bot=800, attachments=(), reply=None):
     return Request(bot, user, "group" if group else "private", group or user, text,
                    addressed=False, attachments=attachments, reply_message_id=reply)
 
@@ -52,48 +51,49 @@ def segment(kind, **data):
 @pytest.fixture
 def library(tmp_path):
     config = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900,
-                      allowed_groups="101,102", multimodal_enabled=False)
+                      allowed_groups="101,102", multimodal_enabled=True)
     db = Database(config.database_path)
     media = DummyMedia()
     now = [1000.0]
-    stickers = StickerService(config, db, media=media, clock=lambda: now[0])
+    class Vision:
+        configured = True
+
+        async def classify(self, image):
+            return True, "开心"
+
+    stickers = StickerService(config, db, media=media, vision=Vision(), clock=lambda: now[0])
     return stickers, media, now
 
 
-async def test_collection_admits_only_explicit_opted_in_live_stickers(library):
+async def test_collection_uses_images_only_and_limits_public_access(library):
     service, media, _ = library
-    face = [segment("face", id=14)]
     member = request(user=901)
-    service.offer(member, face)
+    face = [segment("face", id=14)]
+    image = [segment("image", file="shared", sub_type=1)]
+    service.set_collection(request(), False)
+    service.offer(member, image)
     assert not service.queue
     service.set_collection(request(), True)
-    service.set_collection(request(group=102), True)
     service.blacklist.add(901, group_id=102)
-    for req in (request(user=800), request(user=901, group=102), request(user=901, group=103),
+    for req in (request(user=800), request(user=901, group=102),
                 request(user=901, bot=801), request(group=None)):
-        service.offer(req, face)
-    service.offer(member, [segment("image", file="ordinary.gif", sub_type=0)])
-    service.offer(member, [segment("image", file="ordinary.gif", sub_type=True)])
+        service.offer(req, image)
+    service.offer(member, face)
     service.offer(member, [segment("image", file="base64://untrusted", sub_type=1)])
-    service.offer(member, [segment("face", id=9999)])
     assert not service.queue
-
-    service.offer(member, face)
-    service.offer(member, face)
+    service.offer(member, image)
+    service.offer(member, image)
     assert len(service.queue) == 1
     await service.tick()
-    assert media.refs == []
-    assert service.labels(member) == ("开心",)
-    assert service.labels(request(group=102)) == ()
-    assert service.labels(request(group=None)) == ()
-    assert len(service.list(member)) == 1
-    reply = service.send(member, str(service.list(member)[0]["id"]))
-    assert reply.face_id == 14
-    message, has_media = outbound_messages(reply)[0]
-    assert has_media and message[0].type == "face" and message[0].data["id"] == "14"
+    assert len(media.refs) == 1
+    for dest in (member, request(group=102), request(group=None)):
+        assert service.labels(dest) == ("开心",)
+        assert len(service.list(dest)) == 1
+        assert service.send(dest, str(service.list(dest)[0]["id"])).image
+    assert service.labels(request(group=103)) == ()
     service.offer(member, face)
     await service.tick()
-    assert len(service.list(member)) == 1
+    assert not service.list(member, legacy_faces=True)
 
 
 async def test_custom_and_market_animated_stickers(library):
@@ -109,13 +109,13 @@ async def test_custom_and_market_animated_stickers(library):
     with Image.open(io.BytesIO(reply.image)) as image:
         assert image.format == "GIF" and image.n_frames == 2
     service.offer(member, [segment("image", emoji_id=expression_id, emoji_package_id=2,
-                                   key="not-stored-or-forwarded", url="https://other.invalid/a")])
+                                   key="not-stored-or-forwarded")])
     await service.tick()
-    assert media.refs[-1].url == f"https://gxh.vip.qq.com/club/item/parcel/item/ab/{expression_id}/raw300.gif"
+    assert media.refs[-1].url == f"https://gxh.vip.qq.com/club/item/parcel/item/ab/{expression_id}/raw200.gif"
     assert len(service.list(member)) == 1  # Same normalized bytes, regardless of CDN/file ID.
 
 
-async def test_in_flight_collection_rechecks_opt_in_blacklist_and_allowlist(library):
+async def test_in_flight_collection_rechecks_epoch_blacklist_and_feature(library):
     service, media, _ = library
     admin, member = request(), request(user=901)
     service.set_collection(admin, True)
@@ -126,12 +126,12 @@ async def test_in_flight_collection_rechecks_opt_in_blacklist_and_allowlist(libr
         service.set_collection(admin, True)
 
     for revoke in (new_generation, lambda: service.blacklist.add(901, 101),
-                   lambda: service.db.set_state("access", "groups", [])):
+                   lambda: service.db.set_state("features", "sticker", False)):
         service.offer(member, image)
         media.on_download = revoke
         await service.tick()
         service.blacklist.remove(901, 101)
-        service.db.set_state("access", "groups", [101, 102])
+        service.db.set_state("features", "sticker", True)
         assert not service.list(admin)
     assert len(media.refs) == 3
 
@@ -140,14 +140,15 @@ def test_collection_limits_memory_and_management_to_owner(library):
     service, _, _ = library
     with pytest.raises(StickerError, match="主人"):
         service.set_collection(request(user=901), True)
-    with pytest.raises(StickerError, match="允许的群"):
-        service.set_collection(request(group=None), True)
+    with pytest.raises(StickerError, match="无权"):
+        service.set_collection(request(group=103), True)
+    assert "开启" in service.set_collection(request(group=None), True)
     service.set_collection(request(), True)
     for face_id in range(20, QUEUE_LIMIT + 40):
-        service.offer(request(user=901), [segment("face", id=face_id)])
+        service.offer(request(user=901), [segment("image", file=str(face_id), sub_type=1)])
     assert len(service.queue) == QUEUE_LIMIT
-    assert service.queue[0].face_id == "20"
-    assert service.queue[-1].face_id == str(QUEUE_LIMIT + 19)
+    assert service.queue[0].ref.file_id == "20"
+    assert service.queue[-1].ref.file_id == str(QUEUE_LIMIT + 19)
 
 
 async def test_manual_commands_works_without_model_vision_and_cannot_cross_scope(library):
@@ -200,23 +201,21 @@ async def test_manual_survives_expiry_and_cooldown_survives_restart(library):
     service, media, now = library
     group = request()
     service.set_collection(group, True)
-    service.offer(group, [segment("face", id=14)])
+    service.offer(group, [segment("image", file="learned", sub_type=1)])
     await service.tick()
-    native_id = service.list(group)[0]["id"]
+    learned = service.list(group)[0]["id"]
+    assert not service.list(group)[0]["manual"]
+    media.response = make_image("blue")
     persistent = await service.add(group, "手动", "开心", MediaRef("image", "only-img"))
     await service.add(request(group=102), "另一个群", "开心", MediaRef("image", "another-img"))
-    assert service.decorate(group, "不错", "无效").startswith("不错")
-    reply = service.decorate(group, "不错", "开心")
-    assert reply.text == "不错" and reply.face_id == 14
-    service.delete(group, native_id)
-    assert service.decorate(group, "不错", "开心") == "不错"
+    assert service.decorate(group, "不错", "无效") == "不错"
+    assert service.decorate(group, "不错", "开心").image
     service = StickerService(service.settings, service.db, media=media, clock=lambda: now[0])
     assert service.decorate(group, "不错", "开心") == "不错"
     assert service.decorate(request(group=102), "第二群", "开心").image
     now[0] += AUTO_COOLDOWN + 1
     assert service.decorate(group, "不错", "开心").image
-    service.offer(group, [segment("face", id=14)])
-    await service.tick()
+    assert learned in [row["id"] for row in service.list(group)]
     now[0] += AUTO_TTL
     await service.tick()
     assert [row["id"] for row in service.list(group)] == [persistent]
@@ -229,8 +228,11 @@ async def test_trim_prefers_auto_over_manual_without_evicting_manual(library, mo
     ref = MediaRef("image", "img")
     first = await service.add(group, "手动一", "开心", ref)
     service.set_collection(group, True)
-    service.offer(group, [segment("face", id=14)])
-    await service.tick()
+    # Older releases stored learned images in the same scope as manual ones.
+    media.response = make_image("orange")
+    legacy = await service.add(group, "旧图", "开心", ref)
+    with service.db.transaction() as conn:
+        conn.execute("UPDATE sticker_assets SET manual=0 WHERE id=?", (legacy,))
     media.response = make_image("blue")
     second = await service.add(group, "手动二", "开心", ref)
     assert [row["id"] for row in service.list(group)] == [second, first]

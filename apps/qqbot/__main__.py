@@ -17,8 +17,8 @@ from packages.core.napcat import NapCatClient, SendUncertain
 from packages.core.notifications import Dispatcher
 from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
 from packages.core.media import extract_media
-from packages.core.message_images import extract_message_links
-from packages.core.outbound_media import outbound_messages
+from packages.core.message_images import CHAT_SEGMENT_TYPES, extract_message_links, plain_quote_text
+from packages.core.outbound_media import outbound_plan
 from packages.core.qq_probe import probe
 
 
@@ -100,12 +100,19 @@ def main():
                           text=event.get_plaintext(), addressed=event.is_tome(),
                           nickname=event.sender.card or event.sender.nickname or str(event.user_id),
                           message_id=event.message_id, attachments=extract_media(event.message),
-                          reply_message_id=reply_id, forward_ids=forward_ids, message_time=event.time)
+                          reply_message_id=reply_id, forward_ids=forward_ids, message_time=event.time,
+                          has_nonchat_segments=any(s.type not in CHAT_SEGMENT_TYPES for s in event.original_message),
+                          quoted_text=plain_quote_text(event.reply.message) if event.reply is not None else "")
             if group:
                 try:
                     router.stickers.offer(req, event.original_message)
                 except Exception as exc:
                     logger.warning("Sticker observation failed: {}", type(exc).__name__)
+                # Observation is independent of reply authorization. Do not
+                # even enter routing for a learn-only group/event.
+                if not router._permitted(req):
+                    owner_phase(db, settings, event, "no_reply")
+                    return
             answer = await router.handle(req)
         except Exception as exc:
             handler_error = type(exc).__name__
@@ -119,29 +126,41 @@ def main():
         owner_phase(db, settings, event, "routed", error_type=handler_error)
         parts_sent = 0
         parts_total = 0
+        send_error = None
         try:
-            parts = outbound_messages(answer)
+            parts = outbound_plan(answer)
             parts_total = len(parts)
-            for i, (part, has_media) in enumerate(parts):
+            if not parts:
+                owner_phase(db, settings, event, "no_reply")
+                return
+            quoted = False
+            has_body = any(part.body for part in parts)
+            for part in parts:
                 if req is not None and not router._permitted(req):
                     owner_phase(db, settings, event, "no_reply", parts_sent=parts_sent, parts_total=parts_total)
                     return
-                first_group_part = isinstance(event, GroupMessageEvent) and i == 0
-                receipt = await bot.send(event, part, reply_message=first_group_part, at_sender=first_group_part)
-                if has_media:
-                    message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
-                    if type(message_id) not in (int, str) or not message_id:
-                        raise SendUncertain("QQ media reply receipt was missing")
-                parts_sent += 1
+                quote = isinstance(event, GroupMessageEvent) and not quoted and (part.body or not has_body)
+                try:
+                    receipt = await bot.send(event, part.message, reply_message=quote, at_sender=quote)
+                    if part.media:
+                        message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+                        if type(message_id) not in (int, str) or not message_id:
+                            raise SendUncertain("QQ media reply receipt was missing")
+                    quoted |= quote
+                    parts_sent += 1
+                except Exception as exc:
+                    if not part.optional:
+                        raise
+                    # Never retry an uncertain image send. A failed optional
+                    # image must not swallow the body of a before-sticker reply.
+                    send_error = type(exc).__name__
+                    logger.warning("Optional sticker send failed: {}", send_error)
         except Exception as exc:
             # No blind retry: the API response might have been lost after delivery.
-            error_type = type(exc).__name__
-            logger.warning("QQ reply send failed: {}", error_type)
-            owner_phase(db, settings, event, "send_failed", error_type=error_type,
-                        parts_sent=parts_sent, parts_total=parts_total)
-            return
-        owner_phase(db, settings, event, "sent", error_type=handler_error,
-                    parts_sent=parts_sent, parts_total=parts_total)
+            send_error = type(exc).__name__
+            logger.warning("QQ reply send failed: {}", send_error)
+        owner_phase(db, settings, event, "send_failed" if send_error else "sent",
+                    error_type=send_error or handler_error, parts_sent=parts_sent, parts_total=parts_total)
 
     app = driver.server_app
 

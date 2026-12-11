@@ -15,7 +15,7 @@ from packages.core.message_images import MessageImageResolver
 from packages.core.image_search import ImageSearchClient, extract_image_query
 from packages.core.link_intent import LinkIntentError, extract_link_request
 from packages.core.link_reader import LinkReader
-from packages.core.outbound_media import StickerHint
+from packages.core.outbound_media import StickerHint, sticker_chat_ok, sticker_quote_ok
 from packages.core.stickers import StickerService
 from packages.core.group_history import GroupHistoryClient
 from packages.core.bilibili import BiliJobs
@@ -45,6 +45,8 @@ class Request:
     reply_message_id: int | str | None = None
     forward_ids: tuple[str, ...] = field(default=(), repr=False)
     message_time: int | float | None = None
+    has_nonchat_segments: bool = False
+    quoted_text: str = field(default="", repr=False)
 
 
 @dataclass
@@ -91,7 +93,7 @@ class Router:
         self.plugins = load_plugins()
         self.request_locks = {}
         self.message_images = MessageImageResolver(settings)
-        self.stickers = StickerService(settings, db)
+        self.stickers = StickerService(settings, db, blacklist=self.blacklist)
         self.image_search = ImageSearchClient(settings.model_copy(update={"imagesearch_enabled": True}))
         self.link_reader = LinkReader(settings)
         self.group_history = GroupHistoryClient(settings, db)
@@ -231,8 +233,14 @@ class Router:
                 return str(exc)
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
             return "聊天功能已关闭，可以使用 /help 查看其他功能。"
+        use_emotes = (sticker_chat_ok(text) and self.stickers.enabled()
+                      and not (req.attachments or req.forward_ids or req.has_nonchat_segments)
+                      and (prepared is None or prepared.text_quote_only))
+        labels = self.stickers.labels(req) if use_emotes else ()
+        emotes = {"inline_faces": True, "sticker_labels": labels} if use_emotes else {}
         if web_private:
-            return await self.web.reply(text, bot_id=req.bot_id, message_id=req.message_id)
+            answer = await self.web.reply(text, bot_id=req.bot_id, message_id=req.message_id, **emotes)
+            return self._decorate_chat(req, answer)
         try:
             kwargs = {"attachments": req.attachments} if req.attachments else {}
             if req.kind == "group" and self.group_history.configured:
@@ -249,28 +257,35 @@ class Router:
                 kwargs["message_id"] = req.message_id
             if req.kind == "group" and req.reply_message_id is not None:
                 kwargs["reply_message_id"] = req.reply_message_id
-            labels = self.stickers.labels(req)
-            if labels:
-                kwargs["sticker_labels"] = labels
-            answer = await self.chat.reply(scope, req.user_id, req.nickname, text, **kwargs)
-            if isinstance(answer, StickerHint):
-                if not self._permitted(req):
-                    return None
-                return self.stickers.decorate(req, answer.text, answer.mood)
-            return answer
+            answer = await self.chat.reply(scope, req.user_id, req.nickname, text, **kwargs, **emotes)
+            return self._decorate_chat(req, answer)
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             return str(exc)
 
+    def _decorate_chat(self, req, answer):
+        if isinstance(answer, StickerHint):
+            if not self._permitted(req):
+                return None
+            return self.stickers.decorate(req, answer.text, answer.mood, position=answer.position, inline=answer.inline)
+        return answer
+
     async def prepare_request_media(self, req, scope):
         enabled = self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
-        text_quote = req.reply_message_id is not None and not req.attachments and not req.forward_ids
-        if text_quote and not (enabled and self.settings.vision_enabled) and not re.search(r"图|照片|截图|那张|这张", req.text):
-            return PreparedMedia(), ""
+        text_quote = req.reply_message_id is not None and not (
+            req.attachments or req.forward_ids or req.has_nonchat_segments)
+        web_private = req.kind == "private" and self.web.enabled
+        if text_quote and not re.search(r"图|照片|截图|那张|这张", req.text):
+            if web_private and req.quoted_text:
+                # Browser chat only receives the current user text, as before.
+                return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""
+            if not (enabled and self.settings.vision_enabled):
+                return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""
         if not enabled:
             raise MediaUnavailable("图片和语音聊天功能已关闭。")
-        if req.kind == "private" and self.web.enabled:
+        if web_private and not text_quote:
             raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 /web off 切换聊天通道。")
         refs, context, notes = req.attachments, "", ()
+        text_quote_only = False
         if req.reply_message_id is not None or req.forward_ids:
             if not self.settings.vision_enabled:
                 raise MediaUnavailable("图片理解功能已关闭。")
@@ -278,6 +293,13 @@ class Router:
                 reply_message_id=req.reply_message_id, forward_ids=req.forward_ids)
             if resolved.notes and not resolved.refs and not req.attachments:
                 raise MediaUnavailable("\n".join(resolved.notes))
+            quote = getattr(resolved, "plain_quote", "")
+            plain = text_quote and bool(quote) and not (resolved.refs or resolved.notes)
+            text_quote_only = plain and sticker_quote_ok(quote)
+            if web_private:
+                if plain:
+                    return PreparedMedia(text_quote_only=text_quote_only), ""
+                raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 /web off 切换聊天通道。")
             context, notes = resolved.context, resolved.notes
             extra = tuple(ref for ref in resolved.refs if ref not in refs)
             room = max(0, self.settings.media_max_images - sum(ref.kind == "image" for ref in refs))
@@ -293,7 +315,7 @@ class Router:
             if len(extra) > room:
                 notes += ("本轮图片较多，先读取其中四张；其余图片可分次引用询问。",)
         prepared = await self.chat.media.prepare(scope, refs) if refs else PreparedMedia()
-        return PreparedMedia(prepared.images, prepared.transcript, prepared.notes + notes), context
+        return PreparedMedia(prepared.images, prepared.transcript, prepared.notes + notes, text_quote_only), context
 
     async def search_chat(self, req, query):
         if req.kind == "private" and self.web.enabled:

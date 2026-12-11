@@ -20,8 +20,8 @@ class GroupReplyBlacklist:
         self.db, self.bot_id = db, bot_id
         db.execute_script(SCHEMA)
 
-    def blocked(self, group_id, user_id):
-        if not self.db.get_state("features", "blacklist", True):
+    def blocked(self, group_id, user_id, *, respect_feature=True):
+        if respect_feature and not self.db.get_state("features", "blacklist", True):
             return False
         conn = self.db.connect()
         try:

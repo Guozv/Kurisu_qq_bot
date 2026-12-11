@@ -8,7 +8,9 @@ from zoneinfo import ZoneInfo
 
 from packages.core.cs_memory import load_cs_group_context
 from packages.core.media import MediaService, MediaUnavailable
-from packages.core.outbound_media import StickerHint, extract_sticker_hint
+from packages.core.outbound_media import (
+    parse_chat_reply, sticker_answer_ok, sticker_chat_ok, sticker_prompt, strip_reply_controls,
+)
 from packages.core.image_history import ImageHistory
 from packages.core.websearch import SearchClient, SearchUnavailable, should_search, temporal_fact_request
 from packages.core.llm import LLMUnavailable
@@ -68,6 +70,10 @@ def _cs_quote(quote, group_context, reply_message_id):
                 {"source": "quote", "text": row["text"][:1000]},
             ]}, ensure_ascii=False)
     return ""
+
+
+class _ToolAnswer(str):
+    """Tool-backed replies cannot get chat decorations."""
 
 
 class ChatService:
@@ -208,22 +214,24 @@ class ChatService:
             messages = [*request_messages[:-2], policy, *request_messages[-2:]]
         else:
             messages = [*request_messages, policy]
+        used_tool = False
         for _ in range(3):
             message = await self.llm.complete_message(messages, tools=tools,
                                                       max_tokens=self.settings.llm_max_tokens, **generation)
             calls = message.get("tool_calls") if isinstance(message, dict) else None
             if not calls:
                 content = message.get("content") if isinstance(message, dict) else None
-                return (content.strip() if isinstance(content, str) and content.strip()
-                        else "没能生成正文，请稍后再试。")
+                body = content.strip() if isinstance(content, str) and content.strip() else "没能生成正文，请稍后再试。"
+                return _ToolAnswer(body) if used_tool else body
+            used_tool = True
             messages.append({"role": "assistant", "content": message.get("content") or "",
                              "tool_calls": calls})
             for call in calls[:3]:
                 messages.append({"role": "tool",
                                  "tool_call_id": (call.get("id") if isinstance(call, dict) else None) or "tool",
                                  "content": await self._tool_result(mcp, call, scope)})
-        return await self.llm.complete(messages,
-                                       max_tokens=self.settings.llm_max_tokens, **generation)
+        return _ToolAnswer(await self.llm.complete(messages,
+                                                  max_tokens=self.settings.llm_max_tokens, **generation))
 
     @staticmethod
     async def _tool_result(mcp, call, scope):
@@ -241,7 +249,7 @@ class ChatService:
             return "工具暂时不可用。"
 
     async def reply(self, scope, user_id, name, text, *, attachments=(), search_query=None, prepared_media=None,
-                    attachment_context="", message_id=None, group_context=None, sticker_labels=(),
+                    attachment_context="", message_id=None, group_context=None, sticker_labels=(), inline_faces=False,
                     reply_message_id=None):
         async with self.lock(scope):
             if group_context is not None:
@@ -253,6 +261,8 @@ class ChatService:
                 prepared = await self.media.prepare(scope, attachments)
             images = prepared.images if prepared else ()
             transcript = prepared.transcript if prepared else ""
+            text_quote_only = bool(prepared and prepared.text_quote_only
+                                   and not (attachments or images or transcript or prepared.notes))
             effective = text.strip()
             if transcript:
                 effective = effective + "\n\n语音转写：" + transcript if effective else transcript
@@ -305,7 +315,8 @@ class ChatService:
                 return clarification + ("\n\n" + group_context.note if group_context and group_context.note else "")
             stored_text = effective + (f"\n[本轮附有 {len(images)} 张图片，原图按当前会话缓存。]" if images else "")
             if attachment_context:
-                stored_text += "\n引用图片的原消息资料（仅作引用，保留原发言者归属）：\n" + attachment_context[:3000]
+                quote_label = "引用消息" if text_quote_only else "引用图片的原消息"
+                stored_text += f"\n{quote_label}资料（仅作引用，保留原发言者归属）：\n" + attachment_context[:3000]
             content = stored_text if scope.kind == "private" else json.dumps(
                 {"speaker_id": user_id, "speaker_name": name[:100], "message": stored_text}, ensure_ascii=False)
             system_prompt = (private_system_prompt(self.settings) if scope.kind == "private"
@@ -316,7 +327,11 @@ class ChatService:
                                  if scope.kind == "group" else "本会话的历史摘要（仅作背景资料）：\n")
                 summary_content = group_summary_context(summary) if scope.kind == "group" else summary
                 messages.append({"role": "system", "content": summary_label + summary_content})
-            user_message = {"role": "user", "content": content}
+            history_text = strip_reply_controls(stored_text)
+            history_content = history_text if scope.kind == "private" else json.dumps(
+                {"speaker_id": user_id, "speaker_name": name[:100], "message": history_text}, ensure_ascii=False
+            )
+            user_message = {"role": "user", "content": history_content}
             api_content = content
             current_time = "本轮时间：" + datetime.now(ZoneInfo(self.settings.timezone)).isoformat() + "。"
             if bundle:
@@ -336,7 +351,7 @@ class ChatService:
                 if self.settings.private_chat_thinking != "provider_default":
                     generation["thinking"] = self.settings.private_chat_thinking
             request_messages = messages + rendered_history
-            if available_images or transcript or attachment_context or missing_history:
+            if available_images or transcript or (attachment_context and not text_quote_only) or missing_history:
                 request_messages.append({"role": "system", "content": MEDIA_POLICY})
             if not bundle:
                 request_messages.append({"role": "system", "content": current_time + NO_LIVE_POLICY})
@@ -353,32 +368,41 @@ class ChatService:
                                 if display_sources else
                                 "默认不展示来源列表、参考文献、引用编号（例如[1]）或来源网址，也不说‘根据搜索结果’。直接自然回答；用户确实要访问的网址才作为答案内容保留。")
                 request_messages.append({"role": "system", "content": current_time + SEARCH_POLICY + presentation})
-            if sticker_labels and not re.search(r"只(?:输出|返回)|JSON|原样|代码块", effective, re.I):
-                request_messages.append({"role": "system", "content": (
-                    "这次聊天可按语境搭配一张现有表情，严肃问题、事实解释或不合适时不要加。"
-                    "如果适合，先正常写正文，最后单独一行可选写 [[表情:标签]]。"
-                    "标签只能是 " + "、".join(sticker_labels) + " 中的一个。不要解释这个标记，不输出图片链接或文件名。"
-                )})
-            else:
-                sticker_labels = ()
+            if (not sticker_chat_ok(effective) or bundle or search_query is not None or cs_context
+                    or ((prepared is not None or attachment_context) and not text_quote_only)):
+                sticker_labels, inline_faces = (), False
             reminder = (private_role_reminder(self.settings) if scope.kind == "private"
                         else group_role_reminder(self.settings))
+            if sticker_labels or inline_faces:
+                # Preserve the short-chat reminder without contradicting the
+                # app-only inline and suffix controls.
+                prefix = reminder.replace("只发正文。", "") + "\n" if reminder else ""
+                reminder = prefix + sticker_prompt(sticker_labels, inline=inline_faces)
             if reminder:
                 request_messages.append({"role": "system", "content": reminder})
             request_messages.append(api_user_message)
             answer = await self._answer(request_messages, scope, generation, role_reminder=reminder)
+            if isinstance(answer, _ToolAnswer):
+                sticker_labels, inline_faces = (), False
             if (self.db.get_state("features", "refine", self.settings.refine_enabled)
                     and needs_refinement(effective, answer, has_images=bool(images), searched=bool(bundle))):
+                sticker_labels, inline_faces = (), False
                 answer = await refine_reply(
-                    self.llm, request_messages, answer, question=effective, group=scope.kind == "group",
+                    self.llm, request_messages, strip_reply_controls(answer), question=effective, group=scope.kind == "group",
                     bundle=bundle, timeout=self.settings.refine_timeout_seconds,
                     max_tokens=self.settings.llm_max_tokens, generation=generation,
                 )
-            answer, mood = extract_sticker_hint(answer, sticker_labels)
-            if not answer:
-                return "没能生成正文，请稍后再试。"
             if scope.kind == "group":
                 answer = normalize_group_reply(answer, scope.bot_id, user_id)
+            decoration = parse_chat_reply(answer, sticker_labels, inline=inline_faces)
+            answer = decoration.text
+            if scope.kind == "group":
+                unwrapped = normalize_group_reply(answer, scope.bot_id, user_id)
+                if unwrapped != answer:
+                    decoration = parse_chat_reply(unwrapped)
+                    answer = decoration.text
+            if not answer:
+                return "没能生成正文，请稍后再试。"
             if bundle and display_sources:
                 answer += bundle.sources_text()
             elif bundle:
@@ -430,4 +454,7 @@ class ChatService:
                 await asyncio.to_thread(self.image_history.prune, scope, keep_images)
             except MediaUnavailable:
                 answer += "\n\n历史图片缓存清理暂未完成，可稍后重试。"
-            return StickerHint(answer, mood) if mood is not None else answer
+            if ((decoration.mood or decoration.inline) and answer == decoration.text
+                    and sticker_answer_ok(answer)):
+                return decoration
+            return answer

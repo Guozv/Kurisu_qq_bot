@@ -1,0 +1,162 @@
+import sqlite3
+import base64
+import io
+import json
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from apps.qqbot.router import Request, Router
+from packages.core.config import Settings
+from packages.core.db import Database
+from packages.core.media import MediaRef, PreparedMedia
+from packages.core.outbound_media import MediaReply, sticker_answer_ok, sticker_chat_ok
+from packages.core.stickers import AUTO_COOLDOWN, REPEAT_WINDOW
+from packages.core.webchat import WebChatClient
+
+
+@pytest.mark.parametrize("text", [
+    "今晚吃什么", "你在干嘛", "刚下班饿死了", "明天又要早八",
+    "你怎么这么晚还不睡", "今天怎么这么冷", "为什么被窝里就暖和多了",
+    "这是什么情况", "1.5公里不算远", "路上堵住了。\n我打算绕过去。\n估计还要等一会儿。",
+])
+def test_everyday_chat_has_no_keyword_requirement(text):
+    assert sticker_chat_ok(text)
+    assert sticker_answer_ok(text)
+
+
+@pytest.mark.parametrize("text", [
+    "帮我写个Python快排", "服务器 502 报错怎么排查", "原样返回JSON",
+    "输出为 Markdown 代码块", "这段翻译一下", "教教我部署的步骤", "先总结再回复",
+    "https://example.com", "www.example.com", "/feature sticker off", "／help",
+    "跑下 \x60echo hello\x60", "$ ls /tmp", "1. 打开终端", '{"status":"ok"}', '["work", "home"]',
+    "我不想活了", "我想伤害自己", "朋友胸痛怎么办", "刚出了车祸，怎么办",
+    "我想请律师处理债务", "联网查一下比分", "为什么服务器日志有502", "SQL怎么写",
+    "private-secret", "request_id.123", "client-token:abc123",
+])
+def test_hard_exclusions_on_input_and_output(text):
+    assert not sticker_chat_ok(text)
+    assert not sticker_answer_ok(text)
+
+
+def test_bounded_multiline_short_chat():
+    assert sticker_chat_ok("甲"*200)
+    assert not sticker_chat_ok("甲"*201)
+    assert sticker_answer_ok("甲"*160)
+    assert not sticker_answer_ok("甲"*161)
+    assert not sticker_chat_ok("这边等车\n人有点多\n我站到旁边了\n你呢")
+    assert not sticker_chat_ok("   \n   ")
+    assert not sticker_answer_ok("？？")
+
+
+def setup(tmp_path: Path, *, group=False, web=False):
+    cfg = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900,
+                   allowed_groups="300", chatgpt_web_enabled=web, group_context_enabled=False,
+                   hltv_mcp_enabled=False, websearch_enabled=False, refine_enabled=False)
+    db = Database(cfg.database_path)
+    router = Router(cfg, db)
+    router.web = WebChatClient(cfg, db)
+    req = Request(bot_id=800, user_id=900, kind="group" if group else "private",
+                  target_id=300 if group else 900, text="你怎么还没睡？")
+    with db.transaction() as conn:
+        router.stickers._save(conn, "800:global", "合成", "吐槽", False, image=b"synthetic-one")
+        router.stickers._save(conn, "800:global", "合成2", "吐槽", False, image=b"synthetic-two")
+    return cfg, db, router, req
+
+
+class Quoted:
+    def __init__(self, group, segments):
+        self.group, self.segments, self.calls = group, segments, []
+
+    async def call(self, action, parameters):
+        self.calls.append(action)
+        if action == "get_forward_msg":
+            return {"messages":[{"message":[{"type":"text","data":{"text":"刚回来。"}}]}]}
+        assert action == "get_msg"
+        return {"self_id":800, "message_type":"group" if self.group else "private", "message_id":21,
+                "group_id":300,"target_id":900,"user_id":800,"sender":{"user_id":800,"nickname":"助手"},
+                "message":self.segments}
+
+
+@pytest.mark.parametrize(("group","web"),[(True,False),(False,False),(False,True)])
+async def test_verified_text_quotation_keeps_both_emotes(tmp_path, monkeypatch, group, web):
+    _, db, router, req = setup(tmp_path, group=group, web=web)
+    req.reply_message_id = 21
+    quot = Quoted(group, [{"type":"text","data":{"text":"刚回来。"}},{"type":"face","data":{"id":"14"}}])
+    router.message_images.napcat = quot
+    synthetic = "我就在等你这句[[qq:偷笑]]。\n[[表情包:后:吐槽]]"
+    policy = []
+    if web:
+        async def fake_send(text, request_id):
+            assert "刚回来" not in text
+            policy.append(text)
+            return {"status":"completed","reply":synthetic}
+        monkeypatch.setattr(router.web, "send", fake_send)
+    else:
+        async def fake_answer(messages, scope, generation, *, role_reminder):
+            assert "刚回来" in messages[-1]["content"]
+            policy.append(role_reminder)
+            return synthetic
+        monkeypatch.setattr(router.chat, "_answer", fake_answer)
+    answer = await router.handle(req)
+    assert quot.calls == ["get_msg"]
+    assert "[[qq:" in policy[0]
+    assert answer.text == "我就在等你这句。" and answer.inline and answer.image
+    if not web:
+        with sqlite3.connect(db.path) as c:
+            history = json.loads(c.execute("SELECT messages FROM conversations").fetchone()[0])
+        assert history[-1]["content"] == "我就在等你这句。"
+
+
+@pytest.mark.parametrize("mode", ("quote_file","quote_image","quote_technical","forward","file_segment","audio"))
+async def test_nonchat_context_remains_plain(tmp_path, monkeypatch, mode):
+    _, _, router, req = setup(tmp_path)
+    calls = []
+    if mode.startswith("quote"):
+        req.reply_message_id = 21
+    quoted_segment = ({"type":"text","data":{"text":"服务器日志出现故障"}} if mode=="quote_technical" else
+                      {"type":"image","data":{"file":"fixture"}} if mode=="quote_image" else
+                      {"type":"file","data":{"file":"fixture"}})
+    router.message_images.napcat = Quoted(False, [quoted_segment])
+    if mode=="forward":
+        req.forward_ids = ("synthetic",)
+    if mode=="file_segment":
+        req.has_nonchat_segments = True
+    if mode=="audio":
+        req.attachments = (MediaRef("audio","synthetic"),)
+    async def mock_prepare(scope, refs):
+        if mode=="audio":
+            return PreparedMedia(transcript="刚才路上遇到点事。")
+        buf = io.BytesIO()
+        Image.new("RGB", (20, 20), "pink").save(buf, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        return PreparedMedia(images=({"type":"image_url","image_url":{"url":url}},))
+    async def fake_answer(messages, scope, generation, *, role_reminder):
+        calls.append(role_reminder)
+        return "再等一会儿[[qq:微笑]]。\n[[表情包:后:吐槽]]"
+    monkeypatch.setattr(router.chat.media, "prepare", mock_prepare)
+    monkeypatch.setattr(router.chat, "_answer", fake_answer)
+    assert await router.handle(req) == "再等一会儿。"
+    assert len(calls)==1 and "[[qq:" not in calls[0]
+
+
+async def test_image_cooldown_is_thirty_seconds_and_inline_is_independent(tmp_path, monkeypatch):
+    _, _, router, req = setup(tmp_path)
+    assert AUTO_COOLDOWN == 30 and REPEAT_WINDOW == 600
+    now = router.stickers.clock()
+    monkeypatch.setattr(router.stickers,"clock",lambda:now)
+    async def fake_answer(messages,scope,generation,*,role_reminder):
+        return "我还醒着[[qq:微笑]]。\n[[表情包:后:吐槽]]"
+    monkeypatch.setattr(router.chat,"_answer",fake_answer)
+    first = await router.handle(req)
+    assert isinstance(first,MediaReply) and first.inline and first.image
+    now += 29
+    second = await router.handle(req)
+    assert second.inline and second.image is None
+    now += 1
+    third = await router.handle(req)
+    assert third.inline and third.image and third.image != first.image
+    now += 31
+    fourth = await router.handle(req)
+    assert fourth.inline and fourth.image is None

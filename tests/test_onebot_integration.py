@@ -49,11 +49,12 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
         async with connect(url, additional_headers={"X-Self-ID": "100", "Authorization": f"Bearer {token}"}) as ws:
             message_serial = int(time.time() * 1000)
 
-            async def event(text, group=False, at=False, sender=200, missing_font=False):
+            async def event(text, group=False, at=False, sender=200, missing_font=False, *, group_id=300, extra=()):
                 nonlocal message_serial
                 message_serial += 1
                 segments = ([{"type": "at", "data": {"qq": "100"}}] if at else [])
                 segments.append({"type": "text", "data": {"text": text}})
+                segments.extend(extra)
                 data = {"time": int(time.time()), "self_id": 100, "post_type": "message",
                         "message_type": "group" if group else "private", "sub_type": "normal" if group else "friend",
                         "message_id": message_serial, "user_id": sender, "message": segments,
@@ -61,7 +62,7 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
                 if missing_font:
                     data.pop("font")
                 if group:
-                    data["group_id"] = 300
+                    data["group_id"] = group_id
                 await ws.send(json.dumps(data))
                 return data["message_id"]
 
@@ -112,6 +113,19 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             assert [s for s in segments if s["type"] == "at"] == [
                 {"type": "at", "data": {"qq": "200"}},
             ]
+            # Non-allowed groups cannot execute commands or send replies. Their
+            # classic face is no longer learned as a custom sticker.
+            await event("/表情 收集 off", group=True, at=True, group_id=400,
+                        extra=({"type": "face", "data": {"id": "14"}},))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), 0.3)
+            await event("/表情 发 1", group=True, at=True, group_id=400)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(ws.recv(), 0.3)
+            with sqlite3.connect(tmp_path / "bot.sqlite3") as db:
+                assert db.execute("SELECT id FROM sticker_assets").fetchone() is None
+                assert db.execute("SELECT 1 FROM state WHERE namespace='sticker_collect_global'").fetchone() is None
+
             # Two queued members' replies must reference their own triggering events.
             expected = {
                 str(await event("/ping", group=True, at=True, sender=201)): "201",

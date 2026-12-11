@@ -16,6 +16,7 @@ MAX_NODES = 32
 MAX_LOOKUPS = 5
 MAX_DEPTH = 2
 MAX_SEGMENTS = 128
+CHAT_SEGMENT_TYPES = frozenset({"text", "face", "at", "reply"})
 
 
 def _message_id(value):
@@ -45,6 +46,21 @@ def _segment(segment):
     kind = segment.get("type") if isinstance(segment, dict) else getattr(segment, "type", None)
     data = segment.get("data", {}) if isinstance(segment, dict) else getattr(segment, "data", {})
     return kind, data if isinstance(data, dict) else {}
+
+
+def plain_quote_text(message):
+    """A plain quoted reply has text and at most inline OneBot decorations."""
+    if isinstance(message, str):
+        if len(message) > 64_000:
+            return ""
+        message = Message(message)
+    if not isinstance(message, (list, tuple, Message)) or len(message) > MAX_SEGMENTS:
+        return ""
+    segments = [_segment(s) for s in message]
+    if any(kind not in CHAT_SEGMENT_TYPES for kind, _ in segments):
+        return ""
+    return "".join(data["text"] for kind, data in segments
+                   if kind == "text" and isinstance(data.get("text"), str)).strip()
 
 
 def extract_message_links(message, reply=None):
@@ -96,6 +112,7 @@ class ResolvedMessageImages:
     refs: tuple[MediaRef, ...] = field(default=(), repr=False)
     context: str = field(default="", repr=False)
     notes: tuple[str, ...] = ()
+    plain_quote: str = field(default="", repr=False)
 
 
 @dataclass
@@ -211,11 +228,13 @@ class MessageImageResolver:
                 and (user_id != scope.target_id or user_id != self.settings.owner_qq)):
             raise MediaUnavailable("无法读取当前聊天范围以外的图片。")
         state = _Collection(min(4, self.settings.media_max_images))
+        quoted_text = ""
         try:
             async with asyncio.timeout(20):
                 if identifier := _message_id(reply_message_id):
                     quoted = await self._quote(state, scope, identifier)
                     if quoted is not None:
+                        quoted_text = plain_quote_text(quoted.get("message") or quoted.get("content"))
                         await self._message(state, quoted, "quote", 0)
                 for value in forward_ids[:MAX_LOOKUPS]:
                     if identifier := _forward_id(value):
@@ -223,4 +242,4 @@ class MessageImageResolver:
         except TimeoutError:
             state.notes.append("引用或转发记录读取超时，请稍后重试或重新发送原图。")
         context = json.dumps({"shared_message_context": state.records}, ensure_ascii=False) if state.records else ""
-        return ResolvedMessageImages(tuple(state.refs), context, tuple(dict.fromkeys(state.notes)))
+        return ResolvedMessageImages(tuple(state.refs), context, tuple(dict.fromkeys(state.notes)), quoted_text)

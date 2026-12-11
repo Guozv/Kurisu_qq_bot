@@ -19,10 +19,11 @@ def sample():
 def test_text_is_never_decoded_as_cq_and_media_sent_once():
     text = "[CQ:image,file=file:///etc/passwd]" + "啊" * 3600
     parts = outbound_messages(MediaReply(text, image=sample(), sticker=True))
-    assert [media for _, media in parts] == [False, True]
+    assert [media for _, media in parts] == [False, False, True]
     assert parts[0][0][0].type == "text"
     assert parts[0][0][0].data["text"].startswith("[CQ:")
-    s = parts[1][0][1]
+    assert "".join(message[0].data["text"] for message, media in parts if not media) == text
+    s = parts[-1][0][0]
     assert s.type == "image" and s.data["sub_type"] == 1
     assert base64.b64decode(s.data["file"].removeprefix("base64://")) == sample()
 
@@ -67,4 +68,4 @@ def test_automatic_sticker_is_only_a_known_trailing_mood():
     assert extract_sticker_hint("你好\n[[表情:../../bad]]", ("开心",)) == ("你好", None)
     assert extract_sticker_hint("[[表情:开心]]", ("开心",)) == ("", None)
     assert extract_sticker_hint("[[表情:开心]]\n说明", ("开心",)) == ("说明", None)
-    assert extract_sticker_hint("[[表情:开心]]", ()) == ("[[表情:开心]]", None)
+    assert extract_sticker_hint("[[表情:开心]]", ()) == ("", None)

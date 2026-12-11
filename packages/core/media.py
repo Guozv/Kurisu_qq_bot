@@ -18,6 +18,10 @@ class MediaUnavailable(Exception):
     """A fixed, user-facing attachment error without source URLs or response bodies."""
 
 
+class MediaDownloadUnavailable(MediaUnavailable):
+    """A QQ CDN link failed, so an authenticated media-ID lookup may help."""
+
+
 @dataclass(frozen=True)
 class MediaRef:
     kind: str
@@ -30,6 +34,7 @@ class PreparedMedia:
     images: tuple[dict, ...] = field(default=(), repr=False)
     transcript: str = field(default="", repr=False)
     notes: tuple[str, ...] = ()
+    text_quote_only: bool = False
 
 
 def extract_media(message) -> tuple[MediaRef, ...]:
@@ -67,7 +72,7 @@ def _url_host(value):
         parsed = urlsplit(value)
         host = (parsed.hostname or "").lower().rstrip(".")
         valid_host = any(host == suffix or host.endswith("." + suffix)
-                         for suffix in ("qpic.cn", "qq.com", "qq.com.cn"))
+                         for suffix in ("qpic.cn", "qq.com", "qq.com.cn", "gtimg.cn", "qlogo.cn"))
         if (not isinstance(value, str) or len(value) > 8192 or parsed.scheme not in {"http", "https"}
                 or not valid_host or parsed.username or parsed.password or parsed.fragment
                 or parsed.port not in {None, 80, 443} or any(ord(c) < 33 or ord(c) == 127 for c in value)):
@@ -171,7 +176,7 @@ class MediaService:
                         current = urljoin(current, location)
                         continue
                     if not response.is_success:
-                        raise MediaUnavailable("附件暂时无法下载，请重新发送原图或语音。")
+                        raise MediaDownloadUnavailable("附件暂时无法下载，请重新发送原图或语音。")
                     if response.headers.get("content-encoding", "identity").lower() not in {"", "identity"}:
                         raise MediaUnavailable("附件响应格式无法读取，请重新发送。")
                     declared = response.headers.get("content-length")
@@ -191,7 +196,7 @@ class MediaService:
                     return bytes(body), response.headers.get("content-type", "").split(";", 1)[0].lower().strip()
         raise MediaUnavailable("附件暂时无法下载，请重新发送。")
 
-    async def _api_data(self, ref, action, limit, *, audio=False):
+    async def _api_data(self, ref, action, limit, *, audio=False, bounded=False):
         source = ref.file_id or ref.url
         if source.startswith(("base64://", "data:")):
             return _decode_base64(source, limit), ""
@@ -202,7 +207,8 @@ class MediaService:
         parameters = {"file": source}
         if audio:
             parameters["out_format"] = "wav"
-        data = await self.napcat.call(action, parameters)
+        kwargs = {"max_response_bytes": 4 * ((limit + 2) // 3) + 16_384} if bounded else {}
+        data = await self.napcat.call(action, parameters, **kwargs)
         if not isinstance(data, dict):
             raise MediaUnavailable("附件读取失败，请重新发送。")
         declared = data.get("file_size")
@@ -226,19 +232,37 @@ class MediaService:
         # Returned container paths are never opened on the bot or host.
         raise MediaUnavailable("附件没有可读取的数据，请重新发送原图或语音。")
 
-    async def _image(self, ref):
-        limit = getattr(self.settings, "media_max_image_bytes", 8 * 1024 * 1024)
+    async def _image_bytes(self, ref, *, limit=None, fallback_to_file=False):
+        configured_limit = getattr(self.settings, "media_max_image_bytes", 8 * 1024 * 1024)
+        bounded = limit is not None
+        limit = min(limit, configured_limit) if bounded else configured_limit
+        # Passive collection does not pass paths (including relative paths) or
+        # URLs to an adapter as a file ID. NeroNet indexes received filenames.
+        local_id = bool(re.fullmatch(r"[-A-Za-z0-9_+={}.]{1,512}", ref.file_id)
+                        and not ref.file_id.startswith("."))
         async with asyncio.timeout(self.timeout):
             if ref.url.startswith(("http://", "https://")):
-                data, declared_type = await self._fetch(ref.url, limit)
+                try:
+                    data, declared_type = await self._fetch(ref.url, limit)
+                except (MediaDownloadUnavailable, httpx.HTTPError):
+                    if not fallback_to_file or not local_id:
+                        raise
+                    data, declared_type = await self._api_data(MediaRef("image", ref.file_id), "get_image",
+                                                              limit, bounded=bounded)
             else:
-                data, declared_type = await self._api_data(ref, "get_image", limit)
+                if bounded and not local_id:
+                    raise MediaUnavailable("附件标识无法读取，请重新发送原图或语音。")
+                data, declared_type = await self._api_data(ref, "get_image", limit, bounded=bounded)
             mime = _image_type(data)
             aliases = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "image/x-png": "image/png"}
             declared_type = aliases.get(declared_type, declared_type)
             if declared_type not in {"", "application/octet-stream", "binary/octet-stream", mime}:
                 raise MediaUnavailable("图片类型与内容不符，请重新发送原图。")
-            return {"type": "image_url", "image_url": {"url": f"data:{mime};base64," + base64.b64encode(data).decode("ascii")}}
+            return data, mime
+
+    async def _image(self, ref):
+        data, mime = await self._image_bytes(ref)
+        return {"type": "image_url", "image_url": {"url": f"data:{mime};base64," + base64.b64encode(data).decode("ascii")}}
 
     async def _voice(self, ref):
         limit = getattr(self.settings, "media_max_audio_bytes", 10 * 1024 * 1024)

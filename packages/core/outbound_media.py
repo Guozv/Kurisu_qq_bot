@@ -18,21 +18,160 @@ TEXT_PART_SIZE = 3500
 
 
 @dataclass(frozen=True)
+class InlineFace:
+    offset: int
+    face_id: int
+
+
+# Verified against the live NeroNet 2.2.2 fetch_sys_faces catalog. These are
+# small system faces, distinct from learned images or an account's favorites.
+QQ_FACES = {"微笑": 14, "呲牙": 13, "偷笑": 20, "捂脸": 264, "白眼": 22, "流汗": 27,
+            "惊讶": 0, "流泪": 5, "发怒": 11, "赞": 76, "狗头": 277, "疑问": 32}
+_QQ_FACE_IDS = frozenset(QQ_FACES.values())
+
+
+@dataclass(frozen=True)
 class StickerHint:
     text: str
-    mood: str
+    mood: str | None = None
+    position: str = "after"
+    inline: tuple[InlineFace, ...] = ()
+
+
+_HSPACE = r"[^\S\r\n]"
+_NAME = rf"(?:qq(?:{_HSPACE}*表情)?|表情包?)"
+# Reserve these bracket-prefixed spellings even when broken, but never parse
+# untrusted text as CQ. Unterminated reserved tags end at a bracket/newline.
+_CONTROL = re.compile(
+    rf"(?:[\[［]{{2,}}{_HSPACE}*{_NAME}(?={_HSPACE}|[:：\]］\u3400-\u9fff]|$)"
+    rf"|[\[［]{_HSPACE}*{_NAME}(?={_HSPACE}*[:：])"
+    rf"|[\[［]{_HSPACE}*CQ{_HSPACE}*[:：]{_HSPACE}*face(?=[,\]］]|$))"
+    r"[^\[\]［］\r\n]*(?:[\]］]+|(?=[\[［\r\n]|$))",
+    re.I,
+)
+_FACE_TAG = re.compile(r"\[\[qq[:：]([^\[\]\r\n]{1,12})\]\]", re.I)
+_ASSET_TAG = re.compile(r"\[\[表情(?:包)?[:：](?:(前|后)[:：])?([^\[\]\r\n:：]{1,24})\]\]")
+_NO_STICKER = re.compile(
+    r"https?://|www\.|[\x60]|(?:^|\n)[^\S\r\n]*(?:[/／$]|sudo[ \t]|(?:curl|wget|chmod|systemctl)[ \t])|"
+    r"原理|教程|步骤|代码|编程|编译|接口|命令|配置|部署|服务器|故障|"
+    r"排查|报错|日志|异常|漏洞|蓝屏|宕机|修复|算法|数据库|论文|数学|公式|翻译|总结|输出|返回|原样|"
+    r"讲解|解释|用法|运行结果|代码块|伪代码|"
+    r"查一下|搜索|联网|新闻|比分|赛程|赔率|起飞时间|天气预报|首都|实时价格|"
+    r"严肃|紧急|危机|病历|病情|诊断|抑郁|生病|病了|发烧|处方|自杀|自残|轻生|想死|不想活|伤害自己|结束生命|跳楼|割腕|"
+    r"去世|死亡|葬礼|受伤|事故|车祸|灾难|求救|救命|急救|住院|用药|药量|手术|胸痛|呼吸困难|"
+    r"法律|律师|诉讼|起诉|报警|失业|债务|财务|投资|理财|贷款|股票|合规|"
+    r"(?<![a-z0-9_])(?:api|sql|json|xml|yaml|python|javascript|docker|k8s|"
+    r"http|ssh|git|sdk|npm|linux|ddl|bug|traceback|exception)(?![a-z0-9_])", re.I,
+)
+_STRUCTURED = re.compile(r"(?:^|\n)\s*(?:[\[{#>]|[-*+]\s|\d+[、)](?:\s*)|\d+\.(?!\d))")
+# A bare machine-like identifier is not a chat sentence. Keep such inputs
+# verbatim on the web bridge instead of appending conversational instructions.
+_OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9]+(?:[._:@=-][A-Za-z0-9]+)+")
+
+
+def _hard_sticker_block(text: str) -> bool:
+    return bool(_STRUCTURED.search(text) or _NO_STICKER.search(text) or _CONTROL.search(text)
+                or _OPAQUE_TOKEN.fullmatch(text.strip()))
+
+
+def _sticker_text_ok(text: str, limit: int) -> bool:
+    if not isinstance(text, str):
+        return False
+    body = text.strip()
+    return (0 < len(body) <= limit and len(body.splitlines()) <= 3 and any(c.isalnum() for c in body)
+            and not _hard_sticker_block(body))
+
+
+def sticker_chat_ok(text: str) -> bool:
+    """Ordinary chat is eligible unless it looks formal, technical or unsafe."""
+    return _sticker_text_ok(text, 200)
+
+
+def sticker_quote_ok(text: str) -> bool:
+    """A resolved quote is context, so don't apply the new-message length cap."""
+    return isinstance(text, str) and bool(text.strip()) and not _hard_sticker_block(text)
+
+
+def sticker_answer_ok(text: str) -> bool:
+    """Apply the same exclusions to the clean, short visible reply."""
+    return _sticker_text_ok(text, 160)
+
+
+def sticker_prompt(labels: tuple[str, ...], *, inline=False) -> str:
+    lines = ["仍像在 QQ 回一两句短话。寒暄、聊吃饭和近况、接梗、关心或道别时，"
+             "有贴切反应就顺手带一个，不必等到明显大笑或庆祝；不强求每轮都加。"
+             "严肃、技术、事实、步骤和指定格式的回答不加。"]
+    if inline:
+        lines.append("普通闲聊优先用 QQ 小表情，夹在句中或句末，例如「找点热的吃[[qq:微笑]]，别硬扛。」"
+                     "最多一个，标签：" + "、".join(QQ_FACES) + "。")
+    if labels:
+        before = next((x for x in ("惊讶", "吐槽", "困惑", "无奈") if x in labels), labels[0])
+        after = next((x for x in ("晚安", "开心", "赞同") if x in labels), labels[0])
+        lines.append("图片表情包是单独一张图。反应图更贴切时，可以替代小表情。"
+                     f"第一行 [[表情包:前:标签]]（如 [[表情包:前:{before}]]）表示先图后话；"
+                     f"末行 [[表情包:后:{after}]] 表示说完补图。标签从" + "、".join(labels) +
+                     "中选一个，别为了用满两种都塞上。")
+    return "\n".join(lines) + "\n标记只给程序，不要在正文解释。"
+
+
+def strip_reply_controls(text: str) -> str:
+    return parse_chat_reply(text).text
+
+
+def parse_chat_reply(answer: str, labels: tuple[str, ...] = (), *, inline=False) -> StickerHint:
+    """Return plain history text and validated, non-executable decoration metadata."""
+    matches = list(_CONTROL.finditer(answer))
+    if not matches:
+        return StickerHint(answer)
+    tail_start = answer.rfind("\n", 0, len(answer.rstrip())) + 1
+    marker = None
+    assets = [m for m in matches if re.match(r"[\\[［]+[^\\S\\r\\n]*表情", m[0])]
+    if len(assets) == 1:
+        asset = assets[0]
+        parsed = _ASSET_TAG.fullmatch(asset[0])
+        if parsed:
+            # The old protocol keeps its standalone terminal line. New
+            # positioned markers additionally tolerate models putting 前 at
+            # the beginning and 后 immediately after the last sentence.
+            final_line = bool(_ASSET_TAG.fullmatch(answer[tail_start:].strip()))
+            at_edge = (asset[0].startswith("[[表情包") and (
+                parsed[1] == "前" and not answer[:asset.start()].strip()
+                or parsed[1] == "后" and not answer[asset.end():].strip()))
+            if final_line or at_edge:
+                marker = parsed
+    mood = marker[2].strip() if marker else None
+    position = "before" if marker and marker[1] == "前" else "after"
+    body_lines, faces = [], []
+    length = 0
+    for line in answer.splitlines(keepends=True):
+        pieces, line_faces, cursor, offset = [], [], 0, 0
+        found = list(_CONTROL.finditer(line.rstrip("\r\n")))
+        for match in found:
+            chunk = line[cursor:match.start()]
+            pieces.append(chunk)
+            offset += len(chunk)
+            valid = _FACE_TAG.fullmatch(match[0]) if inline else None
+            if valid and (face_id := QQ_FACES.get(valid[1].strip())) is not None:
+                line_faces.append(InlineFace(length + offset, face_id))
+            cursor = match.end()
+        pieces.append(line[cursor:])
+        cleaned = "".join(pieces)
+        if found and not cleaned.strip():
+            continue  # No blank line for a control-only line.
+        body_lines.append(cleaned)
+        faces.extend(line_faces)
+        length += len(cleaned)
+    raw_body = "".join(body_lines)
+    body = raw_body.strip()
+    left = len(raw_body) - len(raw_body.lstrip())
+    allowed = sticker_answer_ok(body)
+    faces = tuple(InlineFace(min(max(face.offset-left, 0), len(body)), face.face_id) for face in faces[:1]) if allowed else ()
+    return StickerHint(body, mood if allowed and mood in labels else None, position, faces)
 
 
 def extract_sticker_hint(answer: str, labels: tuple[str, ...]) -> tuple[str, str | None]:
-    """A model may suggest one known mood, never a message segment or asset ID."""
-    if not labels:
-        return answer, None
-    lines = answer.rstrip().splitlines()
-    marker = re.compile(r"^\s*\[\[表情[:：]([^\[\]\r\n]{0,24})\]\]\s*$")
-    hints = [match for i, line in enumerate(lines) if (match := marker.fullmatch(line)) and i == len(lines) - 1]
-    body = "\n".join(line for line in lines if not marker.fullmatch(line)).strip()
-    mood = hints[0][1].strip() if hints else None
-    return body, mood if mood in labels and body else None
+    result = parse_chat_reply(answer, labels)
+    return result.text, result.mood
 
 
 @dataclass(frozen=True)
@@ -41,6 +180,8 @@ class MediaReply:
     image: bytes | None = field(default=None, repr=False)
     sticker: bool = False
     face_id: int | None = None
+    position: str = "after"
+    inline: tuple[InlineFace, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.text, str):
@@ -49,6 +190,12 @@ class MediaReply:
             raise ValueError("Invalid reply image bytes")
         if self.face_id is not None and (type(self.face_id) is not int or not 0 <= self.face_id <= 4096 or self.image is not None):
             raise ValueError("Invalid QQ face ID")
+        if self.position not in {"before", "after"} or self.position == "before" and not (self.sticker and self.image):
+            raise ValueError("Invalid sticker position")
+        if (len(self.inline) > 1 or any(not isinstance(item, InlineFace) or item.face_id not in _QQ_FACE_IDS
+                or type(item.face_id) is not int or type(item.offset) is not int or not 0 <= item.offset <= len(self.text)
+                for item in self.inline) or self.inline and (not self.text or self.face_id is not None)):
+            raise ValueError("Invalid inline QQ face")
         if not self.text and self.image is None and self.face_id is None:
             raise ValueError("Empty media reply")
 
@@ -105,13 +252,42 @@ def normalize_image(data: bytes, *, animated: bool = False) -> bytes:
     return result
 
 
-def outbound_messages(reply: str | MediaReply) -> list[tuple[Message, bool]]:
-    """One final media segment, after the text chunks. CQ-like text stays text."""
+@dataclass
+class OutboundPart:
+    message: Message
+    media: bool = False
+    optional: bool = False
+    body: bool = True
+
+
+def outbound_plan(reply: str | MediaReply) -> list[OutboundPart]:
+    """Split optional sticker images from their protected textual reply."""
     text = reply.text if isinstance(reply, MediaReply) else reply
     if not isinstance(text, str):
         raise TypeError("Unsupported QQ reply")
-    parts = [(Message(MessageSegment.text(text[i:i + TEXT_PART_SIZE])), False)
-             for i in range(0, len(text), TEXT_PART_SIZE)]
+    # A last-mile guard for plain-text paths. Never use Message(text) here,
+    # since that would let an untrusted CQ string introduce message segments.
+    if _CONTROL.search(text):
+        text = strip_reply_controls(text)
+        inline = ()
+    else:
+        inline = reply.inline if isinstance(reply, MediaReply) else ()
+    parts = []
+    for start in range(0, len(text), TEXT_PART_SIZE):
+        end = min(start + TEXT_PART_SIZE, len(text))
+        message = Message()
+        cursor = start
+        for face in inline:
+            if start <= face.offset < end or face.offset == end == len(text):
+                if cursor < face.offset:
+                    message.append(MessageSegment.text(text[cursor:face.offset]))
+                # NeroNet's explicit small mode prevents a real super-face
+                # (e.g. 流泪) from being rendered as an animated sticker.
+                message.append(MessageSegment("face", {"id": str(face.face_id), "large": "0"}))
+                cursor = face.offset
+        if cursor < end:
+            message.append(MessageSegment.text(text[cursor:end]))
+        parts.append(OutboundPart(message))
     if not isinstance(reply, MediaReply):
         return parts
     media = None
@@ -120,11 +296,17 @@ def outbound_messages(reply: str | MediaReply) -> list[tuple[Message, bool]]:
         media = MessageSegment("image", data)
     elif reply.face_id is not None:
         media = MessageSegment.face(reply.face_id)
-    if media:
-        if parts:
-            message, _ = parts[-1]
-            message.append(media)
-            parts[-1] = message, True
+    if media and parts and not reply.sticker:
+        parts[-1].message.append(media)
+        parts[-1].media = True
+    elif media:
+        separate = OutboundPart(Message(media), media=True, optional=bool(parts and reply.sticker and reply.image), body=False)
+        if reply.position == "before":
+            parts.insert(0, separate)
         else:
-            parts.append((Message(media), True))
+            parts.append(separate)
     return parts
+
+
+def outbound_messages(reply: str | MediaReply) -> list[tuple[Message, bool]]:
+    return [(part.message, part.media) for part in outbound_plan(reply)]

@@ -40,7 +40,7 @@ async def test_reminder_follows_memory_and_history_but_precedes_latest_private_i
         conn.execute("INSERT INTO conversations VALUES(?,?,?,?)",
                      (scope.key, summary, json.dumps(history, ensure_ascii=False), time.time()))
 
-    await chat.reply(scope, 900, "主人", "接着说这个实验。", sticker_labels=sticker_labels)
+    await chat.reply(scope, 900, "主人", "哈哈，我好困。", sticker_labels=sticker_labels)
     messages, _ = llm.calls[0]
     reminder = private_role_reminder(settings)
     assert "1–2句短话" in reminder and "明确要细节、步骤或代码时展开" in reminder
@@ -50,10 +50,13 @@ async def test_reminder_follows_memory_and_history_but_precedes_latest_private_i
     assert messages[0] == {"role": "system", "content": private_system_prompt(settings)}
     assert summary in messages[1]["content"]
     assert messages[2:4] == history
-    assert messages[-2] == {"role": "system", "content": reminder}
     if sticker_labels:
-        assert "[[表情:标签]]" in messages[-3]["content"]
-    assert messages[-1] == {"role": "user", "content": "接着说这个实验。"}
+        assert messages[-2]["role"] == "system"
+        assert messages[-2]["content"].startswith(reminder.replace("只发正文。", "") + "\n")
+        assert "[[表情包:前:标签]]" in messages[-2]["content"]
+    else:
+        assert messages[-2] == {"role": "system", "content": reminder}
+    assert messages[-1] == {"role": "user", "content": "哈哈，我好困。"}
     with db.transaction() as conn:
         row = conn.execute("SELECT summary,messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()
     stored = json.loads(row["messages"])

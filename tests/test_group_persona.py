@@ -207,7 +207,8 @@ async def test_group_reminder_stays_next_to_latest_speaker_with_stickers_and_too
                             sticker_labels=("无奈",)) == "模型答复。"
     messages, kwargs = llm.calls[0]
     assert kwargs["tools"][0]["function"]["name"] == "hltv_ranking"
-    assert "[[表情:标签]]" in messages[-4]["content"]
     assert messages[-3] == {"role": "system", "content": HLTV_TOOL_POLICY}
-    assert messages[-2] == {"role": "system", "content": group_role_reminder(settings)}
+    assert messages[-2]["role"] == "system"
+    assert messages[-2]["content"].startswith(group_role_reminder(settings).replace("只发正文。", "") + "\n")
+    assert "[[表情包:前:标签]]" in messages[-2]["content"]
     assert json.loads(messages[-1]["content"]) == {"speaker_id": 901, "speaker_name": "甲", "message": "一起看比赛？"}

@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from packages.core.outbound_media import parse_chat_reply, sticker_chat_ok, sticker_prompt, strip_reply_controls
+
 
 STATUSES = {
     "ready", "login_required", "verification_required", "unavailable", "busy",
@@ -130,16 +132,24 @@ class WebChatClient:
         async with self.lock:
             return await self._request("chat", text=text, request_id=request_id)
 
-    async def reply(self, text, *, bot_id, message_id=None):
+    async def reply(self, text, *, bot_id, message_id=None, sticker_labels=(), inline_faces=False):
         request_id = web_request_id(bot_id, self.settings.owner_qq, message_id)
+        if not sticker_chat_ok(text):
+            sticker_labels, inline_faces = (), False
+        if sticker_labels or inline_faces:
+            text = text + "\n\n（本轮回复格式：" + sticker_prompt(sticker_labels, inline=inline_faces) + "）"
         result = await self.send(text, request_id)
+        if result["status"] == "completed":
+            parsed = parse_chat_reply(result["reply"], sticker_labels, inline=inline_faces)
+            if parsed.mood or parsed.inline:
+                return parsed
         return self.render(result, request_id=request_id)
 
     @staticmethod
     def render(result, request_id=None):
         status = result.get("status", "unavailable")
         if status == "completed":
-            return result["reply"]
+            return strip_reply_controls(result["reply"]) or "没能生成正文，请稍后再试。"
         if status == "ready":
             message = "ChatGPT 网页已就绪。"
         elif status == "bound":

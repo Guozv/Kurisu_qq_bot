@@ -47,16 +47,34 @@ class NapCatClient:
         self.settings = settings
         self.transport = transport
 
-    async def call(self, action, params, *, timeout=20, media=False):
+    async def call(self, action, params, *, timeout=20, media=False, max_response_bytes=None):
+        url = self.settings.napcat_http_url.rstrip("/") + "/" + action
+        headers = {"Authorization": "Bearer " + self.settings.onebot_access_token.get_secret_value()}
         async with httpx.AsyncClient(timeout=timeout, transport=self.transport) as client:
-            response = await client.post(self.settings.napcat_http_url.rstrip("/") + "/" + action,
-                                         headers={"Authorization": "Bearer " + self.settings.onebot_access_token.get_secret_value()},
-                                         json=params)
-            response.raise_for_status()
-            data = response.json()
-            if data.get("status") != "ok" or data.get("retcode") != 0:
+            if max_response_bytes is None:
+                response = await client.post(url, headers=headers, json=params)
+                response.raise_for_status()
+                data = response.json()
+            else:
+                headers["Accept-Encoding"] = "identity"
+                async with client.stream("POST", url, headers=headers, json=params) as response:
+                    response.raise_for_status()
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise SendRejected("Unsupported OneBot response encoding")
+                    length = response.headers.get("content-length")
+                    if length is not None and (not re.fullmatch(r"[0-9]{1,12}", length)
+                                               or int(length) > max_response_bytes):
+                        raise SendRejected("OneBot response was too large")
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes(64 * 1024):
+                        if len(body) + len(chunk) > max_response_bytes:
+                            raise SendRejected("OneBot response was too large")
+                        body.extend(chunk)
+                    data = json.loads(body)
+            if not isinstance(data, dict) or data.get("status") != "ok" or data.get("retcode") != 0:
                 if media:
-                    details = " ".join(value for value in (data.get("message"), data.get("wording")) if isinstance(value, str))
+                    details = " ".join(value for key in ("message", "wording")
+                                       if isinstance(data, dict) and isinstance(value := data.get(key), str))
                     reason = ("qq_media_transfer_failed" if "rich media transfer failed" in details.lower()
                               else "acknowledgement_missing")
                     raise SendUncertain("Media action result was not confirmed", reason=reason)

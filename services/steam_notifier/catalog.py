@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import re
 import secrets
@@ -168,13 +169,16 @@ class SteamCatalog:
         self.settings, self.db, self.client, self.clock = settings, db, client, clock
         self.cache = QueryCache(db, clock)
 
+    def itad_retry_until(self):
+        return self.db.get_state("steam_provider", "itad_retry_until", 0)
+
     @asynccontextmanager
     async def http_slot(self, *, url=None, lease_seconds=12):
         owner = secrets.token_hex(16)
         slot = None
         endpoint = urlsplit(url).path if url and urlsplit(url).hostname == "api.isthereanydeal.com" else None
         while slot is None:
-            if endpoint and self.db.get_state("steam_provider", "itad_retry_until", 0) > self.clock():
+            if endpoint and self.itad_retry_until() > self.clock():
                 raise SteamRateLimitWait(endpoint)
             for number in range(3):
                 key = f"http:{number}"
@@ -191,12 +195,16 @@ class SteamCatalog:
     def record_rate_limit(self, response):
         if response.status_code != 429 or response.request.url.host != "api.isthereanydeal.com":
             return
-        until = self.clock() + retry_after_seconds(response, now=self.clock())
+        now = self.clock()
+        delay = retry_after_seconds(response, default=300, now=now)
+        until = now + max(1, delay)
         with self.db.transaction() as conn:
             row = conn.execute("SELECT value FROM state WHERE namespace='steam_provider' AND key='itad_retry_until'").fetchone()
             previous = json.loads(row[0]) if row else 0
             conn.execute("INSERT INTO state VALUES('steam_provider','itad_retry_until',?) "
                          "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value", (json.dumps(max(until, previous)),))
+        if previous <= now:
+            logging.getLogger("steam").warning("ITAD cooldown set http_status=429 retry_after_seconds=%.1f", max(1, delay))
 
     async def _send(self, client, url, *, method="GET", params=None, body=None, authenticated=False):
         headers = {"Accept": "application/json", "User-Agent": "Kurisu-qq-bot/0.1"}

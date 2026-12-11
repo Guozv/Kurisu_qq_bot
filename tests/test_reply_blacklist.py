@@ -3,6 +3,8 @@ import copy
 
 import pytest
 
+from services.steam_notifier.queries import SteamResult
+
 from apps.qqbot.router import Request, Router
 from packages.core.config import Settings
 from packages.core.db import Database
@@ -216,7 +218,7 @@ async def test_blocklist_added_during_steam_preparation_prevents_enqueue(router)
     async def slow_query(*args):
         entered.set()
         await release.wait()
-        return [{"title": "test"}]
+        return SteamResult("test", [{"title": "test"}])
 
     router.steam.queries.query = slow_query
     task = asyncio.create_task(router.handle(group("/steam")))

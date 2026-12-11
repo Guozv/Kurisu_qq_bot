@@ -85,7 +85,7 @@ async def test_itad_cooldown_is_shared_and_does_not_block_steam_store_requests(s
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
         first = SteamService(settings, db, client)
-        with pytest.raises(httpx.HTTPStatusError):
+        with pytest.raises(SteamRateLimitWait):
             await first._request(client, "GET", PATH)
         second = SteamService(settings, Database(db.path), client)
         with pytest.raises(SteamRateLimitWait) as cooling:

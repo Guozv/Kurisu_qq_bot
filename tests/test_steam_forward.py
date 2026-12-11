@@ -24,16 +24,35 @@ class GameAPI:
 
     def __call__(self, request):
         if request.url.host == "store.steampowered.com":
+            path = request.url.path
+            if path == "/search/results/":
+                rows = "".join(f'<a class="search_result_row" data-ds-appid="{100+i}"></a>'
+                               for i in range(1, self.count+1))
+                return httpx.Response(200, json={"success": 1, "results_html": rows, "total_count": self.count})
+            if path == "/api/storesearch/":
+                items = [{"id": 100+i, "name": f"游戏{i}", "type": "app"}
+                         for i in range(1, self.count+1) if f"游戏{i}" == request.url.params["term"]]
+                return httpx.Response(200, json={"items": items})
+            if path.startswith("/appreviews/"):
+                return httpx.Response(200, json={"query_summary": {"total_positive": 180, "total_reviews": 200}})
+            assert path == "/api/appdetails"
             appid = int(request.url.params["appids"])
             return httpx.Response(200, json={str(appid): {"success": True, "data": {
-                "steam_appid": appid, "short_description": "探索地图、完成关卡的冒险游戏。", "genres": [], "categories": [],
+                "steam_appid": appid, "type": "game", "name": f"游戏{appid-100}",
+                "short_description": "探索地图、完成关卡的冒险游戏。", "genres": [], "categories": [],
+                "price_overview": {"currency": "CNY", "initial": 20000, "final": self.current,
+                                   "discount_percent": 100 - self.current * 100 // 20000},
             }}})
         if request.url.path == "/stats/most-popular/v1":
             return httpx.Response(200, json=[{"id": f"game-{i}", "title": f"游戏{i}", "type": "game", "position": i}
                                              for i in range(1, self.count + 1)])
+        if request.url.path == "/games/lookup/v1":
+            i = int(request.url.params["appid"]) - 100
+            return httpx.Response(200, json={"found": True, "game": {"id": f"game-{i}", "type": "game"}})
         if request.url.path == "/games/info/v2":
             identifier = request.url.params["id"]
-            return httpx.Response(200, json={"id": identifier, "appid": 100 + int(identifier.split("-")[-1]), "tags": []})
+            return httpx.Response(200, json={"id": identifier, "type": "game",
+                                             "appid": 100 + int(identifier.split("-")[-1]), "tags": []})
         ids = json.loads(request.content)
         def price(amount):
             return {"amountInt": amount, "amount": amount / 100, "currency": "CNY"}

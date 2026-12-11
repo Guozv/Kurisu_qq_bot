@@ -255,3 +255,70 @@ def test_scheduled_pushes_stay_off_until_queried(tmp_path):
     rows = service.cached(now=NOW + timedelta(hours=1))
     assert rows and rows[0]["status"] == "new_low"
     assert "¥80.00" in service.query_text(rows=rows)
+
+
+def test_provider_cooldown_defers_without_changing_snapshot_then_resumes(setup, caplog):
+    settings, db, api = setup
+    now = [NOW.timestamp()]
+    attempts = []
+
+    def transport(req):
+        if req.url.path == "/stats/most-popular/v1":
+            attempts.append(req.url.path)
+            if len(attempts) == 2:
+                return httpx.Response(429, headers={"Retry-After": "175"})
+        return api(req)
+
+    service = SteamService(settings, db, httpx.AsyncClient(transport=httpx.MockTransport(transport)))
+    service.queries.catalog.clock = lambda: now[0]
+    assert run(service) == "ok"
+    now[0] += 3600
+    assert run(service, datetime.fromtimestamp(now[0], UTC)) == "rate_limited"
+    assert db.get_state("steam_provider", "itad_retry_until") == now[0] + 175
+    assert "retry_after_seconds=175.0" in caplog.text
+    now[0] += 60
+    assert run(service, datetime.fromtimestamp(now[0], UTC)) == "rate_limited"
+    assert len(attempts) == 2
+    with db.transaction() as conn:
+        assert float(conn.execute("SELECT value FROM steam_meta WHERE key='last_refresh'").fetchone()[0]) == NOW.timestamp()
+    now[0] += 115
+    completed = datetime.fromtimestamp(now[0], UTC)
+    with caplog.at_level("INFO", logger="steam"):
+        assert run(service, completed) == "ok"
+    assert len(attempts) == 3
+    assert f"Steam poll completed ranked=1 priced=1 checked_at={completed.isoformat()}" in caplog.text
+    with db.transaction() as conn:
+        assert float(conn.execute("SELECT value FROM steam_meta WHERE key='last_refresh'").fetchone()[0]) == now[0]
+
+
+async def test_daemon_warm_is_store_only_and_rotates_bounded_batches(tmp_path):
+    settings = Settings(_env_file=None, data_dir=tmp_path, owner_qq=1, bot_qq=2, itad_api_key="test-key")
+    db = Database(settings.database_path)
+    details = []
+    expected = {"deals": set(range(101, 121)), "new": set(range(201, 221))}
+
+    def transport(req):
+        assert req.url.host == "store.steampowered.com"
+        assert "ITAD-API-Key" not in req.headers
+        appid = int(req.url.params["appids"])
+        details.append(appid)
+        return httpx.Response(200, json={str(appid): {"success": True, "data": {
+            "steam_appid": appid, "type": "game", "name": "Test",
+        }}})
+
+    async def candidates(mode):
+        start = 101 if mode == "deals" else 201
+        return [{"appid": appid} for appid in range(start, start + 21)]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        service = SteamService(settings, db, client)
+        service.queries.catalog.candidates = candidates
+        db.set_state("steam_provider", "itad_retry_until", datetime.now(UTC).timestamp() + 300)
+        assert await service.queries.warm() == "ok"
+        assert len(details) == 40 and set(details) == expected["deals"] | expected["new"]
+        assert [db.get_state("steam_query_warm", mode) for mode in ("deals", "new")] == [20, 20]
+        details.clear()
+        assert await service.queries.warm() == "ok"
+        assert details == [121, 221]
+        assert [db.get_state("steam_query_warm", mode) for mode in ("deals", "new")] == [0, 0]
+        assert db.get_state("health", "steam_catalog")["status"] == "ok"

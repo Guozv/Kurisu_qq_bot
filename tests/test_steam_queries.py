@@ -345,13 +345,18 @@ async def test_queries_use_official_intro_without_waiting_for_the_model(world):
     assert "探索地图" in result.text()
 
 
-async def test_background_warm_populates_public_caches_and_intro_fallback(world):
+async def test_background_warm_reuses_store_caches_and_defers_itad(world):
     _, db, api, service, _ = world
     assert await service.queries.warm() == "ok"
     assert db.get_state("health", "steam_catalog")["status"] == "ok"
+    assert api.calls and all(req.url.host == "store.steampowered.com" for req in api.calls)
     before = len(api.calls)
     result = await service.queries.query(parse_query(PRIVATE, 900, "优惠"))
-    assert result.games and len(api.calls) == before
+    assert result.games and len(api.calls) > before
+    assert any(req.url.host == "api.isthereanydeal.com" for req in api.calls[before:])
+    assert all(req.url.path != "/api/appdetails" for req in api.calls[before:])
+    assert not service.intros.attach(result.games)[0]["intro"]
+    await service.intros.ensure(result.games, client=service.client)
     assert service.intros.attach(result.games)[0]["intro"]
 
 

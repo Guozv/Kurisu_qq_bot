@@ -14,7 +14,7 @@ import httpx
 from packages.core.config import Settings
 from packages.core.db import Database
 from .intros import GameIntros
-from .catalog import retry_after_seconds
+from .catalog import SteamRateLimitWait, retry_after_seconds
 from .pricing import classify_price, money, price_cents
 from .queries import SteamQueries, format_game
 
@@ -108,6 +108,9 @@ class SteamService:
                         headers={"ITAD-API-Key": self._key(), "User-Agent": "myllm-qqbot/0.1", "Accept": "application/json"},
                         **kwargs,
                     )
+                    if response.status_code == 429:
+                        self.queries.catalog.record_rate_limit(response)
+                        raise SteamRateLimitWait(path)
                 response.raise_for_status()
                 data = response.json()
                 if not isinstance(data, list):
@@ -116,8 +119,7 @@ class SteamService:
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 logging.getLogger("steam").warning("ITAD HTTP failure endpoint=%s status=%s attempt=%s", path, status, attempt + 1)
-                self.queries.catalog.record_rate_limit(exc.response)
-                if attempt == 2 or (status not in {408, 429} and status < 500):
+                if attempt == 2 or (status != 408 and status < 500):
                     raise
                 delay = retry_after_seconds(exc.response, default=2 ** attempt)
                 if delay > 5:
@@ -149,6 +151,12 @@ class SteamService:
                 else:
                     async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
                         await self._refresh(client, now)
+            except SteamRateLimitWait:
+                # The provider-wide cooldown is a deferred refresh, not a failed request.
+                # Do not advance last_refresh or replace a validated snapshot.
+                with self.db.transaction() as conn:
+                    self._daily_digest(conn, now)
+                return "rate_limited"
             except Exception:
                 # A failed hourly refresh must not postpone the scheduled digest
                 # if a still-fresh, previously validated snapshot is available.
@@ -247,6 +255,10 @@ class SteamService:
                         or offer["discount"] > 0 and previous.get(identifier) is not None and offer["price"] < previous[identifier]]
         await self.intros.ensure(descriptions, client=client, now=now.timestamp())
         self._save(games, records, now)
+        logging.getLogger("steam").info(
+            "Steam poll completed ranked=%d priced=%d checked_at=%s",
+            len(games), len(records), now.isoformat(),
+        )
 
     def _save(self, games: dict, records: dict, now: datetime):
         ts = now.timestamp()

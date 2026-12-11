@@ -459,35 +459,34 @@ class SteamQueries:
         return SteamResult(title, selected, notices=notices, checked_at=self.clock(), page=query.page, pages=pages)
 
     async def warm(self):
+        """Warm public Store data in small batches without spending the ITAD quota."""
         if not self.db.get_state("features", "steam", self.settings.steam_enabled):
             return "disabled"
-        scope = ConversationScope(self.settings.bot_qq, "private", self.settings.owner_qq)
         if not self.settings.bot_qq or not self.settings.owner_qq:
             return "not_configured"
-        games, failures = [], []
+
+        async def prepare(entry):
+            appid = entry["appid"]
+            await self.catalog.metadata(appid)
+            await self.catalog.price(appid)
+
+        failures = []
         for mode in ("deals", "new"):
-            query = SteamQuery(scope, self.settings.owner_qq, mode)
-            deadline = asyncio.get_running_loop().time() + self.settings.steam_query_timeout
             try:
                 async with asyncio.timeout(self.settings.steam_query_timeout):
                     entries = await self.catalog.candidates(mode)
                     cursor = self.db.get_state("steam_query_warm", mode, 0)
                     batch = entries[cursor:cursor + 20]
-                    try:
-                        if batch:
-                            await self._scan(batch, query, deadline)
-                    finally:
-                        self.db.set_state("steam_query_warm", mode, cursor + 20 if cursor + 20 < len(entries) else 0)
-                    result = await self.recommend(query, deadline, refresh_partial=True)
-                    games.extend(result.games)
+                    results = await asyncio.gather(*(prepare(entry) for entry in batch), return_exceptions=True)
+                    for result in results:
+                        if isinstance(result, SteamDataError):
+                            failures.append({"mode": mode, "error": result.code})
+                            break
+                        if isinstance(result, BaseException):
+                            raise result
+                    self.db.set_state("steam_query_warm", mode, cursor + 20 if cursor + 20 < len(entries) else 0)
             except (SteamDataError, TimeoutError, ValueError) as exc:
                 failures.append({"mode": mode, "error": exc.code if isinstance(exc, SteamDataError) else type(exc).__name__})
-        if games:
-            try:
-                async with asyncio.timeout(20):
-                    await self.intros.ensure(games[:8], client=self.catalog.client)
-            except TimeoutError:
-                pass
         status = "partial" if failures else "ok"
         self.db.set_state("health", "steam_catalog", {"at": self.clock(), "status": status, "errors": failures})
         return status

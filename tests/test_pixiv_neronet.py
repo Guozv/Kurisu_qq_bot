@@ -58,7 +58,7 @@ async def test_neronet_pixiv_images(kind, forward):
 
 @pytest.mark.parametrize("fail", [None, "second_batch_rejected", "permissions_revoked", "download"])
 async def test_neronet_forward_splits_by_encoded_json_without_retrying_partial_delivery(monkeypatch, fail):
-    monkeypatch.setattr(napcat, "_PIXIV_JSON_BUDGET", 480)
+    monkeypatch.setattr(napcat, "_NERONET_JSON_BUDGET", 480)
     calls = []
     reads = []
 
@@ -100,8 +100,8 @@ async def test_neronet_forward_splits_by_encoded_json_without_retrying_partial_d
 @pytest.mark.parametrize("kind", ["private", "group"])
 @pytest.mark.parametrize("large", [False, True])
 async def test_neronet_pixiv_file_transfer(kind, large, monkeypatch):
-    monkeypatch.setattr(napcat, "_PIXIV_JSON_BUDGET", 320)
-    monkeypatch.setattr(napcat, "_PIXIV_STREAM_CHUNK", 200)
+    monkeypatch.setattr(napcat, "_NERONET_JSON_BUDGET", 320)
+    monkeypatch.setattr(napcat, "_NERONET_STREAM_CHUNK", 200)
     data = b"abc" * (207 if large else 4)
     blocks, events = [], []
 
@@ -144,7 +144,7 @@ async def test_neronet_pixiv_file_transfer(kind, large, monkeypatch):
 
 @pytest.mark.parametrize("failure", ["chunk", "complete_hash", "complete_path", "receipt"])
 async def test_neronet_pixiv_stream_failure_does_not_send_unverified_file(monkeypatch, failure):
-    monkeypatch.setattr(napcat, "_PIXIV_JSON_BUDGET", 150)
+    monkeypatch.setattr(napcat, "_NERONET_JSON_BUDGET", 150)
     data = b"xyz" * 300
     events = []
 

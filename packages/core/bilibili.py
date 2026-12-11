@@ -44,6 +44,9 @@ ERRORS = {
 }
 
 
+BILI_STAGING = "bili_staging"  # No final OneBot action has started.
+
+
 class BiliError(ValueError):
     def __init__(self, code, message=None):
         self.code = code
@@ -145,7 +148,7 @@ class BiliJobs:
         owned = conn is None
         conn = conn or self.db.connect()
         try:
-            row = conn.execute("SELECT j.*,o.status AS delivery_status FROM bili_jobs j LEFT JOIN outbox o ON o.dedupe_key=j.delivery_key "
+            row = conn.execute("SELECT j.*,o.status AS delivery_status,o.last_error AS delivery_error FROM bili_jobs j LEFT JOIN outbox o ON o.dedupe_key=j.delivery_key "
                                "WHERE j.id=?" + (" AND j.scope=?" if scope else ""), (identifier, scope) if scope else (identifier,)).fetchone()
             return dict(row) if row else None
         finally:
@@ -172,6 +175,10 @@ class BiliJobs:
             if job["cancel_requested"] and job["state"] == "downloading":
                 label = "正在取消"
             detail = ERRORS.get(job["error_code"], "")
+            if job["state"] == "ready" and job["delivery_status"] == "failed":
+                detail = {"bili_invalid_media": "缓存媒体未通过完整性校验。", "bili_too_large": "媒体超过投递上限。",
+                          "bili_source_refused": "协议端拒绝了媒体来源。",
+                          "onebot_rejected": "媒体准备或投递被拒绝。"}.get(job["delivery_error"], detail)
             lines.append(f"任务 #{job['id']} {label}｜{job['bvid'] or '短链解析'} P{job['part']}" + (f"\n{detail}" if detail else ""))
         return "\n\n".join(lines) or "当前会话未找到对应任务。"
 
@@ -182,7 +189,7 @@ class BiliJobs:
                 return "当前会话未找到该任务。"
             if user_id not in {job["user_id"], self.settings.owner_qq}:
                 return "任务发起者和主人可以取消任务。"
-            if job["delivery_status"] == "sending":
+            if job["delivery_status"] == "sending" and job["delivery_error"] != BILI_STAGING:
                 return "任务正在发送，请等待发送结果。"
             if job["state"] == "ready" and job["delivery_status"] == "sent":
                 return "任务已经完成。"
@@ -190,7 +197,9 @@ class BiliJobs:
                 return self.status(scope, user_id, identifier)
             state = "downloading" if job["state"] == "downloading" else "cancelled"
             conn.execute("UPDATE bili_jobs SET cancel_requested=1,state=?,updated_at=? WHERE id=?", (state, self.clock(), identifier))
-            conn.execute("UPDATE outbox SET status='cancelled' WHERE dedupe_key=? AND status='pending'", (job["delivery_key"],))
+            conn.execute("UPDATE outbox SET status='cancelled',last_error=NULL WHERE dedupe_key=? "
+                         "AND (status='pending' OR (status='sending' AND last_error=?))",
+                         (job["delivery_key"], BILI_STAGING))
             return "取消请求已提交。" if state == "downloading" else "任务已取消。"
 
     def _cache(self, key, conn=None):
@@ -314,13 +323,22 @@ class BiliJobs:
                 self.db.enqueue(f"bili:{job['id']}:error", job["target_kind"], job["target_id"],
                                 f"任务 #{job['id']} 下载失败。{ERRORS.get(code, ERRORS['internal'])}", job["deadline"], conn)
 
-    def media_ticket(self, row):
+    def delivery_job(self, row, conn=None):
         payload = json.loads(row["body"])
-        job = self.get(payload["job_id"])
+        job = self.get(payload["job_id"], conn=conn)
         if (not job or job["delivery_key"] != row["dedupe_key"] or payload["delivery_key"] != row["dedupe_key"]
                 or job["target_kind"] != row["target_kind"] or job["target_id"] != row["target_id"]
                 or job["state"] != "ready" or job["cancel_requested"] or not self.permitted(job)):
             raise BiliError("cancelled")
+        if job["deadline"] <= self.clock():
+            raise BiliError("expired")
+        return job
+
+    def media_ticket(self, row):
+        return self.prepare_media(row)[:3]
+
+    def prepare_media(self, row):
+        job = self.delivery_job(row)
         cached = self._cache(job["cache_key"])
         if not cached:
             raise BiliError("invalid_media")
@@ -331,7 +349,7 @@ class BiliJobs:
         url = self.settings.bili_internal_url.rstrip("/") + "/media/" + token
         caption = (f"任务 #{job['id']} {cached['title']}\n{cached['bvid']} P{cached['part']} · {cached['height']}p · "
                    f"{cached['size'] / 1024 ** 2:.1f} MB\nhttps://www.bilibili.com/video/{cached['bvid']}/?p={cached['part']}")
-        return url, safe_name(cached["title"], cached["bvid"], cached["part"]), caption
+        return url, safe_name(cached["title"], cached["bvid"], cached["part"]), caption, cached["size"], cached["sha256"]
 
     def ticket_file(self, token):
         if not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", token):

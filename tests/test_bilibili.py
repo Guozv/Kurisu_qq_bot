@@ -568,3 +568,104 @@ async def test_metadata_refuses_a_different_part(setup, monkeypatch, tmp_path):
     monkeypatch.setattr(downloader, "_process", metadata)
     with pytest.raises(BiliError):
         await downloader.metadata({"bvid": BV, "part": 2, "source": parse_source(BV)[0]}, tmp_path)
+
+
+@pytest.mark.parametrize("change,expected", [
+    ("cancel", "cancelled"), ("disable", "cancelled"), ("remove_group", "cancelled"),
+    ("blacklist", "cancelled"), ("outbox_expiry", "expired"), ("job_expiry", "expired"),
+    ("replace_key", "cancelled"), ("bad_ack", "pending"),
+])
+async def test_neronet_rechecks_job_between_chunks(setup, monkeypatch, change, expected):
+    from unittest.mock import AsyncMock
+    from packages.core import napcat
+
+    settings, db, jobs = setup
+    identifier, _ = await prepared(setup, req=request(kind="group", target=100, user=901))
+    key = jobs.get(identifier)["delivery_key"]
+    raw = b"validated-test-video"
+    stages = []
+    monkeypatch.setattr(napcat, "_NERONET_JSON_BUDGET", 1)
+    monkeypatch.setattr(napcat, "_NERONET_STREAM_CHUNK", 10)
+
+    def handle(req):
+        if req.url.path in {"/get_login_info", "/get_status"}:
+            data = {"user_id": 800, "online": True}
+        elif req.method == "GET":
+            return httpx.Response(200, content=raw, headers={"Content-Type": "video/mp4"})
+        else:
+            assert req.url.path == "/upload_file_stream"
+            p = json.loads(req.content)
+            if p.get("reset"):
+                stages.append("reset")
+                data = {}
+            else:
+                assert p["chunk_index"] == 0
+                stages.append("chunk")
+                if change == "cancel":
+                    assert "已取消" in jobs.cancel(identifier, "800:group:100", 901)
+                elif change == "disable":
+                    db.set_state("features", "bili", False)
+                elif change == "remove_group":
+                    db.set_state("access", "groups", [])
+                elif change == "blacklist":
+                    dispatcher.blacklist.add(901, 100)
+                elif change != "bad_ack":
+                    with db.transaction() as conn:
+                        if change == "outbox_expiry":
+                            conn.execute("UPDATE outbox SET expires_at=0 WHERE dedupe_key=?", (key,))
+                        elif change == "job_expiry":
+                            conn.execute("UPDATE bili_jobs SET deadline=0 WHERE id=?", (identifier,))
+                        else:
+                            conn.execute("UPDATE bili_jobs SET delivery_key='replacement' WHERE id=?", (identifier,))
+                data = dict(type="stream", status="chunk_received", stream_id=p["stream_id"],
+                            total_chunks=p["total_chunks"], received_chunks=0 if change == "bad_ack" else 1)
+        return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": data})
+
+    settings = settings.model_copy(update={"qq_protocol_backend": "neronet", "napcat_http_url": "http://qq.test"})
+    bot = NapCatClient(settings, httpx.MockTransport(handle))
+    monkeypatch.setattr(bot, "ready", AsyncMock(return_value=True))
+    dispatcher = Dispatcher(settings, db, bot)
+    assert await dispatcher.tick() == "media_uploading"
+    await dispatcher.media_task
+    assert stages == ["chunk", "reset"]
+    assert row(db, key)["status"] == expected
+
+
+@pytest.mark.parametrize("phase,attempts,expected", [
+    ("bili_staging", 1, "pending"), ("bili_staging", 3, "failed"), (None, 1, "uncertain"),
+])
+async def test_neronet_recovers_only_unsubmitted_media(setup, phase, attempts, expected):
+    settings, db, jobs = setup
+    identifier, _ = await prepared(setup)
+    key = jobs.get(identifier)["delivery_key"]
+    with db.transaction() as conn:
+        conn.execute("UPDATE outbox SET status='sending',attempts=?,last_error=? WHERE dedupe_key=?", (attempts, phase, key))
+    Dispatcher(settings, db, object())
+    assert row(db, key)["status"] == expected
+    Dispatcher(settings, db, object())
+    assert row(db, key)["status"] == expected and row(db, key)["attempts"] == attempts
+
+
+@pytest.mark.parametrize("mib,delta,playable,force,mode", [
+    (100, -1, True, False, "video"), (100, 0, True, False, "video"), (100, 1, True, False, "file"),
+    (300, -1, True, False, "file"), (300, 0, True, False, "file"), (300, 1, True, False, None),
+    (1, 0, False, False, "file"), (1, 0, True, True, "file"),
+])
+async def test_cached_result_delivery_boundaries(setup, mib, delta, playable, force, mode):
+    _, db, jobs = setup
+    identifier, _ = await prepared(setup)
+    job = jobs.get(identifier)
+    cached = jobs.cached(job["cache_key"])
+    n = mib * 1024 * 1024 + delta
+    with jobs.file_path(cached).open("r+b") as file:
+        file.truncate(n)
+    with db.transaction() as conn:
+        conn.execute("UPDATE bili_cache SET size=?,playable=? WHERE cache_key=?", (n, int(playable), job["cache_key"]))
+        conn.execute("UPDATE outbox SET status='sent' WHERE dedupe_key=?", (job["delivery_key"],))
+    jobs.resend(identifier, job["scope"], job["user_id"], force_file=force)
+    latest = jobs.get(identifier)
+    if mode is None:
+        assert latest["delivery_key"] == job["delivery_key"]
+    else:
+        assert latest["delivery_key"] != job["delivery_key"]
+        assert row(db, latest["delivery_key"])["message_format"] == mode

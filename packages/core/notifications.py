@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 
+from packages.core.bilibili import BILI_STAGING, BiliError, BiliJobs
 from packages.core.cs_presentation import prepare_cs_package
 from packages.core.napcat import SendRejected, SendUncertain
 from packages.core.pixiv import ERRORS as PIXIV_ERRORS
@@ -38,7 +39,17 @@ class Dispatcher:
         self.rate_lock = asyncio.Lock()
         self.next_send = 0
         with db.transaction() as conn:
-            conn.execute("UPDATE outbox SET status='uncertain',last_error='interrupted_send' WHERE status='sending'")
+            self._recover_sending(conn)
+
+    @staticmethod
+    def _recover_sending(conn, row_id=None):
+        # A committed staging marker proves the final QQ action was never issued.
+        where = " WHERE status='sending'" + (" AND id=?" if row_id is not None else "")
+        ids = () if row_id is None else (row_id,)
+        conn.execute("UPDATE outbox SET status=CASE WHEN attempts<3 THEN 'pending' ELSE 'failed' END,"
+                     "last_error='bili_stage_interrupted',next_attempt=?" + where + " AND last_error=?",
+                     (time.time() + 30, *ids, BILI_STAGING))
+        conn.execute("UPDATE outbox SET status='uncertain',last_error='interrupted_send'" + where, ids)
 
     def permitted(self, row):
         feature = row["dedupe_key"].split(":", 1)[0]
@@ -75,7 +86,10 @@ class Dispatcher:
             if not self.permitted(row):
                 conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                 return "ok"
-            conn.execute("UPDATE outbox SET status='sending',attempts=attempts+1 WHERE id=?", (row["id"],))
+            staging = (row["dedupe_key"].startswith("bili:") and row["message_format"] in {"video", "file"}
+                       and getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet")
+            conn.execute("UPDATE outbox SET status='sending',attempts=attempts+1,last_error=? WHERE id=?",
+                         (BILI_STAGING if staging else None, row["id"]))
         if row["message_format"] in MEDIA_FORMATS:
             self.media_task = asyncio.create_task(self._send(dict(row)))
             return "media_uploading"
@@ -88,6 +102,19 @@ class Dispatcher:
             if delay > 0:
                 await asyncio.sleep(delay)
             self.next_send = time.monotonic() + getattr(self.settings, "notification_interval", 0)
+
+    def _check_bili_destination(self, jobs, row, *, final=False):
+        with self.db.transaction() as conn:
+            job = jobs.delivery_job(row, conn)
+            if (job["delivery_status"] != "sending" or job["delivery_error"] != BILI_STAGING
+                    or not self.permitted(row)):
+                raise BiliError("cancelled")
+            current = conn.execute("SELECT expires_at FROM outbox WHERE id=?", (row["id"],)).fetchone()
+            if current["expires_at"] is not None and current["expires_at"] <= time.time():
+                raise BiliError("expired")
+            if final:
+                # Serialize the last permission check with cancellation and crash recovery.
+                conn.execute("UPDATE outbox SET last_error=NULL WHERE id=?", (row["id"],))
 
     def _check_pixiv_destination(self, row):
         # The NeroNet transport stages bytes before sending and may emit multiple
@@ -134,10 +161,15 @@ class Dispatcher:
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
             if feature == "bili" and row["message_format"] in {"video", "file"}:
-                from packages.core.bilibili import BiliJobs
-                url, name, caption = BiliJobs(self.settings, self.db).media_ticket(row)
+                jobs = BiliJobs(self.settings, self.db)
+                url, name, caption, size, checksum = jobs.prepare_media(row)
+                options = {}
+                if getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet":
+                    options = dict(expected_size=size, expected_sha256=checksum,
+                                   check_staging=lambda: self._check_bili_destination(jobs, row),
+                                   before_send=lambda: self._check_bili_destination(jobs, row, final=True))
                 await self.client.send_media(row["target_kind"], row["target_id"], url, name,
-                                             as_file=row["message_format"] == "file")
+                                             as_file=row["message_format"] == "file", **options)
             elif cs_delivery:
                 await self.client.send_cs_result(row["target_id"], *prepared)
             elif pixiv_delivery:
@@ -175,7 +207,7 @@ class Dispatcher:
                 await self.client.send(row["target_kind"], row["target_id"], _notice_text(row["dedupe_key"], row["body"]))
         except asyncio.CancelledError:
             with self.db.transaction() as conn:
-                conn.execute("UPDATE outbox SET status='uncertain',last_error='interrupted_send' WHERE id=? AND status='sending'", (row["id"],))
+                self._recover_sending(conn, row["id"])
             raise
         except SendUncertain as exc:
             error = "qq_media_transfer_failed" if exc.reason == "qq_media_transfer_failed" else "acknowledgement_missing"
@@ -184,6 +216,9 @@ class Dispatcher:
             attempts = row["attempts"] + 1
             status = "failed" if attempts >= 3 else "pending"
             error, next_attempt = "onebot_rejected", time.time() + 30 * 2 ** attempts
+        except BiliError as exc:
+            status = exc.code if exc.code in {"cancelled", "expired"} else "failed"
+            error, next_attempt = "bili_" + exc.code, 0
         except PixivError as exc:
             pixiv_error = exc.code
             attempts = row["attempts"] + 1
@@ -200,7 +235,7 @@ class Dispatcher:
         with self.db.transaction() as conn:
             updated = conn.execute("UPDATE outbox SET status=?,last_error=?,next_attempt=? WHERE id=? AND status='sending'",
                                    (status, error, next_attempt, row["id"]))
-            if status == "sent" and caption:
+            if status == "sent" and updated.rowcount and caption:
                 if pixiv_delivery:
                     self.db.enqueue(row["dedupe_key"] + ":caption", row["target_kind"], row["target_id"],
                                     status_payload(pixiv_job_id, caption), row["expires_at"], conn,

@@ -214,8 +214,7 @@ async def test_plain_chat_receives_ordinary_members_background_without_archiving
     router.group_history = client
     await router.handle(incoming())
     records = group_background(model.calls[-1][0])
-    assert records[0].startswith('成员2 "同名成员" ') and records[1].startswith('成员1 "同名成员" ')
-    assert all("同名成员" in item for item in records)
+    assert records == ['成员2 说："ORDINARY-GROUP-TOPIC"', '成员1 说："另一位同名成员的发言"']
     conn = db.connect()
     try:
         saved = conn.execute("SELECT messages FROM conversations WHERE scope=?", (SCOPE.key,)).fetchone()[0]
@@ -237,7 +236,7 @@ async def test_a_new_speaker_can_search_the_topic_from_other_members_ordinary_me
     assert "来源：" not in answer and search.calls == [(SCOPE.key, "无畏契约 新手基础教学")]
     rows=group_background(model.calls[0][0])
     assert len(rows) == 2 and rows[0].split()[0] != rows[1].split()[0]
-    assert model.calls[0][0][-1]["content"].startswith('成员1 "同名成员" ')
+    assert model.calls[0][0][-1]["content"].startswith('成员1 说：')
     assert all("同名成员" not in q for _,q in search.calls)
 
 

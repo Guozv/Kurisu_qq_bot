@@ -97,7 +97,11 @@ class ChatService:
         if group_view:
             usable = [m for m in usable if m["role"] == "user" and (
                 m.get("image_ids") or "[本轮附有" in str(m["content"]))]
-            rendered = [{"role": "user", "content": group_view.line(GroupLine.stored_user(m), 240)} for m in usable]
+            rendered = []
+            for message in usable:
+                row = GroupLine.stored_user(message)
+                group_view.remember(row)
+                rendered.append({"role": "user", "content": group_view.line(row, 240)})
         else:
             rendered = [{"role": m["role"], "content": m["content"]} for m in usable]
         restored, missing = [], False
@@ -257,8 +261,14 @@ class ChatService:
                                             effective, reply_message_id, recall)
                 if records:
                     request_messages.append({"role": "user", "content": records})
+                archived = group_view.archived_attachment()
+                if archived:
+                    request_messages.append({"role": "user", "content": archived})
                 if attachment_context:
                     request_messages.append({"role": "user", "content": group_view.attachment(attachment_context)})
+                nicknames = group_view.nickname_table(effective, name)
+                if nicknames:
+                    request_messages.append({"role": "user", "content": nicknames})
                 if cs_context:
                     request_messages.append({"role": "user", "content": cs_context})
             if (not sticker_chat_ok(effective) or cs_context or turn.duel
@@ -302,6 +312,8 @@ class ChatService:
                     decoration = parse_chat_reply(unwrapped)
                     answer = decoration.text
             answer = requested_json(answer, effective)
+            if group_view:
+                answer = group_view.verify_name_reply(effective, name, answer)
             if not answer:
                 return "没能生成正文，请稍后再试。"
             if prepared and prepared.notes:

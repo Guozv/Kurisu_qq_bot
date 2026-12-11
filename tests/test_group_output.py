@@ -126,7 +126,7 @@ async def test_existing_leaked_history_is_rendered_as_text_without_erasing_archi
     assert await chat.reply(scope, 902, "新成员", "接着说") == "这次正常回答。"
     assistant_examples = [message["content"] for message in llm.calls[-1] if message["role"] == "assistant"]
     assert assistant_examples == []
-    assert any('机器人 →成员2 "旧回复正文。"' in str(m["content"]) for m in llm.calls[-1] if m["role"] == "user")
+    assert any('机器人 →成员2 说："旧回复正文。"' in str(m["content"]) for m in llm.calls[-1] if m["role"] == "user")
     assert stored_messages(db, scope)[:2] == history
 
 

@@ -72,7 +72,7 @@ async def test_owner_private_and_two_groups_keep_distinct_history(router):
         prompt = json.dumps(messages, ensure_ascii=False)
         assert own in prompt
         assert not any(secret in prompt for secret in other)
-    assert router.llm.calls[1][-1]["content"].startswith('成员1 "甲用户" ')
+    assert router.llm.calls[1][-1]["content"].startswith('成员1 说：')
     await router.handle(request("甲群追问", kind="group", user=903, target=100))
     prompt = json.dumps(router.llm.calls[-1], ensure_ascii=False)
     assert "alpha-secret" in prompt
@@ -80,7 +80,7 @@ async def test_owner_private_and_two_groups_keep_distinct_history(router):
     assert "beta-secret" not in prompt
     current = router.llm.calls[-1]
     assert current[-1]["content"].startswith("成员1 ")
-    assert '成员2 "甲用户" "只属于甲群的口令 alpha-secret"' in next(m["content"] for m in current if m["role"] == "user")
+    assert '成员2 说："只属于甲群的口令 alpha-secret"' in next(m["content"] for m in current if m["role"] == "user")
     assert not any(m["role"] == "assistant" for m in current)
 
 

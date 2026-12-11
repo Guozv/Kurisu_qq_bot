@@ -107,7 +107,7 @@ def test_explicit_json_strips_only_a_valid_undesired_fence():
 
 
 def test_rendered_budget_escaped_fields_and_direct_reply_priority():
-    rows = [{"role":"user", "speaker_id":i+1, "speaker_name":'甲\n乙"', "text":"群话题" + "\u2028\u202e"*65,
+    rows = [{"role":"user", "speaker_id":i+1, "speaker_name":'甲\n乙"', "text":'群话题"' + "\u2028\u202e"*65,
              "message_id":str(i)} for i in range(20)]
     rows.append({"role":"assistant", "speaker_id":90, "text":"仅引用时看见的旧回答", "message_id":"old"})
     view = GroupView(90, 1)

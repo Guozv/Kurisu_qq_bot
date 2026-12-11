@@ -61,7 +61,8 @@ async def test_same_card_in_private_and_two_groups_keeps_histories_and_speakers_
         assert all(other_marker not in serialized for *_, other_marker in contexts if other_marker != marker)
         if scope.kind == "group":
             assert messages[-2] == {"role": "system", "content": reminder}
-            assert messages[-1]["content"] == f'成员1 "{name}" "继续刚才的话题"'
+            assert messages[-1]["content"] == '成员1 说："继续刚才的话题"'
+            assert name not in serialized
 
 
 async def test_enabling_group_persona_keeps_prior_group_messages_and_summary(tmp_path):
@@ -202,4 +203,4 @@ async def test_group_reminder_stays_next_to_latest_speaker_with_stickers_and_too
     assert messages[-2]["role"] == "system"
     assert messages[-2]["content"] == group_role_reminder(settings)
     assert "[[表情包:前:标签]]" in messages[-3]["content"]
-    assert messages[-1]["content"] == '成员1 "甲" "一起看比赛？"'
+    assert messages[-1]["content"] == '成员1 说："一起看比赛？"'

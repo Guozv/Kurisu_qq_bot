@@ -127,7 +127,7 @@ async def test_image_only_chat_has_real_image_parts_but_does_not_persist_binary_
     assert messages[-1]["content"][1] == IMAGE
     assert "概括主要内容" in current_user_text(messages)
     if kind == "group":
-        assert current_user_text(messages).startswith('成员1 "昵称" ')
+        assert current_user_text(messages).startswith('成员1 说：')
     summary, history = stored(db, scope)
     saved = json.dumps([summary, history], ensure_ascii=False)
     assert IMAGE_DATA not in saved and "QQ-URL-SECRET" not in saved and IMAGE_URL not in saved
@@ -144,14 +144,14 @@ async def test_voice_only_transcript_is_owned_by_current_group_speaker(tmp_path)
     scope = ConversationScope(800, "group", 100)
     await chat.reply(scope, 901, "甲", "", attachments=(MediaRef("audio", "voice-id"),))
     messages, _ = llm.calls[0]
-    assert current_user_text(messages) == '成员1 "甲" ' + json.dumps(media.transcript, ensure_ascii=False)
+    assert current_user_text(messages) == '成员1 说：' + json.dumps(media.transcript, ensure_ascii=False)
     _, history = stored(db, scope)
     assert json.loads(history[0]["content"])["speaker_id"] == 901
     assert history[1]["reply_to_speaker_id"] == 901
     await chat.reply(scope, 902, "乙", "轮到我了")
     messages, _ = llm.calls[-1]
-    assert current_user_text(messages).startswith('成员1 "乙" ')
-    assert any('成员2 "甲"' in str(m["content"]) for m in messages)
+    assert current_user_text(messages).startswith('成员1 说：')
+    assert any('成员2 说：' in str(m["content"]) for m in messages)
 
 
 async def test_attachment_preparation_is_serialized_with_later_text_in_same_group(tmp_path):
@@ -205,7 +205,7 @@ async def test_private_and_two_group_multimodal_histories_remain_separate(tmp_pa
     prompt = json.dumps(messages, ensure_ascii=False)
     assert "alpha-context-marker" in prompt
     assert "private-context-marker" not in prompt and "beta-context-marker" not in prompt
-    assert current_user_text(messages).startswith('成员1 "丙" ')
+    assert current_user_text(messages).startswith('成员1 说：')
 
 
 @pytest.mark.parametrize("command", ["#search", "#搜", "#websearch"])
@@ -228,7 +228,7 @@ async def test_auto_search_can_use_current_voice_but_never_other_members_history
     await chat.reply(scope, 902, "乙", "", attachments=(MediaRef("audio", "voice-id"),))
     assert search.calls == [(scope.key, llm.query)]
     assert "alpha-private-preference" not in search.calls[-1][1]
-    assert any(m["role"] == "user" and str(m["content"]).startswith('成员1 "乙" ') for m in llm.calls[-1][0])
+    assert any(m["role"] == "user" and str(m["content"]).startswith('成员1 说：') for m in llm.calls[-1][0])
 
 
 async def test_group_search_with_an_image_preserves_identity_and_keeps_search_data_ephemeral(tmp_path):

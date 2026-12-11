@@ -147,7 +147,7 @@ async def test_followup_reloads_original_image_at_its_historical_user_turn(tmp_p
     assert all(set(message) == {"role", "content"} for message in messages)
     assert len(media.calls) == 1
     if kind == "group":
-        assert text_content(historical).startswith('成员1 "甲" ')
+        assert text_content(historical).startswith('成员1 说：')
 
 
 async def test_history_originals_survive_recreating_chat_service(tmp_path):
@@ -208,8 +208,8 @@ async def test_group_image_retains_original_speaker_when_another_member_follows_
     await chat.reply(scope, 902, "乙", "解释甲刚才的图片")
     messages = last_generation(llm)
     image_message = next(message for message in messages if isinstance(message["content"], list))
-    assert text_content(image_message).startswith('成员2 "甲" ')
-    assert text_content(messages[-1]).startswith('成员1 "乙" ')
+    assert text_content(image_message).startswith('成员2 说：')
+    assert text_content(messages[-1]).startswith('成员1 说：')
     assert all(set(message) == {"role", "content"} for message in messages)
 
 

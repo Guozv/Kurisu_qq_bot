@@ -1,8 +1,35 @@
 import asyncio
 import base64
+import hashlib
+import json
 import re
+import secrets
+import tempfile
+from pathlib import PurePosixPath
 
 import httpx
+
+from packages.core.pixiv import PixivError
+
+# NeroNet 2.2.2 accepts 64 MiB JSON requests and 8 MiB decoded stream chunks.
+_PIXIV_JSON_BUDGET = 32 * 1024 * 1024
+_PIXIV_STREAM_CHUNK = 4 * 1024 * 1024
+_PIXIV_STREAM_FILENAME = "asset"
+_PIXIV_TICKET = re.compile(r"http://pixiv:8093/media/[A-Za-z0-9_-]{40,64}")
+_PIXIV_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+
+
+def _json_bytes(value):
+    # Match the JSON serialization used by httpx for the actual request body.
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _base64_bytes(size):
+    return 4 * ((size + 2) // 3)
+
+
+def _inline(content):
+    return "base64://" + base64.b64encode(content).decode("ascii")
 
 
 class SendRejected(RuntimeError):
@@ -104,7 +131,7 @@ class NapCatClient:
         return await self._media_call("send_group_forward_msg", {"group_id": group_id,
                                     "messages": [*nodes[:-1], *image_nodes, nodes[-1]]}, timeout=90)
 
-    async def send_media(self, kind, target_id, url, name, *, as_file=False, provider="bili"):
+    async def send_media(self, kind, target_id, url, name, *, as_file=False, provider="bili", before_send=None):
         if provider == "bili":
             base = self.settings.bili_internal_url
         elif provider == "pixiv" and as_file:
@@ -128,10 +155,12 @@ class NapCatClient:
             action = "send_private_msg" if kind == "private" else "send_group_msg"
             parameters = {target: target_id, "message": [{"type": "video", "data": {"file": url, "name": name}}]}
         timeout = self.settings.pixiv_media_timeout if provider == "pixiv" else self.settings.bili_media_timeout
+        if provider == "pixiv" and getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet":
+            return await self._send_neronet_pixiv_file(action, parameters, url, timeout, before_send)
         return await self._media_call(action, parameters, timeout=timeout,
                                       receipt_field="file_id" if as_file else "message_id")
 
-    async def send_images(self, kind, target_id, images, caption, *, forward=False):
+    async def send_images(self, kind, target_id, images, caption, *, forward=False, before_send=None):
         prefix = self.settings.pixiv_internal_url.rstrip("/") + "/media/"
         if (kind not in {"private", "group"} or type(target_id) is not int or target_id <= 0
                 or not isinstance(images, list) or not 1 <= len(images) <= self.settings.pixiv_max_pages
@@ -156,7 +185,172 @@ class NapCatClient:
         else:
             action = "send_private_msg" if kind == "private" else "send_group_msg"
             parameters = {target: target_id, "message": [{"type": "image", "data": {"file": images[0]["url"]}}]}
+        if getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet":
+            return await self._send_neronet_pixiv_images(action, parameters, target, images, forward, before_send)
         return await self._media_call(action, parameters, timeout=self.settings.pixiv_media_timeout)
+
+    async def _copy_pixiv_ticket(self, client, url, file, limit, allowed_types, digest=None):
+        if not _PIXIV_TICKET.fullmatch(url):
+            raise ValueError("Invalid NeroNet Pixiv ticket origin")
+        try:
+            async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
+                response.raise_for_status()
+                mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                encoding = response.headers.get("content-encoding", "identity").lower()
+                length = response.headers.get("content-length")
+                if mime not in allowed_types or encoding != "identity":
+                    raise ValueError("Invalid Pixiv media response")
+                if length is not None and (not re.fullmatch(r"[0-9]{1,12}", length) or not 0 < int(length) <= limit):
+                    raise ValueError("Invalid Pixiv media length")
+                size = 0
+                async for chunk in response.aiter_bytes(256 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise ValueError("Pixiv media exceeds delivery limit")
+                    file.write(chunk)
+                    if digest is not None:
+                        digest.update(chunk)
+                if not size or (length is not None and size != int(length)):
+                    raise ValueError("Incomplete Pixiv media")
+                return size
+        except httpx.HTTPError:
+            # No OneBot send has taken place while retrieving the ticket.
+            raise SendRejected("Pixiv media could not be read") from None
+
+    async def _send_neronet_pixiv_images(self, action, parameters, target, images, forward, before_send):
+        timeout = self.settings.pixiv_media_timeout
+        maximum = min(self.settings.pixiv_max_image_bytes, 30 * 1024 * 1024)
+        with tempfile.TemporaryFile() as file:
+            offsets = []
+            try:
+                async with (asyncio.timeout(timeout),
+                            httpx.AsyncClient(transport=self.transport, trust_env=False, timeout=20) as client):
+                    for image in images:
+                        offset = file.tell()
+                        size = await self._copy_pixiv_ticket(
+                            client, image["url"], file, min(maximum, self.settings.pixiv_max_job_bytes - offset),
+                            _PIXIV_IMAGE_TYPES)
+                        offsets.append((offset, size))
+            except TimeoutError:
+                raise SendRejected("Pixiv media download timed out") from None
+
+            key = "messages" if forward else "message"
+            base = {target: parameters[target], key: []}
+            overhead = _json_bytes(base)
+            batches, batch, total = [], [], overhead
+            for entry, (offset, size) in zip(parameters[key], offsets, strict=True):
+                data = entry["data"]["content"][1]["data"] if forward else entry["data"]
+                data["file"] = "base64://"
+                encoded = _json_bytes(entry) + _base64_bytes(size)
+                if overhead + encoded > _PIXIV_JSON_BUDGET:
+                    raise ValueError("Pixiv image cannot fit a NeroNet request")
+                if batch and total + encoded + 1 > _PIXIV_JSON_BUDGET:
+                    batches.append(batch)
+                    batch, total = [], overhead
+                total += encoded + bool(batch)
+                batch.append((entry, data, offset, size))
+            batches.append(batch)
+
+            receipt = None
+            for batch in batches:
+                try:
+                    for _entry, data, offset, size in batch:
+                        file.seek(offset)
+                        raw = file.read(size)
+                        if len(raw) != size:
+                            raise OSError("Incomplete Pixiv spool")
+                        data["file"] = _inline(raw)
+                        del raw
+                    if before_send is not None:
+                        before_send()
+                    receipt = await self._media_call(action, {**base, key: [b[0] for b in batch]}, timeout=timeout)
+                except (SendRejected, PixivError, OSError, ValueError):
+                    if receipt is not None:
+                        # A retry of the whole job would duplicate confirmed batches.
+                        raise SendUncertain("Pixiv forward was partially delivered") from None
+                    raise
+                finally:
+                    for _entry, data, _offset, _size in batch:
+                        data["file"] = "base64://"
+            return receipt
+
+    async def _send_neronet_pixiv_file(self, action, parameters, url, timeout, before_send):
+        digest = hashlib.sha256()
+        limit = min(self.settings.pixiv_max_job_bytes, 200 * 1024 * 1024) + 65536
+        allowed_types = _PIXIV_IMAGE_TYPES | {"application/zip", "text/plain"}
+        with tempfile.TemporaryFile() as file:
+            try:
+                async with (asyncio.timeout(timeout),
+                            httpx.AsyncClient(transport=self.transport, trust_env=False, timeout=20) as client):
+                    size = await self._copy_pixiv_ticket(client, url, file, limit, allowed_types, digest)
+            except TimeoutError:
+                raise SendRejected("Pixiv attachment download timed out") from None
+            file.seek(0)
+            inline_params = {**parameters, "file": "base64://"}
+            if _json_bytes(inline_params) + _base64_bytes(size) <= _PIXIV_JSON_BUDGET:
+                content = file.read(size)
+                if len(content) != size:
+                    raise OSError("Incomplete Pixiv spool")
+                source = _inline(content)
+                del content
+            else:
+                if before_send is not None:
+                    before_send()
+                source = await self._stage_neronet_pixiv_file(file, size, digest.hexdigest(), timeout)
+            if before_send is not None:
+                before_send()
+            return await self._media_call(action, {**parameters, "file": source}, timeout=timeout,
+                                          receipt_field="file_id")
+
+    async def _stage_neronet_pixiv_file(self, file, size, sha256, timeout):
+        stream_id = secrets.token_hex(16)
+        chunks = (size + _PIXIV_STREAM_CHUNK - 1) // _PIXIV_STREAM_CHUNK
+        complete = False
+        try:
+            async with asyncio.timeout(timeout):
+                for index in range(chunks):
+                    amount = min(_PIXIV_STREAM_CHUNK, size - index * _PIXIV_STREAM_CHUNK)
+                    chunk = file.read(amount)
+                    if len(chunk) != amount:
+                        raise OSError("Incomplete Pixiv spool")
+                    params = {"stream_id": stream_id, "chunk_index": index,
+                              "chunk_data": base64.b64encode(chunk).decode("ascii")}
+                    if index == 0:
+                        params.update(total_chunks=chunks, file_size=size, expected_sha256=sha256,
+                                      filename=_PIXIV_STREAM_FILENAME)
+                    # Finish separately. Acknowledgement loss during staging cannot deliver to QQ.
+                    data = await self.call("upload_file_stream", params, timeout=min(20, timeout))
+                    if not self._pixiv_stream_ack(data, stream_id, chunks, index + 1, "stream", "chunk_received"):
+                        raise SendRejected("NeroNet did not acknowledge the Pixiv chunk")
+                data = await self.call("upload_file_stream", {"stream_id": stream_id, "is_complete": True,
+                                       "file_retention": 15 * 60 * 1000}, timeout=min(60, timeout))
+                if (not self._pixiv_stream_ack(data, stream_id, chunks, chunks, "response", "file_complete")
+                        or data.get("file_size") != size or data.get("sha256") != sha256
+                        or data.get("file_name") != _PIXIV_STREAM_FILENAME):
+                    raise SendRejected("NeroNet did not verify the Pixiv attachment")
+                path = data.get("file_path")
+                parsed = PurePosixPath(path) if isinstance(path, str) else PurePosixPath()
+                if (not parsed.is_absolute() or str(parsed) != path or ".." in parsed.parts or "\\" in path
+                        or parsed.parts[-4:] != ("stream", "files", stream_id, _PIXIV_STREAM_FILENAME)):
+                    raise SendRejected("NeroNet returned an invalid Pixiv attachment path")
+                complete = True
+                return path
+        except (httpx.HTTPError, TimeoutError, TypeError, ValueError, AttributeError):
+            raise SendRejected("NeroNet Pixiv stream did not complete") from None
+        finally:
+            if not complete:
+                # Reset only our stream, never the shared NeroNet stream directory.
+                try:
+                    await self.call("upload_file_stream", {"stream_id": stream_id, "reset": True}, timeout=3)
+                except (SendRejected, httpx.HTTPError, TypeError, ValueError, AttributeError):
+                    pass
+
+    @staticmethod
+    def _pixiv_stream_ack(data, stream_id, chunks, received, kind, status):
+        return (isinstance(data, dict) and data.get("stream_id") == stream_id
+                and data.get("type") == kind and data.get("status") == status
+                and type(data.get("total_chunks")) is int and data["total_chunks"] == chunks
+                and type(data.get("received_chunks")) is int and data["received_chunks"] == received)
 
     async def _media_call(self, action, parameters, *, timeout, receipt_field="message_id"):
         try:

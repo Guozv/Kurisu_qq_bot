@@ -73,6 +73,16 @@ class Dispatcher:
                 await asyncio.sleep(delay)
             self.next_send = time.monotonic() + getattr(self.settings, "notification_interval", 0)
 
+    def _check_pixiv_destination(self, row):
+        # The NeroNet transport stages bytes before sending and may emit multiple
+        # requests. Recheck permissions and expiry just before each real send.
+        with self.db.transaction() as conn:
+            current = conn.execute("SELECT status,expires_at FROM outbox WHERE id=?", (row["id"],)).fetchone()
+            if current is None or current["status"] != "sending" or not self.permitted(row):
+                raise PixivError("cancelled")
+            if current["expires_at"] is not None and current["expires_at"] <= time.time():
+                raise PixivError("expired")
+
     async def _send(self, row):
         caption = None
         pixiv_error = None
@@ -115,12 +125,15 @@ class Dispatcher:
             elif cs_delivery:
                 await self.client.send_cs_result(row["target_id"], *prepared)
             elif pixiv_delivery:
+                delivery_options = {}
+                if getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet":
+                    delivery_options["before_send"] = lambda: self._check_pixiv_destination(row)
                 if row["message_format"] == "file":
                     await self.client.send_media(row["target_kind"], row["target_id"], prepared["file"]["url"], prepared["file"]["name"],
-                                                 as_file=True, provider="pixiv")
+                                                 as_file=True, provider="pixiv", **delivery_options)
                 else:
                     await self.client.send_images(row["target_kind"], row["target_id"], prepared["images"], prepared["caption"],
-                                                  forward=row["message_format"] == "image_forward")
+                                                  forward=row["message_format"] == "image_forward", **delivery_options)
                 if row["message_format"] in {"image", "file"}:
                     caption = prepared["caption"]
             elif row["message_format"] in {"video", "file"}:

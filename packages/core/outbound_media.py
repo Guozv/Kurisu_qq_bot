@@ -98,19 +98,34 @@ def sticker_answer_ok(text: str) -> bool:
 
 
 def sticker_prompt(labels: tuple[str, ...], *, inline=False, text="") -> str:
-    lines = ["这轮闲聊，招呼、接梗、关心、道别都可以顺手带个贴切的表情。严肃、技术、事实或指定格式时不用。"]
+    goodnight = bool(re.search(r"(?:^|[，,。！!\s])晚安(?:[呀啦啊~～，,。！!\s]|$)|我先(?:去)?睡.{0,8}明天", text))
+    milestone = bool(re.search(r"终于|总算|盼了.{0,5}(?:好久|很久)|(?:织完|拼完|做完|跑完).{0,5}第一|拼上啦|成功啦|得奖", text))
+    loud = bool(re.search(r"哈{3,}|[！!]{2,}|笑翻|笑出声", text))
+    teased = bool(re.search(r"嘴硬|可爱|猜中|秒懂|看穿|偷偷|穿反|闹笑话|手滑|弄反|你笑我|把.{1,12}当(?:成|作)", text))
+    loud = loud or (len(text.strip()) >= 16 and text.rstrip().endswith(("！", "!")) and not (goodnight or teased))
+    lines = ["普通 QQ 对话默认发纯文字。普通打招呼、提问、关心、推荐和随口说件事，直接回话就够了。只有下述情绪贴切才加一种。"]
     if inline:
-        lines.append("话里的一点语气，用一个 QQ 小表情放句中或句末：[[qq:名称]]。可选：" + "、".join(QQ_FACES) + "。")
+        if loud:
+            lines.append("内联 [[qq:名称]] 是给小尴尬、轻反问的。这一次对方在讲整拍的热闹事，别拿内联脸替代图片，轻轻笑就直接用文字。名称表：" + "、".join(QQ_FACES) + "。")
+        else:
+            lines.append("被打趣、嘴硬找补、被看穿的小尴尬，或想递个白眼的轻微吐槽，用一个内联脸补语气，"
+                         "如 [[qq:白眼]] 或 [[qq:疑问]]。自然放在那句里，可选：" + "、".join(QQ_FACES) + "。")
     if labels:
-        before = next((m for m in ("惊讶", "吐槽", "困惑") if m in labels), labels[0])
-        after = next((m for m in ("晚安", "开心", "赞同") if m in labels), labels[-1])
-        lines.append(f"被逗到、惊到或想补个晚安，合适就发独立反应图。首行 [[表情包:前:标签]]，如 [[表情包:前:{before}]]；"
-                     f"或末行 [[表情包:后:{after}]]。可选：" + "、".join(labels) + "。")
-        if "晚安" in labels and re.search(r"(?:^|[，,。！!\s])晚安(?:[呀啦啊~～，,。！!\s]|$)", text):
-            lines.append("这是在道晚安，库里恰好有晚安图，合意就说完补一张：末行 [[表情包:后:晚安]]。")
-    if inline and labels:
-        lines.append("小表情和独立图挑贴切的一种。")
-    return "\n".join(lines) + "\n留一句聊天正文，标记交给程序。"
+        before_moods = ("吐槽", "惊讶", "无奈") if loud and not milestone else ("惊讶", "吐槽", "困惑")
+        before = next((m for m in before_moods if m in labels), labels[0])
+        after_moods = ("开心", "得意", "赞同") if (milestone or loud) and not goodnight else ("晚安", "开心", "赞同")
+        after = next((m for m in after_moods if m in labels), labels[-1])
+        lines.append(f"很离谱让人笑出声、真正想庆祝、专门道晚安，才配一张独立的反应图。先甩图时首行 [[表情包:前:标签]]，"
+                     f"例如 [[表情包:前:{before}]]；说完补图时末行 [[表情包:后:{after}]]。图签：" + "、".join(labels) + "。")
+        if goodnight and "晚安" in labels:
+            lines.append("这是专程道晚安，恰好有专用图，想认真回应就把 [[表情包:后:晚安]] 单独放在道别之后。")
+        elif milestone and "开心" in labels:
+            lines.append("对方特意来报喜，真替他高兴时，正文后面补一张 [[表情包:后:开心]] 很合适；轻轻说句话也可以。")
+        elif loud:
+            lines.append(f"这句可以先甩个反应图接梗，选图时首行写 [[表情包:前:{before}]]，再说你的吐槽。要是文字就能接住，这一轮就纯文字。")
+    if inline and teased and not (loud or milestone or goodnight):
+        lines.append("这句本来就带了打趣，反问或找补已经说得出那层语气，就留纯文字。只有那点没说出口的小尴尬才需内联小脸，不上大图。")
+    return "\n".join(lines) + "\n两个标记不叠，正文照常写。严肃、技术、事实或指定格式全用纯文字。"
 
 
 def strip_reply_controls(text: str) -> str:

@@ -136,3 +136,18 @@ def test_kurisu_few_shot_replies_model_compact_plain_chat():
         assert not re.search(banned, reply)
 
     assert not re.search(r"\d+\s*[:：–-]\s*\d+|\bv?\d+\.\d+|单图|总比分|冰箱里还有", "\n".join(replies))
+
+
+@pytest.mark.parametrize(("question","fragment"), [
+    ("克里斯蒂娜，帮个忙？", "蒂娜"),
+    ("助手，我键盘有点问题", "助手"),
+    ("僵尸，今天也在吗？", "僵尸"),
+    ("你怎么秒懂那个老论坛的梗？", "心虚"),
+    ("他说助手很忙", ""),
+    ("助手，只回 JSON", ""),
+])
+def test_character_reactions_are_bound_to_speaker_and_format(question, fragment):
+    from packages.core.personas import turn_role_cue
+
+    cue = turn_role_cue(question)
+    assert (fragment in cue) if fragment else (cue == "")

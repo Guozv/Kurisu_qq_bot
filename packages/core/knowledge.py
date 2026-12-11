@@ -25,8 +25,8 @@ from packages.core.hltv_mcp_client import has_tool_records, tool_supports_outloo
 from packages.core.link_intent import LinkIntentError, normalize_link_url
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.llm import LLMUnavailable
-from packages.core.outbound_media import strip_reply_controls
-from packages.core.personas import KURISU_FACT_REMINDER, quiet_company
+from packages.core.outbound_media import sticker_chat_ok, strip_reply_controls
+from packages.core.personas import KURISU_FACT_REMINDER, quiet_company, self_contained_example
 from packages.core.qq_commands import retired_search_command
 from packages.core.search_evidence import (
     NAME_POLICY,
@@ -132,8 +132,8 @@ def social_body(text, question="", *, farewell=False):
         if farewell:
             # With no preceding conversation, keep the actual leave-taking and its controls.
             words = strip_reply_controls(clause).strip(" ，,。！？!?；;…~～\n")
-            if words and not re.fullmatch(r"(?:那就|好|嗯|行|晚安|安啦|拜拜|再见|明天见|回头见|回头聊|下次聊|"
-                                          r"做个好梦|好梦|睡个好觉|早点休息|早点睡|睡吧|去吧|啊|哦|啦|呀|吧|咯)+", words):
+            if words and not re.fullmatch(r"(?:那就|那|咱们|好|嗯|行|晚安|安啦|拜拜|再见|明天见|回头见|(?:回头|明天|下次|下回)(?:再|接着)?聊|"
+                                          r"做个好梦|好梦|睡个好觉|早点休息|早点睡|睡吧|去吧|啊|哦|啦|呀|吧|呗|咯)+", words):
                 continue
         claim = re.search(
             r"(?:天|外面).{0,8}(?:黑透|黑了|亮了|下着雨)|"
@@ -155,11 +155,11 @@ def social_body(text, question="", *, farewell=False):
     if farewell:
         if body and not strip_reply_controls(body).strip():
             return body + "\n晚安。" if ":前:" in body else "晚安。\n" + body
-        return "晚安。下次聊。"
+        return "那就回头聊呗，晚安啦。"
     if MEAL_CHOICE.search(question):
         return "我投咖喱饭一票。你想吃辣的吗？"
     if "累" in question or "困" in question:
-        return "想歇会儿就歇会儿，我在。"
+        return "想歇一会儿就歇呗，咱们又不赶时间。"
     return "我在，怎么啦？" if question else "嗯。"
 
 
@@ -400,6 +400,9 @@ class KnowledgeTurn:
             or self.recall
             or self.local_followup
         ):
+            return False
+        if (self.voice_enabled and not self.risk and self_contained_example(self.question)
+                and re.search(r"自包含|标准库|内置|基础语法|列表|字典|切片|别名|浅拷贝|字符串|整数|循环", self.question)):
             return False
         if self.scope.kind == "group":
             return self.scope.target_id in self.chat.db.get_state(
@@ -816,19 +819,19 @@ class KnowledgeTurn:
             return self.coverage.fact
         if not self.allowed:
             if re.search(r"发布|发没发|发了|上线", self.question):
-                return "好，不联网。发没发我还不确定。"
-            return "好，不联网。眼下的情况我无法确认。"
+                return "不联网的话，我还真说不准发没发呢。"
+            return "不联网的话，眼下怎么样我也说不准呀。"
         if self.bundle and self.bundle.state == "conflicting":
-            return "两边说法对不上，这件事我还不确定。"
+            return "两边说法都对不上，我还真说不准哪边对呢。"
         if self.strict_hltv:
-            return "光看 HLTV 这些记录，我还说不准。"
+            return "光看 HLTV 这些记录，我也说不准呀。"
         if self.series_result:
-            return "整场谁赢，我还不确定。别让我瞎猜。"
+            return "整场谁赢我还没看到准信呢。"
         if sports_question(self.question):
-            return "这届到底打到哪一步，我还不确定。"
+            return "这届打到哪一步，我这会儿还说不准呢。"
         if sentiment_question(self.question):
-            return "光凭这点评价，整体风评还说不准。"
-        return "这件事我还不确定。"
+            return "大家究竟怎么想，光凭这点评价我还说不准呀。"
+        return "这事我还真说不准呢。"
 
     def finish(self, text, used_ids=()):
         if self.count and (
@@ -839,7 +842,7 @@ class KnowledgeTurn:
             self.bundle = None
             self.hltv_ok = False
             self.hltv_data = ""
-            text = "先停在这儿，这件事我还不确定。"
+            text = "那先停在这儿吧，这事我还说不准呢。"
         bundle = self.bundle
         state = (
             bundle.state
@@ -879,9 +882,25 @@ class KnowledgeTurn:
             text = social_body(text, self.question if self.voice_enabled else "",
                                farewell=self.voice_enabled and self.farewell and not (self.private_fragments or self.context))
         if self.voice_enabled and not self.count and not self.risk and quiet_company(self.question) and re.search(
-            r"(?:可以|干脆|懒得|我就)不理你|别来烦|我.{0,12}(?:正好|正在|还要).{0,12}(?:整理?数据|实验|写报告)|我这边正好也有", text
+            r"我(?:就|会|也|一直|只)?(?:在这(?:里|儿)?|陪你)?坐着|(?:可以|干脆|懒得|我就)不理你|别来烦|没救|无可救药|矫情|活该|灯我(?:给你)?留着|我.{0,6}(?:留盏灯|倒杯水|把灯调暗)|我.{0,12}(?:正好|正在|还要).{0,12}(?:整理?数据|实验|写报告)|我这边正好也有", text
         ):
-            text = "那就坐会儿。我陪你，不用说什么。"
+            text = "你要是不想说话，咱们就安静待会儿呗。"
+        if (self.voice_enabled and self.allowed and not (self.count or self.risk or self.observation or self.recall or self.coverage.context)
+                and sticker_chat_ok(self.question) and not re.search(r"只回|只发|只说|照抄|照念|逐字|原文|引用|标点|复述|翻译|格式", self.question)):
+            # Touch only a conversational lead-in. Preserve quotes, code, evidence and decoration positions.
+            text = re.sub(
+                r"^(?P<tag>(?:\[\[表情包:前:[^\]\n]+\]\]\s*)?)"
+                r"(?P<lead>在|行|好|去吧|给我|不忙|可以|嗯|哦|坐着吧|说吧|念吧)。(?!$)",
+                r"\g<tag>\g<lead>，", text, count=1,
+            )
+            if text in {"在。", "好。", "行。"}:
+                text = {"在。": "我在呀", "好。": "好呀", "行。": "行呀"}[text]
+            if re.match(r"克里斯蒂娜[，,。！？!?、~～：:\s]", self.question):
+                text = re.sub(r"^((?:(?:都说了|明明|我明明|我的名字|我)[，, ]*)?(?:是|叫))克里斯蒂娜", r"\1红莉栖", text)
+            if re.search(r"听我(?:念|读)|念.{0,6}台词|读给你听", self.question):
+                text = re.sub(r"(?<=[呀呗吧啦了])[，,]我(?:这边)?(?:在听|听着)(?:呢|呀|啦)?(?=[，,。！!?？]|$)", "", text)
+            if self.farewell:
+                text = re.sub(r"^去吧，晚安[啦呀]?", "晚安啦", text, count=1)
         if self.count or self.coverage.fact:
             text = re.sub(r"\[\[(?:sources|来源):[^\]\n]*\]\]|\[\d+\]", "", text, flags=re.I)
             text = re.sub(r"https?://[^\s<>]+", "", text).strip()
@@ -1001,11 +1020,11 @@ class KnowledgeTurn:
         tools = await self.schemas()
         if not tools or not hasattr(self.chat.llm, "complete_message"):
             if self.local_only and self.coverage.status not in {"covered", "terminal"}:
-                return self.finish("只看本群记录，这件事我还不确定。")
+                return self.finish("光看群里这些记录，我还真说不准呢。")
             try:
                 text = await self.chat._answer(initial, self.scope, gen, role_reminder=role_reminder)
             except (LLMUnavailable, TimeoutError):
-                text = "刚才没接上。再说一次？"
+                text = "刚才那句没接上，你再说一遍呗？"
             if self.risk and not (
                 self.local_followup or self.coverage.fact or self.coverage.status == "covered"
             ):

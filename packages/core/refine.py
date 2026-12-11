@@ -3,7 +3,7 @@ import asyncio
 import json
 import re
 
-from packages.core.personas import KURISU_EDIT_REMINDER
+from packages.core.personas import KURISU_EDIT_REMINDER, code_review_hint, self_contained_example
 
 
 REVIEW_POLICY = """CHAT_REFINEMENT_V1：复核对同一条问题的已有草稿，沿用当前人物口吻和当前发言对象。
@@ -93,6 +93,8 @@ async def refine_reply(llm, messages, draft, *, question, group, bundle, timeout
         review_policy = REVIEW_POLICY
         if role_reminder and isinstance(user["content"], list):
             review_policy += " 对照原图，只留能看清的主体、颜色、位置或留白。只问颜色时，一个颜色就够，不评价邻近物体或零部件。别猜角度、拍摄意图或对方说过的话。"
+        if role_reminder and self_contained_example(question):
+            review_policy += " 检查例子是否演示了用户点名的机制。按实际赋值、对象引用及修改，依次推算每一行输出，修正错误值。只给整理好的答案，不要写完再自我改口。" + code_review_hint(question)
         review_messages = [*messages[:-1], {"role": "system", "content": review_policy},
                            *([{"role": "system", "content": KURISU_EDIT_REMINDER}] if role_reminder else []),
                            {**user, "content": _attach_draft(user["content"], draft[:MAX_ANSWER_CHARS], group)}]

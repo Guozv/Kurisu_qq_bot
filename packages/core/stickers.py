@@ -8,6 +8,7 @@ import io
 import json
 import re
 import secrets
+import threading
 import time
 from collections import deque
 from contextlib import closing
@@ -72,6 +73,7 @@ PENDING_LIMIT = 8
 QUEUE_TTL = 5 * 60
 PER_MESSAGE_LIMIT = 2
 AUTO_TTL = 30 * 86400
+INLINE_COOLDOWN = 12
 AUTO_COOLDOWN = 30
 REPEAT_WINDOW = 10 * 60
 MAX_PER_SCOPE = 256
@@ -264,6 +266,8 @@ class StickerService:
         self._probes = deque(maxlen=PROBE_QUEUE_LIMIT)
         self._pending = deque(maxlen=PENDING_LIMIT)
         self._tick_lock = asyncio.Lock()
+        self._inline_lock = threading.Lock()
+        self._inline_sent_at = {}
         self._next_vision = 0
         self._last_cleanup = None
         self.db.execute_script(SCHEMA)
@@ -620,12 +624,25 @@ class StickerService:
             rows = {row[0] for row in conn.execute("SELECT DISTINCT s.mood" + selection, params)}
         return tuple(mood for mood in MOODS if mood in rows)
 
+    def _inline_ready(self, scope, now):
+        # Volatile display state only; a restart starts a fresh interval.
+        with self._inline_lock:
+            self._inline_sent_at = {key: stamp for key, stamp in self._inline_sent_at.items()
+                                    if 0 <= now - stamp < INLINE_COOLDOWN}
+            if scope in self._inline_sent_at:
+                return False
+            self._inline_sent_at[scope] = now
+            return True
+
     def decorate(self, req, text, mood, *, position="after", inline=()):
-        fallback = MediaReply(text=text, inline=inline) if inline else text
-        if (mood not in MOODS or position not in {"before", "after"} or not self._allowed(req)
-                or not sticker_chat_ok(req.text) or not sticker_answer_ok(text)):
-            return fallback
+        if not self._allowed(req) or not sticker_chat_ok(req.text) or not sticker_answer_ok(text):
+            return text
         scope, now = _scoped(req), self.clock()
+        if inline and not self._inline_ready(scope, now):
+            inline = ()
+        fallback = MediaReply(text=text, inline=inline) if inline else text
+        if mood not in MOODS or position not in {"before", "after"}:
+            return fallback
         with self.db.transaction() as conn:
             if not self._allowed(req) or not self._ready(conn, scope, now):
                 return fallback

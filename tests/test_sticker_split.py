@@ -116,7 +116,7 @@ async def test_legacy_rows_do_not_consume_image_quota_or_appear_in_autopick(tmp_
     decoration = svc.decorate(req, "不错。", "开心", position="before", inline=(InlineFace(1, 14),))
     assert decoration.image == png() and decoration.position == "before" and decoration.face_id is None
     remaining_face = svc.decorate(req, "没错。", "开心", inline=(InlineFace(1, 76),))
-    assert remaining_face.image is None and remaining_face.inline == (InlineFace(1, 76),)
+    assert remaining_face == "没错。"  # Both independent intervals are active.
 
 
 @pytest.mark.parametrize(("position","reject_image","group"), [

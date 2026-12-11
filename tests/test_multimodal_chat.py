@@ -298,7 +298,7 @@ async def test_search_failure_cannot_generate_a_fake_answer_or_sources(tmp_path,
     router.chat.search = failed
     llm.query="Python 发布公告"
     result = await router.handle(request("帮我核实 Python 发布公告"))
-    assert result == "这件事我还不确定。"
+    assert result == "这事我还真说不准呢。"
     assert "来源：" not in result and "http" not in result
     assert len(failed.calls)==1
     assert stored(db,ConversationScope(800,"private",900))[1][-1]["evidence_meta"]["state"]=="unverified"
@@ -308,7 +308,7 @@ async def test_explicit_natural_search_is_not_silently_replaced_when_unconfigure
     _, _, llm, _, _, router = make_router(tmp_path)
     router.chat.search = FakeSearch(configured=False, error="not_configured")
     result = await router.handle(request("帮我联网搜索 Python 新版本"))
-    assert result == "这件事我还不确定。" and not router.chat.search.calls
+    assert result == "这事我还真说不准呢。" and not router.chat.search.calls
 
 
 async def test_regular_chat_and_ddl_drafts_do_not_trigger_search(tmp_path):
@@ -342,7 +342,7 @@ async def test_help_and_feature_switches_work_without_touching_media_or_search(t
     assert await router.handle(request("#search Python")) is None
     assert search.calls == [] and llm.calls == []
     result = await router.handle(request("帮我联网搜索 Python 最新版"))
-    assert result == "这件事我还不确定。" and not search.calls
+    assert result == "这事我还真说不准呢。" and not search.calls
 
 
 async def test_router_voice_ddl_is_transcribed_once_and_uses_the_existing_confirmation_flow(tmp_path):

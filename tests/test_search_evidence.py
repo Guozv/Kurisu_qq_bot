@@ -122,7 +122,7 @@ async def test_forbidden_precedes_cache_and_tool_discovery(tmp_path):
             pytest.fail("forbidden search")
     chat = ChatService(settings, Database(settings.database_path), LLM(), search=Forbidden(), hltv_mcp=Forbidden())
     ans = await chat.reply(ConversationScope(1, "group", 2), 3, "测试", "别搜，HLTV 现在排第一的是谁")
-    assert ("核实" in ans or "无法确认" in ans) and "evidence_meta" not in ans
+    assert ("核实" in ans or "说不准" in ans) and "evidence_meta" not in ans
 
 
 def test_name_is_extracted_from_the_referenced_evidence_once():

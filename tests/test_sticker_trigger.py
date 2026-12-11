@@ -156,7 +156,7 @@ async def test_image_cooldown_is_thirty_seconds_and_inline_is_independent(tmp_pa
     assert second.inline and second.image is None
     now += 1
     third = await router.handle(req)
-    assert third.inline and third.image and third.image != first.image
+    assert not third.inline and third.image and third.image != first.image
     now += 31
     fourth = await router.handle(req)
     assert fourth.inline and fourth.image is None
@@ -166,7 +166,25 @@ def test_available_goodnight_picture_matches_a_goodbye_without_forcing_a_marker(
     from packages.core.outbound_media import sticker_prompt
 
     text = "先下线了，晚安啦"
-    assert "库里恰好有晚安图" in sticker_prompt(("晚安",), inline=True, text=text)
-    assert "库里恰好有晚安图" not in sticker_prompt(("吐槽",), inline=True, text=text)
-    assert "库里恰好有晚安图" not in sticker_prompt(("晚安",), inline=True, text="晚安是什么意思")
+    assert "恰好有专用图" in sticker_prompt(("晚安",), inline=True, text=text)
+    assert "恰好有专用图" not in sticker_prompt(("吐槽",), inline=True, text=text)
+    assert "恰好有专用图" not in sticker_prompt(("晚安",), inline=True, text="晚安是什么意思")
     assert "独立图" not in sticker_prompt((), inline=True, text=text)
+
+def test_inline_interval_is_scoped_and_expires_without_resetting_image_time(tmp_path):
+    from packages.core.outbound_media import InlineFace
+    from packages.core.stickers import INLINE_COOLDOWN
+
+    _, db, router, req = setup(tmp_path, group=True)
+    clock = [200.0]
+    svc = router.stickers
+    svc.clock = lambda: clock[0]
+    face = (InlineFace(1, 14),)
+    assert svc.decorate(req, "好呀", None, inline=face).inline == face
+    assert svc.decorate(req, "好呀", None, inline=face) == "好呀"
+    private = Request(800, 900, "private", 900, "在吗")
+    assert svc.decorate(private, "好呀", None, inline=face).inline == face
+    with db.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM sticker_cooldown").fetchone()[0] == 0
+    clock[0] += INLINE_COOLDOWN
+    assert svc.decorate(req, "好呀", None, inline=face).inline == face

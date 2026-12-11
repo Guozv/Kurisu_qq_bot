@@ -25,12 +25,15 @@ from packages.core.group_context import (
     render_group_history,
 )
 from packages.core.personas import (
+    code_review_hint,
     KURISU_COMPANY_REMINDER,
+    turn_role_cue,
     group_role_reminder,
     group_system_prompt,
     private_role_reminder,
     private_system_prompt,
     quiet_company,
+    self_contained_example,
 )
 
 
@@ -255,8 +258,13 @@ class ChatService:
                 sticker_labels, inline_faces = (), False
             reminder = (private_role_reminder(self.settings) if scope.kind == "private"
                         else group_role_reminder(self.settings))
+            review_example = bool(reminder and self_contained_example(effective))
             if reminder and quiet_company(effective):
                 reminder = KURISU_COMPANY_REMINDER
+            elif review_example:
+                reminder = code_review_hint(effective)
+            elif reminder:
+                reminder += turn_role_cue(effective)
             decoration_policy = (
                 sticker_prompt(sticker_labels, inline=inline_faces, text=effective)
                 if sticker_labels or inline_faces else ""
@@ -268,13 +276,15 @@ class ChatService:
             answer = result.text
             if result.used:
                 sticker_labels, inline_faces = (), False
+            review_seconds = self.settings.refine_timeout_seconds if review_example else 2
             if (not result.used and not turn.risk and not turn.social
                     and self.db.get_state("features","refine",self.settings.refine_enabled)
-                    and needs_refinement(effective,answer,has_images=bool(images),searched=False) and remaining(2,.3) >= .25):
+                    and (review_example or needs_refinement(effective,answer,has_images=bool(images),searched=False))
+                    and remaining(review_seconds,.3) >= .25):
                 sticker_labels,inline_faces = (),False
                 answer = await refine_reply(self.llm,request_messages,strip_reply_controls(answer),question=effective,
                                             group=scope.kind=="group",bundle=None,
-                                            timeout=min(self.settings.refine_timeout_seconds,remaining(2,.2)),
+                                            timeout=min(self.settings.refine_timeout_seconds,remaining(review_seconds,.2)),
                                             max_tokens=self.settings.llm_max_tokens,generation=generation, role_reminder=reminder)
             if scope.kind == "group":
                 answer = normalize_group_reply(answer, scope.bot_id, user_id)

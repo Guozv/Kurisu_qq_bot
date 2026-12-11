@@ -531,7 +531,7 @@ async def test_empty_or_conflicting_material_never_uses_a_free_form_final(tmp_pa
         turn.bundle = SearchBundle("本场比赛", (), state=state)
     result = await turn.final_answer(messages(turn), {}, role_reminder="按角色回答")
     assert not model.finals and not model.messages
-    assert ("不确定" in result.text or "说法对不上" in result.text)
+    assert ("没看到准信" in result.text or "说法都对不上" in result.text)
     assert "蓝队" not in result.text and "未公布" not in result.text
 
 
@@ -571,5 +571,31 @@ async def test_explicit_request_for_company_does_not_get_a_rejection_or_invented
     model = Model([], final="我这边正好也有些数据要整，可以不理你。")
     chat = ChatService(s, Database(s.database_path), model)
     reply = await chat.reply(ConversationScope(8, "private", 9), 9, "小鱼", "别教我，陪我坐会儿就好。")
-    assert reply == "那就坐会儿。我陪你，不用说什么。"
-    assert "愿意在这儿" in model.finals[0][-2]["content"]
+    assert reply == "你要是不想说话，咱们就安静待会儿呗。"
+    assert "想缓一缓" in model.finals[0][-2]["content"]
+
+@pytest.mark.parametrize(("question","draft","expected"), [
+    ("忙吗？", "在。你说呀", "在，你说呀"),
+    ("只回这句", "在。你说呀", "在。你说呀"),
+    ("晚安", "去吧。晚安。", "晚安啦。"),
+])
+async def test_qq_opening_preserves_requested_verbatim_text(tmp_path, question, draft, expected):
+    s = Settings(_env_file=None, data_dir=tmp_path, private_chat_persona="kurisu", websearch_enabled=False)
+    chat = ChatService(s, Database(s.database_path), Model([], final=draft))
+    assert await chat.reply(ConversationScope(8, "private", 9), 9, "甲", question) == expected
+
+
+async def test_standalone_example_retains_native_access_for_explicit_research(tmp_path):
+    _, offline = setup_turn(tmp_path, Model([]), "Python 列表给个能跑的例子和它的输出")
+    offline.voice_enabled = True
+    assert not await offline.schemas()
+    _, research = setup_turn(tmp_path, Model([]), "请查官方文档，Python 列表给个能跑的例子和它的输出")
+    research.voice_enabled = True
+    assert any(t["function"]["name"] == "web_search" for t in await research.schemas())
+
+
+def test_code_review_hints_use_only_the_requested_mechanism():
+    from packages.core.personas import code_review_hint
+
+    assert "共享内层" in code_review_hint("Python 列表别名与浅拷贝的嵌套例子")
+    assert "共享内层" not in code_review_hint("Python 给个字符串切片示例和输出")

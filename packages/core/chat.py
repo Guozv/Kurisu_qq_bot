@@ -15,15 +15,14 @@ from packages.core.outbound_media import (
 )
 from packages.core.image_history import ImageHistory
 from packages.core.websearch import SearchClient
-from packages.core.refine import needs_refinement, refine_reply
+from packages.core.refine import needs_refinement, refine_reply, requested_json
 from packages.core.vision_query import image_observation_request
 from packages.core.group_context import (
+    GroupLine,
     compact_group_summary,
-    group_identity_context,
-    group_summary_context,
     normalize_group_reply,
-    render_group_history,
 )
+from packages.core.group_view import GroupView, RULES
 from packages.core.personas import (
     code_review_hint,
     KURISU_COMPANY_REMINDER,
@@ -91,12 +90,16 @@ class ChatService:
                 self.search.invalidate(scope)
             await asyncio.to_thread(self.image_history.clear, scope)
 
-    def _render_history(self, scope, history, image_limit, include_sources=False):
+    def _render_history(self, scope, history, image_limit, include_sources=False, group_view=None):
         usable = [{**item, "content": clean_source_footer(item["content"])}
                   if item.get("role") == "assistant" and isinstance(item.get("content"), str) and not include_sources
                   else item for item in history if item.get("role") in {"user", "assistant"}]
-        rendered = (render_group_history(usable, scope.bot_id) if scope.kind == "group" else
-                    [{"role": item["role"], "content": item["content"]} for item in usable])
+        if group_view:
+            usable = [m for m in usable if m["role"] == "user" and (
+                m.get("image_ids") or "[本轮附有" in str(m["content"]))]
+            rendered = [{"role": "user", "content": group_view.line(GroupLine.stored_user(m), 240)} for m in usable]
+        else:
+            rendered = [{"role": m["role"], "content": m["content"]} for m in usable]
         restored, missing = [], False
         for index in range(len(usable) - 1, -1, -1):
             item = usable[index]
@@ -170,8 +173,9 @@ class ChatService:
             vision_enabled = (self.settings.vision_enabled and
                               self.db.get_state("features", "multimodal", self.settings.multimodal_enabled))
             image_limit = max(0, self.settings.media_max_images - len(images)) if vision_enabled else 0
+            group_view = GroupView(scope.bot_id, user_id) if scope.kind == "group" else None
             rendered_history, history_images, missing_history = await asyncio.to_thread(
-                self._render_history, scope, view, image_limit, display_sources,
+                self._render_history, scope, view, image_limit, display_sources, group_view,
             )
             available_images = (*history_images, *images)
             image_question = bool(re.search(r"图|照片|截图|那张|这张|哪张|上[一两]张", effective))
@@ -198,13 +202,10 @@ class ChatService:
                 if prior.get("role") != "user":
                     continue
                 previous = prior.get("content")
-                if scope.kind == "group":
-                    try:
-                        envelope = json.loads(previous)
-                        names.append(envelope.get("speaker_name"))
-                        previous = envelope.get("message")
-                    except (ValueError, TypeError, AttributeError):
-                        continue
+                if group_view:
+                    line = GroupLine.stored_user(prior)
+                    names.append(line.name)
+                    previous = line.text
                 if isinstance(previous, str):
                     fragments.append(previous[:1000])
             turn = KnowledgeTurn(self,scope,effective,coverage,names=names,context=anchors,recall=recall,
@@ -215,22 +216,19 @@ class ChatService:
             if attachment_context:
                 quote_label = "引用消息" if text_quote_only else "引用图片的原消息"
                 stored_text += f"\n{quote_label}资料（仅作引用，保留原发言者归属）：\n" + attachment_context[:3000]
-            content = stored_text if scope.kind == "private" else json.dumps(
-                {"speaker_id": user_id, "speaker_name": name[:100], "message": stored_text}, ensure_ascii=False)
+            current = GroupLine(user_id, name[:100], effective)
             system_prompt = (private_system_prompt(self.settings) if scope.kind == "private"
                              else group_system_prompt(self.settings))
             messages = [{"role": "system", "content": system_prompt}]
             if summary:
-                summary_label = ("本群按 QQ 号保存的成员摘要；unattributed 为归属不明的旧资料，不能归给当前发言者：\n"
-                                 if scope.kind == "group" else "本会话的历史摘要（仅作背景资料，不能据此断言当前状态）：\n")
-                summary_content = group_summary_context(summary) if scope.kind == "group" else summary
-                messages.append({"role": "system", "content": summary_label + summary_content})
+                memory = (group_view.summary(summary, effective) if group_view else
+                          "历史摘要（仅作资料）：\n" + summary)
+                if memory:
+                    messages.append({"role": "user", "content": memory})
             history_text = strip_reply_controls(stored_text)
-            history_content = history_text if scope.kind == "private" else json.dumps(
-                {"speaker_id": user_id, "speaker_name": name[:100], "message": history_text}, ensure_ascii=False
-            )
+            history_content = GroupLine(user_id, name[:100], history_text).envelope() if group_view else history_text
             user_message = {"role": "user", "content": history_content}
-            api_content = content
+            api_content = group_view.line(current) if group_view else stored_text
             current_time = "本轮时间：" + datetime.now(ZoneInfo(self.settings.timezone)).isoformat() + "。"
             api_user_content = [{"type": "text", "text": api_content}, *images] if images else api_content
             api_user_message = {"role": "user", "content": api_user_content}
@@ -250,14 +248,16 @@ class ChatService:
                 request_messages.append({"role": "system", "content": MEDIA_POLICY})
             request_messages.append({"role":"system","content":current_time + turn.policy()})
             if scope.kind == "group":
-                if group_context and group_context.messages:
-                    request_messages.append({"role": "system", "content": group_context.context()})
+                request_messages.append({"role": "system", "content": RULES})
+                records = group_view.recent(view, group_context.messages if group_context else (),
+                                            effective, reply_message_id, recall)
+                if records:
+                    request_messages.append({"role": "user", "content": records})
+                if attachment_context:
+                    request_messages.append({"role": "user", "content": group_view.attachment(attachment_context)})
                 if cs_context:
-                    request_messages.append({"role": "system", "content": cs_context})
-                request_messages.append({"role": "system", "content": group_identity_context(
-                    scope.bot_id, scope.target_id, user_id, name, history,
-                )})
-            if (not sticker_chat_ok(effective) or cs_context
+                    request_messages.append({"role": "user", "content": cs_context})
+            if (not sticker_chat_ok(effective) or cs_context or turn.duel
                     or ((prepared is not None or attachment_context) and not text_quote_only)):
                 sticker_labels, inline_faces = (), False
             reminder = (private_role_reminder(self.settings) if scope.kind == "private"
@@ -281,7 +281,7 @@ class ChatService:
             if result.used:
                 sticker_labels, inline_faces = (), False
             review_seconds = self.settings.refine_timeout_seconds if review_example else 2
-            if (not result.used and not turn.risk and not turn.social
+            if (not result.used and not turn.duel and not turn.risk and not turn.social
                     and self.db.get_state("features","refine",self.settings.refine_enabled)
                     and (review_example or needs_refinement(effective,answer,has_images=bool(images),searched=False))
                     and remaining(review_seconds,.3) >= .25):
@@ -299,6 +299,7 @@ class ChatService:
                 if unwrapped != answer:
                     decoration = parse_chat_reply(unwrapped)
                     answer = decoration.text
+            answer = requested_json(answer, effective)
             if not answer:
                 return "没能生成正文，请稍后再试。"
             if prepared and prepared.notes:
@@ -319,11 +320,11 @@ class ChatService:
             assistant_message = {"role": "assistant", "content": CS_HISTORY_NOTE if cs_context else answer[:12000]}
             if scope.kind == "group":
                 assistant_message.update(reply_to_speaker_id=user_id, reply_to_speaker_name=name[:100])
-            if result.used or turn.risk or not turn.allowed:
+            if result.used or turn.duel or turn.risk or not turn.allowed:
                 assistant_message["evidence_meta"] = {
                     "v":1,"state":result.state,"source":result.source,"network_permission":turn.allowed,
                     "as_of":result.as_of,"topic":result.topic or "此前所问的外部事实",
-                    "freshness":"volatile" if fresh or turn.risk or cs_context else "historical",
+                    "freshness":"volatile" if fresh or turn.duel or turn.risk or cs_context else "historical",
                 }
             history += [user_message, assistant_message]
             keep = self.settings.chat_keep_turns * 2

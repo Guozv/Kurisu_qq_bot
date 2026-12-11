@@ -80,8 +80,8 @@ def incoming(text="接着群里的话题聊", **overrides):
 def group_background(messages):
     for entry in messages:
         content = entry.get("content")
-        if entry["role"] == "system" and isinstance(content, str) and '"recent_group_messages"' in content:
-            return json.loads(content.split("\n", 1)[1])["recent_group_messages"]
+        if entry["role"] == "user" and isinstance(content, str) and content.startswith("群聊摘录"):
+            return content.splitlines()[1:]
     raise AssertionError("Missing current-group background")
 
 
@@ -214,8 +214,8 @@ async def test_plain_chat_receives_ordinary_members_background_without_archiving
     router.group_history = client
     await router.handle(incoming())
     records = group_background(model.calls[-1][0])
-    assert [item["speaker_id"] for item in records] == [901, 902]
-    assert all(item["speaker_name"] == "同名成员" for item in records)
+    assert records[0].startswith('成员2 "同名成员" ') and records[1].startswith('成员1 "同名成员" ')
+    assert all("同名成员" in item for item in records)
     conn = db.connect()
     try:
         saved = conn.execute("SELECT messages FROM conversations WHERE scope=?", (SCOPE.key,)).fetchone()[0]
@@ -236,8 +236,8 @@ async def test_a_new_speaker_can_search_the_topic_from_other_members_ordinary_me
     answer = await router.handle(incoming(text))
     assert "来源：" not in answer and search.calls == [(SCOPE.key, "无畏契约 新手基础教学")]
     rows=group_background(model.calls[0][0])
-    assert [r["speaker_id"] for r in rows] == [901,903]
-    assert json.loads(model.calls[0][0][-1]["content"])["speaker_id"] == 902
+    assert len(rows) == 2 and rows[0].split()[0] != rows[1].split()[0]
+    assert model.calls[0][0][-1]["content"].startswith('成员1 "同名成员" ')
     assert all("同名成员" not in q for _,q in search.calls)
 
 

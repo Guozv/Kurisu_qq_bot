@@ -67,9 +67,9 @@ async def test_image_review_preserves_same_model_images_and_group_identity(tmp_p
     assert {"role": "system", "content": REVIEW_POLICY} in second_request
     initial_content, review_content = first_request[-1]["content"], second_request[-1]["content"]
     assert initial_content[1:] == review_content[1:] == [IMAGE]
-    assert DRAFT in review_content[0]["text"] and "本群原发言者" in review_content[0]["text"]
+    assert DRAFT in review_content[0]["text"] and "本群原发言者" in json.dumps(second_request, ensure_ascii=False)
     if scope.kind == "group":
-        assert json.loads(review_content[0]["text"])["speaker_id"] == speaker
+        assert review_content[0]["text"].startswith('成员1 "群成员" ')
     saved = history(db, scope)
     assert len(saved) == 2 and saved[-1]["content"] == EDITED
     assert DRAFT not in json.dumps(saved, ensure_ascii=False) and "revision_draft" not in str(saved)

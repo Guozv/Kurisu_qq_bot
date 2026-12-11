@@ -101,12 +101,14 @@ def sticker_prompt(labels: tuple[str, ...], *, inline=False, text="") -> str:
     goodnight = bool(re.search(r"(?:^|[，,。！!\s])晚安(?:[呀啦啊~～，,。！!\s]|$)|我先(?:去)?睡.{0,8}明天", text))
     milestone = bool(re.search(r"终于|总算|盼了.{0,5}(?:好久|很久)|(?:织完|拼完|做完|跑完).{0,5}第一|拼上啦|成功啦|得奖", text))
     loud = bool(re.search(r"哈{3,}|[！!]{2,}|笑翻|笑出声", text))
-    teased = bool(re.search(r"嘴硬|可爱|猜中|秒懂|看穿|偷偷|穿反|闹笑话|手滑|弄反|你笑我|把.{1,12}当(?:成|作)", text))
+    teased = bool(re.search(r"嘴硬|可爱|纠正名字|夸我|猜中|秒懂|看穿|偷偷|穿反|闹笑话|手滑|弄反|你笑我|把.{1,12}当(?:成|作)", text))
     loud = loud or (len(text.strip()) >= 16 and text.rstrip().endswith(("！", "!")) and not (goodnight or teased))
     lines = ["普通 QQ 对话默认发纯文字。普通打招呼、提问、关心、推荐和随口说件事，直接回话就够了。只有下述情绪贴切才加一种。"]
     if inline:
         if loud:
             lines.append("内联 [[qq:名称]] 是给小尴尬、轻反问的。这一次对方在讲整拍的热闹事，别拿内联脸替代图片，轻轻笑就直接用文字。名称表：" + "、".join(QQ_FACES) + "。")
+        elif not (teased or goodnight or milestone):
+            lines.append("这句用文字就很自然，平常接话不用配脸。内联格式 [[qq:名称]] 留给明显被戳穿的小尴尬。")
         else:
             lines.append("被打趣、嘴硬找补、被看穿的小尴尬，或想递个白眼的轻微吐槽，用一个内联脸补语气，"
                          "如 [[qq:白眼]] 或 [[qq:疑问]]。自然放在那句里，可选：" + "、".join(QQ_FACES) + "。")

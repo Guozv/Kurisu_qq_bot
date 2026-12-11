@@ -10,8 +10,9 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from packages.core.competition import (
-    CS_DOMAIN, LOCAL_RECORD, MAJOR, TEAM_ALIASES, cs_question, dated_recent, edition_matches, sports_question, team_aliases,
+    CS_DOMAIN, LOCAL_RECORD, MAJOR, TEAM_ALIASES, cs_question, dated_recent, duel_intent, edition_matches, sports_question, team_aliases,
 )
+from packages.core.cs_prediction import SeriesFact, series_fact
 from packages.core.cs_hltv import _source_link
 from packages.core.cs_presentation import MAP_NAMES, _text
 
@@ -299,7 +300,7 @@ def _load_context(service, scope, query, *, history=(), group_context=None, quot
     match_time = bool(MATCH_TIME.search(query))
     alias_asked = any(_mentions(query, alias) for alias in _TEAM_ALIAS_FORMS)
     alias_time = alias_asked and bool(TEAM_TIME.search(query))
-    outlook = sports_question(query)
+    outlook = sports_question(query) or duel_intent(query)[0] == "prediction"
     if not (strong or RESULT.search(query) or SCHEDULE.search(query) or FOLLOW_UP.search(query)
             or QUESTIONS.search(query) or LOCAL_MATCHES.search(query) or match_time or alias_time or outlook):
         return ""
@@ -404,6 +405,7 @@ class CsCoverage:
     team_id: int | None = None
     fact: str = ""
     project_hint: str = ""
+    prediction_fact: SeriesFact | None = None
 
 
 def _selected_side(query, teams):
@@ -439,6 +441,16 @@ def load_cs_coverage(service, scope, query, *, history=(), group_context=None, q
         return CsCoverage()
     context = POLICY + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     results, schedule = payload["results"], payload["schedule"]
+    intent, pair = duel_intent(query)
+    if intent == "prediction":
+        today = datetime.fromtimestamp(now, ZoneInfo(service.settings.timezone)).date()
+        for row in results:
+            if row.get("scope") == "已结束全场" and row.get("confirmed_at"):
+                fact = series_fact(row["teams"], row.get("score") or [], row.get("start_at"),
+                                   row.get("source"), pair, today)
+                if fact:
+                    return CsCoverage(prediction_fact=fact)
+        return CsCoverage()
     if not sports_question(query):
         if not results and not schedule:
             return CsCoverage(context)

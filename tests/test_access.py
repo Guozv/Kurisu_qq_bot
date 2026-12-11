@@ -72,21 +72,16 @@ async def test_owner_private_and_two_groups_keep_distinct_history(router):
         prompt = json.dumps(messages, ensure_ascii=False)
         assert own in prompt
         assert not any(secret in prompt for secret in other)
-    alpha = json.loads(router.llm.calls[1][-1]["content"])
-    assert alpha["speaker_id"] == 901
-    assert alpha["speaker_name"] == "甲用户"
+    assert router.llm.calls[1][-1]["content"].startswith('成员1 "甲用户" ')
     await router.handle(request("甲群追问", kind="group", user=903, target=100))
     prompt = json.dumps(router.llm.calls[-1], ensure_ascii=False)
     assert "alpha-secret" in prompt
     assert "private-secret" not in prompt
     assert "beta-secret" not in prompt
     current = router.llm.calls[-1]
-    assert [m["role"] for m in current if m["role"]!="system"] == ["user","assistant","user"]
-    assert current[0]["role"]=="system" and current[-2]["role"]=="system"
-    assert current[2]["content"] == "模型答复"
-    context = next(m["content"] for m in current if m["role"]=="system" and "history_reply_targets" in m["content"])
-    identity = json.loads(context[context.index("{"):])
-    assert identity["history_reply_targets"][0]["reply_to_speaker_id"] == 901
+    assert current[-1]["content"].startswith("成员1 ")
+    assert '成员2 "甲用户" "只属于甲群的口令 alpha-secret"' in next(m["content"] for m in current if m["role"] == "user")
+    assert not any(m["role"] == "assistant" for m in current)
 
 
 @pytest.mark.parametrize("command", ["#status", "#feature gmail off", "#group allow 300", "#ddl list", "#steam subscribe 100"])

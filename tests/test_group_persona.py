@@ -52,9 +52,8 @@ async def test_same_card_in_private_and_two_groups_keeps_histories_and_speakers_
 
     reminder = group_role_reminder(settings)
     assert reminder and reminder != private_role_reminder(settings)
-    assert "分清是谁说的" in reminder
-    assert "当前 speaker 的 message" in reminder
-    for index, (scope, user_id, name, marker) in enumerate(contexts):
+    assert "群友" in reminder
+    for index, (scope, _user_id, name, marker) in enumerate(contexts):
         messages, _ = llm.calls[index + 3]
         assert messages[0] == {"role": "system", "content": KURISU_SYSTEM_PROMPT}
         serialized = json.dumps(messages, ensure_ascii=False)
@@ -62,9 +61,7 @@ async def test_same_card_in_private_and_two_groups_keeps_histories_and_speakers_
         assert all(other_marker not in serialized for *_, other_marker in contexts if other_marker != marker)
         if scope.kind == "group":
             assert messages[-2] == {"role": "system", "content": reminder}
-            assert json.loads(messages[-1]["content"]) == {
-                "speaker_id": user_id, "speaker_name": name, "message": "继续刚才的话题",
-            }
+            assert messages[-1]["content"] == f'成员1 "{name}" "继续刚才的话题"'
 
 
 async def test_enabling_group_persona_keeps_prior_group_messages_and_summary(tmp_path):
@@ -80,13 +77,9 @@ async def test_enabling_group_persona_keeps_prior_group_messages_and_summary(tmp
     await chat.reply(scope, 902, "乙", "接着讨论")
     messages, _ = llm.calls[-1]
     assert messages[0]["content"] == KURISU_SYSTEM_PROMPT
-    assert "earlier-group-summary" in messages[1]["content"]
-    assert messages[2] == history[0]
-    assert messages[3]["content"] == history[1]["content"]
-    context = next(message["content"] for message in messages if message["role"] == "system"
-                   and "current_speaker" in message["content"])
-    identity = json.loads(context[context.index("{"):])
-    assert identity["history_reply_targets"][0]["reply_to_speaker_id"] == 901
+    assert not any("earlier-group-summary" in m["content"] for m in messages)
+    assert any("existing-group-fact" in m["content"] for m in messages if m["role"] == "user")
+    assert all(m["role"] != "assistant" for m in messages)
     assert messages[-2]["content"] == group_role_reminder(settings)
     with db.transaction() as conn:
         row = conn.execute("SELECT summary,messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()
@@ -129,7 +122,7 @@ async def test_default_group_and_disabled_reminder_have_no_extra_role_message(tm
     assert len(messages) == 4
     assert messages[1]["content"].endswith(NO_LIVE_POLICY)
     assert messages[-2]["role"] == "system"
-    assert "current_speaker" in messages[-2]["content"]
+    assert "成员编号" in messages[-2]["content"]
 
 
 async def test_group_role_context_is_not_persisted_or_sent_to_summary(tmp_path):
@@ -209,4 +202,4 @@ async def test_group_reminder_stays_next_to_latest_speaker_with_stickers_and_too
     assert messages[-2]["role"] == "system"
     assert messages[-2]["content"] == group_role_reminder(settings)
     assert "[[表情包:前:标签]]" in messages[-3]["content"]
-    assert json.loads(messages[-1]["content"]) == {"speaker_id": 901, "speaker_name": "甲", "message": "一起看比赛？"}
+    assert messages[-1]["content"] == '成员1 "甲" "一起看比赛？"'

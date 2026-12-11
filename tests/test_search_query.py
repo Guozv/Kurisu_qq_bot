@@ -89,7 +89,7 @@ async def test_private_and_group_history_do_not_cross_during_native_search(tmp_p
     assert "当前群背景" in data and "另一群背景" not in data and "私聊背景" not in data
     assert s.calls == [("8:group:10", "无畏契约 教学")]
     assert "成员乙" not in s.calls[0][1]
-    assert json.loads(m.inputs[-1][-1]["content"])["speaker_id"] == 5
+    assert m.inputs[-1][-1]["content"].startswith('成员1 "成员乙" ')
 
 
 @pytest.mark.asyncio

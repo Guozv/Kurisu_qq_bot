@@ -41,10 +41,6 @@ def _attach_draft(content, draft, group):
     """Keep the original turn, including image parts and group identity, intact."""
     if isinstance(content, list):
         return [{**content[0], "text": _attach_draft(content[0]["text"], draft, group)}, *content[1:]]
-    if group:
-        payload = json.loads(content)
-        payload["revision_draft"] = draft
-        return json.dumps(payload, ensure_ascii=False)
     return content + "\n\n" + json.dumps({"revision_draft": draft}, ensure_ascii=False)
 
 
@@ -55,6 +51,20 @@ def _urls(text):
 def _json_content(text):
     fence = _JSON_FENCE.fullmatch(text)
     return json.loads(fence.group(1) if fence else text)
+
+
+def requested_json(text, question):
+    if "代码块" in question or not re.search(r"(?:只(?:回|发|输出|返回)|纯)\s*JSON", question, re.I):
+        return text
+    fence = _JSON_FENCE.fullmatch(text)
+    if fence:
+        raw = fence.group(1).strip()
+        try:
+            json.loads(raw)
+        except ValueError:
+            return text
+        return raw
+    return text
 
 
 def _validated_answer(raw, allowed_urls):

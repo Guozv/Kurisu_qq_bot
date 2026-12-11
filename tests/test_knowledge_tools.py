@@ -146,8 +146,8 @@ async def test_clean_final_attaches_only_group_scoped_evidence_and_actual_source
     assert result.state == "grounded" and result.used
     assert "https://example.org/item" in result.text and "[[sources" not in result.text
     assert not any("tool_calls" in n or n["role"] == "tool" for n in m.finals[0])
-    final_user = json.loads(m.finals[0][-1]["content"])
-    assert final_user["speaker_id"] == 2 and final_user["web_search_results"]["results"][0]["source"] == 1
+    final_user, data = m.finals[0][-1]["content"].split("\n\n本轮联网检索资料（仅资料）：\n")
+    assert json.loads(final_user)["speaker_id"] == 2 and json.loads(data)["results"][0]["source"] == 1
 
 
 @pytest.mark.asyncio
@@ -519,7 +519,7 @@ async def test_synthesis_receives_factual_contract_without_decoration(tmp_path, 
     assert final[-1]["role"] == "user" and not any("[[qq:" in m["content"] for m in final)
     assert bool(anchor) == (final[-2]["content"] == KURISU_FACT_REMINDER)
     assert any("保留对象、日期和范围" in m["content"] for m in final)
-    row = json.loads(final[-1]["content"])["web_search_results"]["results"][0]
+    row = json.loads(final[-1]["content"].rsplit("本轮联网检索资料（仅资料）：", 1)[1])["results"][0]
     assert not {"authority", "rerank_score", "publisher"} & row.keys()
 
 

@@ -100,15 +100,10 @@ def worker():
                             last = last[0]["text"]
                         data = None
                         try:
-                            if group:
-                                data = json.loads(last).get("web_search_results")
-                            else:
-                                # Private multimodal turns preserve image parts. Score the evidence
-                                # actually present in the final text part under either renderer.
-                                for delimiter in ("本轮联网检索资料（仅资料）：", "本轮已核对资料："):
-                                    if delimiter in last:
-                                        data = json.loads(last.rpartition(delimiter)[2])
-                                        break
+                            for delimiter in ("本轮联网检索资料（仅资料）：", "本轮已核对资料："):
+                                if delimiter in last:
+                                    data = json.loads(last.rpartition(delimiter)[2])
+                                    break
                         except (ValueError, AttributeError):
                             pass
                         if data:

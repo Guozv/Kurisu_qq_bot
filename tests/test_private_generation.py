@@ -115,7 +115,7 @@ async def test_group_controls_apply_only_to_groups_and_do_not_leak_to_private_or
     for index in (1, 2):
         assert requests[index]["temperature"] == 0.9
         assert requests[index]["thinking"] == {"type": "disabled"}
-    # Index 3, 4: group compaction summary and Gmail summary remain unaffected.
-    for index in (3, 4):
-        assert requests[index]["temperature"] == 0.2
-        assert "thinking" not in requests[index]
+    # Compaction uses its own short-output setting; Gmail preserves provider behavior.
+    assert requests[3]["temperature"] == requests[4]["temperature"] == 0.2
+    assert requests[3]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in requests[4]

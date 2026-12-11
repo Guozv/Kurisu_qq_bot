@@ -201,7 +201,7 @@ class SearchClient:
         if not addresses or any(not destination_allowed(item[4][0], self.settings) for item in addresses):
             raise SearchUnavailable("not_configured")
 
-    async def search(self, scope, query, *, refresh=False, volatile=None):
+    async def search(self, scope, query, *, refresh=False, volatile=None, retry=True):
         _validate_scope(scope)
         if not isinstance(query, str):
             raise SearchUnavailable("invalid_query")
@@ -240,7 +240,7 @@ class SearchClient:
                 await self._verify_provider_host()
                 async with httpx.AsyncClient(timeout=timeout, transport=self.transport, follow_redirects=False,
                                              trust_env=False) as client:
-                    for attempt in range(2):
+                    for attempt in range(2 if retry else 1):
                         async with client.stream("POST", self.api_url, headers={"Authorization": "Bearer " + self._key()},
                                                  json={"query": query, "count": maximum, "need_content": True}) as response:
                             status = response.status_code
@@ -269,7 +269,7 @@ class SearchClient:
                                 observe("search_ok", time.monotonic() - now)
                                 return bundle
                         if status in {408, 429} or status >= 500:
-                            if attempt == 0:
+                            if retry and attempt == 0:
                                 await asyncio.sleep(0.3)
                                 continue
                             raise SearchUnavailable("timeout" if status in {408, 504} else "busy" if status == 429 else "unavailable")

@@ -43,8 +43,8 @@ async def test_reminder_follows_memory_and_history_but_precedes_latest_private_i
     await chat.reply(scope, 900, "主人", "哈哈，我好困。", sticker_labels=sticker_labels)
     messages, _ = llm.calls[0]
     reminder = private_role_reminder(settings)
-    assert "细节、步骤和代码讲清楚" in reminder
-    assert "嘴硬" in reminder and "真难受就陪他" in reminder
+    assert "牧濑红莉栖" in reminder
+    assert "讲透" in private_system_prompt(settings)
     assert messages[-2] == {"role": "system", "content": reminder}
     assert messages[0] == {"role": "system", "content": private_system_prompt(settings)}
     assert summary in messages[1]["content"]
@@ -90,7 +90,7 @@ async def test_two_group_contexts_never_receive_private_role_reminder(tmp_path):
     for messages, _ in llm.calls:
         assert [message["role"] for message in messages] == ["system", "system", "system", "user"]
         assert messages[1]["content"].endswith(NO_LIVE_POLICY)
-        assert "current_speaker" in messages[-2]["content"]
+        assert "成员编号" in messages[-2]["content"]
         assert messages[0] == {"role": "system", "content": settings.chat_system_prompt}
         assert reminder not in json.dumps(messages, ensure_ascii=False)
         assert "牧濑红莉栖" not in json.dumps(messages, ensure_ascii=False)
@@ -128,7 +128,8 @@ async def test_compaction_uses_only_real_dialogue_and_does_not_accumulate_role_r
 
 def test_kurisu_few_shot_replies_model_compact_plain_chat():
     replies = re.findall(r"^红莉栖：(.+)$", KURISU_SYSTEM_PROMPT, re.MULTILINE)
-    assert 15 <= len(replies) <= 20
+    assert 3 <= len(replies) <= 6
+    assert sum(reply.endswith("？") for reply in replies) <= 1
     banned = r"\*\*|^#|^\d+[.、]|首先|其次|综上所述|不是.*而是|希望有帮助|^[（(]"
     for reply in replies:
         assert sum(not char.isspace() for char in reply) <= 60

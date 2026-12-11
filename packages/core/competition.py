@@ -5,6 +5,9 @@ from datetime import date, timedelta
 
 TEAM_ALIASES = {
     "falcons": ("Falcons", "Team Falcons", "猎鹰"),
+    "furia": ("FURIA", "FURIA Esports", "黑豹"),
+    "navi": ("NAVI", "Natus Vincere", "纳威"),
+    "g2": ("G2", "G2 Esports", "G2"),
     "spirit": ("Spirit", "Team Spirit", "绿龙"),
     "vitality": ("Vitality", "Team Vitality", "小蜜蜂"),
     "mouz": ("MOUZ", "mousesports", "老鼠队"),
@@ -48,9 +51,28 @@ def mentions(value, alias):
     return alias in value
 
 
+def teams_in(value):
+    return tuple(names for names in TEAM_ALIASES.values() if any(mentions(value, a) for a in names))
+
+
 def team_aliases(value):
-    hits = [names for names in TEAM_ALIASES.values() if any(mentions(value, a) for a in names)]
+    hits = teams_in(value)
     return hits[0] if len(hits) == 1 else ()
+
+
+def duel_intent(text):
+    if re.search(r"翻译|改写|润色|复述|照抄|只回|只发|原样|逐字|代码块|\bJSON\b", text, re.I):
+        return "", ()
+    pair = teams_in(text)
+    if len(pair) != 2 or OTHER_GAME.search(text):
+        return "", ()
+    if re.search(r"谁赢了|谁输了|最终比分|实际赛果|最后几比几", text):
+        return "result", pair
+    if re.search(r"近期战绩|最近.{0,3}战绩|最新排名|现在.{0,3}排名", text) and not re.search(r"谁能赢|看好谁|押谁|几几开", text):
+        return "form", pair
+    if re.search(r"谁能赢|谁会赢|看好谁|押谁|几几开|更看好哪|哪(?:边|队)能赢", text):
+        return "prediction", pair
+    return "", ()
 
 
 def sports_question(text):

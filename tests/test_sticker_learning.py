@@ -356,7 +356,7 @@ async def test_chat_and_web_stickers_preserve_short_reply_and_block_serious_turn
     assert reply.text == "哼，我知道啦。" and reply.image and reply.inline[0].face_id == 20
     assert "[[表情包:前:标签]]" in calls[-1][-3]["content"]
     assert "牧濑红莉栖" in calls[-1][-2]["content"]
-    assert "闲聊一到三句" in calls[-1][-2]["content"]
+    assert "随口聊一两句" in calls[-1][0]["content"]
     assert calls[-1][-1]["content"] == owner().text
     assert extract_sticker_hint("正文\n[[表情:开心]]\n[[表情:开心]]", ("开心",)) == ("正文", None)
 

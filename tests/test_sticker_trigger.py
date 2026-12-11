@@ -95,7 +95,7 @@ async def test_verified_text_quotation_keeps_both_emotes(tmp_path, monkeypatch, 
         monkeypatch.setattr(router.web, "send", fake_send)
     else:
         async def fake_answer(messages, scope, generation, *, role_reminder):
-            assert "刚回来" in messages[-1]["content"]
+            assert any("刚回来" in m["content"] for m in messages if m["role"] == "user")
             policy.append("\n".join(m["content"] for m in messages if m["role"] == "system"))
             return synthetic
         monkeypatch.setattr(router.chat, "_answer", fake_answer)

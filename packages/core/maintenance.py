@@ -5,8 +5,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from packages.core.config import Settings
-from packages.core.db import Database
-from packages.core.worker import run_worker
+from packages.core.worker import serve
 
 
 def backup(db, directory, day):
@@ -26,10 +25,7 @@ def backup(db, directory, day):
     return path
 
 
-async def main():
-    settings = Settings()
-    db = Database(settings.database_path)
-
+def task(settings, db):
     async def tick():
         local = datetime.now(ZoneInfo(settings.timezone))
         day = local.date().isoformat()
@@ -38,7 +34,11 @@ async def main():
             db.set_state("maintenance", "backup_day", day)
         return "ok"
 
-    await run_worker("maintenance", tick, 300, settings, db)
+    return tick, 300, 600
+
+
+async def main():
+    await serve({"maintenance": task}, Settings())
 
 
 if __name__ == "__main__":

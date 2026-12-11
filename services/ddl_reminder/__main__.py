@@ -1,16 +1,17 @@
 import asyncio
 
 from packages.core.config import Settings
-from packages.core.db import Database
-from packages.core.worker import run_worker
+from packages.core.worker import serve
 from services.ddl_reminder import ReminderService
 
 
-async def main() -> None:
-    settings = Settings()
-    db = Database(settings.database_path)
+def task(settings, db):
     service = ReminderService(settings, db)
-    await run_worker("ddl", service.tick, settings.ddl_poll_seconds, settings, db)
+    return service.tick, settings.ddl_poll_seconds, 45
+
+
+async def main():
+    await serve({"ddl": task}, Settings())
 
 
 if __name__ == "__main__":

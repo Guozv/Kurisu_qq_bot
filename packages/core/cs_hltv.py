@@ -34,6 +34,7 @@ BROWSER_HEADERS = {"Accept": "text/html, application/xhtml+xml", "Accept-Languag
 SOLVER_TIMEOUT = 120
 _PATHS = {
     "match": re.compile(r"/matches/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
+    "series_stats": re.compile(r"/stats/matches/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "map": re.compile(r"/stats/matches/mapstatsid/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "team": re.compile(r"/team/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
     "event": re.compile(r"/events/([1-9][0-9]{0,9})(?:/[a-zA-Z0-9-]{1,180})?/?\Z"),
@@ -882,6 +883,14 @@ class HltvClient:
             if exc.code != "blocked" or not self.solver:
                 raise
             return await self._download_solved(url)
+
+    async def scoreboard_html(self, url: str) -> bytes:
+        """Read a public report page with the same client used for match polling."""
+        if not any(_source_link(url, kind, relative=False) for kind in ("match", "map", "series_stats")):
+            raise HltvError("invalid")
+        if self.transport is not None:
+            return await self._download_http(url)
+        return await self._download_browser(url)
 
     async def match(self, url: str) -> HltvMatch:
         link = _source_link(url, "match", relative=False)

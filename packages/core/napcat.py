@@ -217,20 +217,22 @@ class NapCatClient:
             raise ValueError("Invalid forward notification")
         return await self.send_forward("group", group_id, title, nodes, name="Kurisu · Steam")
 
-    async def send_cs_result(self, group_id, summary, images, source_url, player_notes=None):
-        if (type(group_id) is not int or group_id <= 0 or not isinstance(images, list) or not 1 <= len(images) <= 5
+    async def send_cs_result(self, group_id, summary, images, source_url, captions=None):
+        if (type(group_id) is not int or group_id <= 0 or not isinstance(images, list) or len(images) > 2
                 or any(type(image) is not bytes or len(image) > 1024 * 1024
                        or not image.startswith(b"\x89PNG\r\n\x1a\n") for image in images)
-                or player_notes is not None and (not isinstance(player_notes, list) or len(player_notes) > 2)
+                or captions is not None and (not isinstance(captions, list) or len(captions) != len(images))
                 or not isinstance(source_url, str)
                 or not re.fullmatch(r"https://www\.hltv\.org/matches/[1-9][0-9]{0,11}(?:/[a-zA-Z0-9_-]{1,240})?/?",
                                     source_url)):
             raise ValueError("Invalid CS2 group result payload")
         name = "Kurisu · CS2"
-        nodes = self._forward_messages(summary, [*(player_notes or []), f"数据来源：HLTV\n{source_url}"], name)
+        nodes = self._forward_messages(summary, [f"数据来源：HLTV\n{source_url}"], name)
         image_nodes = [{"type": "node", "data": {"name": name, "uin": str(self.settings.bot_qq), "content": [
             {"type": "image", "data": {"file": "base64://" + base64.b64encode(image).decode("ascii")}},
         ]}} for image in images]
+        for node, caption in zip(image_nodes, captions or [], strict=False):
+            node["data"]["content"].append({"type": "text", "data": {"text": caption}})
         return await self._media_call("send_group_forward_msg", {"group_id": group_id,
                                     "messages": [*nodes[:-1], *image_nodes, nodes[-1]]}, timeout=90)
 

@@ -3,7 +3,7 @@ import json
 import time
 
 from packages.core.bilibili import BILI_STAGING, BiliError, BiliJobs
-from packages.core.cs_presentation import prepare_cs_package
+from packages.core.cs_screenshots import original_cs_package
 from packages.core.napcat import SendRejected, SendUncertain, TempSessionUnavailable
 from packages.core.pixiv import ERRORS as PIXIV_ERRORS
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs, status_payload
@@ -158,7 +158,8 @@ class Dispatcher:
                 prepared = await self.pixiv_client.prepare(row["id"])
             elif cs_delivery and self.cs_results is not None:
                 report = self.cs_results.report_for_delivery(row)
-                prepared = await asyncio.to_thread(prepare_cs_package, report, self.settings.timezone)
+                prepared = await original_cs_package(report, self.settings.timezone,
+                                                     self.cs_results.source.scoreboard_html)
             elif row["message_format"] in {"image", "image_forward"}:
                 raise ValueError("Image delivery requires a scoped report or download job")
             await self._reserve_send()

@@ -442,7 +442,7 @@ def _player_notes(scope, players, teams, team_ids, *, series=False):
     return "\n".join(lines)
 
 
-def prepare_cs_package(report: dict, timezone: str) -> tuple[str, list[bytes], str, list[str]]:
+def prepare_cs_package(report: dict, timezone: str, *, render_cards=True) -> tuple[str, list[bytes], str, list[str]]:
     """Render the last played map and, for terminal reports, the entire match."""
     if not isinstance(report, dict) or report.get("kind") not in ("map", "series"):
         raise ValueError("Invalid CS report kind")
@@ -491,11 +491,12 @@ def prepare_cs_package(report: dict, timezone: str) -> tuple[str, list[bytes], s
         number, name, score, players = played[-1]
         label = MAP_NAMES.get(name.casefold(), name)
         line = f"{label} {teams[0]} {score[0]}-{score[1]} {teams[1]}"
-        images.append(_paint_card(f"Map {number}   /   {name}", teams, score,
-                                  _rows(players, team_ids, "map"), [], logos=logos, style="map"))
-        if note := _player_notes(f"图 {number} · {label} ", players, teams, team_ids):
-            notes.append(note)
-    if is_series:
+        if render_cards:
+            images.append(_paint_card(f"Map {number}   /   {name}", teams, score,
+                                      _rows(players, team_ids, "map"), [], logos=logos, style="map"))
+            if note := _player_notes(f"图 {number} · {label} ", players, teams, team_ids):
+                notes.append(note)
+    if is_series and render_cards:
         map_lines = [f"Map {number}   {name}   {score[0]} - {score[1]}" for number, name, score, _ in played]
         players = report.get("series_players")
         images.append(_paint_card("Match complete", teams, series,

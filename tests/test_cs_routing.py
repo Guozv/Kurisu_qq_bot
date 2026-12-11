@@ -147,6 +147,7 @@ class PackageStore:
     def __init__(self):
         self.allowed = True
         self.report_reads = 0
+        self.source = SimpleNamespace(scoreboard_html=None)
 
     def delivery_allowed(self, row):
         return self.allowed and row["target_kind"] == "group" and row["target_id"] == 301
@@ -157,7 +158,16 @@ class PackageStore:
         return REPORT
 
 
-async def test_dispatcher_sends_score_then_two_png_nodes_and_hltv_source_only_once(state):
+@pytest.fixture
+def captured_panels(monkeypatch):
+    async def capture(report, timezone, reader):
+        from packages.core.cs_presentation import prepare_cs_package
+        summary, _, source, _ = prepare_cs_package(report, timezone, render_cards=False)
+        return summary, [PNG_PREFIX] * 2, source, ["经典战绩", "详细战绩"]
+    monkeypatch.setattr("packages.core.notifications.original_cs_package", capture)
+
+
+async def test_dispatcher_sends_score_then_two_png_nodes_and_hltv_source_only_once(state, captured_panels):
     s, db = state
     store, packages = PackageStore(), []
 
@@ -200,7 +210,7 @@ async def test_dispatcher_cancels_when_subscription_is_removed_while_rendering(s
     s, db = state
     store = PackageStore()
 
-    def render(*_):
+    async def render(*_):
         store.allowed = False
         return "赛事结果", [PNG_PREFIX], MATCH_URL, []
 
@@ -208,7 +218,7 @@ async def test_dispatcher_cancels_when_subscription_is_removed_while_rendering(s
         assert request.url.path in {"/get_login_info", "/get_status"}
         return httpx.Response(200, json={"status": "ok", "retcode": 0, "data": {"user_id": 800, "online": True}})
 
-    monkeypatch.setattr("packages.core.notifications.prepare_cs_package", render)
+    monkeypatch.setattr("packages.core.notifications.original_cs_package", render)
     dispatcher = Dispatcher(s, db, NapCatClient(s, transport=httpx.MockTransport(onebot)), cs_results=store)
     db.enqueue("cs:2397618:series:301", "group", 301, '{"report_id":1}', time.time() + 60,
                message_format="image_forward")
@@ -218,7 +228,7 @@ async def test_dispatcher_cancels_when_subscription_is_removed_while_rendering(s
         assert conn.execute("SELECT status FROM outbox").fetchone()[0] == "cancelled"
 
 
-async def test_unconfirmed_cs_forward_is_not_sent_again_after_restart(state):
+async def test_unconfirmed_cs_forward_is_not_sent_again_after_restart(state, captured_panels):
     s, db = state
     store = PackageStore()
     attempts = []

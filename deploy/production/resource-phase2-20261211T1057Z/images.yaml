@@ -1,0 +1,62 @@
+x-kurisu-release: {"bilibili": {"env_file": "secrets/release-env/before-phase1-voice/bilibili.env", "id": "sha256:30ea9fa163614e52392737a9428d0f9af29741349459bef24e3862892f7c49d6", "image": "kurisu-pinned/bilibili:id-30ea9fa163614e52392737a9428d0f9af29741349459bef24e3862892f7c49d6", "source": "kurisu-bilibili:20261104T060105Z"}, "chatgpt-web": {"env_file": "secrets/release-env/before-phase1-voice/chatgpt-web.env", "id": "sha256:952f9867f8e2445f966061d35ca446899e82964dbc27d9bd1f59a943a6aef2b3", "image": "kurisu-pinned/chatgpt-web:id-952f9867f8e2445f966061d35ca446899e82964dbc27d9bd1f59a943a6aef2b3", "source": "kurisu-chatgpt-web:20261101T073346Z"}, "ddl": {"env_file": "secrets/release-env/resource-phase2-20261211T1057Z/ddl.env", "id": "sha256:c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "image": "kurisu-pinned/ddl:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "source": "myllm-qqbot:resource-phase2-20261211T1057Z"}, "flaresolverr": {"env_file": "secrets/release-env/before-phase1-voice/flaresolverr.env", "id": "sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767", "image": "ghcr.io/flaresolverr/flaresolverr@sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767", "source": "ghcr.io/flaresolverr/flaresolverr:latest"}, "gmail": {"env_file": "secrets/release-env/resource-phase2-20261211T1057Z/gmail.env", "id": "sha256:9cbc36d7989c8d0deb361c49fed09fa93c7225b9a0e28b9a286748a6da39661b", "image": "kurisu-pinned/gmail:id-9cbc36d7989c8d0deb361c49fed09fa93c7225b9a0e28b9a286748a6da39661b", "source": "myllm-qqbot:20261102T135023Z"}, "hltv-mcp": {"env_file": "secrets/release-env/resource-phase2-20261211T1057Z/hltv-mcp.env", "id": "sha256:c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "image": "kurisu-pinned/hltv-mcp:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "source": "myllm-qqbot:resource-phase2-20261211T1057Z"}, "hustrun": {"env_file": "secrets/release-env/resource-phase2-20261211T1057Z/hustrun.env", "id": "sha256:58fbd706cd23a08be6faad01f5041105949cf82405203a1c709b61fa184a5c7b", "image": "kurisu-pinned/hustrun:id-58fbd706cd23a08be6faad01f5041105949cf82405203a1c709b61fa184a5c7b", "source": "kurisu-hustrun:hustrun-label-20261208T054605Z"}, "maintenance": {"env_file": "secrets/release-env/resource-phase2-20261211T1057Z/maintenance.env", "id": "sha256:c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "image": "kurisu-pinned/maintenance:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "source": "myllm-qqbot:resource-phase2-20261211T1057Z"}, "napcat": {"env_file": "secrets/release-env/before-phase1-voice/napcat.env", "id": "sha256:12b6c227946a7b92d5f2ab9fbe79128099ed571540a83931b118ed949fae6373", "image": "kurisu-pinned/napcat:id-12b6c227946a7b92d5f2ab9fbe79128099ed571540a83931b118ed949fae6373", "source": "kurisu-napcat:qr-recovery-20261125T034415Z"}, "pixiv": {"env_file": "secrets/release-env/before-phase1-voice/pixiv.env", "id": "sha256:5a25f8ca7d69dfa80ab8392a897d0bece6012c4c9aa31447ed299e919b360ae6", "image": "kurisu-pinned/pixiv:id-5a25f8ca7d69dfa80ab8392a897d0bece6012c4c9aa31447ed299e919b360ae6", "source": "kurisu-pixiv:pixiv-chat-images-20261125T032506Z"}, "qqbot": {"env_file": "secrets/release-env/resource-phase2-20261211T1057Z/qqbot.env", "id": "sha256:c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "image": "kurisu-pinned/qqbot:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "source": "myllm-qqbot:resource-phase2-20261211T1057Z"}, "speech": {"env_file": "secrets/release-env/before-phase1-voice/speech.env", "id": "sha256:09e639ba1eb086dbfd01199d4996e1839257bc2b1f21d0181c6a16f6a25d98c2", "image": "kurisu-pinned/speech:id-09e639ba1eb086dbfd01199d4996e1839257bc2b1f21d0181c6a16f6a25d98c2", "source": "kurisu-speech:20261102T163551Z"}, "steam": {"env_file": "secrets/release-env/resource-phase2-20261211T1057Z/steam.env", "id": "sha256:c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "image": "kurisu-pinned/steam:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "source": "myllm-qqbot:resource-phase2-20261211T1057Z"}, "worker": {"env_file": "secrets/release-env/resource-phase2-20261211T1057Z/worker.env", "id": "sha256:c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "image": "kurisu-pinned/worker:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a", "source": "myllm-qqbot:resource-phase2-20261211T1057Z"}}
+services:
+  bilibili:
+    image: "kurisu-pinned/bilibili:id-30ea9fa163614e52392737a9428d0f9af29741349459bef24e3862892f7c49d6"
+    env_file: !override [{"path": "./secrets/release-env/before-phase1-voice/bilibili.env", "format": "raw"}]
+    environment: !reset {}
+  chatgpt-web:
+    image: "kurisu-pinned/chatgpt-web:id-952f9867f8e2445f966061d35ca446899e82964dbc27d9bd1f59a943a6aef2b3"
+    env_file: !override [{"path": "./secrets/release-env/before-phase1-voice/chatgpt-web.env", "format": "raw"}]
+    environment: !reset {}
+    profiles: ["webchat"]
+  ddl:
+    image: "kurisu-pinned/ddl:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a"
+    env_file: !override [{"path": "./secrets/release-env/resource-phase2-20261211T1057Z/ddl.env", "format": "raw"}]
+    environment: !reset {}
+  flaresolverr:
+    volumes: ["./deploy/production/assets/2d186b1e70e38c906691c73da7a3ab69588a5de3624645ae3977b79de3ad3619.py:/opt/kurisu/solver_health.py:ro"]
+    image: "ghcr.io/flaresolverr/flaresolverr@sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767"
+    env_file: !override [{"path": "./secrets/release-env/before-phase1-voice/flaresolverr.env", "format": "raw"}]
+    environment: !reset {}
+  gmail:
+    image: "kurisu-pinned/gmail:id-9cbc36d7989c8d0deb361c49fed09fa93c7225b9a0e28b9a286748a6da39661b"
+    env_file: !override [{"path": "./secrets/release-env/resource-phase2-20261211T1057Z/gmail.env", "format": "raw"}]
+    environment: !reset {}
+  hltv-mcp:
+    image: "kurisu-pinned/hltv-mcp:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a"
+    env_file: !override [{"path": "./secrets/release-env/resource-phase2-20261211T1057Z/hltv-mcp.env", "format": "raw"}]
+    environment: !reset {}
+  hustrun:
+    image: "kurisu-pinned/hustrun:id-58fbd706cd23a08be6faad01f5041105949cf82405203a1c709b61fa184a5c7b"
+    env_file: !override [{"path": "./secrets/release-env/resource-phase2-20261211T1057Z/hustrun.env", "format": "raw"}]
+    environment: !reset {}
+  maintenance:
+    image: "kurisu-pinned/maintenance:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a"
+    env_file: !override [{"path": "./secrets/release-env/resource-phase2-20261211T1057Z/maintenance.env", "format": "raw"}]
+    environment: !reset {}
+  napcat:
+    image: "kurisu-pinned/napcat:id-12b6c227946a7b92d5f2ab9fbe79128099ed571540a83931b118ed949fae6373"
+    env_file: !override [{"path": "./secrets/release-env/before-phase1-voice/napcat.env", "format": "raw"}]
+    environment: !reset {}
+    profiles: ["legacy-napcat"]
+  pixiv:
+    image: "kurisu-pinned/pixiv:id-5a25f8ca7d69dfa80ab8392a897d0bece6012c4c9aa31447ed299e919b360ae6"
+    env_file: !override [{"path": "./secrets/release-env/before-phase1-voice/pixiv.env", "format": "raw"}]
+    environment: !reset {}
+  qqbot:
+    image: "kurisu-pinned/qqbot:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a"
+    env_file: !override [{"path": "./secrets/release-env/resource-phase2-20261211T1057Z/qqbot.env", "format": "raw"}]
+    environment: !reset {}
+  speech:
+    image: "kurisu-pinned/speech:id-09e639ba1eb086dbfd01199d4996e1839257bc2b1f21d0181c6a16f6a25d98c2"
+    env_file: !override [{"path": "./secrets/release-env/before-phase1-voice/speech.env", "format": "raw"}]
+    environment: !reset {}
+    profiles: ["speech"]
+  steam:
+    image: "kurisu-pinned/steam:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a"
+    env_file: !override [{"path": "./secrets/release-env/resource-phase2-20261211T1057Z/steam.env", "format": "raw"}]
+    environment: !reset {}
+  worker:
+    image: "kurisu-pinned/worker:id-c5e1caf867465c0bbe27b6acad5e28755b249957bb90251d9fe14a99c239ab6a"
+    env_file: !override [{"path": "./secrets/release-env/resource-phase2-20261211T1057Z/worker.env", "format": "raw"}]
+    environment: !reset {}

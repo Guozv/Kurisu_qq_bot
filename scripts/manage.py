@@ -180,7 +180,7 @@ def check():
     print(json.dumps({"bot_qq": s.bot_qq, "owner_qq": s.owner_qq,
                       "llm_configured": bool(s.llm_base_url and s.llm_model),
                       "llm_key_present": bool(s.llm_api_key.get_secret_value()),
-                      "gmail_client_present": s.gmail_client_file.exists(), "gmail_token_present": s.gmail_token_file.exists(),
+                      "gmail_credentials": "managed by the gmail service",
                       "itad_key_present": bool(s.itad_api_key.get_secret_value()),
                       "onebot_token_present": bool(s.onebot_access_token.get_secret_value()),
                       "chatgpt_web_default_enabled": s.chatgpt_web_enabled,
@@ -192,8 +192,6 @@ async def doctor():
     from packages.core.llm import LLMClient
     from packages.core.napcat import NapCatClient
     from packages.core.webchat import WebChatClient
-    from services.gmail_notifier.service import GmailNotifier
-    from services.steam_notifier import SteamService
     settings = Settings()
     db = Database(settings.database_path)
     print("QQ login:", "ready" if await NapCatClient(settings).ready() else "waiting")
@@ -208,11 +206,10 @@ async def doctor():
             print("LLM:", type(exc).__name__)
     else:
         print("LLM: awaiting_configuration")
-    for name, service in (("Gmail", GmailNotifier(settings, db, llm)), ("Steam", SteamService(settings, db))):
-        try:
-            print(name + ":", await service.tick())
-        except Exception as exc:
-            print(name + ":", type(exc).__name__)
+    from packages.core.health import check_health
+
+    for name, state in check_health(settings.database_path, {"gmail": 300, "steam": 7500}).items():
+        print(name + " heartbeat:", state)
 
 
 def pin_images():

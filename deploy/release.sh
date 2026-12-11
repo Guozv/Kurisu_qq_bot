@@ -13,7 +13,7 @@ if [[ -f deploy/production/pointers.json ]]; then
 fi
 targets=("$@")
 if [ "${#targets[@]}" -eq 0 ]; then
-    targets=(qqbot gmail ddl steam maintenance hustrun hltv-mcp flaresolverr)
+    targets=(qqbot gmail worker hustrun flaresolverr)
     if [ "$("$PYTHON_BIN" -c 'from packages.core.config import Settings; print("true" if Settings().bili_enabled else "false")')" = true ]; then
         targets+=(bilibili)
     fi
@@ -23,7 +23,7 @@ if [ "${#targets[@]}" -eq 0 ]; then
 fi
 for service in "${targets[@]}"; do
     case "$service" in
-        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv|hustrun|hltv-mcp|flaresolverr) ;;
+        qqbot|worker|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv|hustrun|hltv-mcp|flaresolverr) ;;
         *) echo "Unsupported application service: $service" >&2; exit 2 ;;
     esac
 done

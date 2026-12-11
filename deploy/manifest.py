@@ -10,14 +10,18 @@ import sys
 import tempfile
 from pathlib import Path
 
+PROJECT = "myllm-qqbot"
 ROOT = Path(__file__).resolve().parents[1]
 STORE = ROOT / "deploy/production"
 POINTER = STORE / "pointers.json"
 OPTIONAL = {"speech": "speech", "chatgpt-web": "webchat", "napcat": "legacy-napcat"}
 ACTIVE = ("flaresolverr", "qqbot", "hltv-mcp", "steam", "gmail", "ddl", "maintenance",
           "bilibili", "pixiv", "hustrun")
-ROLES = (*ACTIVE, *OPTIONAL)
-POLICY = set(ACTIVE) | {"speech", "chatgpt-web"}
+OLD_ROLES = (*ACTIVE, *OPTIONAL)
+LEGACY_JOBS = ("steam", "ddl", "maintenance")
+OPTIONAL_V2 = {**OPTIONAL, **dict.fromkeys(LEGACY_JOBS, "legacy-workers"), "hltv-mcp": "mcp"}
+ROLES = (*OLD_ROLES, "worker")
+POLICY = {"worker"} | set(ACTIVE) | {"speech", "chatgpt-web"}
 
 
 def command(*args):
@@ -56,7 +60,7 @@ def point(current, previous):
 def compose(path, *args, profiles=False):
     opts = ["--profile", "*"] if profiles else []
     return command("docker", "compose", "--project-directory", str(ROOT), "--env-file", str(ROOT / ".env"),
-                   "-p", "myllm-qqbot", "-f", str(path / "compose.yaml"), "-f", str(path / "images.yaml"),
+                   "-p", PROJECT, "-f", str(path / "compose.yaml"), "-f", str(path / "images.yaml"),
                    *opts, *args)
 
 
@@ -92,8 +96,8 @@ def capture(name):
     secret = ROOT / "secrets/release-env" / name
     secret.mkdir(parents=True, mode=0o700, exist_ok=False)
     result = {}
-    for role in ROLES:
-        c = docker_json("inspect", f"myllm-qqbot-{role}-1")[0]
+    for role in OLD_ROLES:
+        c = docker_json("inspect", f"{PROJECT}-{role}-1")[0]
         if c["Config"]["Labels"].get("com.docker.compose.service") != role:
             raise ValueError("container identity mismatch")
         path = secret / (role + ".env")
@@ -108,22 +112,55 @@ def stage(name, base, predecessor, images, env_files=()):
     if dest.exists():
         raise ValueError("release already exists")
     entries = meta(folder(predecessor)) if predecessor else capture(name)
+    model = json.loads(command("docker", "compose", "--project-directory", str(ROOT),
+                               "--env-file", str(ROOT / ".env"), "--profile", "*", "-f", str(base),
+                               "config", "--format", "json"))
+    contracts = model.get("x-kurisu-role-env", {})
+    if "worker" in model["services"] and "worker" not in entries:
+        entries["worker"] = dict(entries["steam"])
     for pair in images:
         role, ref = pair.split("=", 1)
-        if role not in POLICY:
+        if role not in POLICY or role not in entries:
             raise ValueError("unsupported image role")
         entries[role].update(pin(role, ref))
+    if "worker" in entries:
+        chosen = entries["qqbot"]
+        if any(pair.startswith("worker=") for pair in images) and entries["worker"]["id"] != chosen["id"]:
+            raise ValueError("qqbot and worker must use the same application image")
+        entries["worker"].update(pin("worker", chosen["source"], fixed=chosen["id"]))
+    supplied = {}
     for pair in env_files:
         role, file = pair.split("=", 1)
         source = (ROOT / file).resolve(strict=True)
         if role not in POLICY or not source.is_relative_to((ROOT / "secrets").resolve()):
             raise ValueError("provide a protected role env file")
-        dest_env = ROOT / "secrets/release-env" / name / (role + ".env")
-        dest_env.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
-        with dest_env.open("xb") as output:
-            dest_env.chmod(0o600)
-            output.write(source.read_bytes())
-        entries[role]["env_file"] = str(dest_env.relative_to(ROOT))
+        supplied[role] = source
+    for role in entries:
+        if role not in supplied and role not in contracts:
+            continue
+        oldfile = ROOT / entries[role]["env_file"]
+        source = supplied.get(role, oldfile)
+        lines = source.read_text().splitlines()
+        if role in contracts:
+            allowed = {spec.split("=", 1)[0] for spec in contracts[role]}
+            values = dict(line.split("=", 1) for line in lines if line and not line.startswith("#"))
+            if role in supplied and values.keys() - allowed:
+                raise ValueError(f"{role} environment contains unapproved keys")
+            values = {k: v for k, v in values.items() if k in allowed}
+            if role == "qqbot":
+                values.setdefault("HLTV_TOOL_MODE", "local")
+            lines = [key + "=" + value for key, value in sorted(values.items())]
+        content = "".join(line + "\n" for line in lines)
+        if oldfile.read_text() != content:
+            dest_env = ROOT / "secrets/release-env" / name / (role + ".env")
+            dest_env.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+            if dest_env.exists() and dest_env.read_text() != content:
+                raise ValueError(f"conflicting staged environment for {role}")
+            if not dest_env.exists():
+                with dest_env.open("x") as output:
+                    dest_env.chmod(0o600)
+                    output.write(content)
+            entries[role]["env_file"] = str(dest_env.relative_to(ROOT))
     with tempfile.TemporaryDirectory(dir=STORE) as tmp:
         path = Path(tmp) / "bundle"
         path.mkdir()
@@ -160,16 +197,37 @@ def stage(name, base, predecessor, images, env_files=()):
 
 
 def check(path):
-    services = config(path)
+    rendered = json.loads(compose(path, "config", "--format", "json", profiles=True))
+    services = rendered["services"]
     entries = meta(path)
-    if set(entries) != set(ROLES) or set(services) != set(ROLES):
+    expected = ROLES if "worker" in services else OLD_ROLES
+    profiles = OPTIONAL_V2 if "worker" in services else OPTIONAL
+    if set(entries) != set(expected) or set(services) != set(expected):
         raise ValueError("incomplete release")
+    if "worker" in entries and entries["worker"]["id"] != entries["qqbot"]["id"]:
+        raise ValueError("qqbot/worker image parity failed")
     for role, item in entries.items():
         actual = docker_json("image", "inspect", item["image"])[0]["Id"]
         if actual != item["id"] or services[role]["image"] != item["image"]:
             raise ValueError(f"{role} image identity mismatch")
-        if set(services[role].get("profiles", [])) != ({OPTIONAL[role]} if role in OPTIONAL else set()):
+        if set(services[role].get("profiles", [])) != ({profiles[role]} if role in profiles else set()):
             raise ValueError(f"{role} profile mismatch")
+    if "worker" in entries:
+        for role, specs in rendered["x-kurisu-role-env"].items():
+            allowed = {spec.partition("=")[0] for spec in specs}
+            if services[role].get("environment", {}).keys() - allowed:
+                raise ValueError(f"{role} has undeclared environment entries")
+        for role, service in services.items():
+            binds = [v for v in service.get("volumes", []) if v.get("type") == "bind"]
+            gmail = any(Path(v["source"]).resolve().is_relative_to((ROOT / "secrets/gmail").resolve())
+                        or Path(v["source"]).resolve() == (ROOT / "secrets").resolve() for v in binds)
+            if gmail != (role == "gmail"):
+                raise ValueError(f"{role} OAuth mount mismatch")
+            if any(Path(v["source"]).resolve() == (ROOT / "data").resolve() for v in binds):
+                masks = {entry.partition(":")[0] for entry in service.get("tmpfs", [])
+                         if "ro" in entry.partition(":")[2].split(",")}
+                if not {"/app/data/releases", "/app/data/config-updates"} <= masks:
+                    raise ValueError(f"{role} can see private archive directories")
     return services
 
 
@@ -187,25 +245,67 @@ def start(path, roles, *, keep=False):
 
 
 def active_optional(role):
-    result = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", f"myllm-qqbot-{role}-1"],
+    result = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", f"{PROJECT}-{role}-1"],
                             text=True, capture_output=True)
     return result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def defaults(services):
+    return {r for r, spec in services.items() if r in POLICY and not spec.get("profiles")}
+
+
+def retire(path, roles):
+    # Only obsolete app containers with bind-mounted data may be removed. The
+    # old manifest, images, private env, all binds and all volumes are retained.
+    for role in sorted(roles):
+        if role not in {*LEGACY_JOBS, "worker", "hltv-mcp"}:
+            raise ValueError("unsupported retirement")
+        ids = compose(path, "ps", "--all", "--quiet", role, profiles=True).split()
+        for cid in ids:
+            c = docker_json("inspect", cid)[0]
+            labels = c["Config"]["Labels"]
+            if (labels.get("com.docker.compose.project") != PROJECT
+                    or labels.get("com.docker.compose.service") != role
+                    or any(m["Type"] == "volume" for m in c["Mounts"])):
+                raise ValueError(f"unsafe retirement of {role}")
+            command("docker", "stop", "--time", "75", cid)
+            state = docker_json("inspect", cid)[0]["State"]
+            if state["Running"] or state.get("OOMKilled") or state.get("ExitCode") == 137:
+                raise RuntimeError(f"{role} did not drain")
+            command("docker", "rm", cid)
 
 
 def activate(target, *, dry=False):
     refs = pointer()
     old, new = folder(refs["current"]), folder(target)
     a, b = check(old), check(new)
-    roles = [r for r in POLICY if a[r] != b[r] and (r in ACTIVE or active_optional(r))]
-    print("affected", ", ".join(sorted(roles)) or "(none)", flush=True)
+    old_active, new_active = defaults(a), defaults(b)
+    retired = old_active - new_active
+    added = new_active - old_active
+    changed = {r for r in POLICY & a.keys() & b.keys() if a[r] != b[r] and r not in retired
+               and (r in new_active or active_optional(r))}
+    planned = sorted(changed | added)
+    print("stop", ", ".join(sorted(retired)) or "(none)", "start", ", ".join(planned) or "(none)", flush=True)
     if dry or old == new:
         return
     try:
-        start(new, roles)
+        retire(old, retired)
+        start(new, planned)
+        point(target, old.name)
     except BaseException:
-        start(old, roles)
+        retire(new, added)
+        start(old, sorted((changed & old_active) | retired | (changed - added - new_active)))
         raise
-    point(target, old.name)
+
+
+def start_current(path, requested):
+    model = check(path)
+    roles = requested or sorted(defaults(model))
+    if set(roles) & set(LEGACY_JOBS) and ("worker" in roles or active_optional("worker")):
+        raise ValueError("stop the combined worker before starting a legacy producer")
+    if "worker" in roles and any(active_optional(r) for r in LEGACY_JOBS):
+        raise ValueError("stop the legacy producers before starting the combined worker")
+    start(path, roles, keep=True)
 
 
 def main():
@@ -249,8 +349,7 @@ def main():
             activate(a.name or pointer()["previous"])
         else:
             path = folder(pointer()["current"])
-            check(path)
-            start(path, a.roles or ACTIVE, keep=True)
+            start_current(path, a.roles)
 
 
 if __name__ == "__main__":

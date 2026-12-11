@@ -1,0 +1,417 @@
+name: myllm-qqbot
+
+x-kurisu-role-env:
+  qqbot: &qqbot-env
+    [ALLOWED_GROUPS, BILI_CACHE_MAX_BYTES, BILI_CACHE_TTL, BILI_DOWNLOAD_CONCURRENCY,
+     BILI_DOWNLOAD_TIMEOUT, BILI_ENABLED, BILI_INTERNAL_URL, BILI_JOB_TTL, BILI_MAX_FILE_BYTES,
+     BILI_MAX_HEIGHT, BILI_MAX_PENDING, BILI_MEDIA_TIMEOUT, BILI_USER_MAX_PENDING,
+     BILI_VIDEO_MAX_BYTES, BOT_BIND_HOST, BOT_PORT, BOT_QQ, BRAVE_IMAGE_API_KEY, CHATGPT_WEB_ENABLED,
+     CHATGPT_WEB_TIMEOUT_SECONDS, CHATGPT_WEB_TOKEN, CHATGPT_WEB_URL, CHAT_ENABLED, CHAT_KEEP_TURNS,
+     CHAT_SYSTEM_PROMPT, CS_ENABLED, DATA_DIR, DDL_ENABLED, FLARESOLVERR_IDLE_SECONDS,
+     FLARESOLVERR_URL, GROUP_CHAT_PERSONA, GROUP_CHAT_ROLE_REMINDER, GROUP_CONTEXT_ENABLED,
+     GROUP_CONTEXT_MAX_CHARS, GROUP_CONTEXT_MESSAGES, HLTV_MCP_URL,
+     "HLTV_TOOL_MODE=${HLTV_TOOL_MODE:-local}", HUSTRUN_ENABLED, HUSTRUN_PUBLIC_URL,
+     IMAGESEARCH_ENABLED, IMAGESEARCH_TIMEOUT_SECONDS, IMAGE_HISTORY_MAX_BYTES,
+     IMAGE_HISTORY_MAX_IMAGES, IMAGE_HISTORY_TTL_SECONDS, ITAD_API_KEY, LINKREADER_ENABLED,
+     LLM_API_KEY, LLM_BASE_URL, LLM_MAX_TOKENS, LLM_MODEL, LLM_SUMMARY_MODEL, LLM_TEMPERATURE_ENABLED,
+     LLM_TIMEOUT_SECONDS, LLM_TOKEN_PARAMETER, MEDIA_MAX_AUDIO_BYTES, MEDIA_MAX_IMAGES,
+     MEDIA_MAX_IMAGE_BYTES, MEDIA_TIMEOUT_SECONDS, MULTIMODAL_ENABLED, NAPCAT_HTTP_URL,
+     NETWORK_FAKE_IP_RANGES, NOTIFICATION_INTERVAL, ONEBOT_ACCESS_TOKEN, OWNER_QQ,
+     PIXIV_CACHE_MAX_BYTES, PIXIV_CACHE_TTL, PIXIV_DOWNLOAD_CONCURRENCY, PIXIV_DOWNLOAD_TIMEOUT,
+     PIXIV_ENABLED, PIXIV_INTERNAL_URL, PIXIV_JOB_TTL, PIXIV_MAX_IMAGE_BYTES, PIXIV_MAX_JOB_BYTES,
+     PIXIV_MAX_PAGES, PIXIV_MAX_PENDING, PIXIV_MEDIA_TIMEOUT, PIXIV_NOVEL_MAX_BYTES,
+     PIXIV_NOVEL_MAX_CHARS, PIXIV_R18_REVIEW_ENABLED, PIXIV_REVIEW_DELIVERY, PIXIV_REVIEW_MODEL,
+     PIXIV_SERVICE_TOKEN, PIXIV_UGOIRA_MAX_BYTES, PIXIV_UGOIRA_MAX_FRAMES, PIXIV_UGOIRA_MAX_SIDE,
+     PIXIV_USER_MAX_PENDING, PRIVATE_CHAT_PERSONA, PRIVATE_CHAT_ROLE_REMINDER,
+     PRIVATE_CHAT_SYSTEM_PROMPT, PRIVATE_CHAT_TEMPERATURE, PRIVATE_CHAT_THINKING, QQ_PROTOCOL_BACKEND,
+     REFINE_ENABLED, REFINE_TIMEOUT_SECONDS, SEARCH_COMPLEX_TURN_SECONDS, SEARCH_TURN_SECONDS,
+     SPEECH_ACCESS_TOKEN, SPEECH_ENABLED, SPEECH_MAX_AUDIO_BYTES, SPEECH_TIMEOUT_SECONDS, SPEECH_URL,
+     STEAM_AUTO_PUSH, STEAM_CATALOG_CACHE_TTL, STEAM_COUNTRY, STEAM_CURRENCY, STEAM_DIGEST_HOUR,
+     STEAM_DIGEST_LIMIT, STEAM_ENABLED, STEAM_METADATA_CACHE_TTL, STEAM_MIN_DISCOUNT, STEAM_NEW_DAYS,
+     STEAM_NEW_MIN_POSITIVE, STEAM_NEW_MIN_REVIEWS, STEAM_POLL_SECONDS, STEAM_POPULARITY_WEIGHT,
+     STEAM_POPULAR_LIMIT, STEAM_PRICE_CACHE_TTL, STEAM_QUALITY_WEIGHT, STEAM_QUERY_CANDIDATE_LIMIT,
+     STEAM_QUERY_PAGE_SIZE, STEAM_QUERY_TIMEOUT, STEAM_RECOMMEND_MIN_POSITIVE,
+     STEAM_RECOMMEND_MIN_REVIEWS, STEAM_VALUE_WEIGHT, STICKER_ENABLED, TIMEZONE, VISION_ENABLED,
+     VISION_MODEL, WEBSEARCH_API_KEY, WEBSEARCH_API_URL, WEBSEARCH_AUTO, WEBSEARCH_ENABLED,
+     WEBSEARCH_MAX_RESULTS, WEBSEARCH_SHOW_SOURCES, WEBSEARCH_TIMEOUT_SECONDS]
+  worker: &worker-env
+    [ALLOWED_GROUPS, BOT_QQ, DATA_DIR, DDL_ENABLED, DDL_POLL_SECONDS, ITAD_API_KEY, OWNER_QQ,
+     STEAM_AUTO_PUSH, STEAM_CATALOG_CACHE_TTL, STEAM_COUNTRY, STEAM_CURRENCY, STEAM_DIGEST_HOUR,
+     STEAM_DIGEST_LIMIT, STEAM_ENABLED, STEAM_METADATA_CACHE_TTL, STEAM_MIN_DISCOUNT, STEAM_NEW_DAYS,
+     STEAM_NEW_MIN_POSITIVE, STEAM_NEW_MIN_REVIEWS, STEAM_POLL_SECONDS, STEAM_POPULARITY_WEIGHT,
+     STEAM_POPULAR_LIMIT, STEAM_PRICE_CACHE_TTL, STEAM_QUALITY_WEIGHT, STEAM_QUERY_CANDIDATE_LIMIT,
+     STEAM_QUERY_PAGE_SIZE, STEAM_QUERY_TIMEOUT, STEAM_RECOMMEND_MIN_POSITIVE,
+     STEAM_RECOMMEND_MIN_REVIEWS, STEAM_VALUE_WEIGHT, TIMEZONE]
+  steam: &steam-env
+    [ALLOWED_GROUPS, BOT_QQ, DATA_DIR, ITAD_API_KEY, OWNER_QQ, STEAM_AUTO_PUSH,
+     STEAM_CATALOG_CACHE_TTL, STEAM_COUNTRY, STEAM_CURRENCY, STEAM_DIGEST_HOUR, STEAM_DIGEST_LIMIT,
+     STEAM_ENABLED, STEAM_METADATA_CACHE_TTL, STEAM_MIN_DISCOUNT, STEAM_NEW_DAYS,
+     STEAM_NEW_MIN_POSITIVE, STEAM_NEW_MIN_REVIEWS, STEAM_POLL_SECONDS, STEAM_POPULARITY_WEIGHT,
+     STEAM_POPULAR_LIMIT, STEAM_PRICE_CACHE_TTL, STEAM_QUALITY_WEIGHT, STEAM_QUERY_CANDIDATE_LIMIT,
+     STEAM_QUERY_PAGE_SIZE, STEAM_QUERY_TIMEOUT, STEAM_RECOMMEND_MIN_POSITIVE,
+     STEAM_RECOMMEND_MIN_REVIEWS, STEAM_VALUE_WEIGHT, TIMEZONE]
+  ddl: &ddl-env
+    [DATA_DIR, DDL_ENABLED, DDL_POLL_SECONDS, OWNER_QQ, TIMEZONE]
+  maintenance: &maintenance-env
+    [DATA_DIR, OWNER_QQ, TIMEZONE]
+  gmail: &gmail-env
+    [DATA_DIR, GMAIL_CLIENT_FILE, GMAIL_ENABLED, GMAIL_POLL_SECONDS, GMAIL_QUERY,
+     GMAIL_SUMMARY_THRESHOLD, GMAIL_TOKEN_FILE, LLM_API_KEY, LLM_BASE_URL, LLM_MAX_TOKENS, LLM_MODEL,
+     LLM_SUMMARY_MODEL, LLM_TEMPERATURE_ENABLED, LLM_TIMEOUT_SECONDS, LLM_TOKEN_PARAMETER, OWNER_QQ]
+  hltv-mcp: &hltv-mcp-env
+    [ALLOWED_GROUPS, BOT_QQ, CS_ENABLED, DATA_DIR, FLARESOLVERR_IDLE_SECONDS, FLARESOLVERR_URL,
+     HLTV_MCP_PORT=8765, OWNER_QQ, TIMEZONE]
+  hustrun: &hustrun-env
+    [BOT_QQ, DATA_DIR, HUSTRUN_ENABLED, HUSTRUN_PUBLIC_URL, OWNER_QQ, TIMEZONE]
+
+x-runtime: &runtime
+  image: myllm-qqbot:${RELEASE_TAG:-local}
+  build:
+    context: .
+    args:
+      PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+  user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+  restart: unless-stopped
+  init: true
+  volumes:
+    - ./data:/app/data
+  tmpfs: &private-archive-masks
+    - /app/data/releases:ro,noexec,nosuid,nodev,size=4k
+    - /app/data/config-updates:ro,noexec,nosuid,nodev,size=4k
+    - /app/data/chatgpt-web:ro,noexec,nosuid,nodev,size=4k
+    - /app/data/napcat:ro,noexec,nosuid,nodev,size=4k
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+  security_opt:
+    - no-new-privileges:true
+  stop_grace_period: 30s
+
+services:
+  napcat:
+    profiles: [legacy-napcat]
+    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
+    restart: unless-stopped
+    environment:
+      ACCOUNT: ${BOT_QQ:?Run prepare first}
+      MODE: reverse_ws
+      ONEBOT_URL: ws://qqbot:8080/onebot/v11/ws
+      WEBUI_TOKEN: ${NAPCAT_WEBUI_TOKEN:?Run prepare first}
+      NAPCAT_UID: ${HOST_UID:-1001}
+      NAPCAT_GID: ${HOST_GID:-100}
+    ports:
+      - 127.0.0.1:16099:6099
+    volumes:
+      - ./data/napcat/qq:/app/.config/QQ
+      - ./data/napcat/config:/app/napcat/config
+      - ./data/napcat/plugins:/app/napcat/plugins
+    logging: *logging
+
+  qqbot:
+    <<: *runtime
+    environment: *qqbot-env
+    command: [python, -m, apps.qqbot]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, qqbot, "60"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  # HLTV's per-map Rating 3.0 page needs a real browser to clear Cloudflare.
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr@sha256:c80ae007ce2ccdcd217a12426e4f039ef763ff90738c808d38810c3e59323767
+    restart: unless-stopped
+    init: true
+    shm_size: 1gb
+    mem_limit: 2560m
+    cpus: 1.5
+    pids_limit: 384
+    volumes:
+      - ./data/solver-runtime:/run/kurisu-solver:ro
+      - ./packages/core/solver_budget.py:/opt/kurisu/solver_health.py:ro
+    healthcheck:
+      test: [CMD, python, -B, /opt/kurisu/solver_health.py, /run/kurisu-solver]
+      interval: 15s
+      timeout: 12s
+      start_period: 45s
+      retries: 3
+    environment:
+      LOG_LEVEL: warning
+      TZ: Asia/Shanghai
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    stop_grace_period: 10s
+
+  # MCP tool server: the chat model can read HLTV while answering.
+  hltv-mcp:
+    <<: *runtime
+    environment: *hltv-mcp-env
+    profiles: [mcp]
+    command: [python, -m, packages.core.hltv_mcp_server]
+    healthcheck:
+      test: [CMD, python, -c, "import socket; socket.create_connection(('127.0.0.1', 8765), 3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  gmail:
+    <<: *runtime
+    environment: *gmail-env
+    volumes:
+      - ./data:/app/data
+      - ./secrets/gmail:/app/secrets/gmail
+    command: [python, -m, services.gmail_notifier]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, gmail, "300"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+
+  ddl:
+    <<: *runtime
+    environment: *ddl-env
+    profiles: [legacy-workers]
+    command: [python, -m, services.ddl_reminder]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, ddl, "90"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  steam:
+    <<: *runtime
+    environment: *steam-env
+    profiles: [legacy-workers]
+    command: [python, -m, services.steam_notifier]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, steam, "7500"]
+      interval: 60s
+      timeout: 5s
+      start_period: 120s
+      retries: 3
+
+  maintenance:
+    <<: *runtime
+    environment: *maintenance-env
+    profiles: [legacy-workers]
+    command: [python, -m, packages.core.maintenance]
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, maintenance, "900"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    <<: *runtime
+    environment: *worker-env
+    command: [python, -m, services.background_worker]
+    stop_grace_period: 75s
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, worker]
+      interval: 15s
+      timeout: 5s
+      start_period: 90s
+      retries: 4
+
+  bilibili:
+    tmpfs:
+      - /app/data/releases:ro,noexec,nosuid,nodev,size=4k
+      - /app/data/config-updates:ro,noexec,nosuid,nodev,size=4k
+    image: kurisu-bilibili:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.bilibili
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+    restart: unless-stopped
+    init: true
+    mem_limit: 2g
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATA_DIR: data
+      BOT_QQ: ${BOT_QQ}
+      OWNER_QQ: ${OWNER_QQ}
+      ALLOWED_GROUPS: ${ALLOWED_GROUPS:-}
+      BILI_ENABLED: ${BILI_ENABLED:-true}
+      BILI_MAX_HEIGHT: ${BILI_MAX_HEIGHT:-720}
+      BILI_MAX_FILE_BYTES: ${BILI_MAX_FILE_BYTES:-314572800}
+      BILI_VIDEO_MAX_BYTES: ${BILI_VIDEO_MAX_BYTES:-104857600}
+      BILI_DOWNLOAD_CONCURRENCY: ${BILI_DOWNLOAD_CONCURRENCY:-2}
+      BILI_MAX_PENDING: ${BILI_MAX_PENDING:-20}
+      BILI_USER_MAX_PENDING: ${BILI_USER_MAX_PENDING:-2}
+      BILI_DOWNLOAD_TIMEOUT: ${BILI_DOWNLOAD_TIMEOUT:-1200}
+      BILI_JOB_TTL: ${BILI_JOB_TTL:-21600}
+      BILI_CACHE_TTL: ${BILI_CACHE_TTL:-86400}
+      BILI_CACHE_MAX_BYTES: ${BILI_CACHE_MAX_BYTES:-5368709120}
+      NETWORK_FAKE_IP_RANGES: ${NETWORK_FAKE_IP_RANGES:-}
+    volumes:
+      - ./data:/app/data
+    logging: *logging
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8092/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      start_period: 30s
+      retries: 3
+
+  pixiv:
+    tmpfs:
+      - /app/data/releases:ro,noexec,nosuid,nodev,size=4k
+      - /app/data/config-updates:ro,noexec,nosuid,nodev,size=4k
+    image: kurisu-pixiv:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.pixiv
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+    restart: unless-stopped
+    init: true
+    mem_limit: 1g
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATA_DIR: data
+      BOT_QQ: ${BOT_QQ}
+      OWNER_QQ: ${OWNER_QQ}
+      ALLOWED_GROUPS: ${ALLOWED_GROUPS:-}
+      PIXIV_ENABLED: ${PIXIV_ENABLED:-true}
+      PIXIV_SERVICE_TOKEN: ${PIXIV_SERVICE_TOKEN:-}
+      PIXIV_COOKIE_FILE: secrets/pixiv/cookies.txt
+      PIXIV_INTERNAL_URL: ${PIXIV_INTERNAL_URL:-http://pixiv:8093}
+      PIXIV_MAX_PAGES: ${PIXIV_MAX_PAGES:-20}
+      PIXIV_MAX_IMAGE_BYTES: ${PIXIV_MAX_IMAGE_BYTES:-20971520}
+      PIXIV_MAX_JOB_BYTES: ${PIXIV_MAX_JOB_BYTES:-209715200}
+      PIXIV_DOWNLOAD_CONCURRENCY: ${PIXIV_DOWNLOAD_CONCURRENCY:-2}
+      PIXIV_MAX_PENDING: ${PIXIV_MAX_PENDING:-20}
+      PIXIV_USER_MAX_PENDING: ${PIXIV_USER_MAX_PENDING:-2}
+      PIXIV_DOWNLOAD_TIMEOUT: ${PIXIV_DOWNLOAD_TIMEOUT:-300}
+      PIXIV_JOB_TTL: ${PIXIV_JOB_TTL:-21600}
+      PIXIV_CACHE_TTL: ${PIXIV_CACHE_TTL:-86400}
+      PIXIV_CACHE_MAX_BYTES: ${PIXIV_CACHE_MAX_BYTES:-1073741824}
+      PIXIV_R18_REVIEW_ENABLED: ${PIXIV_R18_REVIEW_ENABLED:-false}
+      PIXIV_REVIEW_MODEL: ${PIXIV_REVIEW_MODEL:-}
+      PIXIV_REVIEW_DELIVERY: ${PIXIV_REVIEW_DELIVERY:-file}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      VISION_MODEL: ${VISION_MODEL:-}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+      LLM_TOKEN_PARAMETER: ${LLM_TOKEN_PARAMETER:-max_tokens}
+      LLM_TEMPERATURE_ENABLED: ${LLM_TEMPERATURE_ENABLED:-true}
+      NETWORK_FAKE_IP_RANGES: ${NETWORK_FAKE_IP_RANGES:-}
+    volumes:
+      - ./data:/app/data
+      - ./secrets/pixiv:/app/secrets/pixiv:ro
+    logging: *logging
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8093/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      start_period: 30s
+      retries: 3
+
+  speech:
+    profiles: [speech]
+    image: kurisu-speech:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.speech
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+    restart: unless-stopped
+    init: true
+    mem_limit: 2g
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      SPEECH_ACCESS_TOKEN: ${SPEECH_ACCESS_TOKEN:?Run prepare first}
+      SPEECH_MODEL_DIR: /app/models
+      SPEECH_THREADS: ${SPEECH_THREADS:-2}
+      SPEECH_MAX_AUDIO_BYTES: ${SPEECH_MAX_AUDIO_BYTES:-10485760}
+      SPEECH_TIMEOUT_SECONDS: ${SPEECH_TIMEOUT_SECONDS:-60}
+    volumes:
+      - ./data/speech-model:/app/models:ro
+    tmpfs:
+      - /tmp:size=268435456,mode=1777
+    logging: *logging
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 8s
+      start_period: 60s
+      retries: 3
+
+  chatgpt-web:
+    profiles: [webchat]
+    image: kurisu-chatgpt-web:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+    restart: unless-stopped
+    init: true
+    shm_size: 1gb
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      OWNER_QQ: ${OWNER_QQ}
+      DATA_DIR: data
+      CHATGPT_WEB_TOKEN: ${CHATGPT_WEB_TOKEN:?Run prepare first}
+      CHATGPT_WEB_VNC_PASSWORD: ${CHATGPT_WEB_VNC_PASSWORD:?Run prepare first}
+      CHATGPT_WEB_PROFILE_DIR: data/profile
+      CHATGPT_WEB_TIMEOUT_SECONDS: ${CHATGPT_WEB_TIMEOUT_SECONDS:-180}
+      CHATGPT_WEB_HEADLESS: "false"
+    volumes:
+      - ./data/chatgpt-web:/app/data
+    ports:
+      - 127.0.0.1:16380:6080
+    logging: *logging
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 90s
+      retries: 3
+
+  hustrun:
+    image: kurisu-hustrun:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.hustrun
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
+    init: true
+    restart: unless-stopped
+    environment: *hustrun-env
+    tmpfs: *private-archive-masks
+    ports:
+      - 127.0.0.1:16420:8094
+    volumes:
+      - ./data:/app/data
+      - ./secrets/hustrun:/app/secrets/hustrun
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+    stop_grace_period: 30s
+    healthcheck:
+      test: [CMD, python, -m, packages.core.health, hustrun, "30"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3

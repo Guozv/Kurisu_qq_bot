@@ -9,8 +9,9 @@ def test_activation_updates_only_changed_running_roles(tmp_path, monkeypatch):
     manifest.point("old", "earlier")
     for name in ("old", "new"):
         (tmp_path / name).mkdir()
-    a = {r: {"image": r} for r in manifest.ROLES}
-    b = {**a, "qqbot": {"image": "changed"}, "speech": {"image": "optional"}}
+    a = {r: {"image": r, "profiles": [manifest.OPTIONAL[r]] if r in manifest.OPTIONAL else []}
+         for r in manifest.OLD_ROLES}
+    b = {**a, "qqbot": {"image": "changed"}, "speech": {**a["speech"], "image": "optional"}}
     monkeypatch.setattr(manifest, "check", lambda path: a if path.name == "old" else b)
     monkeypatch.setattr(manifest, "active_optional", lambda _: False)
     starts = []
@@ -26,7 +27,7 @@ def test_failed_switch_restores_roles_and_preserves_pointer(tmp_path, monkeypatc
     monkeypatch.setattr(manifest, "STORE", tmp_path)
     monkeypatch.setattr(manifest, "POINTER", tmp_path / "pointers.json")
     manifest.point("old", "earlier")
-    monkeypatch.setattr(manifest, "check", lambda path: {r: path.name if r == "hltv-mcp" else r for r in manifest.ROLES})
+    monkeypatch.setattr(manifest, "check", lambda path: {r: {"image": path.name if r == "hltv-mcp" else r} for r in manifest.OLD_ROLES})
     calls = []
 
     def start(path, roles):

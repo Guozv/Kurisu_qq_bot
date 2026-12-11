@@ -22,6 +22,10 @@ LOGIN_PHASES = {"ready", "offline", "waiting_qrcode", "reconnecting", "quick_log
                 "logging_in", "initializing", "qrcode_scanned", "generating_qrcode"}
 NATIVE_PROGRESS = LOGIN_PHASES - {"ready", "offline", "waiting_qrcode"}
 SCAN_IN_PROGRESS = {"qrcode_scanned", "initializing", "logging_in"}
+ONEBOT_PROBE_REASONS = {
+    "qq_offline", "onebot_timeout", "onebot_connection_failed", "onebot_request_rejected",
+    "invalid_onebot_response", "diagnostics_unavailable", "probe_configuration_error",
+}
 
 
 def can_manually_recover(status, login_phase):
@@ -294,7 +298,47 @@ class HostProbe:
             # Never attach exception messages, response bodies or raw subprocess output.
             return Probe("unknown", "probe_failed")
 
+    async def _onebot_only_sample(self):
+        """Observe the configured OneBot endpoint without using a native recovery adapter."""
+        onebot = await self._onebot()
+        status = onebot.get("status") if onebot else None
+        reason = onebot.get("reason") if onebot else None
+        heartbeat = self.db.get_state("diagnostics", "last_transport_event", {})
+        stamp = _timestamp(heartbeat.get("at")) if isinstance(heartbeat, dict) else None
+        delta = self.clock() - stamp if stamp is not None else None
+        age = max(0, delta) if delta is not None and delta >= -5 else None
+        ready = status == "online" and onebot.get("ready") is True
+        account_matches = None
+        if ready or status == "transport_stale":
+            account_matches = True
+        elif status == "wrong_account":
+            account_matches = False
+        details = {"onebot_available": onebot is not None, "onebot_status": status,
+                   "heartbeat_age_seconds": age, "account_matches": account_matches,
+                   "onebot_online": account_matches is True}
+        # Unverified and offline OneBot statuses cannot diagnose a native QR/login
+        # problem or warrant automated restarts on this selected backend.
+        if status == "wrong_account":
+            return Probe("wrong_account", "account_mismatch", details=details)
+        if ready and age is not None and age <= 90:
+            return Probe("online", "qq_online", source_at=stamp, details=details)
+        if ready or status == "transport_stale":
+            return Probe("unknown", "heartbeat_stale", source_at=stamp if age is not None else None, details=details)
+        if status == "network_unresponsive":
+            return Probe("unknown", "qq_network_timeout", details=details)
+        if status == "network_unverified":
+            return Probe("unknown", "qq_network_check_pending" if reason == "qq_network_check_pending"
+                         else "qq_network_unverified", details=details)
+        if status == "not_configured":
+            return Probe("unknown", "onebot_not_configured", details=details)
+        if status == "onebot_unreachable":
+            return Probe("unknown", reason if isinstance(reason, str) and reason in ONEBOT_PROBE_REASONS
+                         else "onebot_connection_failed", details=details)
+        return Probe("unknown", "onebot_probe_unavailable", details=details)
+
     async def _sample(self):
+        if getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet":
+            return await self._onebot_only_sample()
         results = await asyncio.gather(self._containers(), self._webui(), self._onebot(), return_exceptions=True)
         containers = results[0] if isinstance(results[0], dict) else None
         webui, webui_error = results[1] if isinstance(results[1], tuple) else (None, "webui_unreachable")
@@ -401,6 +445,8 @@ class HostProbe:
     async def restart(self, service: str, *, manual_id=None) -> bool:
         if service not in {"qqbot", "napcat"}:
             raise ValueError("Only project qqbot or napcat may be restarted")
+        if getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet":
+            return False
         lock = None
         locked = False
         try:

@@ -97,9 +97,16 @@ async def run(root, *, once=False, observe_only=False):
     settings = Settings()
     db = Database(settings.database_path)
     adapter = HostProbe(root, db, settings)
+    native_login = settings.qq_protocol_backend == "napcat"
     mail = MailDispatcher(db, root / "secrets" / "qq-alert-mail.env",
-                          qr_provider=LoginQRProvider(root, db, settings))
-    controller = RecoveryController(db, adapter, mail, recovery_enabled=not (observe_only or once))
+                          qr_provider=LoginQRProvider(root, db, settings) if native_login else None)
+    if not native_login:
+        with db.transaction() as conn:
+            conn.execute("UPDATE qq_mail_outbox SET status='cancelled',last_error='backend_changed',updated_at=? "
+                         "WHERE kind='reauth_required' AND status='pending'", (time.time(),))
+            # Keep existing NapCat QR requests for rollback. NeroNet does not dispatch them.
+    controller = RecoveryController(db, adapter, mail, recovery_enabled=not (observe_only or once),
+                                    native_login=native_login)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -124,7 +131,8 @@ async def run(root, *, once=False, observe_only=False):
                     mail.enqueue(request["id"], "test", "Kurisu QQ Bot 独立邮件告警测试。此邮件不依赖 QQ 登录状态。")
                     db.set_state("qq_supervisor", "last_mail_test_id", request["id"])
                 qr_request = db.get_state("qq_supervisor", "qr_mail_request", {})
-                if qr_request.get("id") and qr_request["id"] != db.get_state("qq_supervisor", "last_qr_mail_request_id"):
+                if (native_login and qr_request.get("id")
+                        and qr_request["id"] != db.get_state("qq_supervisor", "last_qr_mail_request_id")):
                     mail.enqueue(qr_request["id"], "reauth_required", "请用机器人 QQ 扫描邮件中的登录二维码并在手机确认。")
                     db.set_state("qq_supervisor", "last_qr_mail_request_id", qr_request["id"])
                 result = await mail.tick()
@@ -179,6 +187,8 @@ def main():
     if args.status or args.report or args.mail_test or args.login_qr_mail:
         db = Database(Settings().database_path)
         if args.login_qr_mail:
+            if Settings().qq_protocol_backend == "neronet":
+                raise SystemExit("NeroNet mode does not use NapCat QR emails. Please sign in in the QQ client.")
             db.set_state("qq_supervisor", "qr_mail_request", {"id": "qr-" + uuid.uuid4().hex, "at": time.time()})
             print("Login QR email queued; it will be cancelled if QQ is already online.")
         elif args.mail_test:

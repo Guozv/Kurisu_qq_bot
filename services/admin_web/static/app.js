@@ -8,6 +8,7 @@ let lastStatus = null;
 let qrRequestPending = false;
 let recoverPending = false;
 let qrExpiryTimer = null;
+let nextNeroNetQr = 0;
 
 const states = {
   online: "在线",
@@ -56,11 +57,12 @@ function clearQr() {
   qrExpiryTimer = null;
   element("qr-container").hidden = true;
   element("qr-image").removeAttribute("src");
-  element("qr-placeholder").hidden = false;
+  element("qr-placeholder").hidden = lastStatus?.protocol_backend === "neronet" && !lastStatus?.qr_available;
 }
 
 function showLogin() {
   authenticated = false;
+  nextNeroNetQr = 0;
   csrfToken = "";
   lastStatus = null;
   clearQr();
@@ -117,7 +119,7 @@ async function request(path, options = {}) {
           typeof failure.detail === "string" && failure.detail.length <= 200
             ? failure.detail
             : "暂时无法获取二维码，请稍后刷新并查看连接状态。";
-        throw new Error(message);
+        throw Object.assign(new Error(message), {status: response.status});
       }
       throw new Error("管理服务暂时不可用，请稍后重试。");
     }
@@ -197,13 +199,25 @@ function renderIncidents(incidents) {
 
 function renderStatus(data) {
   lastStatus = data;
+  const neronet = data.protocol_backend === "neronet";
+  for (const control of document.querySelectorAll("[data-native-login]")) {
+    if (control.id !== "qr-placeholder" || element("qr-container").hidden || neronet)
+      control.hidden = neronet;
+  }
+  element("neronet-login-note").hidden = !neronet || data.ready || data.qr_available;
+  if (neronet) {
+    element("refresh-qr").hidden = !data.qr_available;
+    element("qr-placeholder").hidden = !data.qr_available || !element("qr-container").hidden;
+  }
+  element("qr-title").textContent = neronet ? "NeroNet 连接" : "QQ 登录与重连";
   const supervisor = data.supervisor || {};
   const status = data.ready
     ? "online"
     : data.status || supervisor.status || "unknown";
-  const needsLogin =
-    status === "reauth_required" || status === "session_invalidated" || data.login_phase === "waiting_qrcode";
-  const generatingQr = data.login_phase === "generating_qrcode";
+  const needsLogin = neronet ? data.qr_available === true : (
+    status === "reauth_required" || status === "session_invalidated" || data.login_phase === "waiting_qrcode"
+  );
+  const generatingQr = !neronet && data.login_phase === "generating_qrcode";
   const networkUnresponsive = !data.ready && data.reason === "qq_network_timeout";
   const online = data.ready === true;
   const qqLoggedIn = online || status === "online";
@@ -243,7 +257,9 @@ function renderStatus(data) {
       ? "需要手机确认"
       : states[status] || "检查连接中";
   badge.className = `badge ${qqLoggedIn ? "online" : warning ? "warning" : ""}`;
-  element("login-description").textContent = online
+  element("login-description").textContent = neronet
+    ? (online ? "NeroNet 已连接，聊天与后台通知可继续收发。" : needsLogin ? `请用机器人 QQ ${data.bot_qq || ""} 扫描下方二维码，并在手机确认登录。` : "尚未确认 NeroNet 可以收发消息，请检查 QQ 登录和 OneBot 连接。")
+    : online
     ? "QQ 已登录，聊天与后台通知可继续收发。"
     : qqLoggedIn
       ? "QQ 已登录，正在等待机器人消息连接恢复。"
@@ -261,9 +277,10 @@ function renderStatus(data) {
     : canRequestQr ? "需要登录时，点击下方按钮获取二维码" : "当前状态无法获取二维码";
   const recovery = data.manual_recovery || {};
   const recovering = recoverPending || recovery.status === 'running';
-  element('recover-qq').disabled = recovering || data.recovery_available !== true;
+  element('recover-qq').disabled = neronet || recovering || data.recovery_available !== true;
   element('recover-qq').textContent = recovering ? '正在恢复 QQ 连接端…' : '恢复 QQ 连接端（可能需要重新扫码）';
-  if(recovery.status) showMessage('recover-message', recovery.status === 'running' ? '正在重启连接端，请勿重复操作。' :
+  if(neronet) showMessage('recover-message', '');
+  else if(recovery.status) showMessage('recover-message', recovery.status === 'running' ? '正在重启连接端，请勿重复操作。' :
     recovery.status === 'completed' ? '上次恢复操作完成于 '+dateTime(recovery.finished_at)+'。当前是否可用请查看连接状态；需要登录时请获取二维码。' :
     '上次恢复未确认成功，请核对当前连接状态。恢复不会自动重复执行。');
   element("refresh-qr").disabled = !canRequestQr || qrRequestPending || recovering;
@@ -272,7 +289,8 @@ function renderStatus(data) {
     : qrRequestPending
       ? "正在获取二维码…"
       : "获取 / 刷新登录二维码";
-  if (qqLoggedIn) {
+  if (qqLoggedIn || (neronet && !canRequestQr)) {
+    nextNeroNetQr = 0;
     clearQr();
     showMessage("qr-message", "");
   }
@@ -298,7 +316,14 @@ async function refreshStatus() {
     if (!authenticated) return;
     renderStatus(data);
     showMessage("dashboard-error", "");
+    if (data.protocol_backend === "neronet" && data.qr_available && element("qr-container").hidden &&
+        Date.now() >= nextNeroNetQr) void loadQr(false);
   } catch (error) {
+    if (lastStatus?.protocol_backend === "neronet") {
+      lastStatus = {...lastStatus, qr_available: false};
+      clearQr();
+      element("refresh-qr").hidden = true;
+    }
     if (authenticated)
       showMessage(
         "dashboard-error",
@@ -345,17 +370,36 @@ element("logout").addEventListener("click", async () => {
   }
 });
 
-element("refresh-qr").addEventListener("click", async () => {
-  if (qrRequestPending || !authenticated || lastStatus?.qr_available === false || recoverPending) return;
+async function loadQr(manual) {
+  if (qrRequestPending || !authenticated || lastStatus?.ready || lastStatus?.qr_available === false ||
+      recoverPending || (!manual && document.hidden)) return;
+  const neronet = lastStatus?.protocol_backend === "neronet";
+  const session = csrfToken;
+  if (neronet) nextNeroNetQr = Date.now() + 15000;
   qrRequestPending = true;
   element("refresh-qr").disabled = true;
   element("refresh-qr").textContent = "正在获取二维码…";
   showMessage("qr-message", "");
   clearQr();
   try {
-    const response = await request("/api/login-qr", { method: "POST" });
-    const data = await response.json();
-    const imageResponse = await request(`/api/login-qr.png?t=${Date.now()}`);
+    let imageResponse;
+    let data = {};
+    if (neronet && !manual) {
+      try {
+        imageResponse = await request("/api/login-qr.png");
+      } catch (error) {
+        if (error.status !== 404 || !authenticated || csrfToken !== session ||
+            !lastStatus?.qr_available || document.hidden) throw error;
+        imageResponse = await request("/api/login-qr", { method: "POST" });
+      }
+    } else {
+      const response = await request("/api/login-qr", { method: "POST" });
+      if (neronet) imageResponse = response;
+      else {
+        data = await response.json();
+        imageResponse = await request("/api/login-qr.png");
+      }
+    }
     const blob = await imageResponse.blob();
     const imageData = await new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -364,23 +408,29 @@ element("refresh-qr").addEventListener("click", async () => {
         reject(new Error("二维码图片读取失败，请重新获取。"));
       reader.readAsDataURL(blob);
     });
-    if (!authenticated || lastStatus?.ready || lastStatus?.status === "online")
+    if (!authenticated || csrfToken !== session || lastStatus?.ready || lastStatus?.status === "online" ||
+        (neronet && !lastStatus?.qr_available))
       return;
     element("qr-image").src = imageData;
     element("qr-placeholder").hidden = true;
     element("qr-container").hidden = false;
     element("qr-created").textContent =
-      `生成于 ${dateTime(data.generated_at || Date.now() / 1000)} · 请及时扫码`;
+      neronet ? "QQ 当前登录二维码 · 请及时扫码"
+        : `生成于 ${dateTime(data.generated_at || Date.now() / 1000)} · 请及时扫码`;
     showMessage(
       "qr-message",
       "请用机器人账号扫码，并在手机确认。登录成功后页面会自动更新。",
     );
     qrExpiryTimer = window.setTimeout(() => {
       clearQr();
-      showMessage("qr-message", "二维码已过期，请点击上方按钮重新获取。");
-    }, 120000);
+      if (neronet) {
+        showMessage("qr-message", "正在核对二维码状态…");
+        void refreshStatus();
+      } else showMessage("qr-message", "二维码已过期，请点击上方按钮重新获取。");
+    }, neronet ? 25000 : Math.max(0, (data.expires_at - Date.now() / 1000) * 1000));
   } catch (error) {
-    if (authenticated) showMessage("qr-message", error.message);
+    if (authenticated && csrfToken === session && (!neronet || lastStatus?.qr_available))
+      showMessage("qr-message", error.message);
   } finally {
     qrRequestPending = false;
     const qqLoggedIn = lastStatus?.ready || lastStatus?.status === "online";
@@ -388,9 +438,10 @@ element("refresh-qr").addEventListener("click", async () => {
     element("refresh-qr").textContent = qqLoggedIn
       ? "QQ 已登录"
       : "获取 / 刷新登录二维码";
-    await refreshStatus();
+    if (manual) await refreshStatus();
   }
-});
+}
+element("refresh-qr").addEventListener("click", () => loadQr(true));
 
 async function initialize() {
   try {
@@ -409,7 +460,12 @@ async function initialize() {
   }
 }
 
-window.setInterval(refreshStatus, 15000);
+let nextStatusPoll = 0;
+window.setInterval(() => {
+  if (!authenticated || document.hidden || Date.now() < nextStatusPoll) return;
+  nextStatusPoll = Date.now() + (lastStatus?.protocol_backend === "neronet" && lastStatus.qr_available ? 5000 : 15000);
+  void refreshStatus();
+}, 5000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refreshStatus();
 });
@@ -474,7 +530,7 @@ element('sports-feature').onclick=async()=>{
 
 // Explicit administrator action; never follows a polling failure automatically.
 element('recover-qq').addEventListener('click', async () => {
-  if(recoverPending || !authenticated || lastStatus?.recovery_available !== true) return;
+  if(recoverPending || !authenticated || lastStatus?.protocol_backend === "neronet" || lastStatus?.recovery_available !== true) return;
   recoverPending=true; element('recover-qq').disabled=true; clearQr();
   showMessage('recover-message','正在提交恢复请求…');
   try {

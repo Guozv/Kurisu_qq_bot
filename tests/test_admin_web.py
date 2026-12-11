@@ -535,3 +535,98 @@ async def test_manual_recovery_route_requires_admin_origin_and_csrf(web):
         response=await client.post('/api/recover-qq',headers={'Origin':ORIGIN,'X-CSRF-Token':csrf})
         assert response.status_code==200 and response.json()['status']=='running'
     assert calls==['explicit']
+
+class _NeroNetQR:
+    def __init__(self):
+        self.is_waiting = True
+        self.expired = False
+        self.failed = False
+        self.wait_calls = 0
+        self.actions = []
+
+    async def waiting(self):
+        self.wait_calls += 1
+        return self.is_waiting
+
+    async def capture(self, *, refresh=False):
+        self.actions.append(refresh)
+        if not self.is_waiting:
+            raise QrUnavailable("qr_stale")
+        if self.failed:
+            raise QrUnavailable("qr_timeout")
+        if self.expired:
+            if not refresh:
+                raise QrUnavailable("qr_generating")
+            self.expired = False
+            return PNG + b"new"
+        return PNG
+
+
+def _neronet_web(tmp_path, kind):
+    clock, qr, probe = Clock(), _NeroNetQR(), FakeProbe()
+    probe.kind = kind
+    settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, qq_protocol_backend="neronet")
+    db = Database(settings.database_path)
+    backend = AdminBackend(tmp_path, settings, db, probe=probe, neronet_qr=qr, clock=clock)
+    app = create_app(tmp_path, AdminConfig(ORIGIN, ENCODED), settings=settings, backend=backend, clock=clock)
+    return app, qr, probe, clock
+
+
+@pytest.mark.parametrize("kind", ["online", "wrong_account", "unknown"])
+async def test_neronet_online_or_unconfirmed_does_not_capture(tmp_path, kind):
+    app, qr, _, _ = _neronet_web(tmp_path, kind)
+    qr.is_waiting = False
+    async with client_for(app) as client:
+        csrf = await login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        status = (await client.get("/api/status")).json()
+        assert status["ready"] == (kind == "online")
+        assert not status["qr_available"] and status["login_phase"] == "unknown"
+        assert (await client.get("/api/login-qr.png")).status_code == 404
+        assert (await client.post("/api/login-qr", headers=headers)).status_code == 409
+        assert (await client.post("/api/recover-qq", headers=headers)).status_code == 409
+    assert not qr.actions and qr.wait_calls == int(kind == "unknown")
+
+
+async def test_neronet_waiting_expiration_rate_limit_and_online_transition(tmp_path):
+    app, qr, probe, clock = _neronet_web(tmp_path, "unknown")
+    async with client_for(app) as client:
+        assert (await client.get("/api/login-qr.png")).status_code == 401
+        assert (await client.post("/api/login-qr", headers={"Origin": ORIGIN})).status_code == 401
+        csrf = await login(client)
+        assert (await client.post("/api/login-qr", headers={"Origin": ORIGIN})).status_code == 403
+        assert (await client.post("/api/login-qr", headers={"Origin": "https://wrong.test",
+                                                            "X-CSRF-Token": csrf})).status_code == 403
+        assert qr.actions == [] and qr.wait_calls == 0
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        assert (await client.get("/api/status")).json()["qr_available"]
+        image = await client.get("/api/login-qr.png")
+        assert image.content == PNG and image.headers["cache-control"] == "no-store"
+        qr.expired = True
+        assert (await client.get("/api/login-qr.png")).status_code == 404
+        assert qr.expired
+        new = await client.post("/api/login-qr", headers=headers)
+        assert new.content == PNG + b"new" and new.headers["cache-control"] == "no-store"
+        assert new.headers["content-type"] == "image/png"
+        assert (await client.post("/api/login-qr", headers=headers)).status_code == 429
+        probe.kind = "online"
+        clock.now += 6
+        assert not (await client.get("/api/status")).json()["qr_available"]
+        assert (await client.get("/api/login-qr.png")).status_code == 404
+    assert qr.actions == [False, False, True]
+
+
+async def test_neronet_failed_capture_and_live_state_race_are_safe(tmp_path):
+    app, qr, _, clock = _neronet_web(tmp_path, "unknown")
+    async with client_for(app) as client:
+        csrf = await login(client)
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        assert (await client.get("/api/status")).json()["qr_available"]
+        qr.failed = True
+        failure = await client.post("/api/login-qr", headers=headers)
+        assert failure.status_code == 409 and "SSH" in failure.json()["detail"]
+        qr.is_waiting = False
+        raced = await client.get("/api/login-qr.png")
+        assert raced.status_code == 404 and "暂停取码" in raced.json()["detail"]
+        clock.now += 6
+        assert not (await client.get("/api/status")).json()["qr_available"]

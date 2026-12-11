@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     allowed_groups: str = ""
     timezone: str = "Asia/Hong_Kong"
     onebot_access_token: SecretStr = SecretStr("")
+    qq_protocol_backend: Literal["napcat", "neronet"] = "napcat"
     napcat_http_url: str = "http://napcat:5700"
     llm_base_url: str = ""
     llm_api_key: SecretStr = SecretStr("")

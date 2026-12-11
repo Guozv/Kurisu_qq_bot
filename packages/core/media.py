@@ -214,6 +214,11 @@ class MediaService:
                 pass
         if data.get("base64"):
             return _decode_base64(data["base64"], limit), ""
+        file_value = data.get("file")
+        if (action == "get_image" and getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet"
+                and isinstance(file_value, str) and file_value.startswith("base64://")):
+            # NeroNet returns image bytes inline under `file`, never open a path.
+            return _decode_base64(file_value, limit), ""
         for key in ("url", "file"):
             candidate = data.get(key)
             if isinstance(candidate, str) and candidate.startswith(("http://", "https://")):

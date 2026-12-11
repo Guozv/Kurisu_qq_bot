@@ -49,6 +49,8 @@ async def test_real_host_probe_releases_reauth_latch_then_only_recovers_qqbot(tm
         if "restart" in args:
             restarts.append(args[-1])
             return CommandResult(0)
+        if args[:2] == ["docker", "inspect"]:
+            return CommandResult(0, "2026-01-01T00:00:00Z 0 false")
         if "logs" in args:
             return CommandResult(0, "")
         if args[:2] == ["docker", "exec"]:
@@ -88,6 +90,8 @@ async def test_real_host_probe_releases_reauth_latch_then_only_recovers_qqbot(tm
     await step(179)
     assert restarts == []
     await step(180)
+    assert controller.action_task is not None
+    await asyncio.wait_for(controller.action_task, timeout=1)
     assert restarts == ["qqbot"]
 
     db.set_state("diagnostics", "last_transport_event", {"at": clock[0]})

@@ -50,10 +50,11 @@ def safe_details(details):
 
 
 class RecoveryController:
-    def __init__(self, db, adapter, mail, *, clock=time.time, policy=None, recovery_enabled=True):
+    def __init__(self, db, adapter, mail, *, clock=time.time, policy=None, recovery_enabled=True, native_login=True):
         self.db, self.adapter, self.mail, self.clock = db, adapter, mail, clock
         self.policy = policy or SupervisorPolicy()
-        self.recovery_enabled = recovery_enabled
+        self.native_login = native_login
+        self.recovery_enabled = recovery_enabled and native_login
         db.execute_script(SCHEMA)
         self.engine = db.get_state("qq_supervisor", "engine", {})
         self.engine.setdefault("failures", 0)
@@ -63,6 +64,9 @@ class RecoveryController:
         self.action_service = None
         self.last_prune = 0
         # A process restart never refunds a consumed recovery attempt.
+        if not self.native_login:
+            for field in ("reauth_latched", "reauth_reason", "blocked_kind", "reauth_pending"):
+                self.engine.pop(field, None)
         if self.engine.pop("pending_action", None):
             self.engine["last_action_result"] = "interrupted_or_unknown"
             self._save_engine()
@@ -121,8 +125,10 @@ class RecoveryController:
                 f"故障时间：{fault_time:%Y-%m-%d %H:%M:%S} UTC+8\n已持续：{elapsed} 秒。\n")
         if kind == "reauth_required":
             text += "当前登录需要重新确认。请用机器人 QQ 扫描邮件中的二维码，再在手机上确认登录。\n"
-        else:
+        elif self.native_login:
             text += "QQ 连接暂时异常，监管服务正在检查并尝试有限恢复；恢复后会另发通知。\n"
+        else:
+            text += "NeroNet 的 OneBot 收发尚未就绪。请核对 QQ 客户端及 NeroNet，仅在客户端要求时重新登录。\n"
         self.mail.enqueue(incident, kind, text)
 
     async def _drain_action(self, now):
@@ -222,7 +228,7 @@ class RecoveryController:
         pending = self.engine.get("reauth_pending")
         if pending and not account_online and now - pending["at"] >= self.policy.native_grace:
             self.engine.update(reauth_latched=True, reauth_reason=pending["reason"], blocked_kind="reauth_required")
-        if sample.kind in {"reauth_required", "wrong_account"}:
+        if self.native_login and sample.kind in {"reauth_required", "wrong_account"}:
             self.engine.update(reauth_latched=True, reauth_reason=safe_code(sample.reason), blocked_kind=sample.kind)
         if self.engine.get("reauth_latched"):
             sample = Probe(self.engine.get("blocked_kind", "reauth_required"),
@@ -233,7 +239,7 @@ class RecoveryController:
             return self._publish("suspect", sample.reason, now, probe_status=sample.kind)
         self._update_incident(sample.kind, sample.reason, now)
         age = now - self.engine["first_failure_at"]
-        if sample.kind in {"reauth_required", "wrong_account"}:
+        if self.native_login and sample.kind in {"reauth_required", "wrong_account"}:
             self._alert("reauth_required", sample.reason, now)
         elif age >= self.policy.alert_after:
             self._alert("offline", sample.reason, now)

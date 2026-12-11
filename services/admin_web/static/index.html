@@ -7,7 +7,7 @@
     <meta name="referrer" content="no-referrer" />
     <title>Kurisu · QQ 管理</title>
     <link rel="stylesheet" href="/static/style.css" />
-    <script src="/static/app.js?v=manual-recovery2" defer></script>
+    <script src="/static/app.js?v=onebot-backend1" defer></script>
   </head>
   <body>
     <div class="ambient" aria-hidden="true"></div>
@@ -123,7 +123,10 @@
               <span id="login-badge" class="badge">等待状态</span>
             </div>
             <p id="login-description" class="muted">登录状态将在这里更新。</p>
-            <div id="qr-placeholder" class="qr-placeholder">
+            <p id="neronet-login-note" class="help-note" hidden>
+              仅当确认 QQ 正在等待扫码时，本页才会显示二维码。如果 QQ 窗口需要人工处理，可通过 SSH 隧道检查。
+            </p>
+            <div id="qr-placeholder" class="qr-placeholder" data-native-login hidden>
               <div class="qr-symbol" aria-hidden="true">
                 <span></span><span></span><span></span><span></span>
               </div>
@@ -144,19 +147,20 @@
               id="refresh-qr"
               class="button button-primary button-full"
               type="button"
+              data-native-login hidden
             >
               获取登录二维码
             </button>
             <p id="qr-message" class="qr-message" role="status" hidden></p>
-            <button id="recover-qq" class="button button-full" type="button" disabled>恢复 QQ 连接端（可能需要重新扫码）</button>
-            <p class="muted">仅在连接端异常时使用。会重启本项目QQ连接，保留登录缓存；1分钟内最多人工恢复一次，处理期间禁止重复操作。</p>
+            <button id="recover-qq" class="button button-full" type="button" data-native-login hidden disabled>恢复 QQ 连接端（可能需要重新扫码）</button>
+            <p class="muted" data-native-login hidden>仅在连接端异常时使用。会重启本项目QQ连接，保留登录缓存；1分钟内最多人工恢复一次，处理期间禁止重复操作。</p>
             <p id="recover-message" class="qr-message" role="status" hidden></p>
-            <ol class="scan-steps">
+            <ol class="scan-steps" data-native-login hidden>
               <li>获取二维码</li>
               <li>用机器人 QQ 扫码</li>
               <li>手机确认登录</li>
             </ol>
-            <p class="help-note">
+            <p class="help-note" data-native-login hidden>
               二维码短时有效，过期后可手动刷新。状态每 15 秒自动更新。
             </p>
           </section>

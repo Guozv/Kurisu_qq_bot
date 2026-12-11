@@ -69,30 +69,34 @@ class GroupHistoryClient:
             raise ValueError("A current-bot group scope is required")
         if not self.configured:
             return GroupContext(scope.key)
+        neronet = getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet"
         limit = self.settings.group_context_messages
-        parameters = {"group_id": str(scope.target_id), "count": limit + 1, "reverse_order": True,
-                      "disable_get_url": True, "parse_mult_msg": False, "quick_reply": True}
+        parameters = {"group_id": str(scope.target_id), "count": limit + 1, "reverse_order": True}
+        if not neronet:
+            parameters.update(disable_get_url=True, parse_mult_msg=False, quick_reply=True)
         current_id = _message_id(message_id)
-        if current_id:
-            parameters["message_seq"] = current_id
+        anchor = "message_id" if neronet else "message_seq"
+        if current_id and (not neronet or 0 < int(current_id) <= 2_147_483_647):
+            parameters[anchor] = int(current_id) if neronet else current_id
         try:
             async with asyncio.timeout(8):
                 try:
                     data = await self.napcat.call("get_group_msg_history", parameters)
                 except SendRejected:
-                    if not current_id:
+                    if anchor not in parameters:
                         raise
-                    parameters.pop("message_seq")
+                    parameters.pop(anchor)
                     data = await self.napcat.call("get_group_msg_history", parameters)
             raw = data.get("messages") if isinstance(data, dict) else None
             if not isinstance(raw, list):
                 raise ValueError("Invalid group history response")
-            messages = self._parse(scope, raw, current_id, _timestamp(message_time) or self.clock())
+            messages = self._parse(scope, raw, current_id, _timestamp(message_time) or self.clock(),
+                                   unanchored_neronet=neronet and anchor not in parameters)
             return GroupContext(scope.key, tuple(messages))
         except (TimeoutError, httpx.HTTPError, SendRejected, ValueError, TypeError, KeyError):
             return GroupContext(scope.key, note="本群近期消息暂时无法读取，本轮使用此前保存的群聊问答。")
 
-    def _parse(self, scope, raw, current_id, cutoff_time):
+    def _parse(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False):
         candidates = []
         seen = set()
         # Count is also checked locally when a backend ignores the requested limit.
@@ -118,6 +122,10 @@ class GroupHistoryClient:
         current_index = next((index for index, item in enumerate(candidates) if item["message_id"] == current_id), None)
         if current_index is not None:
             candidates = candidates[:current_index]
+        elif unanchored_neronet:
+            # This backend omits sequence metadata. An unanchored result can
+            # include later messages with an identical whole-second timestamp.
+            candidates = [item for item in candidates if int(item["time"]) < int(cutoff_time)]
         candidates = [item for item in candidates if item["time"] <= cutoff_time]
         reset = self.db.get_state("group_context_reset", scope.key, {})
         reset_index = next((index for index, item in enumerate(candidates)

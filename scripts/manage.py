@@ -262,7 +262,8 @@ async def qq_status():
     db = Database(settings.database_path)
     result = None
     compose = ROOT / "compose.yaml"
-    if compose.is_file() and urlsplit(settings.napcat_http_url).hostname == "napcat":
+    if compose.is_file() and (settings.qq_protocol_backend == "neronet"
+                             or urlsplit(settings.napcat_http_url).hostname == "napcat"):
         result = {"ready": False, "status": "onebot_unreachable", "reason": "container_probe_unavailable",
                   "heartbeat_age_seconds": None}
         try:
@@ -278,7 +279,8 @@ async def qq_status():
                 await process.communicate()
                 raise
             data = json.loads(stdout) if process.returncode == 0 else None
-            statuses = {"online", "wrong_account", "onebot_unreachable", "transport_stale", "not_configured"}
+            statuses = {"online", "wrong_account", "onebot_unreachable", "transport_stale", "not_configured",
+                        "network_unresponsive", "network_unverified"}
             if (isinstance(data, dict) and isinstance(data.get("ready"), bool) and data.get("status") in statuses
                     and isinstance(data.get("reason"), str)
                     and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", data["reason"])):

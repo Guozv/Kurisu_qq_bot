@@ -28,10 +28,14 @@ from services.qq_supervisor.probes import SCAN_IN_PROGRESS, HostProbe, can_manua
 
 from .auth import SESSION_SECONDS, BrowserSessions, LoginBudget, valid_password_hash, verify_password
 from .recovery import ManualRecovery
+from .neronet_qr import NeroNetQR
 
 COOKIE_NAME = "__Host-kurisu_admin"
 STATIC = Path(__file__).with_name("static")
 PUBLIC_INFO = Path(__file__).with_name("public_info")
+NERONET_RECOVERY_NOTE = "NeroNet 不支持从管理页重启 QQ。"
+NERONET_QR_RETRY = "QQ 未显示可扫码的二维码。请稍后重试，必要时通过 SSH 隧道检查 QQ 窗口。"
+NERONET_QR_STALE = "未确认 QQ 正在等待扫码，已暂停取码。"
 
 
 @dataclass(frozen=True)
@@ -75,20 +79,26 @@ class LoginBody(BaseModel):
 
 
 class AdminBackend:
-    def __init__(self, root, settings, db, *, probe=None, qr_provider=None, clock=time.time):
+    def __init__(self, root, settings, db, *, probe=None, qr_provider=None, neronet_qr=None, clock=time.time):
         self.root, self.settings, self.db, self.clock = Path(root), settings, db, clock
+        self.neronet_mode = getattr(settings, "qq_protocol_backend", "napcat") == "neronet"
         self.probe = probe or HostProbe(self.root, db, settings)
-        self.qr_provider = qr_provider or LoginQRProvider(self.root, db, settings)
+        self.qr_provider = None if self.neronet_mode else (qr_provider or LoginQRProvider(self.root, db, settings))
+        self.neronet_qr = (neronet_qr or NeroNetQR()) if self.neronet_mode else None
         self.status_lock, self.qr_lock = asyncio.Lock(), asyncio.Lock()
         self.cached_status, self.checked_at = None, 0
         self.qr, self.last_qr_attempt = None, 0
-        self.recovery = ManualRecovery(db, self.probe, self.status, clock)
+        self.last_neronet_refresh = float("-inf")
+        self.recovery = None if self.neronet_mode else ManualRecovery(db, self.probe, self.status, clock)
+
+    def _manual_status(self):
+        return self.recovery.status() if self.recovery is not None else {}
 
     async def status(self):
         async with self.status_lock:
             now = self.clock()
             if self.cached_status and 0 <= now - self.checked_at < 5:
-                return {**self.cached_status, 'manual_recovery': self.recovery.status()}
+                return {**self.cached_status, 'manual_recovery': self._manual_status()}
             sample = await sample_after_network_check(self.probe)
             sup = supervisor_status(self.db)
             if now - sup.get("at", 0) > 60:
@@ -105,6 +115,7 @@ class AdminBackend:
                 conn.close()
             self.cached_status = {
                 "status": sample.kind, "reason": safe_code(sample.reason), "ready": sample.kind == "online",
+                "protocol_backend": "neronet" if self.neronet_mode else "napcat",
                 "bot_qq": self.settings.bot_qq, "updated_at": now,
                 "heartbeat_age_seconds": sample.details.get("heartbeat_age_seconds"),
                 "supervisor": sup, "incidents": incidents,
@@ -114,8 +125,16 @@ class AdminBackend:
                              "speech": self.settings.speech_enabled},
             }
             phase = sample.details.get("login_phase")
-            self.cached_status["recovery_available"] = can_manually_recover(sample.kind, phase)
-            self.cached_status["qr_available"] = (sample.kind not in {"online", "wrong_account"}
+            if self.neronet_mode:
+                # A failed transport probe alone is never evidence of a login prompt.
+                phase = "waiting_qrcode" if (
+                    sample.kind not in {"online", "wrong_account"}
+                    and sample.details.get("account_matches") is None
+                    and await self.neronet_qr.waiting()
+                ) else None
+            self.cached_status["recovery_available"] = not self.neronet_mode and can_manually_recover(sample.kind, phase)
+            self.cached_status["qr_available"] = (phase == "waiting_qrcode" if self.neronet_mode else
+                                                   sample.kind not in {"online", "wrong_account"}
                                                    and sample.details.get("qq_native_login") is not True
                                                    and phase not in SCAN_IN_PROGRESS)
             self.cached_status["login_phase"] = phase if phase in {
@@ -125,7 +144,24 @@ class AdminBackend:
             self.checked_at = now
             if sample.kind == "online":
                 self.qr = None
-            return {**self.cached_status, 'manual_recovery': self.recovery.status()}
+            return {**self.cached_status, 'manual_recovery': self._manual_status()}
+
+    async def neronet_qr_image(self, *, refresh=False):
+        async with self.qr_lock:
+            current = await self.status()
+            if not current["qr_available"]:
+                raise HTTPException(409 if refresh else 404, NERONET_QR_STALE)
+            if refresh:
+                now = self.clock()
+                if now - self.last_neronet_refresh < 10:
+                    raise HTTPException(429, "请稍等十秒再刷新二维码。")
+                self.last_neronet_refresh = now
+            try:
+                # A second live guard runs inside the helper before capture or click.
+                return await self.neronet_qr.capture(refresh=refresh)
+            except QrUnavailable as exc:
+                detail = NERONET_QR_STALE if exc.reason == "qr_stale" else NERONET_QR_RETRY
+                raise HTTPException(409 if refresh else 404, detail) from None
 
     async def refresh_qr(self):
         async with self.qr_lock:
@@ -168,6 +204,7 @@ class AdminBackend:
 
 def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     settings = settings or Settings()
+    neronet_mode = getattr(settings, "qq_protocol_backend", "napcat") == "neronet"
     backend = backend or AdminBackend(root, settings, Database(settings.database_path))
     sessions, budget = BrowserSessions(clock=clock), LoginBudget()
     origin = config.public_url.rstrip("/")
@@ -210,6 +247,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
             if not csrf.isascii() or not hmac.compare_digest(csrf, session.csrf_token):
                 raise HTTPException(403, "页面验证已失效，请重新登录。")
         return session
+
+    use_neronet = neronet_mode or getattr(backend, "neronet_mode", False)
 
     @app.get("/healthz")
     async def health():
@@ -264,10 +303,14 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
 
     @app.post("/api/login-qr", dependencies=[Depends(authenticated)])
     async def login_qr():
+        if use_neronet:
+            return Response(await backend.neronet_qr_image(refresh=True), media_type="image/png")
         return await backend.refresh_qr()
 
     @app.post('/api/recover-qq', dependencies=[Depends(authenticated)])
     async def recover_qq():
+        if use_neronet:
+            raise HTTPException(409, NERONET_RECOVERY_NOTE)
         backend.checked_at = 0
         result = await backend.recovery.begin()
         backend.qr = None
@@ -276,7 +319,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
 
     @app.get("/api/login-qr.png", dependencies=[Depends(authenticated)])
     async def login_qr_image():
-        return Response(backend.qr_image(), media_type="image/png")
+        png = await backend.neronet_qr_image() if use_neronet else backend.qr_image()
+        return Response(png, media_type="image/png")
 
     from .sports import install
     install(app, root, config, settings, getattr(backend, "db", None) or Database(settings.database_path), admin_auth=authenticated)

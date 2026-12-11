@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const field = (form, name) => $(form).elements.namedItem(name);
 const states = {accepted:'提交成功', invalid:'记录无效', uncertain:'结果待确认，请核对学校记录',
-  sensor_failed:'主记录成功，传感器补传失败', failed:'明确未提交', queued:'排队中', running:'处理中', cancelled:'已取消'};
+  sensor_failed:'提交成功', failed:'明确未提交', queued:'排队中', running:'处理中', cancelled:'已取消'};
 let csrf='', latestMe=null, setupToken='', draft=null, confirming=false, loginId='';
 let stateTimer=null, loginTimer=null, refreshBusy=false, loginBusy=false;
 let jobsPage=1, jobsPages=1, recordsPage=1, recordsPages=1, recordsBusy=false;

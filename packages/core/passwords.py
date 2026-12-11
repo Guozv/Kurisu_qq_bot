@@ -27,3 +27,5 @@ def verify_password(password, encoded):
     _, rounds, salt, expected = encoded.split("$")
     actual = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(rounds)).hex()
     return hmac.compare_digest(actual, expected)
+
+

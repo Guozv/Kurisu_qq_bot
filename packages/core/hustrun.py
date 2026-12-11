@@ -20,11 +20,13 @@ CREATE TABLE IF NOT EXISTS hust_web_failures(bot INTEGER,qq INTEGER,failures INT
 CREATE TABLE IF NOT EXISTS hust_job_reviews(job_id INTEGER PRIMARY KEY,bot INTEGER NOT NULL,qq INTEGER NOT NULL,revision INTEGER NOT NULL,account TEXT NOT NULL,status TEXT NOT NULL,label TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',checked_at REAL NOT NULL);
 """
 ROUTES = {"track": "操场", "stadium": "体育场", "hand": "手绘路线"}
+PENDING_SCHOOL_REVIEW = "提交成功，待学校审核"
 TERMINAL = {
-    "accepted": "提交成功，待学校审核",
+    "accepted": PENDING_SCHOOL_REVIEW,
     "invalid": "记录无效",
     "uncertain": "提交结果待确认，请在校园跑应用检查，该运动日期不会再次提交",
-    "sensor_failed": "主记录成功，传感器补传失败",
+    # The main record was accepted. Keep the internal attachment state distinct.
+    "sensor_failed": PENDING_SCHOOL_REVIEW,
     "failed": "明确未提交，可重新确认",
     "cancelled": "已取消",
     "queued": "排队中",

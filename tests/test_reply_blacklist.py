@@ -37,21 +37,21 @@ def group(text, *, user=901, target=100, addressed=True, bot=800, attachments=()
 
 
 async def test_owner_private_manages_global_and_group_rules(router):
-    assert "全部群" in await router.handle(private("/blacklist add 901"))
-    assert "群 100" in await router.handle(private("/blacklist add 902 100"))
-    listing = await router.handle(private("/blacklist list"))
+    assert "全部群" in await router.handle(private("#blacklist add 901"))
+    assert "群 100" in await router.handle(private("#blacklist add 902 100"))
+    listing = await router.handle(private("#blacklist list"))
     assert "901（全部群）" in listing and "902（群 100）" in listing
-    assert "901" in await router.handle(private("/blacklist list 200"))
-    assert "902" not in await router.handle(private("/blacklist list 200"))
+    assert "901" in await router.handle(private("#blacklist list 200"))
+    assert "902" not in await router.handle(private("#blacklist list 200"))
     assert await router.handle(group("hello", target=100)) is None
     assert await router.handle(group("hello", target=200)) is None
     assert await router.handle(group("hello", user=902, target=100)) is None
     assert await router.handle(group("hello", user=902, target=200)) == "测试回复"
-    assert "已移除" in await router.handle(private("/blacklist remove 901"))
+    assert "已移除" in await router.handle(private("#blacklist remove 901"))
     assert await router.handle(group("hello")) == "测试回复"
 
 
-@pytest.mark.parametrize("text", ["hello", "/ping", "/help", "/reset", "/search test", "/steam", "/bili BV13x41117TL", "/pixiv 1001", "/pid 1001"])
+@pytest.mark.parametrize("text", ["hello", "#ping", "#help", "#reset", "#search test", "#steam", "#bili BV13x41117TL", "#pixiv 1001", "#pid 1001"])
 async def test_blocked_user_never_enters_chat_or_command_handlers(router, text, monkeypatch):
     router.blacklist.add(901)
 
@@ -66,7 +66,7 @@ async def test_blocked_user_never_enters_chat_or_command_handlers(router, text, 
         assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("text", ["/steam", "/bili BV13x41117TL", "/pixiv 1001", "/pid 1001"])
+@pytest.mark.parametrize("text", ["#steam", "#bili BV13x41117TL", "#pixiv 1001", "#pid 1001"])
 async def test_direct_unaddressed_commands_also_respect_blacklist(router, text):
     router.blacklist.add(901, 100)
     assert await router.handle(group(text, addressed=False)) is None
@@ -85,40 +85,40 @@ async def test_blocked_images_and_quoted_messages_are_ignored_before_resolution(
 
 
 async def test_rules_cannot_be_managed_by_nonowner_or_from_group(router):
-    assert await router.handle(private("/blacklist add 902", user=901)) is None
-    assert "仅供主人" in await router.handle(group("/blacklist add 902", user=901))
-    assert "仅供主人" in await router.handle(group("/blacklist add 902", user=900))
+    assert await router.handle(private("#blacklist add 902", user=901)) is None
+    assert "仅供主人" in await router.handle(group("#blacklist add 902", user=901))
+    assert "仅供主人" in await router.handle(group("#blacklist add 902", user=900))
     assert router.blacklist.entries() == []
-    assert "/blacklist" in await router.handle(private("/help"))
-    assert "/blacklist" not in await router.handle(group("/help", user=901))
+    assert "#blacklist" in await router.handle(private("#help"))
+    assert "#blacklist" not in await router.handle(group("#help", user=901))
 
 
 async def test_self_block_in_groups_preserves_owner_private_management(router):
-    assert "屏蔽" in await router.handle(private("/blacklist add 900"))
+    assert "屏蔽" in await router.handle(private("#blacklist add 900"))
     assert await router.handle(group("hello", user=900)) is None
     assert await router.handle(private("hello")) == "测试回复"
-    assert "900" in await router.handle(private("/blacklist list"))
-    assert "移除" in await router.handle(private("/blacklist remove 900"))
+    assert "900" in await router.handle(private("#blacklist list"))
+    assert "移除" in await router.handle(private("#blacklist remove 900"))
     assert await router.handle(group("hello", user=900)) == "测试回复"
 
 
 async def test_global_rule_precedence_and_remove_all_scopes(router):
-    await router.handle(private("/blacklist add 901"))
-    await router.handle(private("/blacklist add 901 100"))
-    assert "全群规则仍生效" in await router.handle(private("/blacklist remove 901 100"))
+    await router.handle(private("#blacklist add 901"))
+    await router.handle(private("#blacklist add 901 100"))
+    assert "全群规则仍生效" in await router.handle(private("#blacklist remove 901 100"))
     assert router.blacklist.blocked(100, 901)
-    await router.handle(private("/blacklist add 901 200"))
-    await router.handle(private("/blacklist remove 901"))
+    await router.handle(private("#blacklist add 901 200"))
+    await router.handle(private("#blacklist remove 901"))
     assert router.blacklist.entries() == []
     assert not router.blacklist.blocked(100, 901)
 
 
 async def test_feature_switch_can_temporarily_disable_and_restore_rules(router):
-    await router.handle(private("/blacklist add 901"))
-    assert await router.handle(group("/ping")) is None
-    await router.handle(private("/feature blacklist off"))
+    await router.handle(private("#blacklist add 901"))
+    assert await router.handle(group("#ping")) is None
+    await router.handle(private("#feature blacklist off"))
     assert await router.handle(group("hello")) == "测试回复"
-    await router.handle(private("/feature blacklist on"))
+    await router.handle(private("#feature blacklist on"))
     assert await router.handle(group("hello")) is None
 
 
@@ -127,17 +127,17 @@ async def test_feature_switch_can_temporarily_disable_and_restore_rules(router):
     "add 901 0", "add 901 -1", "add 901 100 extra", "remove", "list 0", "list 100 extra",
 ])
 async def test_invalid_inputs_do_not_change_rules(router, argument):
-    assert "群聊回复黑名单，由主人私聊管理" in await router.handle(private("/blacklist " + argument))
+    assert "群聊回复黑名单，由主人私聊管理" in await router.handle(private("#blacklist " + argument))
     assert router.blacklist.entries() == []
 
 
 async def test_group_must_be_allowed_before_adding_scoped_rule(router):
-    assert "允许名单" in await router.handle(private("/blacklist add 901 999"))
+    assert "允许名单" in await router.handle(private("#blacklist add 901 999"))
     assert router.blacklist.entries() == []
 
 
 async def test_same_qq_in_other_groups_and_other_qqs_are_independent(router):
-    await router.handle(private("/blacklist add 901 100"))
+    await router.handle(private("#blacklist add 901 100"))
     assert await router.handle(group("hello", target=100, user=901)) is None
     assert await router.handle(group("hello", target=100, user=902)) == "测试回复"
     assert await router.handle(group("hello", target=200, user=901)) == "测试回复"
@@ -151,7 +151,7 @@ async def test_rule_changes_while_request_is_queued_are_rechecked(router):
     await lock.acquire()
     task = asyncio.create_task(router.handle(group("hello")))
     await asyncio.sleep(0)
-    await router.handle(private("/blacklist add 901"))
+    await router.handle(private("#blacklist add 901"))
     lock.release()
     assert await task is None and router.llm.calls == []
 
@@ -167,13 +167,13 @@ async def test_rule_added_during_slow_generation_suppresses_late_reply(router):
     router.llm.complete = slow
     task = asyncio.create_task(router.handle(group("hello")))
     await asyncio.wait_for(entered.wait(), 1)
-    await router.handle(private("/blacklist add 901 100"))
+    await router.handle(private("#blacklist add 901 100"))
     release.set()
     assert await task is None
 
 
 async def test_restart_preserves_rules_and_separates_robot_accounts(router):
-    await router.handle(private("/blacklist add 901 100"))
+    await router.handle(private("#blacklist add 901 100"))
     restarted = Router(router.settings, Database(router.db.path), LLM())
     assert await restarted.handle(group("hello")) is None
     other = GroupReplyBlacklist(router.db, 801)
@@ -221,9 +221,9 @@ async def test_blocklist_added_during_steam_preparation_prevents_enqueue(router)
         return SteamResult("test", [{"title": "test"}])
 
     router.steam.queries.query = slow_query
-    task = asyncio.create_task(router.handle(group("/steam")))
+    task = asyncio.create_task(router.handle(group("#steam")))
     await asyncio.wait_for(entered.wait(), 1)
-    await router.handle(private("/blacklist add 901"))
+    await router.handle(private("#blacklist add 901"))
     release.set()
     assert await task is None
     with router.db.transaction() as conn:

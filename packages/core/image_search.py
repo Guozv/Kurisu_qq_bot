@@ -29,7 +29,7 @@ ERRORS = {
     "disabled": "搜图功能已关闭。",
     "not_configured": "搜图尚未配置 Brave Images API 密钥。",
     "invalid_scope": "当前会话无法使用搜图。",
-    "invalid_query": "请提供不超过 128 字的公开搜索词，例如 /搜图 小熊猫。不要包含账号、密钥或链接。",
+    "invalid_query": "请提供不超过 128 字的公开搜索词，例如 #搜图 小熊猫。不要包含账号、密钥或链接。",
     "unauthorized": "搜图服务授权失败，请检查 Brave API 密钥和图片搜索权限。",
     "balance": "搜图服务额度不足，请检查 Brave API 账户。",
     "busy": "搜图服务请求过多，请稍后再试。",

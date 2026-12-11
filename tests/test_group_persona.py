@@ -185,7 +185,7 @@ async def test_group_persona_preserves_allowlist_trigger_and_private_management_
     assert llm.calls == []
     with db.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM conversations").fetchone()[0] == 0
-    result = await router.handle(Request(800, 901, "group", 100, "/feature gmail off"))
+    result = await router.handle(Request(800, 901, "group", 100, "#feature gmail off"))
     assert "主人" in result and "私聊" in result
     assert db.get_state("features", "gmail") is None
     assert router.groups == [100, 200]

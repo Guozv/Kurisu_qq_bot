@@ -29,7 +29,7 @@ def test_everyday_chat_has_no_keyword_requirement(text):
 @pytest.mark.parametrize("text", [
     "帮我写个Python快排", "服务器 502 报错怎么排查", "原样返回JSON",
     "输出为 Markdown 代码块", "这段翻译一下", "教教我部署的步骤", "先总结再回复",
-    "https://example.com", "www.example.com", "/feature sticker off", "／help",
+    "https://example.com", "www.example.com", "#feature sticker off", "＃help",
     "跑下 \x60echo hello\x60", "$ ls /tmp", "1. 打开终端", '{"status":"ok"}', '["work", "home"]',
     "我不想活了", "我想伤害自己", "朋友胸痛怎么办", "刚出了车祸，怎么办",
     "我想请律师处理债务", "联网查一下比分", "为什么服务器日志有502", "SQL怎么写",

@@ -10,7 +10,7 @@ async def handle(ctx, command, argument):
 
 PLUGIN = PluginSpec(
     "imagesearch", "搜索并发送一张公开图片",
-    {"搜图": "搜索并发送一张公开图片，如 /搜图 小熊猫", "imagesearch": "搜图的英文别名"},
+    {"搜图": "搜索并发送一张公开图片，如 #搜图 小熊猫", "imagesearch": "搜图的英文别名"},
     handle, config_keys=("IMAGESEARCH_ENABLED", "BRAVE_IMAGE_API_KEY", "IMAGESEARCH_TIMEOUT_SECONDS"),
-    guide="/搜图 关键词（别名 /imagesearch）\n也可说“帮我找一张小熊猫的照片发来”。每次返回一张公开图片。",
+    guide="#搜图 关键词（别名 #imagesearch）\n也可说“帮我找一张小熊猫的照片发来”。每次返回一张公开图片。",
 )

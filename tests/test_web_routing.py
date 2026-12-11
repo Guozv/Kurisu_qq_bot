@@ -96,7 +96,7 @@ async def test_allowed_groups_still_use_their_own_api_history(app):
     assert "group-100" not in json.dumps(router.llm.calls[1])
 
 
-@pytest.mark.parametrize("command", ["/web status", "/web on", "/web off", "/web new", f"/web bind {URL}"])
+@pytest.mark.parametrize("command", ["#web status", "#web on", "#web off", "#web new", f"#web bind {URL}"])
 @pytest.mark.parametrize("user_id", [900, 901])
 async def test_web_commands_never_available_in_group(app, command, user_id):
     router, bridge = app
@@ -107,47 +107,47 @@ async def test_web_commands_never_available_in_group(app, command, user_id):
 
 async def test_web_management_and_help_stay_private(app):
     router, bridge = app
-    assert "/web" in await router.handle(req("/help"))
-    group_help = await router.handle(req("/help", kind="group", target_id=100))
-    assert not any(line.startswith("/web ") for line in group_help.splitlines())
-    assert "网页" in await router.handle(req("/status"))
-    assert "已就绪" in await router.handle(req("/web status"))
-    assert "已绑定" in await router.handle(req(f"/web bind {URL}"))
-    assert "新的" in await router.handle(req("/web new"))
-    assert "网页答复" == await router.handle(req("/web result qq-test"))
+    assert "#web" in await router.handle(req("#help"))
+    group_help = await router.handle(req("#help", kind="group", target_id=100))
+    assert not any(line.startswith("#web ") for line in group_help.splitlines())
+    assert "网页" in await router.handle(req("#status"))
+    assert "已就绪" in await router.handle(req("#web status"))
+    assert "已绑定" in await router.handle(req(f"#web bind {URL}"))
+    assert "新的" in await router.handle(req("#web new"))
+    assert "网页答复" == await router.handle(req("#web result qq-test"))
     assert [action for action, _ in bridge.calls] == ["/status", "/bind", "/new", "/result"]
 
 
 async def test_explicit_mode_changes_and_feature_flags(app):
     router, bridge = app
-    assert "切回模型 API" in await router.handle(req("/web off"))
+    assert "切回模型 API" in await router.handle(req("#web off"))
     assert await router.handle(req("first api")) == "API 答复"
-    assert "切换到 ChatGPT 网页" in await router.handle(req("/web on"))
+    assert "切换到 ChatGPT 网页" in await router.handle(req("#web on"))
     assert await router.handle(req("first web")) == "网页答复"
     assert len(bridge.calls) == 1
-    await router.handle(req("/feature web off"))
+    await router.handle(req("#feature web off"))
     assert await router.handle(req("second api")) == "API 答复"
     assert len(bridge.calls) == 1
-    await router.handle(req("/feature web on"))
-    await router.handle(req("/feature chat off"))
+    await router.handle(req("#feature web on"))
+    await router.handle(req("#feature chat off"))
     assert "聊天功能已关闭" in await router.handle(req("do not send"))
     assert len(bridge.calls) == 1
-    assert "已就绪" in await router.handle(req("/web status"))
+    assert "已就绪" in await router.handle(req("#web status"))
 
 
 async def test_default_disabled_still_allows_enabling_through_command(app):
     router, bridge = app
     router.settings.chatgpt_web_enabled = False
     assert not router.web.enabled
-    assert "切换到" in await router.handle(req("/web on"))
+    assert "切换到" in await router.handle(req("#web on"))
     assert router.web.enabled
     assert await router.handle(req("hello")) == "网页答复"
 
 
 async def test_reset_does_not_claim_to_delete_web_history(app):
     router, bridge = app
-    answer = await router.handle(req("/reset"))
-    assert "/web new" in answer and "原网页对话会保留" in answer
+    answer = await router.handle(req("#reset"))
+    assert "#web new" in answer and "原网页对话会保留" in answer
     assert "已清空" not in answer
     assert bridge.calls == []
 
@@ -156,7 +156,7 @@ async def test_natural_ddl_does_not_intercept_web_chat_but_explicit_ddl_works(ap
     router, bridge = app
     assert await router.handle(req("明天交报告，提醒我")) == "网页答复"
     assert "/chat" == bridge.calls[0][0]
-    assert "DDL" in await router.handle(req("/ddl list"))
+    assert "DDL" in await router.handle(req("#ddl list"))
     assert len(bridge.calls) == 1
     assert router.llm.calls == []
 
@@ -183,7 +183,7 @@ async def test_chat_timeout_never_retries_and_gives_recovery_id(app):
     router.web.transport = httpx.MockTransport(handler)
     answer = await router.handle(req("not-replayed", message_id=777))
     expected = web_request_id(800, 900, 777)
-    assert "请勿直接重发" in answer and f"/web result {expected}" in answer
+    assert "请勿直接重发" in answer and f"#web result {expected}" in answer
     assert "private-token" not in answer
     assert len(bridge.calls) == 1 and router.llm.calls == []
 
@@ -201,7 +201,7 @@ async def test_uncertain_manual_intervention_retains_no_resubmit_and_query_id(ap
     answer = await router.handle(req("submitted once", message_id=778))
     assert instruction in answer
     assert "请勿直接重发" in answer
-    assert f"/web result {web_request_id(800, 900, 778)}" in answer
+    assert f"#web result {web_request_id(800, 900, 778)}" in answer
     assert len(bridge.calls) == 1 and router.llm.calls == []
 
 
@@ -239,7 +239,7 @@ async def test_redelivery_uses_stable_request_id(app):
 ])
 async def test_invalid_bind_does_not_make_network_request(app, url):
     router, bridge = app
-    assert "对话链接" in await router.handle(req("/web bind " + url))
+    assert "对话链接" in await router.handle(req("#web bind " + url))
     assert bridge.calls == []
 
 

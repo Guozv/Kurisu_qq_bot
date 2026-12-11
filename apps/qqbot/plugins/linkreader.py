@@ -9,8 +9,8 @@ from packages.core.personas import group_system_prompt, private_system_prompt
 
 
 USAGE = (
-    "网页阅读支持公开链接。私聊可直接发链接，群里可用 /读链接 或 @机器人后发链接。\n"
-    "例如 /读链接 https://example.org 这页在讲什么？\n"
+    "网页阅读支持公开链接。私聊可直接发链接，群里可用 #读链接 或 @机器人后发链接。\n"
+    "例如 #读链接 https://example.org 这页在讲什么？\n"
     "省略问题时概括正文。每次读一个链接，需要登录或依赖网页脚本才能显示正文的页面可能无法读取。"
 )
 READ_POLICY = (

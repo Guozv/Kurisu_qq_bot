@@ -3,9 +3,9 @@ import re
 from apps.qqbot.registry import PluginSpec
 
 USAGE = ("群聊回复黑名单，由主人私聊管理。\n"
-         "/blacklist add QQ号 [群号]\n"
-         "/blacklist remove QQ号 [群号]\n"
-         "/blacklist list [群号]\n"
+         "#blacklist add QQ号 [群号]\n"
+         "#blacklist remove QQ号 [群号]\n"
+         "#blacklist list [群号]\n"
          "添加时省略群号作用于全部群。移除时省略群号清除该QQ的全部规则。")
 
 
@@ -39,16 +39,16 @@ async def handle(ctx, command, argument):
         return USAGE
     if action == "add":
         if group is not None and group not in ctx.allowed_groups:
-            return "请先用 /group allow 群号 将该群加入允许名单。"
+            return "请先用 #group allow 群号 将该群加入允许名单。"
         inserted = ctx.blacklist.add(user, group or 0)
         scope = f"群 {group}" if group else "全部群"
         return f"已在{scope}屏蔽 QQ {user} 的回复。" if inserted else f"QQ {user} 已有对应的黑名单规则。"
     removed = ctx.blacklist.remove(user, group)
     result = f"已移除 QQ {user} 的{('群 ' + str(group)) if group else '全部'}黑名单规则。" if removed else "没有对应的黑名单规则。"
     if group is not None and ctx.blacklist.blocked(group, user):
-        result += f"\n该QQ的全群规则仍生效，使用 /blacklist remove {user} 可清除全部规则。"
+        result += f"\n该QQ的全群规则仍生效，使用 #blacklist remove {user} 可清除全部规则。"
     return result
 
 
-PLUGIN = PluginSpec("blacklist", "群聊回复黑名单", {"blacklist": "添加、移除或查询群聊回复黑名单"},
+PLUGIN = PluginSpec("blacklist", "群聊回复黑名单", {"blacklist": "添加、移除或查询群聊回复黑名单", "黑名单": "群聊回复黑名单"},
                     handle, owner_only=True, private_only=True)

@@ -1,10 +1,10 @@
 from apps.qqbot.registry import PluginSpec
 
 
-HELP = ("ChatGPT 网页桥接：\n/web status — 检查登录和当前对话\n"
-        "/web on — 私聊使用 ChatGPT 网页\n/web off — 私聊切回模型 API\n"
-        "/web new — 新建对话，保留原对话\n/web bind https://chatgpt.com/c/… — 绑定已有对话\n"
-        "/web result 请求编号 — 查询未取回的回复")
+HELP = ("ChatGPT 网页桥接：\n#web status — 检查登录和当前对话\n"
+        "#web on — 私聊使用 ChatGPT 网页\n#web off — 私聊切回模型 API\n"
+        "#web new — 新建对话，保留原对话\n#web bind https://chatgpt.com/c/… — 绑定已有对话\n"
+        "#web result 请求编号 — 查询未取回的回复")
 
 
 async def handle(ctx, command, argument):
@@ -19,7 +19,7 @@ async def handle(ctx, command, argument):
         return HELP
     if action == "on" and not value:
         client.set_enabled(True)
-        return "私聊已切换到 ChatGPT 网页。请用 /web status 检查登录，再用 /web new 或 /web bind 选择对话。"
+        return "私聊已切换到 ChatGPT 网页。请用 #web status 检查登录，再用 #web new 或 #web bind 选择对话。"
     if action == "off" and not value:
         client.set_enabled(False)
         return "网页桥接已关闭，私聊已切回模型 API。"

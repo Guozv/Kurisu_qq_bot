@@ -33,9 +33,9 @@ TERMINAL = {
     "running": "处理中",
 }
 HELP = (
-    "校园跑命令（仅私聊）：\n/hustrun 登录\n/hustrun 上传 [HH:MM或日期 时间] → /hustrun 确认 确认码\n"
-    "/hustrun 状态\n/hustrun 日志 [任务号]\n/hustrun 取消 任务号\n/hustrun 自动 on 10:00 或 on 18:00-20:00；off 关闭\n"
-    "/hustrun 绑定 邀请码\n/hustrun 解绑\n主人：/hustrun 邀请 [备注]、用户、撤销 QQ号"
+    "校园跑命令（仅私聊）：\n#hustrun 登录\n#hustrun 上传 [HH:MM或日期 时间] → #hustrun 确认 确认码\n"
+    "#hustrun 状态\n#hustrun 日志 [任务号]\n#hustrun 取消 任务号\n#hustrun 自动 on 10:00 或 on 18:00-20:00；off 关闭\n"
+    "#hustrun 绑定 邀请码\n#hustrun 解绑\n主人：#hustrun 邀请 [备注]、用户、撤销 QQ号"
 )
 
 
@@ -98,7 +98,7 @@ class HustStore:
     def require(self, qq, conn=None):
         user = self.user(qq, conn)
         if not self.enabled() or not user:
-            raise HustError("校园跑未开启或你尚未绑定，请使用 /hustrun 绑定 邀请码。")
+            raise HustError("校园跑未开启或你尚未绑定，请使用 #hustrun 绑定 邀请码。")
         return user
 
     def capability(self, kind, qq, payload=None, ttl=600, conn=None):
@@ -188,7 +188,7 @@ class HustStore:
                 "INSERT INTO hust_users(bot,qq,label) VALUES(?,?,?) ON CONFLICT(bot,qq) DO UPDATE SET active=1,revision=revision+1,account=NULL,configured=0,auto=0,token_exp=0,label=excluded.label",
                 (self.bot, qq, json.loads(row["payload"]).get("label", "好友")),
             )
-        return "已绑定，请发送 /hustrun 登录。定时上传默认关闭。"
+        return "已绑定，请发送 #hustrun 登录。定时上传默认关闭。"
 
     def revoke(self, qq):
         with self.db.transaction() as c:
@@ -380,7 +380,7 @@ class HustStore:
     def configure_auto(self, qq, value):
         values = value.split()
         if not values or len(values) > 2 or values[0] not in {"on", "off", "随机"}:
-            raise HustError("用法：/hustrun 自动 on 10:00，或 /hustrun 自动 on 18:00-20:00；关闭用 off。")
+            raise HustError("用法：#hustrun 自动 on 10:00，或 #hustrun 自动 on 18:00-20:00；关闭用 off。")
         info = self.set_schedule(qq, values[0] != "off", values[1] if len(values) > 1 else None,
                                  require_random=values[0] == "随机")
         return "定时设置：" + scheduling.describe(info) + "。"
@@ -396,7 +396,7 @@ class HustStore:
             except ValueError as exc:
                 raise HustError(str(exc)) from None
             if require_random and not random:
-                raise HustError("用法：/hustrun 自动 随机 18:00-20:00。")
+                raise HustError("用法：#hustrun 自动 随机 18:00-20:00。")
             on = enabled
             if on and (not user["configured"] or user["token_exp"] <= self.clock()):
                 raise HustError("请先网页登录并确认个人参数。")
@@ -538,7 +538,7 @@ class HustStore:
                     + "\n长期入口：" + self.s.hustrun_public_url.rstrip("/") + "/sports/，使用QQ号与独立网页密码登录；首次设置请在个人网页或联系管理员操作。")
         if cmd == "邀请":
             return (
-                "邀请码（24小时单次有效）：" + self.invite(qq, tail) + "\n对方私聊发送 /hustrun 绑定 邀请码"
+                "邀请码（24小时单次有效）：" + self.invite(qq, tail) + "\n对方私聊发送 #hustrun 绑定 邀请码"
             )
         if cmd == "用户":
             if qq != self.s.owner_qq:
@@ -550,11 +550,11 @@ class HustStore:
                 )
         if cmd == "撤销":
             if qq != self.s.owner_qq or not tail.isdigit() or int(tail) == self.s.owner_qq:
-                raise HustError("用法：/hustrun 撤销 好友QQ号")
+                raise HustError("用法：#hustrun 撤销 好友QQ号")
             self.revoke(int(tail))
             return "已撤销授权。"
         if cmd == "解绑":
-            return "确认移除凭据和定时：/hustrun 确认解绑 " + self.capability("unbind", qq, ttl=120)
+            return "确认移除凭据和定时：#hustrun 确认解绑 " + self.capability("unbind", qq, ttl=120)
         if cmd == "确认解绑":
             with self.db.transaction() as c:
                 self.consume(tail, "unbind", c, qq)
@@ -564,7 +564,7 @@ class HustStore:
             draft = self.preview_upload(qq, tail)
             ending = (f"\n运动结束时间：{draft['end_time']}（北京时间）；确认后立即上传，按运动日期检查已有记录。" if draft["end_time"] else "")
             return (f"账号 {draft['account']}，提交日 {draft['submission_day']}（北京时间），{draft['route_label']}，{draft['distance']}米。"
-                    + ending + "\n两分钟内确认：/hustrun 确认 " + draft["confirmation"])
+                    + ending + "\n两分钟内确认：#hustrun 确认 " + draft["confirmation"])
         if cmd == "确认":
             return f"校园跑任务 #{self.confirm_upload(qq, tail)} 已排队。"
         if cmd == "自动":

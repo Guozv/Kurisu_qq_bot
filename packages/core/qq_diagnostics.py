@@ -4,6 +4,8 @@ import time
 from nonebot.adapters.onebot.v11 import MessageEvent
 from pydantic import ValidationError
 
+from packages.core.qq_commands import split_command
+
 
 POST_TYPES = {"message", "message_sent", "request", "notice", "meta_event"}
 MESSAGE_TYPES = {"private", "group"}
@@ -40,7 +42,9 @@ def _command(event):
         text = getattr(event, "raw_message", "")
     if not isinstance(text, str):
         return "other"
-    command = text.strip().lstrip("/").split(maxsplit=1)[0] if text.strip() else ""
+    command, _ = split_command(text)
+    if text.casefold().split(maxsplit=1)[:1] == ["-help"]:
+        command = "help"
     return command if command in COMMANDS else "other"
 
 

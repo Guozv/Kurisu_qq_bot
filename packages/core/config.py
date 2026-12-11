@@ -91,7 +91,7 @@ class Settings(BaseSettings):
     steam_currency: str = "CNY"
     steam_popular_limit: int = Field(default=500, ge=1, le=500)
     steam_min_discount: int = Field(default=30, ge=0, le=100)
-    # Scheduled bulletins stay off by default: Steam only answers /steam queries
+    # Scheduled bulletins stay off by default: Steam only answers #steam queries
     # unless the owner opts back in to the daily digest and new-low alerts.
     steam_auto_push: bool = False
     steam_digest_hour: int = Field(default=19, ge=0, le=23)

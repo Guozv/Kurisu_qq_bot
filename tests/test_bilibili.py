@@ -100,19 +100,19 @@ def test_invalid_or_ambiguous_sources_rejected(source):
 async def test_direct_group_entry_help_switch_and_scope(setup):
     settings, db, jobs = setup
     router = Router(settings, db)
-    accepted = await router.handle(request(f"/bili {BV}", kind="group", target=100, user=901))
+    accepted = await router.handle(request(f"#bili {BV}", kind="group", target=100, user=901))
     assert "任务 #1" in accepted
     assert jobs.get(1)["scope"] == "800:group:100"
-    assert "/bili" in await router.handle(request("/help", kind="group", target=100, user=901, addressed=True))
-    for req in (request(f"/bili {BV}", user=901), request(f"/bili {BV}", bot=801),
-                request(f"/bili {BV}", kind="group", target=999, user=901),
+    assert "#bili" in await router.handle(request("#help", kind="group", target=100, user=901, addressed=True))
+    for req in (request(f"#bili {BV}", user=901), request(f"#bili {BV}", bot=801),
+                request(f"#bili {BV}", kind="group", target=999, user=901),
                 request(f"/bilibilix {BV}", kind="group", target=100, user=901),
                 request(BV, kind="group", target=100, user=901)):
         assert await router.handle(req) is None
-    assert "未找到" in await router.handle(request("/bili 状态 1", kind="group", target=200, user=901))
-    assert "关闭" in await router.handle(request("/feature bili off"))
-    assert "关闭" in await router.handle(request(f"/bili {BV}", kind="group", target=100, user=901))
-    assert "开启" in await router.handle(request("/feature bili on"))
+    assert "未找到" in await router.handle(request("#bili 状态 1", kind="group", target=200, user=901))
+    assert "关闭" in await router.handle(request("#feature bili off"))
+    assert "关闭" in await router.handle(request(f"#bili {BV}", kind="group", target=100, user=901))
+    assert "开启" in await router.handle(request("#feature bili on"))
 
 
 def test_job_dedup_limits_and_cancel_permissions(setup):

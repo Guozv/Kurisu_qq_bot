@@ -43,14 +43,14 @@ async def test_routing_obeys_group_membership_blacklist_and_switch(tmp_path):
     def request(text, *, user=901, group=101, addressed=False):
         return Request(800, user, "group", group, text, addressed=addressed)
 
-    assert await router.handle(request("/搜图 小熊猫", group=999)) is None
-    assert await router.handle(request("/imagesearch panda", user=902, group=102)) is None
+    assert await router.handle(request("#搜图 小熊猫", group=999)) is None
+    assert await router.handle(request("#imagesearch panda", user=902, group=102)) is None
     assert await router.handle(request("帮我找一张小熊猫的照片发来")) is None
-    for text, addressed in (("/搜图 小熊猫", False), ("帮我找一张小熊猫的照片发来", True)):
+    for text, addressed in (("#搜图 小熊猫", False), ("帮我找一张小熊猫的照片发来", True)):
         assert isinstance(await router.handle(request(text, addressed=addressed)), MediaReply)
         router.image_search.reply.assert_awaited_with(ConversationScope(800, "group", 101), "小熊猫")
     db.set_state("features", "imagesearch", False)
-    assert await router.handle(request("/搜图 小熊猫")) == "该功能已关闭。"
+    assert await router.handle(request("#搜图 小熊猫")) == "该功能已关闭。"
     assert await router.handle(request("帮我找一张小熊猫的照片发来", addressed=True)) == ERRORS["disabled"]
     assert router.image_search.reply.await_count == 2
 

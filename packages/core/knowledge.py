@@ -25,6 +25,7 @@ from packages.core.hltv_mcp_client import has_tool_records, tool_supports_outloo
 from packages.core.link_intent import LinkIntentError, normalize_link_url
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.llm import LLMUnavailable
+from packages.core.qq_commands import retired_search_command
 from packages.core.search_evidence import (
     NAME_POLICY,
     VOLATILE,
@@ -305,7 +306,8 @@ class KnowledgeTurn:
         self.private_fragments = ()
         self.context = tuple(v[:700] for v in context if isinstance(v, str))
         self.allowed = not (
-            network_forbidden(question) or LOCAL_EDIT.search(question) or PRIVATE_SUBJECT.search(question)
+            retired_search_command(question) or network_forbidden(question)
+            or LOCAL_EDIT.search(question) or PRIVATE_SUBJECT.search(question)
         )
         self.local_only = bool(LOCAL_RECORD.search(question))
         self.social = simple_chat(question)

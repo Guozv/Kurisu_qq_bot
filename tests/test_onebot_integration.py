@@ -83,9 +83,9 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
                         segments = packet["params"]["message"]
                         return segments if return_segments else "".join(s["data"].get("text", "") for s in segments)
 
-            await event("/help")
+            await event("#help")
             segments = await reply(return_segments=True)
-            assert "/ddl" in "".join(s["data"].get("text", "") for s in segments)
+            assert "#ddl" in "".join(s["data"].get("text", "") for s in segments)
             assert not any(s["type"] in {"reply", "at"} for s in segments)
             async def diagnostic_stage(expected):
                 for _ in range(100):
@@ -102,9 +102,9 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             assert meta["event_class"] == "PrivateMessageEvent"
             assert meta["owner_id"] == 200 and meta["bot_id"] == 100
             assert "raw_message" not in meta and "nickname" not in meta
-            await event("/ddl list")
+            await event("#ddl list")
             assert "DDL" in await reply()
-            group_message = await event("/ping", group=True, at=True)
+            group_message = await event("#ping", group=True, at=True)
             segments = await reply(return_segments=True)
             assert "pong" in "".join(s["data"].get("text", "") for s in segments)
             assert [s for s in segments if s["type"] == "reply"] == [
@@ -115,11 +115,11 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             ]
             # Non-allowed groups cannot execute commands or send replies. Their
             # classic face is no longer learned as a custom sticker.
-            await event("/表情 收集 off", group=True, at=True, group_id=400,
+            await event("#表情 收集 off", group=True, at=True, group_id=400,
                         extra=({"type": "face", "data": {"id": "14"}},))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(ws.recv(), 0.3)
-            await event("/表情 发 1", group=True, at=True, group_id=400)
+            await event("#表情 发 1", group=True, at=True, group_id=400)
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(ws.recv(), 0.3)
             with sqlite3.connect(tmp_path / "bot.sqlite3") as db:
@@ -128,8 +128,8 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
 
             # Two queued members' replies must reference their own triggering events.
             expected = {
-                str(await event("/ping", group=True, at=True, sender=201)): "201",
-                str(await event("/ping", group=True, at=True, sender=202)): "202",
+                str(await event("#ping", group=True, at=True, sender=201)): "201",
+                str(await event("#ping", group=True, at=True, sender=202)): "202",
             }
             for _ in range(2):
                 segments = await reply(return_segments=True)
@@ -137,7 +137,7 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
                 mention = [s["data"]["qq"] for s in segments if s["type"] == "at"]
                 assert len(quote) == 1 and mention == [expected.pop(quote[0])]
             assert not expected
-            await event("/ping", group=True)
+            await event("#ping", group=True)
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(ws.recv(), 0.2)
             await diagnostic_stage("no_reply")
@@ -150,7 +150,7 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             encoded = json.dumps(diagnostic_rows)
             assert "7654321" not in encoded and "nonowner-sensitive-content" not in encoded
 
-            await event("/help owner-private-malformed-content", missing_font=True)
+            await event("#help owner-private-malformed-content", missing_font=True)
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(ws.recv(), 0.2)
             meta = await diagnostic_stage("received")
@@ -159,7 +159,7 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             assert "owner-private-malformed-content" not in json.dumps(meta)
             assert "font" not in meta["present_fields"]
 
-            await event("/ping")
+            await event("#ping")
             assert "pong" in await reply(reject_send=True)
             meta = await diagnostic_stage("send_failed")
             assert meta["error_type"] == "ActionFailed" and meta["parts_sent"] == 0

@@ -107,7 +107,7 @@ def rows(db, table="sticker_assets"):
 async def test_cross_group_silent_learning_deduplicates_and_filters(kit):
     _, db, media, now, vision, router = kit
     service = router.stickers
-    outside = event(target=400, text="/表情 列表")
+    outside = event(target=400, text="#表情 列表")
     assert not router._permitted(outside)
     assert await router.handle(outside) is None
     with pytest.raises(StickerError):
@@ -161,19 +161,19 @@ async def test_collection_owner_switch_queue_epoch_self_and_blacklist(kit):
     with pytest.raises(StickerError):
         service.set_collection(event(target=400, user=202), False)
     service.offer(outside, [image_segment(sub_type=1)])
-    assert "关闭" in await router.handle(owner("/表情 收集 off"))
+    assert "关闭" in await router.handle(owner("#表情 收集 off"))
     service.offer(outside, [image_segment(sub_type=1)])
     await service.tick()
     assert rows(db) == []
-    assert "开启" in await router.handle(owner("/表情 收集 on"))
+    assert "开启" in await router.handle(owner("#表情 收集 on"))
     await service.tick()
     assert rows(db) == []
     service.offer(outside, [image_segment(sub_type=1)])
     await service.tick()
     assert service.labels(owner()) == ("开心",)
-    assert "共享" in await router.handle(owner("/表情 列表"))
-    assert (await router.handle(owner("/表情 发 1"))).image
-    assert "已删除" in await router.handle(owner("/表情 删除 1"))
+    assert "共享" in await router.handle(owner("#表情 列表"))
+    assert (await router.handle(owner("#表情 发 1"))).image
+    assert "已删除" in await router.handle(owner("#表情 删除 1"))
     service.offer(outside, [image_segment(sub_type=1)])
     await service.tick()
     assert not rows(db)
@@ -271,12 +271,12 @@ async def test_backward_compatible_local_manual_priority(kit):
     manual = await router.stickers.add(owner(), "本地", "开心", MediaRef("image", "happy"))
     router.stickers.offer(event(target=400), [face(14), image_segment("other", sub_type=1)])
     await router.stickers.tick()
-    assert (await router.handle(event(text="/表情 发 123"))).face_id == 13
-    assert "找不到" in await router.handle(owner("/表情 发 123"))
-    assert isinstance(await router.handle(owner(f"/表情 发 {manual}")), MediaReply)
+    assert (await router.handle(event(text="#表情 发 123"))).face_id == 13
+    assert "找不到" in await router.handle(owner("#表情 发 123"))
+    assert isinstance(await router.handle(owner(f"#表情 发 {manual}")), MediaReply)
     assert router.stickers.decorate(event(), "别闹啦。", "开心").image == rows(db)[2]["image"]
     assert router.stickers.decorate(owner(), "别闹啦。", "开心").image == rows(db)[1]["image"]
-    assert await router.handle(owner(f"/表情 标记 {manual} 得意")) == "已更新标签。"
+    assert await router.handle(owner(f"#表情 标记 {manual} 得意")) == "已更新标签。"
     assert media.calls[0][0].file_id == "happy"
 
 

@@ -229,7 +229,7 @@ async def test_private_and_two_group_multimodal_histories_remain_separate(tmp_pa
     assert group_identity(messages)["current_speaker"]["speaker_id"] == 903
 
 
-@pytest.mark.parametrize("command", ["/search", "/搜", "/websearch"])
+@pytest.mark.parametrize("command", ["#search", "#搜", "#websearch"])
 async def test_search_commands_export_only_query_and_hide_sources_by_default(tmp_path, command):
     _, db, llm, _, search, router = make_router(tmp_path)
     await router.handle(request("PRIVATE-HISTORY-MUST-NOT-LEAVE"))
@@ -333,13 +333,13 @@ async def test_regular_chat_and_ddl_drafts_do_not_trigger_search(tmp_path):
 
 async def test_help_and_feature_switches_work_without_touching_media_or_search(tmp_path):
     _, _, llm, media, search, router = make_router(tmp_path)
-    help_text = await router.handle(request("/help"))
-    assert "/search" not in help_text and "/media" in help_text and "/搜 " not in help_text
-    assert "关闭" in await router.handle(request("/feature multimodal off"))
+    help_text = await router.handle(request("#help"))
+    assert "#search" not in help_text and "#media" in help_text and "#搜 " not in help_text
+    assert "关闭" in await router.handle(request("#feature multimodal off"))
     result = await router.handle(request(attachments=(MediaRef("image", "image"),)))
     assert "关闭" in result and media.calls == [] and llm.calls == []
-    assert "关闭" in await router.handle(request("/feature websearch off"))
-    assert await router.handle(request("/search Python")) is None
+    assert "关闭" in await router.handle(request("#feature websearch off"))
+    assert await router.handle(request("#search Python")) is None
     assert search.calls == [] and llm.calls == []
     result = await router.handle(request("帮我联网搜索 Python 最新版"))
     assert "确认" in result and not search.calls
@@ -416,11 +416,11 @@ async def test_runtime_search_switch_can_enable_a_default_disabled_real_client(t
         }]})
 
     router.chat.search.transport = httpx.MockTransport(respond)
-    assert await router.handle(request("/search Python 文档")) is None
+    assert await router.handle(request("#search Python 文档")) is None
     assert not requests
-    assert "开启" in await router.handle(request("/feature websearch on"))
+    assert "开启" in await router.handle(request("#feature websearch on"))
     llm.query="Python 文档"
-    explicit = await router.handle(request("/search Python 文档"))
+    explicit = await router.handle(request("#search Python 文档"))
     automatic = await router.handle(request("帮我联网搜索 Python 最新文档，给我来源"))
     assert explicit is None and "https://docs.python.org/3/" in automatic
     assert [payload["query"] for payload in requests] == ["Python 文档"]

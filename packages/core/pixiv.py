@@ -51,11 +51,11 @@ ERRORS = {
     "review_denied": "图片未通过非色情成人体态参考审核。",
     "review_uncertain": "无法确认图片符合非色情成人体态参考要求，请使用内容更明确的参考图。",
     "review_unavailable": "图片审核服务暂时不可用，请稍后重新提交。",
-    "review_expired": "图片需要重新审核，请使用 /pixiv 重发 任务号。",
+    "review_expired": "图片需要重新审核，请使用 #pixiv 重发 任务号。",
     "unknown_rating": "无法确认作品分级，暂不获取图片。",
     "nonpublic": "该作品当前不属于可下载的公开作品。",
     "unsupported": "该作品类型暂不支持。",
-    "many_pages": "作品页数超过下载上限，请使用 /pixiv PID 页码 下载指定页。",
+    "many_pages": "作品页数超过下载上限，请使用 #pixiv PID 页码 下载指定页。",
     "many_frames": "动图帧数超过下载上限，暂不获取该作品。",
     "novel_too_long": "小说正文超过下载上限，暂不获取该作品。",
     "page": "指定页码不在作品范围内。", "network": "Pixiv 网络暂时异常，可稍后重试。",
@@ -63,7 +63,7 @@ ERRORS = {
     "invalid_image": "图片格式、尺寸或完整性未通过校验。", "updated": "作品原图已更新，请重新提交 PID。",
     "timeout": "图片下载超过时间上限。", "storage": "图片缓存空间暂时不足。",
     "cancelled": "任务已取消。", "expired": "任务已过期。", "internal": "Pixiv 下载服务暂时异常。",
-    "busy": "Pixiv 下载队列已满，请稍后提交。", "user_busy": "你的 Pixiv 排队或处理中任务已达到上限，可用 /pixiv 状态 查看，或 /pixiv 取消 任务号。",
+    "busy": "Pixiv 下载队列已满，请稍后提交。", "user_busy": "你的 Pixiv 排队或处理中任务已达到上限，可用 #pixiv 状态 查看，或 #pixiv 取消 任务号。",
 }
 
 
@@ -308,7 +308,7 @@ class PixivJobs:
             metadata = json.loads(job["metadata"])
             if as_file and (len(files) != 1 or files[0]["variant"] != "ordinary"
                             or metadata.get("requires_obfuscation") or metadata.get("requires_review")):
-                return "原图附件重发适用于普通单页插画。多页作品可先用 /pixiv PID 页码 获取指定页。"
+                return "原图附件重发适用于普通单页插画。多页作品可先用 #pixiv PID 页码 获取指定页。"
             self._check_limits(conn, job["user_id"], identifier)
             conn.execute("UPDATE pixiv_jobs SET state='queued',attempts=0,worker_id='',lease_until=0,next_attempt=0,cancel_requested=0,error_code='',delivery_key='',delivery_as_file=?,deadline=?,updated_at=? WHERE id=?",
                          (int(as_file), self.clock() + self.settings.pixiv_job_ttl, self.clock(), identifier))

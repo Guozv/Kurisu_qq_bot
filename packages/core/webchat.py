@@ -157,30 +157,30 @@ class WebChatClient:
         elif status == "new":
             message = "已切换到新的 ChatGPT 对话；原来的网页对话保留。"
         elif status == "login_required":
-            message = "ChatGPT 网页需要登录，请通过服务器的浏览器登录入口完成登录，再发送 /web status 检查。"
+            message = "ChatGPT 网页需要登录，请通过服务器的浏览器登录入口完成登录，再发送 #web status 检查。"
         elif status == "verification_required":
             if result.get("error_code") == "external_auth_blocked":
                 message = "Google 已拒绝当前浏览器的登录，网页转发已暂停。请使用账号支持的其他正常登录方式，或改用官方授权/API 接入。"
             else:
-                message = "ChatGPT 网页正在等待人工验证，请在服务器浏览器中完成验证，再发送 /web status 检查。"
+                message = "ChatGPT 网页正在等待人工验证，请在服务器浏览器中完成验证，再发送 #web status 检查。"
         elif status == "busy":
             message = "ChatGPT 网页正在处理上一条消息，请等待完成后再操作。"
         elif status == "uncertain":
             message = "这条消息可能已发到 ChatGPT，但尚未取得完整回复。请勿直接重发，以免重复提交。"
             if result.get("error_code") == "manual_verification":
-                message += "\n网页需要人工验证，请在服务器浏览器中完成验证，再用 /web status 检查页面。"
+                message += "\n网页需要人工验证，请在服务器浏览器中完成验证，再用 #web status 检查页面。"
             elif result.get("error_code") == "manual_sign_in":
-                message += "\n网页登录已失效，请在服务器浏览器中重新登录，再用 /web status 检查页面。"
+                message += "\n网页登录已失效，请在服务器浏览器中重新登录，再用 #web status 检查页面。"
             if request_id:
-                message += f"\n请求编号：{request_id}\n稍后用 /web result {request_id} 查询。"
+                message += f"\n请求编号：{request_id}\n稍后用 #web result {request_id} 查询。"
         elif result.get("error_code") == "not_configured":
             message = "ChatGPT 网页桥接尚未配置，请先配置服务及连接令牌。"
         elif result.get("error_code") == "authorization_failed":
             message = "ChatGPT 网页桥接连接授权失败，请检查服务的连接令牌。"
         elif status == "error":
-            message = "ChatGPT 网页未完成这次操作，请先用 /web status 检查页面状态。"
+            message = "ChatGPT 网页未完成这次操作，请先用 #web status 检查页面状态。"
         else:
-            message = "ChatGPT 网页桥接暂时不可用，请检查浏览器服务后用 /web status 重试。"
+            message = "ChatGPT 网页桥接暂时不可用，请检查浏览器服务后用 #web status 重试。"
         if result.get("conversation_url"):
             message += "\n当前对话：" + result["conversation_url"]
         return message

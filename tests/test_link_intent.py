@@ -29,9 +29,9 @@ def test_bare_url_or_natural_read_request(text, url, question):
     "我想给链接阅读功能写篇介绍 https://example.org/",
     "不要联网，解释一下这个链接 https://example.org/",
     "https://example.org/ 不要打开，这个网址是什么？",
-    "/bili https://example.org/",
-    "/search 网站 https://example.org/",
-    "/搜图 https://example.org/",
+    "#bili https://example.org/",
+    "#search 网站 https://example.org/",
+    "#搜图 https://example.org/",
     "帮我找一张小狗的照片，不是旧图 https://example.org/",
 ])
 def test_generic_mentions_negation_and_other_commands_do_not_read(text):

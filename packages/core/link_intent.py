@@ -11,7 +11,7 @@ from packages.core.network import destination_allowed
 
 MAX_LINK_LENGTH = 2048
 MAX_QUESTION_LENGTH = 1000
-USAGE = "请发一个公开网页链接，例如 /读链接 https://example.org/ 讲了什么？"
+USAGE = "请发一个公开网页链接，例如 #读链接 https://example.org/ 讲了什么？"
 _PUBLIC_ONLY = "只能读取使用标准端口的公开 HTTP 或 HTTPS 链接。"
 _PRIVATE_LINK = "链接包含登录凭据或私人参数，请换成公开链接。"
 _INTERNAL_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".onion", ".arpa")
@@ -155,13 +155,13 @@ def _reading_phrase(value: str) -> bool:
 
 
 def extract_link_request(text: str, *, explicit: bool = False) -> LinkRequest | None:
-    """Read the current message only; native slash commands take priority."""
+    """Read the current message only; prefixed chat and commands are routed separately."""
     if not isinstance(text, str) or len(text) > 6000:
         if explicit:
             raise LinkIntentError(USAGE)
         return None
     text = text.strip()
-    if not explicit and text.startswith("/"):
+    if not explicit and text.startswith(("#", "/")):
         return None
     matches = list(_URL.finditer(text))
     if not matches:

@@ -24,12 +24,12 @@ GENRES = {"动作": "1", "action": "1", "策略": "2", "strategy": "2",
           "竞速": "9", "racing": "9", "体育": "18", "sports": "18",
           "独立": "23", "indie": "23", "冒险": "25", "adventure": "25",
           "模拟": "28", "simulation": "28"}
-USAGE = ("/steam 史低 游戏名、AppID或Steam链接\n/steam 史低 — 当前史低精选\n"
-         "/steam 优惠 — 好评折扣推荐\n/steam 新游 — 近30天已发售推荐\n"
-         "筛选示例 /steam 优惠 预算100 类型RPG 单人 中文 页2\n"
+USAGE = ("#steam 史低 游戏名、AppID或Steam链接\n#steam 史低 — 当前史低精选\n"
+         "#steam 优惠 — 好评折扣推荐\n#steam 新游 — 近30天已发售推荐\n"
+         "筛选示例 #steam 优惠 预算100 类型RPG 单人 中文 页2\n"
          "支持 单人、联机、中文（简体），每页最多10款。\n"
          "类型支持 动作、策略、RPG、休闲、竞速、体育、独立、冒险、模拟。\n"
-         "旧用法 /steam 游戏名、/steam 查询 游戏名 可继续查价。")
+         "旧用法 #steam 游戏名、#steam 查询 游戏名 可继续查价。")
 
 
 @dataclass(frozen=True)
@@ -336,7 +336,7 @@ class SteamQueries:
             elif len(games) == 1:
                 appid = games[0]["appid"]
             elif games:
-                choices = [f"{index}. {entry['title']}\n/steam 史低 {entry['appid']}" for index, entry in enumerate(games[:5], 1)]
+                choices = [f"{index}. {entry['title']}\n#steam 史低 {entry['appid']}" for index, entry in enumerate(games[:5], 1)]
                 return SteamResult("选择游戏", message="找到多个游戏本体，请选择 AppID 查询。\n\n" + "\n\n".join(choices))
             elif any(isinstance(entry, Exception) for entry in values):
                 raise SteamDataError("source")

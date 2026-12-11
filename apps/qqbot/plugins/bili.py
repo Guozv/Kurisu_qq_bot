@@ -1,9 +1,9 @@
 from apps.qqbot.registry import PluginSpec
 from packages.core.bilibili import BiliError
 
-USAGE = ("发送 /bili 视频链接或BV号即可下载。\n"
+USAGE = ("发送 #bili 视频链接或BV号即可下载。\n"
          "链接中的 ?p=2 指定分P，默认P1。画质720p以内，单文件最多300MB。\n"
-         "/bili 状态 [任务号]\n/bili 取消 任务号\n/bili 重发 任务号 [文件]")
+         "#bili 状态 [任务号]\n#bili 取消 任务号\n#bili 重发 任务号 [文件]")
 
 
 async def handle(ctx, command, argument):
@@ -28,7 +28,7 @@ async def handle(ctx, command, argument):
         identifier = ctx.bili.submit(request, argument)
     except BiliError as exc:
         return str(exc)
-    return f"任务 #{identifier} 已加入下载队列。发送 /bili 状态 {identifier} 可查看进度。"
+    return f"任务 #{identifier} 已加入下载队列。发送 #bili 状态 {identifier} 可查看进度。"
 
 
 PLUGIN = PluginSpec("bili", "B站视频下载", {"bili": "链接或BV号下载视频，查看状态、取消或重发"}, handle,

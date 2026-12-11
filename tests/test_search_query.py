@@ -124,7 +124,7 @@ async def test_quoted_round_is_one_natural_reply_without_search_or_clarify_templ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["/search", "/搜", "/websearch"])
+@pytest.mark.parametrize("command", ["#search", "#搜", "#websearch"])
 @pytest.mark.parametrize("where", ["private", "group"])
 async def test_retired_commands_are_not_registered_and_cannot_fall_through(tmp_path, command, where):
     router, m, s = setup(tmp_path)
@@ -134,8 +134,8 @@ async def test_retired_commands_are_not_registered_and_cannot_fall_through(tmp_p
         8, 9 if where == "private" else 5, where, 9 if where == "private" else 10, command + " Python"
     )
     assert await router.handle(r) is None and not m.inputs and not s.calls
-    help_text = await router.handle(Request(8, 9, "private", 9, "/help"))
-    assert "/search " not in help_text and "/websearch" not in help_text and "/搜 " not in help_text
+    help_text = await router.handle(Request(8, 9, "private", 9, "#help"))
+    assert "#search " not in help_text and "#websearch" not in help_text and "#搜 " not in help_text
 
 
 @pytest.mark.asyncio

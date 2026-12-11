@@ -2,10 +2,10 @@ from apps.qqbot.registry import BackgroundTaskSpec, PluginSpec
 from packages.core.chat import ConversationScope
 from packages.core.stickers import MOODS, StickerError
 
-USAGE = ("共享图片表情包 + 本会话收藏\n/表情 列表 · /表情 列表 QQ（旧记录） · /表情 发 ID或名称\n"
-         "主人：/表情 添加 名称 [标签]（附一张图或引用本会话图片）\n"
-         "/表情 标记 ID 标签 · /表情 删除 ID\n"
-         "主人可在私聊或允许的群用 /表情 收集 on|off 管理全群静默学习（默认开启）。\n"
+USAGE = ("共享图片表情包 + 本会话收藏\n#表情 列表 · #表情 列表 QQ（旧记录） · #表情 发 ID或名称\n"
+         "主人：#表情 添加 名称 [标签]（附一张图或引用本会话图片）\n"
+         "#表情 标记 ID 标签 · #表情 删除 ID\n"
+         "主人可在私聊或允许的群用 #表情 收集 on|off 管理全群静默学习（默认开启）。\n"
          "可选标签：" + "、".join(MOODS))
 
 
@@ -25,7 +25,7 @@ async def handle(ctx, command, argument):
             if not rows:
                 if classic:
                     return "暂无旧版 QQ 自带表情记录。"
-                return "可用表情包为空。" + ("主人可使用 /表情 添加 名称。" if req.user_id == ctx.settings.owner_qq else "")
+                return "可用表情包为空。" + ("主人可使用 #表情 添加 名称。" if req.user_id == ctx.settings.owner_qq else "")
             title = "QQ 自带表情（旧记录）" if classic else "图片表情包（本地收藏优先，最多 30 个）"
             return title + "\n" + "\n".join(
                 f"#{row['id']} {row['name'] or ('QQ表情 ' + row['face_id'] if row['face_id'] else '自动收集表情')}"
@@ -48,7 +48,7 @@ async def handle(ctx, command, argument):
             if len(refs) != 1:
                 return "请附一张图片，或引用当前聊天中只含一张图片的消息。"
             identifier = await service.add(req, parts[1], parts[2] if len(parts) == 3 else "", refs[0])
-            return f"已保存表情 #{identifier}，可用 /表情 发 {identifier}。"
+            return f"已保存表情 #{identifier}，可用 #表情 发 {identifier}。"
     except StickerError as exc:
         return str(exc)
     return USAGE

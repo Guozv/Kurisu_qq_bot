@@ -170,7 +170,7 @@ async def test_unknown_delivery_releases_capacity_and_reports_the_job_once(setup
     with db.transaction() as conn:
         notice = conn.execute("SELECT * FROM outbox WHERE dedupe_key=?", (f"pixiv:{identifier}:delivery-status",)).fetchone()
         text = json.loads(notice["body"])["nodes"][0]
-        assert f"#{identifier}" in text and f"/pixiv 重发 {identifier}" in text
+        assert f"#{identifier}" in text and f"#pixiv 重发 {identifier}" in text
     await dispatcher.tick()
     await dispatcher.close()
     restarted = Dispatcher(settings, Database(db.path), client)

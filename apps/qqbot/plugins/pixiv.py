@@ -1,13 +1,13 @@
 from apps.qqbot.registry import PluginSpec
 from packages.core.pixiv import PixivError
 
-USAGE = ("/pixiv PID或作品链接 [页码] [-n]\n"
+USAGE = ("#pixiv PID或作品链接 [页码] [-n]\n"
          "私聊或允许的群可加 -n，仅本次静态作品发送原图、跳过混淆。\n"
-         "别名 /pid，图片和任务结果通知均以合并转发发送，默认最多20页。\n"
+         "别名 #pid，图片和任务结果通知均以合并转发发送，默认最多20页。\n"
          "支持静态插画、漫画和动图；动图会转为 GIF 后发送。\n"
-         "/novel 小说ID或链接 — 下载普通分级 Pixiv 小说，作为 TXT 文件发送\n"
-         "/pixiv 状态 [任务号]\n/pixiv 取消 任务号\n/pixiv 重发 任务号\n"
-         "/pixiv 重发 任务号 文件 — 将普通单页插画作为原图附件重发")
+         "#novel 小说ID或链接 — 下载普通分级 Pixiv 小说，作为 TXT 文件发送\n"
+         "#pixiv 状态 [任务号]\n#pixiv 取消 任务号\n#pixiv 重发 任务号\n"
+         "#pixiv 重发 任务号 文件 — 将普通单页插画作为原图附件重发")
 
 
 async def handle(ctx, command, argument):

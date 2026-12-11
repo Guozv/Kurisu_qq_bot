@@ -14,11 +14,11 @@ async def handle(ctx, command, argument):
         if ctx.kind != "private" or ctx.user_id != ctx.settings.owner_qq:
             return "请由主人在私聊中管理订阅。"
         if len(parts) != 2 or not parts[1].isdigit():
-            return "用法：/steam subscribe 群号 或 /steam unsubscribe 群号"
+            return "用法：#steam subscribe 群号 或 #steam unsubscribe 群号"
         group = int(parts[1])
         if parts[0] in {"subscribe", "订阅"}:
             if group not in ctx.allowed_groups:
-                return "请先用 /group allow 群号 将该群加入允许名单。"
+                return "请先用 #group allow 群号 将该群加入允许名单。"
             ctx.steam.subscribe("group", group)
             return "已开启该群的Steam提醒。"
         ctx.steam.unsubscribe("group", group)

@@ -4,11 +4,27 @@ import time
 
 from packages.core.cs_presentation import prepare_cs_package
 from packages.core.napcat import SendRejected, SendUncertain
+from packages.core.pixiv import ERRORS as PIXIV_ERRORS
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs, status_payload
 from packages.core.reply_blacklist import GroupReplyBlacklist
 from packages.core.hustrun import HustStore
 
 MEDIA_FORMATS = {"video", "file", "image", "image_forward"}
+
+
+def _notice_text(key, text):
+    """Migrate bot-authored hints from already queued or independently produced notices."""
+    parts = key.split(":")
+    if len(parts) == 4 and parts[0] == "ddl" and all(part.isdecimal() for part in parts[1:]):
+        suffix = f"\n完成后发送 /ddl done {parts[1]}"
+        if text.endswith(suffix):
+            return text.removesuffix(suffix) + f"\n完成后发送 #ddl done {parts[1]}"
+    if len(parts) >= 4 and parts[0] == "pixiv" and parts[1].isdecimal() and parts[2] == "error":
+        heading = f"Pixiv 任务 #{parts[1]} 结束。"
+        for message in PIXIV_ERRORS.values():
+            if "#pixiv " in message and text == heading + message.replace("#pixiv ", "/pixiv "):
+                return heading + message
+    return text
 
 
 class Dispatcher:
@@ -148,13 +164,15 @@ class Dispatcher:
                         raise ValueError("Forward payload requires an authorized Steam group")
                     await self.client.send_group_forward(row["target_id"], title, nodes)
                 elif feature == "pixiv":
+                    if isinstance(nodes, list) and len(nodes) == 1 and isinstance(nodes[0], str):
+                        nodes = [_notice_text(row["dedupe_key"], nodes[0])]
                     await self.client.send_forward(row["target_kind"], row["target_id"], title, nodes)
                 else:
                     raise ValueError("Forward payload requires an authorized notification")
             elif feature == "steam" and row["target_kind"] == "group":
                 await self.client.send_group_forward(row["target_id"], "Steam 国区播报", [row["body"]])
             else:
-                await self.client.send(row["target_kind"], row["target_id"], row["body"])
+                await self.client.send(row["target_kind"], row["target_id"], _notice_text(row["dedupe_key"], row["body"]))
         except asyncio.CancelledError:
             with self.db.transaction() as conn:
                 conn.execute("UPDATE outbox SET status='uncertain',last_error='interrupted_send' WHERE id=? AND status='sending'", (row["id"],))
@@ -203,9 +221,9 @@ class Dispatcher:
                 ).fetchone()
                 if not prior:
                     reason = "QQ返回媒体传输失败" if error == "qq_media_transfer_failed" else "QQ发送未取得成功回执"
-                    text = f"Pixiv 任务 #{pixiv_job_id} 已缓存，{reason}。可用 /pixiv 状态 {pixiv_job_id} 查看。"
+                    text = f"Pixiv 任务 #{pixiv_job_id} 已缓存，{reason}。可用 #pixiv 状态 {pixiv_job_id} 查看。"
                     if row["message_format"] in {"image", "image_forward"}:
-                        text += f"普通单页插画未收到时，可发送 /pixiv 重发 {pixiv_job_id} 文件，改用原图附件。"
+                        text += f"普通单页插画未收到时，可发送 #pixiv 重发 {pixiv_job_id} 文件，改用原图附件。"
                     self.db.enqueue(key, row["target_kind"], row["target_id"], status_payload(pixiv_job_id, text),
                                     row["expires_at"], conn, message_format="forward")
             if pixiv_error:

@@ -36,8 +36,8 @@ def group(text, *, target=101, addressed=False, user=901):
 
 @pytest.mark.parametrize("factory, text, question", [
     (private, URL, ""),
-    (private, f"/read {URL} 这页是什么？", "这页是什么？"),
-    (group, f"/读链接 {URL}", ""),
+    (private, f"#read {URL} 这页是什么？", "这页是什么？"),
+    (group, f"#读链接 {URL}", ""),
     (lambda text: group(text, addressed=True), f"帮我总结这个链接 {URL}", "帮我总结这个链接"),
 ])
 async def test_read_link_uses_webpage_as_data_and_does_not_store_it_in_chat(bot, factory, text, question):
@@ -54,8 +54,8 @@ async def test_read_link_uses_webpage_as_data_and_does_not_store_it_in_chat(bot,
 
 async def test_group_and_private_permissions_precede_external_requests(bot):
     bot.blacklist.add(902, group_id=101)
-    for request in (group(URL), group(f"/read {URL}", target=999), group(f"/read {URL}", user=902),
-                    private(f"/read {URL}", user=901)):
+    for request in (group(URL), group(f"#read {URL}", target=999), group(f"#read {URL}", user=902),
+                    private(f"#read {URL}", user=901)):
         assert await bot.handle(request) is None
     bot.link_reader.read.assert_not_awaited()
     bot.llm.complete.assert_not_awaited()
@@ -78,11 +78,11 @@ async def test_revoked_permission_between_fetch_and_completion_stops_reply(bot):
 
 async def test_commands_help_switch_and_failures(bot):
     assert "公开链接" in await bot.handle(private("-help 链接"))
-    assert "关闭" in await bot.handle(private("/feature linkreader off"))
+    assert "关闭" in await bot.handle(private("#feature linkreader off"))
     assert "关闭" in await bot.handle(private(URL))
-    assert "关闭" in await bot.handle(private(f"/读链接 {URL}"))
+    assert "关闭" in await bot.handle(private(f"#读链接 {URL}"))
     bot.link_reader.read.assert_not_awaited()
-    assert "开启" in await bot.handle(private("/feature linkreader on"))
+    assert "开启" in await bot.handle(private("#feature linkreader on"))
     bot.link_reader.read.side_effect = LinkReadUnavailable("网页无法读取。")
     assert await bot.handle(private(URL)) == "网页无法读取。"
     bot.llm.complete.assert_not_awaited()

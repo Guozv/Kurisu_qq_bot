@@ -170,7 +170,7 @@ async def test_disabled_feature_never_queries_history(tmp_path):
 
 
 async def test_reset_marker_prevents_old_group_discussion_from_returning(tmp_path):
-    settings, db, _, client = make(tmp_path, [{"messages": [message(1, "重置前"), message(2, "/reset"),
+    settings, db, _, client = make(tmp_path, [{"messages": [message(1, "重置前"), message(2, "#reset"),
                                                                        message(3, "重置后"), message(4, "当前问题")]}])
     await ChatService(settings, db, Model()).clear(SCOPE, message_id=2)
     context = await client.fetch(SCOPE, message_id=4, message_time=1000)
@@ -196,7 +196,7 @@ async def test_untriggered_or_disallowed_messages_do_not_fetch_or_call_the_model
     assert await router.handle(req) is None and qq.calls == model.calls == []
 
 
-@pytest.mark.parametrize("command", ["/ping", "/help", "/reset"])
+@pytest.mark.parametrize("command", ["#ping", "#help", "#reset"])
 async def test_commands_do_not_fetch_discussion(tmp_path, command):
     settings, db, qq, client = make(tmp_path, [{"messages": [message(1)]}])
     model = Model()

@@ -155,9 +155,9 @@ async def test_friend_command_does_not_enter_llm_or_other_features(setup):
 
     s, db, _, _ = setup
     router = Router(s, db)
-    assert not router._permitted(Request(800, 901, "private", 901, "/steam"))
+    assert not router._permitted(Request(800, 901, "private", 901, "#steam"))
     assert not router._permitted(Request(800, 901, "private", 901, "hello"))
-    req = Request(800, 901, "private", 901, "/hustrun 登录")
+    req = Request(800, 901, "private", 901, "#hustrun 登录")
     assert router._permitted(req)
     assert "绑定" in await router.handle(req)
     assert not db.get_state("conversations", "unused")

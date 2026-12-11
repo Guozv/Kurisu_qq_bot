@@ -119,11 +119,11 @@ async def test_file_resend_command_keeps_scope_and_requester_permissions(setup):
     identifier, _, scope = await uncertain_job(setup, group=True)
     router = Router(settings, db)
     router.pixiv = worker.jobs
-    denied = await router.handle(Request(800, 901, "group", 100, f"/pixiv 重发 {identifier} 文件"))
+    denied = await router.handle(Request(800, 901, "group", 100, f"#pixiv 重发 {identifier} 文件"))
     assert "发起者" in denied and worker.jobs.get(identifier)["state"] == "ready"
-    wrong_scope = await router.handle(Request(800, 900, "private", 900, f"/pixiv 重发 {identifier} 文件"))
+    wrong_scope = await router.handle(Request(800, 900, "private", 900, f"#pixiv 重发 {identifier} 文件"))
     assert "未找到" in wrong_scope
-    answer = await router.handle(Request(800, 900, "group", 100, f"/pixiv 重发 {identifier} 文件", addressed=False))
+    answer = await router.handle(Request(800, 900, "group", 100, f"#pixiv 重发 {identifier} 文件", addressed=False))
     assert "原图附件" in answer and worker.jobs.get(identifier)["state"] == "queued"
     assert worker.jobs.get(identifier, scope)["delivery_as_file"] == 1
 

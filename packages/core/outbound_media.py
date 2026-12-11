@@ -52,7 +52,7 @@ _CONTROL = re.compile(
 _FACE_TAG = re.compile(r"\[\[qq[:：]([^\[\]\r\n]{1,12})\]\]", re.I)
 _ASSET_TAG = re.compile(r"\[\[表情(?:包)?[:：](?:(前|后)[:：])?([^\[\]\r\n:：]{1,24})\]\]")
 _NO_STICKER = re.compile(
-    r"https?://|www\.|[\x60]|(?:^|\n)[^\S\r\n]*(?:[/／$]|sudo[ \t]|(?:curl|wget|chmod|systemctl)[ \t])|"
+    r"https?://|www\.|[\x60]|(?:^|\n)[^\S\r\n]*(?:[#＃](?:[A-Za-z_]+|帮助|状态|清空记忆|表情|黑名单|搜图|读链接|校园跑)(?=\s|$)|\$|/[^ /\n]+/|sudo[ \t]|(?:curl|wget|chmod|systemctl)[ \t])|"
     r"原理|教程|步骤|代码|编程|编译|接口|命令|配置|部署|服务器|故障|"
     r"排查|报错|日志|异常|漏洞|蓝屏|宕机|修复|算法|数据库|论文|数学|公式|翻译|总结|输出|返回|原样|"
     r"讲解|解释|用法|运行结果|代码块|伪代码|"
@@ -63,7 +63,7 @@ _NO_STICKER = re.compile(
     r"(?<![a-z0-9_])(?:api|sql|json|xml|yaml|python|javascript|docker|k8s|"
     r"http|ssh|git|sdk|npm|linux|ddl|bug|traceback|exception)(?![a-z0-9_])", re.I,
 )
-_STRUCTURED = re.compile(r"(?:^|\n)\s*(?:[\[{#>]|[-*+]\s|\d+[、)](?:\s*)|\d+\.(?!\d))")
+_STRUCTURED = re.compile(r"(?:^|\n)\s*(?:[\[{>]|#{1,6}(?=\s|$)|[-*+]\s|\d+[、)](?:\s*)|\d+\.(?!\d))")
 # A bare machine-like identifier is not a chat sentence. Keep such inputs
 # verbatim on the web bridge instead of appending conversational instructions.
 _OPAQUE_TOKEN = re.compile(r"[A-Za-z0-9]+(?:[._:@=-][A-Za-z0-9]+)+")

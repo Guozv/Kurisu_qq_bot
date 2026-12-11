@@ -47,17 +47,17 @@ async def test_cs_settings_work_in_owner_private_even_with_collection_disabled(s
 
     await bot.cs.tick()
     assert s.cs_enabled is False
-    assert "自动采集已关闭" in await ask("/cs 状态")
-    assert "已添加" in await ask(f"/cs 关注 301 赛事 {EVENT_URL}")
-    assert "已存在" in await ask(f"/cs 关注 301 赛事 {EVENT_URL}")
-    assert "9999" in await ask("/cs 列表 301")
-    assert "允许名单" in await ask(f"/cs 关注 302 赛事 {EVENT_URL}")
-    assert "类型" in await ask(f"/cs 关注 301 战队 {EVENT_URL}")
+    assert "自动采集已关闭" in await ask("#cs 状态")
+    assert "已添加" in await ask(f"#cs 关注 301 赛事 {EVENT_URL}")
+    assert "已存在" in await ask(f"#cs 关注 301 赛事 {EVENT_URL}")
+    assert "9999" in await ask("#cs 列表 301")
+    assert "允许名单" in await ask(f"#cs 关注 302 赛事 {EVENT_URL}")
+    assert "类型" in await ask(f"#cs 关注 301 战队 {EVENT_URL}")
     assert "赛果速报" in await ask("-help 赛果")
-    assert await bot.handle(Request(800, 901, "private", 901, f"/cs 取消 301 赛事 {EVENT_URL}")) is None
-    assert "私聊" in await bot.handle(Request(800, 900, "group", 301, "/cs 状态"))
-    assert "已取消" in await ask(f"/cs 取消 301 赛事 {EVENT_URL}")
-    assert "没有" in await ask("/cs 列表 301")
+    assert await bot.handle(Request(800, 901, "private", 901, f"#cs 取消 301 赛事 {EVENT_URL}")) is None
+    assert "私聊" in await bot.handle(Request(800, 900, "group", 301, "#cs 状态"))
+    assert "已取消" in await ask(f"#cs 取消 301 赛事 {EVENT_URL}")
+    assert "没有" in await ask("#cs 列表 301")
 
 
 class ScheduleSource:
@@ -88,21 +88,21 @@ async def test_group_schedule_only_lists_that_groups_matches(state):
         HltvCandidate(2, MATCH_URL, "upcoming", now, 7777, (31, 32), ("Other", "Team"), "Other Cup"),
     ))
     assert bot.cs.subscribe(301, "event", 9999)
-    answer = await bot.handle(Request(800, 901, "group", 301, "/cs 赛程"))
+    answer = await bot.handle(Request(800, 901, "group", 301, "#cs 赛程"))
     assert "今日赛程" in answer and "Alliance vs magic" in answer
     assert "FISSURE Playground 3" in answer and "共 1 场" in answer
     assert "Swiss round 3" in answer and "赛事：" in answer
     assert "Other" not in answer
     assert "私聊" in await bot.handle(Request(800, 901, "group", 301,
-                                             f"/cs 关注 301 赛事 {EVENT_URL}"))
-    assert "用法" in await bot.handle(Request(800, 900, "private", 900, "/cs 赛程"))
-    assert "Alliance" in await bot.handle(Request(800, 900, "private", 900, "/cs 赛程 301"))
+                                             f"#cs 关注 301 赛事 {EVENT_URL}"))
+    assert "用法" in await bot.handle(Request(800, 900, "private", 900, "#cs 赛程"))
+    assert "Alliance" in await bot.handle(Request(800, 900, "private", 900, "#cs 赛程 301"))
 
 
 async def test_group_schedule_explains_missing_subscription(state):
     s, db = state
     bot = Router(s, db)
-    assert "还没有关注" in await bot.handle(Request(800, 901, "group", 301, "/cs 赛程"))
+    assert "还没有关注" in await bot.handle(Request(800, 901, "group", 301, "#cs 赛程"))
 
 
 async def test_dispatcher_sends_the_veto_text_to_the_group(state):
@@ -137,7 +137,7 @@ async def test_removing_group_unsubscribes_and_cancels_pending_results(state):
     bot = Router(s, db)
     bot.cs.subscribe(301, "event", 9999)
     db.enqueue("cs:2397618:series:301", "group", 301, '{"report_id":1}', message_format="image_forward")
-    assert "已更新" in await bot.handle(Request(800, 900, "private", 900, "/group remove 301"))
+    assert "已更新" in await bot.handle(Request(800, 900, "private", 900, "#group remove 301"))
     assert not bot.cs.subscriptions(301)
     with db.connect() as conn:
         assert conn.execute("SELECT status FROM outbox").fetchone()[0] == "cancelled"

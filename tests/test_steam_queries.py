@@ -167,7 +167,7 @@ async def test_full_price_lookup_ignores_popular_pool_and_discount_gate(world, s
 async def test_ambiguous_names_offer_canonical_appid_choices(world):
     _, _, _, service, _ = world
     result = await service.queries.query(parse_query(PRIVATE, 900, "游戏"))
-    assert not result.games and "/steam 史低 101" in result.message and "/steam 史低 102" in result.message
+    assert not result.games and "#steam 史低 101" in result.message and "#steam 史低 102" in result.message
     assert "103" not in result.message
 
 
@@ -501,14 +501,14 @@ async def test_real_router_entrypoints_group_forward_private_text_and_blacklist(
     settings, db, _, service, _ = world
     router = Router(settings, db)
     router.steam = service
-    req = Request(800, 901, "group", 100, "/steam 史低 101", addressed=False, message_id=33)
+    req = Request(800, 901, "group", 100, "#steam 史低 101", addressed=False, message_id=33)
     assert await router.handle(req) is None
     assert await router.handle(req) is None
     with db.transaction() as conn:
         rows = conn.execute("SELECT * FROM outbox WHERE dedupe_key LIKE 'steam:query:%'").fetchall()
     assert len(rows) == 1 and rows[0]["message_format"] == "forward"
     assert "¥10.00" in json.loads(rows[0]["body"])["nodes"][0]
-    answer = await router.handle(Request(800, 900, "private", 900, "/steam 查询 101"))
+    answer = await router.handle(Request(800, 900, "private", 900, "#steam 查询 101"))
     assert "史低" in answer and "¥10.00" in answer
 
 

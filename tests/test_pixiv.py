@@ -204,20 +204,20 @@ async def test_direct_group_commands_alias_help_and_scope(setup):
     settings, db, jobs = setup
     router = Router(settings, db)
     for command in ("pixiv", "pid"):
-        answer = await router.handle(request(f"/{command} 1001", user=901, kind="group", target=100))
+        answer = await router.handle(request(f"#{command} 1001", user=901, kind="group", target=100))
         assert answer is None
         assert jobs.get(1)["state"] == "queued"
-    assert "/pixiv" in await router.handle(request("/help", kind="group", user=901, target=100, addressed=True))
-    assert "未找到" in await router.handle(request("/pixiv 状态 1", kind="group", user=901, target=200))
-    assert "发起者" in await router.handle(request("/pixiv 取消 1", kind="group", user=902, target=100))
-    for req in [request("/pid 1001", user=901), request("/pid 1001", bot=801),
-                request("/pid 1001", kind="group", user=901, target=999),
+    assert "#pixiv" in await router.handle(request("#help", kind="group", user=901, target=100, addressed=True))
+    assert "未找到" in await router.handle(request("#pixiv 状态 1", kind="group", user=901, target=200))
+    assert "发起者" in await router.handle(request("#pixiv 取消 1", kind="group", user=902, target=100))
+    for req in [request("#pid 1001", user=901), request("#pid 1001", bot=801),
+                request("#pid 1001", kind="group", user=901, target=999),
                 request("/pixivx 1001", kind="group", user=901, target=100),
                 request("1001", kind="group", user=901, target=100)]:
         assert await router.handle(req) is None
     assert jobs.get(1)["scope"] == "800:group:100"
-    assert "关闭" in await router.handle(request("/feature pixiv off"))
-    assert "关闭" in await router.handle(request("/pid 1001", kind="group", user=901, target=100))
+    assert "关闭" in await router.handle(request("#feature pixiv off"))
+    assert "关闭" in await router.handle(request("#pid 1001", kind="group", user=901, target=100))
 
 
 def test_message_dedup_qq_limit_and_cancel_isolation(setup):

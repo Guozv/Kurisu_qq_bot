@@ -14,15 +14,15 @@ HLTV = "https://www.hltv.org"
 MAX_TARGET_LENGTH = 330
 USAGE = (
     "HLTV 数据助手\n"
-    "/hltv 赛程 [战队] — 本群关注的开赛时间\n"
-    "/hltv 赛果 [战队] — 本群已收录的比赛结果\n"
-    "/hltv 数据 [战队、选手、比赛 ID 或 HLTV 比赛链接] — 战绩与选手数据\n"
-    "/hltv BP [战队或比赛 ID] — 本群已收录的地图禁选\n"
-    "/hltv 新闻 — HLTV 新闻订阅\n"
-    "/hltv 排名 [条数] — HLTV 世界排名（实时）\n"
-    "/hltv 选手 名字 — 搜索选手主页\n"
-    "/hltv 战队、/hltv 赛事 — 打开 HLTV 官方入口\n"
-    "已允许群可直接发命令。主人私聊查群资料时，在项目名后带群号，例如 /hltv 赛程 群号 猎鹰。"
+    "#hltv 赛程 [战队] — 本群关注的开赛时间\n"
+    "#hltv 赛果 [战队] — 本群已收录的比赛结果\n"
+    "#hltv 数据 [战队、选手、比赛 ID 或 HLTV 比赛链接] — 战绩与选手数据\n"
+    "#hltv BP [战队或比赛 ID] — 本群已收录的地图禁选\n"
+    "#hltv 新闻 — HLTV 新闻订阅\n"
+    "#hltv 排名 [条数] — HLTV 世界排名（实时）\n"
+    "#hltv 选手 名字 — 搜索选手主页\n"
+    "#hltv 战队、#hltv 赛事 — 打开 HLTV 官方入口\n"
+    "已允许群可直接发命令。主人私聊查群资料时，在项目名后带群号，例如 #hltv 赛程 群号 猎鹰。"
     "赛程、赛果和 BP 只查本群已收录资料；排名和选手搜索走 HLTV 实时页面。"
 )
 CACHE_MODES = {
@@ -78,7 +78,7 @@ async def _ranking(ctx, target):
     if target:
         value = target.strip()
         if not re.fullmatch(r"[0-9]{1,2}", value):
-            return "用法：/hltv 排名 [条数，1-30]"
+            return "用法：#hltv 排名 [条数，1-30]"
         limit = max(1, min(30, int(value)))
     try:
         rows = await _live(ctx).ranking(limit)
@@ -117,10 +117,10 @@ async def handle(ctx, command, argument):
     key = args[0].casefold()
     target = args[1] if len(args) == 2 else ""
     if key == "今日赛程":
-        return "查看本群今日赛程请用 /cs 今日赛程。主人私聊请在命令后加群号。"
+        return "查看本群今日赛程请用 #cs 今日赛程。主人私聊请在命令后加群号。"
     if key in {"新闻", "资讯"}:
         if target:
-            return "用法 /hltv 新闻"
+            return "用法 #hltv 新闻"
         news = getattr(ctx.router, "_hltv_news_feed", None)
         if news is None:
             news = ctx.router._hltv_news_feed = HltvNews(timezone=ctx.settings.timezone)
@@ -138,19 +138,19 @@ async def handle(ctx, command, argument):
     mode = CACHE_MODES.get(key, key if key in NAV_MODES else None)
     if mode is None and _source_link(args[0], "match", relative=False) and not target:
         if ctx.kind == "private":
-            return "私聊查比赛数据时请先指定群号，用法 /hltv 数据 群号 HLTV 比赛链接。"
+            return "私聊查比赛数据时请先指定群号，用法 #hltv 数据 群号 HLTV 比赛链接。"
         mode, target = "数据", args[0]
     if mode is None:
         return USAGE
     if ctx.kind == "private" and not target:
-        return f"用法 /hltv {mode} 群号 [筛选条件]"
+        return f"用法 #hltv {mode} 群号 [筛选条件]"
     try:
         scope, target = _scope(ctx, target)
         target = _target(target)
     except ValueError as exc:
         return str(exc)
     if mode in NAV_MODES and not target:
-        return f"用法 /hltv {mode} 群号 名称"
+        return f"用法 #hltv {mode} 群号 名称"
     answer = await asyncio.to_thread(query_hltv, ctx.router.cs, scope, mode, target)
     return answer if scope.target_id in ctx.allowed_groups else None
 

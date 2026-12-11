@@ -157,21 +157,21 @@ async def test_manual_commands_works_without_model_vision_and_cannot_cross_scope
     router.stickers = service
     router.db.set_state("features", "multimodal", False)
     ref = MediaRef("image", "image-file")
-    added = await router.handle(request("/表情 添加 小助手 开心", attachments=(ref,)))
+    added = await router.handle(request("#表情 添加 小助手 开心", attachments=(ref,)))
     assert added.startswith("已保存表情 #")
     identifier = str(service.list(request())[0]["id"])
-    listing = await router.handle(request("/sticker 列表", user=901))
+    listing = await router.handle(request("#sticker 列表", user=901))
     assert "小助手" in listing and "开心" in listing
-    assert "找不到" in await router.handle(request(f"/表情 发 {identifier}", user=901, group=102))
-    assert "找不到" in await router.handle(request(f"/表情 发 {identifier}", group=None))
-    assert await router.handle(request("/表情 发 小助手", user=901, group=None)) is None
-    reply = await router.handle(request("/表情 发 小助手", user=901))
+    assert "找不到" in await router.handle(request(f"#表情 发 {identifier}", user=901, group=102))
+    assert "找不到" in await router.handle(request(f"#表情 发 {identifier}", group=None))
+    assert await router.handle(request("#表情 发 小助手", user=901, group=None)) is None
+    reply = await router.handle(request("#表情 发 小助手", user=901))
     assert isinstance(reply, MediaReply) and reply.sticker
-    assert await router.handle(request(f"/表情 标记 {identifier} 害羞")) == "已更新标签。"
+    assert await router.handle(request(f"#表情 标记 {identifier} 害羞")) == "已更新标签。"
     assert service.labels(request(user=901)) == ("害羞",)
-    assert "主人" in await router.handle(request(f"/表情 删除 {identifier}", user=901))
+    assert "主人" in await router.handle(request(f"#表情 删除 {identifier}", user=901))
     service.blacklist.add(901, 101)
-    assert await router.handle(request("/表情 发 小助手", user=901)) is None
+    assert await router.handle(request("#表情 发 小助手", user=901)) is None
     assert len(media.refs) == 1
 
 

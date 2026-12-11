@@ -117,9 +117,9 @@ async def test_long_new_low_bulletins_split_only_between_games_and_keep_valid_js
 
 
 @pytest.mark.parametrize("command,node_count", [
-    ("/steam", 2), ("/steam 游戏1", 1), ("  /steam   游戏1  ", 1),
-    ("/steam\t游戏1", 1), ("/steam\n游戏1", 1), ("/steam\u3000游戏1", 1),
-    ("/steam 查询", 2), ("/steam 查询 游戏1", 1), ("/steam 查询\t游戏1", 1),
+    ("#steam", 2), ("#steam 游戏1", 1), ("  #steam   游戏1  ", 1),
+    ("#steam\t游戏1", 1), ("#steam\n游戏1", 1), ("#steam\u3000游戏1", 1),
+    ("#steam 查询", 2), ("#steam 查询 游戏1", 1), ("#steam 查询\t游戏1", 1),
 ])
 async def test_group_query_is_enqueued_and_deduplicated_while_private_query_returns_text(tmp_path, command, node_count):
     settings, db, _, service = setup(tmp_path)
@@ -140,11 +140,11 @@ async def test_group_query_is_enqueued_and_deduplicated_while_private_query_retu
     rows = queued(db, "steam:query:%")
     assert len(rows) == 1 and rows[0]["message_format"] == "forward"
     assert len(json.loads(rows[0]["body"])["nodes"]) == node_count
-    answer = await router.handle(Request(800, 900, "private", 900, "/steam"))
+    answer = await router.handle(Request(800, 900, "private", 900, "#steam"))
     assert "探索地图" in answer and "¥100.00" in answer
 
 
-@pytest.mark.parametrize("text", ["/steamx", "//steam", "steam", "大家看看 /steam", "/help", "/status", "/feature steam off"])
+@pytest.mark.parametrize("text", ["/steamx", "//steam", "steam", "大家看看 #steam", "/help", "#status", "#feature steam off"])
 async def test_unaddressed_non_steam_messages_are_ignored(tmp_path, text):
     settings, db, _, service = setup(tmp_path)
     router = Router(settings, db)
@@ -166,11 +166,11 @@ async def test_direct_steam_commands_respect_account_group_and_private_access(tm
     settings, db, _, service = setup(tmp_path)
     router = Router(settings, db)
     router.steam = service
-    assert await router.handle(Request(bot, user, kind, target, "/steam", addressed=False)) is None
+    assert await router.handle(Request(bot, user, kind, target, "#steam", addressed=False)) is None
     assert queued(db) == []
 
 
-@pytest.mark.parametrize("command", ["/steam subscribe 100", "/steam unsubscribe 100"])
+@pytest.mark.parametrize("command", ["#steam subscribe 100", "#steam unsubscribe 100"])
 @pytest.mark.parametrize("user", [900, 901])
 async def test_plain_group_steam_management_requires_owner_private_chat(tmp_path, command, user):
     settings, db, _, service = setup(tmp_path)

@@ -291,7 +291,7 @@ def _instances(played, query, zone, include_stats, detail_limit, targeted):
 def _load_context(service, scope, query, *, history=(), group_context=None, quote="", now=None):
     """Return a bounded group-only fact block; never contact an external source."""
     if (scope.kind != "group" or scope.bot_id != service.settings.bot_qq or not _integer(scope.target_id)
-            or not isinstance(query, str) or not query.strip() or len(query) > 6000 or query.startswith("/")):
+            or not isinstance(query, str) or not query.strip() or len(query) > 6000):
         return ""
     strong = bool(CS.search(query))
     if OTHER_SPORT.search(query):

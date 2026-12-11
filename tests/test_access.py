@@ -89,7 +89,7 @@ async def test_owner_private_and_two_groups_keep_distinct_history(router):
     assert identity["history_reply_targets"][0]["reply_to_speaker_id"] == 901
 
 
-@pytest.mark.parametrize("command", ["/status", "/feature gmail off", "/group allow 300", "/ddl list", "/steam subscribe 100"])
+@pytest.mark.parametrize("command", ["#status", "#feature gmail off", "#group allow 300", "#ddl list", "#steam subscribe 100"])
 @pytest.mark.parametrize("user", [900, 901])
 async def test_management_requires_owner_private_even_when_owner_is_in_group(router, command, user):
     result = await router.handle(request(command, kind="group", user=user, target=100))
@@ -102,12 +102,12 @@ async def test_management_requires_owner_private_even_when_owner_is_in_group(rou
 
 
 async def test_owner_can_manage_groups_only_private_and_removal_revokes_subscription(router):
-    assert "允许名单" in await router.handle(request("/group allow 300"))
+    assert "允许名单" in await router.handle(request("#group allow 300"))
     assert router.groups == [100, 200, 300]
-    assert "开启" in await router.handle(request("/steam subscribe 300"))
+    assert "开启" in await router.handle(request("#steam subscribe 300"))
     assert router.steam.subscriptions() == [{"target_kind": "group", "target_id": 300}]
     router.db.enqueue("steam:test:300", "group", 300, "pending group notification")
-    assert "允许名单" in await router.handle(request("/group remove 300"))
+    assert "允许名单" in await router.handle(request("#group remove 300"))
     assert router.groups == [100, 200]
     assert router.steam.subscriptions() == []
     with router.db.transaction() as conn:
@@ -116,31 +116,31 @@ async def test_owner_can_manage_groups_only_private_and_removal_revokes_subscrip
 
 
 async def test_feature_switches_apply_to_chat_and_plugins(router):
-    assert "关闭" in await router.handle(request("/feature chat off"))
+    assert "关闭" in await router.handle(request("#feature chat off"))
     assert "关闭" in await router.handle(request("hello"))
     assert router.llm.calls == []
-    assert "关闭" in await router.handle(request("/feature steam off"))
-    assert "关闭" in await router.handle(request("/steam"))
-    assert "开启" in await router.handle(request("/feature chat on"))
+    assert "关闭" in await router.handle(request("#feature steam off"))
+    assert "关闭" in await router.handle(request("#steam"))
+    assert "开启" in await router.handle(request("#feature chat on"))
     assert await router.handle(request("hello")) == "模型答复"
 
 
 async def test_group_help_hides_private_ddl_and_management_commands(router):
-    text = await router.handle(request("/help", kind="group", user=901, target=100))
-    assert "/steam" in text
-    assert "/ddl" not in text
-    assert "/status" not in text
-    assert "/feature" not in text
-    assert "/group" not in text
-    private_text = await router.handle(request("/help"))
-    assert all(command in private_text for command in ["/ddl", "/status", "/feature", "/group"])
+    text = await router.handle(request("#help", kind="group", user=901, target=100))
+    assert "#steam" in text
+    assert "#ddl" not in text
+    assert "#status" not in text
+    assert "#feature" not in text
+    assert "#group" not in text
+    private_text = await router.handle(request("#help"))
+    assert all(command in private_text for command in ["#ddl", "#status", "#feature", "#group"])
 
 
 async def test_reset_affects_only_current_scope(router):
     await router.handle(request("private-secret"))
     await router.handle(request("alpha-secret", kind="group", user=901, target=100))
     await router.handle(request("beta-secret", kind="group", user=902, target=200))
-    assert "清空" in await router.handle(request("/reset", kind="group", user=901, target=100))
+    assert "清空" in await router.handle(request("#reset", kind="group", user=901, target=100))
     await router.handle(request("fresh-alpha", kind="group", user=901, target=100))
     assert "alpha-secret" not in json.dumps(router.llm.calls[-1])
     await router.handle(request("private-follow-up"))

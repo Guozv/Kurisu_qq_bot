@@ -191,7 +191,7 @@ class ReminderService:
                     remaining = max(1, int((row["due_at"] - current) / 60))
                     timing = f"剩余约 {remaining} 分钟"
                 merged = "\n已合并错过的提醒。" if len(jobs) > 1 else ""
-                body = f"DDL 提醒 #{reminder_id}：{row['title']}\n截止：{self._format_time(row['due_at'])}\n{timing}{merged}\n完成后发送 /ddl done {reminder_id}"
+                body = f"DDL 提醒 #{reminder_id}：{row['title']}\n截止：{self._format_time(row['due_at'])}\n{timing}{merged}\n完成后发送 #ddl done {reminder_id}"
                 key = f"ddl:{reminder_id}:{row['revision']}:{row['job_id']}"
                 self.db.enqueue(key, "private", row["owner_id"], body, conn=conn)
                 conn.executemany("UPDATE ddl_jobs SET queued_at=? WHERE id=?", [(current, job["job_id"]) for job in jobs])
@@ -201,7 +201,7 @@ class ReminderService:
     def _explicit(self, text: str, now: float) -> dict[str, Any]:
         parts = [part.strip() for part in text.split("|")]
         if len(parts) not in (2, 3):
-            raise ValueError("格式：/ddl add 2026-11-05 20:00 | 任务名 | 1440,60,0（提前分钟可省略）")
+            raise ValueError("格式：#ddl add 2026-11-05 20:00 | 任务名 | 1440,60,0（提前分钟可省略）")
         offsets = None
         if len(parts) == 3:
             try:
@@ -212,7 +212,7 @@ class ReminderService:
 
     async def _draft(self, owner_id: int, text: str, now: float, reminder_id: int | None = None) -> str:
         if self.llm is None:
-            return "自然语言解析尚未配置模型。可直接使用：/ddl add 2026-11-05 20:00 | 任务名"
+            return "自然语言解析尚未配置模型。可直接使用：#ddl add 2026-11-05 20:00 | 任务名"
         original = None
         if reminder_id is not None:
             with self.db.transaction() as conn:
@@ -242,16 +242,16 @@ class ReminderService:
                 return "需要确认：" + str(parsed["clarification"])[:400]
             data = self._validate(parsed.get("title"), parsed.get("due_at"), parsed.get("remind_minutes"), now)
         except (json.JSONDecodeError, TypeError, KeyError):
-            return "模型未能解析出明确日期，请补充日期和钟点，或使用 /ddl add 明确命令。"
+            return "模型未能解析出明确日期，请补充日期和钟点，或使用 #ddl add 明确命令。"
         except ValueError as exc:
             return str(exc)
         except Exception:
-            return "模型服务暂时不可用；可以改用 /ddl add 日期 时间 | 任务名。"
+            return "模型服务暂时不可用；可以改用 #ddl add 日期 时间 | 任务名。"
         draft_id = uuid.uuid4().hex[:10]
         with self.db.transaction() as conn:
             conn.execute("INSERT INTO ddl_drafts(id,owner_id,action,reminder_id,original_revision,payload,expires_at) VALUES(?,?,?,?,?,?,?)", (draft_id, owner_id, "edit" if original else "add", reminder_id, original["revision"] if original else None, json.dumps(data, ensure_ascii=False), now + 1800))
         minutes = ",".join(str(value) for value in data["remind_minutes"])
-        return f"待确认{'修改' if original else '新增'}：{data['title']}\n截止：{self._format_time(data['due_at'])}\n提前分钟：{minutes}\n30 分钟内发送 /ddl confirm {draft_id} 保存；取消：/ddl cancel {draft_id}"
+        return f"待确认{'修改' if original else '新增'}：{data['title']}\n截止：{self._format_time(data['due_at'])}\n提前分钟：{minutes}\n30 分钟内发送 #ddl confirm {draft_id} 保存；取消：#ddl cancel {draft_id}"
 
     def _confirm(self, owner_id: int, draft_id: str, now: float) -> int:
         # Use one transaction including the reminder/jobs and draft deletion so
@@ -283,14 +283,14 @@ class ReminderService:
             if not self.db.get_state("features", "ddl", self.settings.ddl_enabled):
                 return "DDL 功能已关闭，请先使用功能开关启用。"
             text = text.strip()
-            if text.startswith("/ddl"):
+            if text.split(maxsplit=1)[:1] == ["#ddl"]:
                 text = text[4:].strip()
             command, _, tail = text.partition(" ")
             command = {"添加": "add", "列表": "list", "修改": "edit", "完成": "done", "删除": "delete", "确认": "confirm", "取消": "cancel", "帮助": "help"}.get(command, command.lower())
             tail = tail.strip()
             now = time.time()
             if command in ("", "help"):
-                return "DDL：\n/ddl add 日期 时间 | 任务名 | 提前分钟（默认 1440,60,0）\n/ddl 下周五晚上八点交报告，提前一天提醒\n/ddl list\n/ddl edit 编号 日期 时间 | 任务名\n/ddl done 编号\n/ddl delete 编号\n自然语言结果需要 /ddl confirm 草稿号 确认。"
+                return "DDL：\n#ddl add 日期 时间 | 任务名 | 提前分钟（默认 1440,60,0）\n#ddl 下周五晚上八点交报告，提前一天提醒\n#ddl list\n#ddl edit 编号 日期 时间 | 任务名\n#ddl done 编号\n#ddl delete 编号\n自然语言结果需要 #ddl confirm 草稿号 确认。"
             if command == "list":
                 rows = self.list(owner_id)
                 if not rows:
@@ -329,5 +329,5 @@ class ReminderService:
             return str(exc)
         except (ValueError, OverflowError) as exc:
             if str(exc).startswith("invalid literal"):
-                return "任务编号必须是数字；使用 /ddl list 查看编号。"
+                return "任务编号必须是数字；使用 #ddl list 查看编号。"
             return str(exc)

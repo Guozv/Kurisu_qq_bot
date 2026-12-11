@@ -26,7 +26,7 @@ def main():
     settings = Settings()
     db = Database(settings.database_path)
     # Never log full QQ events, prompts, credentials or completion bodies.
-    nonebot.init(driver="~fastapi", host=settings.bot_bind_host, port=settings.bot_port, log_level="WARNING",
+    nonebot.init(driver="~fastapi", command_start={"#"}, host=settings.bot_bind_host, port=settings.bot_port, log_level="WARNING",
                  onebot_access_token=settings.onebot_access_token.get_secret_value())
     driver = nonebot.get_driver()
     driver.register_adapter(Adapter)

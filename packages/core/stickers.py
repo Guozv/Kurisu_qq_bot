@@ -299,7 +299,7 @@ class StickerService:
     def set_collection(self, req, enabled):
         self._require(req, owner=True)
         if type(enabled) is not bool:
-            raise StickerError("请使用 /表情 收集 on|off。")
+            raise StickerError("请使用 #表情 收集 on|off。")
         self.db.set_state("sticker_collect_global", str(self.settings.bot_qq),
                           secrets.token_hex(8) if enabled else None)
         self._clear_queue()
@@ -596,7 +596,7 @@ class StickerService:
         if len(rows) == 1:
             return self._reply(rows[0])
         if rows:
-            return "有多个同名表情，请使用 /表情 列表 查 ID 后发送。"
+            return "有多个同名表情，请使用 #表情 列表 查 ID 后发送。"
         return "当前表情库找不到该表情。"
 
     @staticmethod

@@ -28,6 +28,7 @@ from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
 from apps.qqbot.registry import load_plugins
+from packages.core.qq_commands import retired_search_command, split_command
 from apps.qqbot.help import parse_help, guide as usage_guide
 from apps.qqbot.plugins.linkreader import reply as read_webpage
 from packages.core.hustrun import HustStore
@@ -109,12 +110,14 @@ class Router:
         if req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id:
             return False
         owner = req.user_id == self.settings.owner_qq
+        command, _ = split_command(req.text)
+        help_requested = parse_help(req.text) is not None
         if req.kind == "private":
-            sports = re.match(r"^/(?:hustrun|校园跑)(?:\s|$)", req.text.lstrip()) is not None
-            return owner or sports or parse_help(req.text) is not None
-        explicit_command = re.match(r"/(?:steam|bili|pixiv|pid|sticker|表情|imagesearch|搜图|read|读链接|cs|hltv)(?:\s|$)",
-                                    req.text.lstrip()) is not None
-        explicit_command = explicit_command or (req.text.lstrip().startswith('-') and parse_help(req.text) is not None)
+            return owner or command in {"hustrun", "校园跑"} or help_requested
+        explicit_command = help_requested or command in {
+            "steam", "bili", "pixiv", "pid", "sticker", "表情", "imagesearch", "搜图",
+            "read", "读链接", "cs", "hltv",
+        }
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
 
@@ -134,10 +137,13 @@ class Router:
     async def handle(self, req: Request):
         if not self._permitted(req):
             return None
-        command = req.text.lstrip().split(maxsplit=1)
-        label = command[0].lstrip("/") if command else ""
-        plugin_commands = {name for plugin in self.plugins for name in plugin.commands}
-        api_turn = label not in plugin_commands and not req.text.lstrip().startswith("/")
+        text = req.text.lstrip()
+        if retired_search_command(text):
+            return None
+        command, _ = split_command(text)
+        api_turn = (parse_help(text) is None
+                    and command not in {"status", "状态", "feature", "group", "reset", "清空记忆", "memory"}
+                    and not any(command in plugin.commands for plugin in self.plugins))
         if api_turn and not (req.kind == "private" and self.web.enabled):
             seconds = self._turn_timeout(req)
             started = time.monotonic()
@@ -172,9 +178,7 @@ class Router:
             return "消息过长，请控制在 6,000 字符以内。"
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         ctx = Context(self, req)
-        parts = text.lstrip("/").split(maxsplit=1)
-        command = parts[0] if parts else ""
-        argument = parts[1] if len(parts) > 1 else ""
+        command, argument = split_command(text)
         command = {"帮助": "help", "状态": "status", "清空记忆": "reset"}.get(command, command)
         private_owner = owner and req.kind == "private"
         web_private = private_owner and self.web.enabled
@@ -185,10 +189,12 @@ class Router:
         if req.attachments and not sticker_command and not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
             return "图片和语音聊天功能已关闭。"
         if req.attachments and not sticker_command and web_private:
-            return "图片和语音目前通过模型 API 处理，请先发送 /web off 切换聊天通道。"
-        if command in {"reset", "memory"} and (command == "reset" or argument == "reset"):
+            return "图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。"
+        if command == "memory" and argument != "reset":
+            return "使用 #memory reset 清空当前会话记忆。"
+        if command in {"reset", "memory"}:
             if web_private:
-                return "当前使用 ChatGPT 网页会话；发送 /web new 开始新对话，原网页对话会保留。"
+                return "当前使用 ChatGPT 网页会话；发送 #web new 开始新对话，原网页对话会保留。"
             try:
                 await self.chat.clear(scope, message_id=req.message_id)
             except MediaUnavailable as exc:
@@ -203,7 +209,7 @@ class Router:
             if command == "feature":
                 features = {"chat", "gmail", "ddl", "steam", "refine", "websearch"} | {p.name for p in self.plugins}
                 if len(parts) != 2 or parts[0] not in features or parts[1] not in {"on", "off"}:
-                    return "用法：/feature chat|gmail|ddl|steam|refine|插件名 on|off"
+                    return "用法：#feature chat|gmail|ddl|steam|refine|插件名 on|off"
                 self.db.set_state("features", parts[0], parts[1] == "on")
                 if parts[0] == 'websearch' and hasattr(self.chat.search, 'invalidate'):
                     self.chat.search.invalidate()
@@ -212,7 +218,7 @@ class Router:
             if argument == "list":
                 return "允许的群：" + (", ".join(map(str, groups)) or "无")
             if len(parts) != 2 or parts[0] not in {"allow", "remove"} or not parts[1].isdigit() or int(parts[1]) <= 0:
-                return "用法：/group allow|remove 群号，或 /group list"
+                return "用法：#group allow|remove 群号，或 #group list"
             group = int(parts[1])
             if parts[0] == "allow":
                 groups = sorted(set(groups + [group]))
@@ -240,17 +246,16 @@ class Router:
             try:
                 return await plugin.handler(ctx, command, argument)
             except (ValueError, KeyError):
-                return "参数不正确，请查看 /help。"
+                return "参数不正确，请查看 #help。"
             except LLMUnavailable as exc:
                 return str(exc)
-        if text.startswith("/"):
-            return None
-        image_query = extract_image_query(text)
+        literal_chat = text.startswith(("/", "#"))
+        image_query = None if literal_chat else extract_image_query(text)
         if image_query is not None and not forbidden:
             if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
                 return "搜图功能已关闭。"
             return await self.image_search.reply(scope, image_query)
-        if not forbidden and not req.attachments and not text.startswith("/"):
+        if not literal_chat and not forbidden and not req.attachments:
             try:
                 webpage = extract_link_request(text)
             except LinkIntentError as exc:
@@ -273,13 +278,13 @@ class Router:
         natural_ddl = (personal_ddl or "提醒我" in intent_text or ddl_action or ddl_subject or
                        (re.search(r"明天|后天|下周|本周|周[一二三四五六日天]|\d+[月日号]", intent_text)
                         and re.search(r"交|提交|完成|截止|提醒", intent_text)))
-        if private_owner and not web_private and natural_ddl and self.db.get_state("features", "ddl", self.settings.ddl_enabled):
+        if not literal_chat and private_owner and not web_private and natural_ddl and self.db.get_state("features", "ddl", self.settings.ddl_enabled):
             try:
                 return await self.reminders.handle(req.user_id, intent_text)
             except LLMUnavailable as exc:
                 return str(exc)
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
-            return "聊天功能已关闭，可以使用 /help 查看其他功能。"
+            return "聊天功能已关闭，可以使用 #help 查看其他功能。"
         use_emotes = (sticker_chat_ok(text) and self.stickers.enabled()
                       and not (req.attachments or req.forward_ids or req.has_nonchat_segments)
                       and (prepared is None or prepared.text_quote_only))
@@ -333,7 +338,7 @@ class Router:
         if not enabled:
             raise MediaUnavailable("图片和语音聊天功能已关闭。")
         if web_private and not text_quote:
-            raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 /web off 切换聊天通道。")
+            raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。")
         refs, context, notes = req.attachments, "", ()
         text_quote_only = False
         if req.reply_message_id is not None or req.forward_ids:
@@ -349,7 +354,7 @@ class Router:
             if web_private:
                 if plain:
                     return PreparedMedia(text_quote_only=text_quote_only), ""
-                raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 /web off 切换聊天通道。")
+                raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。")
             context, notes = resolved.context, resolved.notes
             extra = tuple(ref for ref in resolved.refs if ref not in refs)
             room = max(0, self.settings.media_max_images - sum(ref.kind == "image" for ref in refs))

@@ -23,7 +23,7 @@ def parse_end(value, now):
             raise ValueError()
     except ValueError:
         raise ValueError(
-            "时间格式：/hustrun 上传 HH:MM[:SS] 或 /hustrun 上传 YYYY-MM-DD HH:MM[:SS]。"
+            "时间格式：#hustrun 上传 HH:MM[:SS] 或 #hustrun 上传 YYYY-MM-DD HH:MM[:SS]。"
         ) from None
     if stamp.timestamp() > now:
         raise ValueError("运动结束时间不能晚于当前时间；此命令确认后立即上传，不等待未来时刻。")

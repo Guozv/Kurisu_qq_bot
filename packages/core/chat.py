@@ -189,7 +189,7 @@ class ChatService:
                         raise
         return None, None
 
-    async def _answer(self, request_messages, scope, generation):
+    async def _answer(self, request_messages, scope, generation, *, role_reminder=""):
         """Let the group chat consult the HLTV tool server when the model asks."""
         mcp = self.hltv_mcp
         if mcp is None or not getattr(mcp, "enabled", False) or scope.kind != "group":
@@ -202,7 +202,12 @@ class ChatService:
         if not tools:
             return await self.llm.complete(request_messages,
                                            max_tokens=self.settings.llm_max_tokens, **generation)
-        messages = [*request_messages, {"role": "system", "content": HLTV_TOOL_POLICY}]
+        policy = {"role": "system", "content": HLTV_TOOL_POLICY}
+        if role_reminder:
+            # Keep the persona reminder next to the latest user message.
+            messages = [*request_messages[:-2], policy, *request_messages[-2:]]
+        else:
+            messages = [*request_messages, policy]
         for _ in range(3):
             message = await self.llm.complete_message(messages, tools=tools,
                                                       max_tokens=self.settings.llm_max_tokens, **generation)
@@ -343,10 +348,6 @@ class ChatService:
                 request_messages.append({"role": "system", "content": group_identity_context(
                     scope.bot_id, scope.target_id, user_id, name, history,
                 )})
-            reminder = (private_role_reminder(self.settings) if scope.kind == "private"
-                        else group_role_reminder(self.settings))
-            if reminder:
-                request_messages.append({"role": "system", "content": reminder})
             if bundle:
                 presentation = ("用户本轮要求来源或配置启用来源；如需链接只用所给资料，程序会附真实链接。"
                                 if display_sources else
@@ -360,8 +361,12 @@ class ChatService:
                 )})
             else:
                 sticker_labels = ()
+            reminder = (private_role_reminder(self.settings) if scope.kind == "private"
+                        else group_role_reminder(self.settings))
+            if reminder:
+                request_messages.append({"role": "system", "content": reminder})
             request_messages.append(api_user_message)
-            answer = await self._answer(request_messages, scope, generation)
+            answer = await self._answer(request_messages, scope, generation, role_reminder=reminder)
             if (self.db.get_state("features", "refine", self.settings.refine_enabled)
                     and needs_refinement(effective, answer, has_images=bool(images), searched=bool(bundle))):
                 answer = await refine_reply(

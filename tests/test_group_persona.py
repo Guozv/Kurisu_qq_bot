@@ -5,7 +5,7 @@ import json
 import pytest
 
 from apps.qqbot.router import Request, Router
-from packages.core.chat import ChatService, ConversationScope
+from packages.core.chat import HLTV_TOOL_POLICY, ChatService, ConversationScope
 from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.personas import (
@@ -14,11 +14,15 @@ from packages.core.personas import (
     group_system_prompt,
     private_role_reminder,
 )
+from packages.core.search_planner import NO_LIVE_POLICY
 
 
 class RecordingLLM:
     def __init__(self):
         self.calls = []
+
+    async def complete_message(self, messages, **kwargs):
+        return {"content": await self.complete(messages, **kwargs)}
 
     async def complete(self, messages, **kwargs):
         self.calls.append((copy.deepcopy(messages), copy.deepcopy(kwargs)))
@@ -48,6 +52,9 @@ async def test_same_card_in_private_and_two_groups_keeps_histories_and_speakers_
 
     reminder = group_role_reminder(settings)
     assert reminder and reminder != private_role_reminder(settings)
+    assert "1–2句短话" in reminder and "别排比" in reminder and "别用客服话开头" in reminder
+    assert "speaker_id、speaker_name 标识发言者，message 是正文" in reminder
+    assert "只接本群当前发言者和本群历史，不串私聊或别群" in reminder
     for index, (scope, user_id, name, marker) in enumerate(contexts):
         messages, _ = llm.calls[index + 3]
         assert messages[0] == {"role": "system", "content": KURISU_SYSTEM_PROMPT}
@@ -101,7 +108,8 @@ async def test_private_custom_prompt_does_not_override_group_character_card(tmp_
     group_messages, _ = llm.calls[1]
     assert private_messages[0] == {"role": "system", "content": custom}
     assert len(private_messages) == 3
-    assert "没有联网核实资料" in private_messages[1]["content"]
+    assert private_messages[1]["role"] == "system"
+    assert private_messages[1]["content"].endswith(NO_LIVE_POLICY)
     assert group_messages[0] == {"role": "system", "content": KURISU_SYSTEM_PROMPT}
     assert group_messages[-2]["content"] == group_role_reminder(settings)
     assert custom not in json.dumps(group_messages)
@@ -120,7 +128,7 @@ async def test_default_group_and_disabled_reminder_have_no_extra_role_message(tm
     assert group_role_reminder(settings) == ""
     assert messages[0] == {"role": "system", "content": expected}
     assert len(messages) == 4
-    assert "没有联网核实资料" in messages[1]["content"]
+    assert messages[1]["content"].endswith(NO_LIVE_POLICY)
     assert messages[-2]["role"] == "system"
     assert "current_speaker" in messages[-2]["content"]
 
@@ -184,3 +192,22 @@ async def test_group_persona_preserves_allowlist_trigger_and_private_management_
     assert llm.calls == []
     assert await router.handle(Request(800, 901, "group", 100, "hello")) == "模型答复。"
     assert llm.calls[0][0][0]["content"] == KURISU_SYSTEM_PROMPT
+
+
+async def test_group_reminder_stays_next_to_latest_speaker_with_stickers_and_tools(tmp_path):
+    class SchemaOnlyMcp:
+        enabled = True
+
+        async def tools(self):
+            return ({"type": "function", "function": {"name": "hltv_ranking", "parameters": {}}},)
+
+    settings, db, llm, _ = make_chat(tmp_path, group_chat_persona="kurisu")
+    chat = ChatService(settings, db, llm, hltv_mcp=SchemaOnlyMcp())
+    assert await chat.reply(ConversationScope(800, "group", 100), 901, "甲", "一起看比赛？",
+                            sticker_labels=("无奈",)) == "模型答复。"
+    messages, kwargs = llm.calls[0]
+    assert kwargs["tools"][0]["function"]["name"] == "hltv_ranking"
+    assert "[[表情:标签]]" in messages[-4]["content"]
+    assert messages[-3] == {"role": "system", "content": HLTV_TOOL_POLICY}
+    assert messages[-2] == {"role": "system", "content": group_role_reminder(settings)}
+    assert json.loads(messages[-1]["content"]) == {"speaker_id": 901, "speaker_name": "甲", "message": "一起看比赛？"}

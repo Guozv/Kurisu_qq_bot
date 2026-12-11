@@ -1,6 +1,7 @@
 """Near-turn role reminders are private request context, not conversation memory."""
 import copy
 import json
+import re
 import time
 
 import pytest
@@ -8,7 +9,8 @@ import pytest
 from packages.core.chat import ChatService, ConversationScope
 from packages.core.config import Settings
 from packages.core.db import Database
-from packages.core.personas import private_role_reminder, private_system_prompt
+from packages.core.personas import KURISU_SYSTEM_PROMPT, private_role_reminder, private_system_prompt
+from packages.core.search_planner import NO_LIVE_POLICY
 
 
 class RecordingLLM:
@@ -27,7 +29,8 @@ def make_chat(tmp_path, **overrides):
     return settings, db, llm, ChatService(settings, db, llm)
 
 
-async def test_reminder_follows_memory_and_history_but_precedes_latest_private_input(tmp_path):
+@pytest.mark.parametrize("sticker_labels", [(), ("无奈",)])
+async def test_reminder_follows_memory_and_history_but_precedes_latest_private_input(tmp_path, sticker_labels):
     settings, db, llm, chat = make_chat(tmp_path, private_chat_persona="kurisu")
     scope = ConversationScope(800, "private", 900)
     history = [{"role": "user", "content": "请记住实验编号 X。"},
@@ -37,14 +40,19 @@ async def test_reminder_follows_memory_and_history_but_precedes_latest_private_i
         conn.execute("INSERT INTO conversations VALUES(?,?,?,?)",
                      (scope.key, summary, json.dumps(history, ensure_ascii=False), time.time()))
 
-    await chat.reply(scope, 900, "主人", "接着说这个实验。")
+    await chat.reply(scope, 900, "主人", "接着说这个实验。", sticker_labels=sticker_labels)
     messages, _ = llm.calls[0]
     reminder = private_role_reminder(settings)
-    assert reminder
+    assert "1–2句短话" in reminder and "明确要细节、步骤或代码时展开" in reminder
+    assert "把问到的点讲透，不必压成短话" in reminder
+    assert "加粗或列点" in reminder and "别排比" in reminder and "不是……而是……" in reminder
+    assert "别演动作" in reminder and "别用客服话开头" in reminder
     assert messages[0] == {"role": "system", "content": private_system_prompt(settings)}
     assert summary in messages[1]["content"]
     assert messages[2:4] == history
     assert messages[-2] == {"role": "system", "content": reminder}
+    if sticker_labels:
+        assert "[[表情:标签]]" in messages[-3]["content"]
     assert messages[-1] == {"role": "user", "content": "接着说这个实验。"}
     with db.transaction() as conn:
         row = conn.execute("SELECT summary,messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()
@@ -65,9 +73,10 @@ async def test_opt_out_default_and_custom_private_prompts_do_not_receive_kurisu_
     await chat.reply(ConversationScope(800, "private", 900), 900, "主人", "你好")
     messages, _ = llm.calls[0]
     assert private_role_reminder(settings) == ""
+    assert len(messages) == 3
     assert messages[0] == {"role": "system", "content": private_system_prompt(settings)}
+    assert messages[1]["role"] == "system" and messages[1]["content"].endswith(NO_LIVE_POLICY)
     assert messages[-1] == {"role": "user", "content": "你好"}
-    assert len(messages) == 3 and "没有联网核实资料" in messages[1]["content"]
 
 
 async def test_two_group_contexts_never_receive_private_role_reminder(tmp_path):
@@ -78,6 +87,7 @@ async def test_two_group_contexts_never_receive_private_role_reminder(tmp_path):
     await chat.reply(ConversationScope(800, "group", 200), 902, "乙", "乙群内容")
     for messages, _ in llm.calls:
         assert [message["role"] for message in messages] == ["system", "system", "system", "user"]
+        assert messages[1]["content"].endswith(NO_LIVE_POLICY)
         assert "current_speaker" in messages[-2]["content"]
         assert messages[0] == {"role": "system", "content": settings.chat_system_prompt}
         assert reminder not in json.dumps(messages, ensure_ascii=False)
@@ -112,3 +122,13 @@ async def test_compaction_uses_only_real_dialogue_and_does_not_accumulate_role_r
     assert len(stored) == 2
     assert stored[0] == {"role": "user", "content": "再补充一点。"}
     assert reminder not in row["messages"] and reminder not in row["summary"]
+
+
+def test_kurisu_few_shot_replies_model_compact_plain_chat():
+    replies = re.findall(r"^红莉栖：(.+)$", KURISU_SYSTEM_PROMPT, re.MULTILINE)
+    assert replies
+    banned = r"\*\*|^#|^\d+[.、]|首先|其次|综上所述|不是.*而是|希望有帮助|^[（(]"
+    for reply in replies:
+        assert sum(not char.isspace() for char in reply) <= 60
+        assert len(re.findall(r"[。！？!?]+", reply)) <= 2
+        assert not re.search(banned, reply)

@@ -13,7 +13,7 @@ SERIES = "/stats/matches/789/test"
 
 
 def tables(color):
-    table = (f'<table class="stats-table totalstats" style="background:{color}">'
+    table = (f'<table class="stats-table totalstats" style="--team-color:{color}">'
              '<tr><td>Player</td><td>18</td></tr></table>')
     return table * 2
 
@@ -32,7 +32,8 @@ async def test_selected_original_tables(series, blocked):
     async def fixture(route):
         url = route.request.url
         if url == ORIGIN + "/styles.css":
-            await route.fulfill(content_type="text/css", body="table{width:480px;height:80px}")
+            await route.fulfill(content_type="text/css", body="table{width:480px;height:80px;background:white}"
+                                ":root.night-theme table{background:var(--team-color)}")
         elif url == MATCH:
             await route.fulfill(content_type="text/html", body=match_html)
         elif url == detail_url and not blocked:
@@ -53,3 +54,6 @@ async def test_selected_original_tables(series, blocked):
     im = Image.open(BytesIO(panels[0][2]))
     assert im.size == (480, 160)
     assert im.getpixel((400, 40)) == ((255, 0, 0) if series else (0, 0, 255))
+    if not blocked:
+        detail = Image.open(BytesIO(panels[1][2]))
+        assert detail.getpixel((400, 40)) == (0, 128, 0)

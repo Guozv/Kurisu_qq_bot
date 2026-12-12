@@ -80,8 +80,11 @@ async def _tables_image(tables):
 
 async def _load(page, url):
     response = await page.goto(url, wait_until="load", timeout=125000)
-    return (response and response.status == 200 and page.url.rstrip("/") == url.rstrip("/")
-            and await page.evaluate("Array.from(document.styleSheets).some(s => s.href)"))
+    if not response or response.status != 200 or page.url.rstrip("/") != url.rstrip("/"):
+        return False
+    # HLTV uses a root class for its night palette and alternate team logos.
+    await page.evaluate("document.documentElement.classList.add('night-theme')")
+    return await page.evaluate("Array.from(document.styleSheets).some(s => s.href)")
 
 
 async def _panels(page, report, source, panels):

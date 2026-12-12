@@ -147,7 +147,7 @@ class PackageStore:
     def __init__(self):
         self.allowed = True
         self.report_reads = 0
-        self.source = SimpleNamespace(scoreboard_html=None)
+        self.source = SimpleNamespace(scoreboard_html=None, scoreboard_asset=None)
 
     def delivery_allowed(self, row):
         return self.allowed and row["target_kind"] == "group" and row["target_id"] == 301
@@ -160,7 +160,7 @@ class PackageStore:
 
 @pytest.fixture
 def captured_panels(monkeypatch):
-    async def capture(report, timezone, reader):
+    async def capture(report, timezone, reader, asset_reader):
         from packages.core.cs_presentation import prepare_cs_package
         summary, _, source, _ = prepare_cs_package(report, timezone, render_cards=False)
         return summary, [PNG_PREFIX] * 2, source, ["经典战绩", "详细战绩"]

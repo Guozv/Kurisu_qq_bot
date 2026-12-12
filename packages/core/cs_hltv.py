@@ -884,13 +884,32 @@ class HltvClient:
                 raise
             return await self._download_solved(url)
 
+    async def scoreboard_asset(self, url: str, resource_type: str):
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or parts.netloc not in {"www.hltv.org", "hltv.org",
+                "static.hltv.org", "img-cdn.hltv.org", "resources.hltv.org"}):
+            raise HltvError("invalid")
+        prefixes = {"stylesheet": ("text/css",), "image": ("image/",),
+                    "font": ("font/", "application/font", "application/octet-stream")}
+        try:
+            async with self._browser().stream("GET", url, timeout=8, allow_redirects=False) as response:
+                mime = response.headers.get("content-type", "").split(";")[0].lower()
+                if response.status_code != 200 or not mime.startswith(prefixes.get(resource_type, ())):
+                    raise HltvError("invalid")
+                body = bytearray()
+                async for chunk in response.aiter_content(65536):
+                    if len(body) + len(chunk) > 5 * 1024 * 1024:
+                        raise HltvError("invalid")
+                    body.extend(chunk)
+                return mime, bytes(body)
+        except (TimeoutError, OSError):
+            raise HltvError("network") from None
+
     async def scoreboard_html(self, url: str) -> bytes:
         """Read a public report page with the same client used for match polling."""
         if not any(_source_link(url, kind, relative=False) for kind in ("match", "map", "series_stats")):
             raise HltvError("invalid")
-        if self.transport is not None:
-            return await self._download_http(url)
-        return await self._download_browser(url)
+        return await self._download(url)
 
     async def match(self, url: str) -> HltvMatch:
         link = _source_link(url, "match", relative=False)

@@ -217,7 +217,7 @@ class NapCatClient:
             raise ValueError("Invalid forward notification")
         return await self.send_forward("group", group_id, title, nodes, name="Kurisu · Steam")
 
-    async def send_cs_result(self, group_id, summary, images, source_url, captions=None):
+    async def send_cs_result(self, group_id, summary, images, source_url, captions=None, *, owner_preview=False):
         if (type(group_id) is not int or group_id <= 0 or not isinstance(images, list) or len(images) > 2
                 or any(type(image) is not bytes or len(image) > 1024 * 1024
                        or not image.startswith(b"\x89PNG\r\n\x1a\n") for image in images)
@@ -233,7 +233,12 @@ class NapCatClient:
         ]}} for image in images]
         for node, caption in zip(image_nodes, captions or [], strict=False):
             node["data"]["content"].append({"type": "text", "data": {"text": caption}})
-        return await self._media_call("send_group_forward_msg", {"group_id": group_id,
+        action, destination = "send_group_forward_msg", "group_id"
+        if owner_preview:
+            if group_id != self.settings.owner_qq:
+                raise ValueError("Private CS preview requires the configured owner")
+            action, destination = "send_private_forward_msg", "user_id"
+        return await self._media_call(action, {destination: group_id,
                                     "messages": [*nodes[:-1], *image_nodes, nodes[-1]]}, timeout=90)
 
     async def send_media(self, kind, target_id, url, name, *, as_file=False, provider="bili", before_send=None,

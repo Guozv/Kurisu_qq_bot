@@ -4,6 +4,7 @@ from io import BytesIO
 import logging
 from urllib.parse import urlsplit
 
+from bs4 import BeautifulSoup
 from PIL import Image
 
 from packages.core.cs_hltv import HltvError, _MAP_SLUGS, _map_key, _source_link
@@ -12,7 +13,18 @@ from packages.core.cs_presentation import MAX_IMAGE_BYTES, prepare_cs_package
 log = logging.getLogger(__name__)
 
 
-async def _assets(route, reader=None):
+def _report_document(html):
+    # Keep the original DOM and CSS. Skip scripts and media outside the scoreboard.
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.select("script, iframe, video, source, #onetrust-consent-sdk, link[rel=preload], link[rel=prefetch]"):
+        tag.decompose()
+    for img in soup.select("img"):
+        if not img.find_parent("table"):
+            img.decompose()
+    return str(soup)
+
+
+async def _assets(route, reader=None, asset_reader=None):
     request = route.request
     url = urlsplit(request.url)
     if request.resource_type == "document" and reader is not None:
@@ -21,12 +33,21 @@ async def _assets(route, reader=None):
         except HltvError:
             await route.fulfill(status=503, body="")
         else:
-            await route.fulfill(content_type="text/html; charset=utf-8", body=html)
+            await route.fulfill(content_type="text/html; charset=utf-8",
+                                body=await asyncio.to_thread(_report_document, html))
         return
     if (url.scheme == "https" and url.hostname in {"www.hltv.org", "hltv.org", "static.hltv.org",
-                                                   "img-cdn.hltv.org"}
+                                                   "img-cdn.hltv.org", "resources.hltv.org"}
             and request.resource_type in {"document", "image", "stylesheet", "font"}):
-        await route.continue_()
+        if asset_reader and request.resource_type != "document":
+            try:
+                mime, content = await asset_reader(request.url, request.resource_type)
+            except HltvError:
+                await route.abort()
+            else:
+                await route.fulfill(content_type=mime, body=content)
+        else:
+            await route.continue_()
     else:
         await route.abort()
 
@@ -42,7 +63,13 @@ async def _tables_image(tables):
         box = await table.bounding_box()
         if not box or not 150 <= box["width"] <= 1600 or not 40 <= box["height"] <= 1200:
             return None
-        strips.append(Image.open(BytesIO(await table.screenshot())).convert("RGB"))
+        await table.evaluate("t => t.setAttribute('data-capture-table', '')")
+        crop = await table.screenshot(style="""
+            body * { visibility: hidden !important }
+            [data-capture-table], [data-capture-table] * { visibility: visible !important }
+        """)
+        await table.evaluate("t => t.removeAttribute('data-capture-table')")
+        strips.append(Image.open(BytesIO(crop)).convert("RGB"))
     canvas = Image.new("RGB", (max(im.width for im in strips), sum(im.height for im in strips)))
     canvas.paste(strips[0])
     canvas.paste(strips[1], (0, strips[0].height))
@@ -52,7 +79,7 @@ async def _tables_image(tables):
 
 
 async def _load(page, url):
-    response = await page.goto(url, wait_until="load", timeout=10000)
+    response = await page.goto(url, wait_until="load", timeout=125000)
     return (response and response.status == 200 and page.url.rstrip("/") == url.rstrip("/")
             and await page.evaluate("Array.from(document.styleSheets).some(s => s.href)"))
 
@@ -75,10 +102,13 @@ async def _panels(page, report, source, panels):
         kind = "map"
     links = await anchors.evaluate_all("as => as.map(a => a.href)")
     detail = {_source_link(url, kind, relative=False) for url in links} - {None}
+    scope_keys = {name}
+    if not series and len(detail) == 1:
+        scope_keys.add(str(next(iter(detail))[0]))
     for section in await page.locator(".stats-content, #all-content").all():
         key = await section.get_attribute("data-map") or await section.get_attribute("id") or ""
         key = _map_key(key.removesuffix("-content"))
-        if _MAP_SLUGS.get(key, key) != name:
+        if _MAP_SLUGS.get(key, key) not in scope_keys:
             continue
         # Map tabs are server-rendered. Reveal only the requested original panel.
         await section.evaluate("s => s.style.setProperty('display','block','important')")
@@ -101,11 +131,18 @@ async def _panels(page, report, source, panels):
     tables = page.locator("table.stats-table.totalstats:visible")
     if not await tables.count():
         tables = page.locator("table.stats-table:visible")
+    # The narrow site column truncates numeric values on desktop. Fit the
+    # original table to its cells before taking the crop.
+    for table in await tables.all():
+        await table.evaluate("""t => {
+            t.style.setProperty('width', '1050px', 'important');
+            t.style.setProperty('table-layout', 'auto', 'important');
+        }""")
     if image := await _tables_image(tables):
         panels.append((f"{scope} · 详细战绩", url, image))
 
 
-async def original_cs_package(report, timezone, reader=None):
+async def original_cs_package(report, timezone, reader=None, asset_reader=None):
     summary, _, source, _ = prepare_cs_package(report, timezone, render_cards=False)
     panels = []
     try:
@@ -114,14 +151,14 @@ async def original_cs_package(report, timezone, reader=None):
         log.warning("HLTV screenshot browser dependency is missing")
         return summary, [], source, []
     try:
-        async with asyncio.timeout(30), async_playwright() as runtime:
+        async with asyncio.timeout(150), async_playwright() as runtime:
             browser = await runtime.chromium.launch()
             try:
-                page = await browser.new_page(viewport={"width": 1440, "height": 980},
+                page = await browser.new_page(viewport={"width": 1920, "height": 980},
                                               service_workers="block")
                 page.set_default_timeout(3000)
                 async def resources(route):
-                    await _assets(route, reader)
+                    await _assets(route, reader, asset_reader)
 
                 await page.route("**/*", resources)
                 await _panels(page, report, source, panels)

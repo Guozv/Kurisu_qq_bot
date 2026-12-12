@@ -159,7 +159,8 @@ class Dispatcher:
             elif cs_delivery and self.cs_results is not None:
                 report = self.cs_results.report_for_delivery(row)
                 prepared = await original_cs_package(report, self.settings.timezone,
-                                                     self.cs_results.source.scoreboard_html)
+                                                     self.cs_results.source.scoreboard_html,
+                                                     self.cs_results.source.scoreboard_asset)
             elif row["message_format"] in {"image", "image_forward"}:
                 raise ValueError("Image delivery requires a scoped report or download job")
             await self._reserve_send()

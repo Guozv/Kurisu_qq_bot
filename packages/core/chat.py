@@ -7,7 +7,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from packages.core.knowledge import KnowledgeTurn, clean_source_footer, show_sources
-from packages.core.search_evidence import VOLATILE, history_projection, observe, remaining
+from packages.core.search_evidence import CURRENT_TIME, VOLATILE, history_projection, observe, remaining
 from packages.core.cs_memory import CsCoverage, load_cs_coverage
 from packages.core.media import MediaService, MediaUnavailable
 from packages.core.outbound_media import (
@@ -161,7 +161,7 @@ class ChatService:
             summary = row["summary"] if row else ""
             history = json.loads(row["messages"]) if row else []
             recall = bool(re.search(r'(?:复述|回忆|当时|上次).{0,15}(?:说|回答|提到)|只问当时', effective))
-            recall = recall and not re.search(r'现在|如今|目前|最新|今天|当前', effective)
+            recall = recall and not CURRENT_TIME.search(effective)
             fresh = bool(VOLATILE.search(effective) and not recall)
             view = history_projection(history, recall=recall, fresh=fresh)
             if fresh and group_context:
@@ -223,9 +223,9 @@ class ChatService:
             current = GroupLine(user_id, name[:100], effective)
             system_prompt = (private_system_prompt(self.settings) if scope.kind == "private"
                              else group_system_prompt(self.settings))
-            reminder = (private_role_reminder(self.settings) if scope.kind == "private"
-                        else group_role_reminder(self.settings))
-            if reminder and turn.company and not (turn.risk or turn.observation):
+            reminder = (private_role_reminder(self.settings, knowledge=turn.knowledge) if scope.kind == "private"
+                        else group_role_reminder(self.settings, knowledge=turn.knowledge))
+            if reminder and turn.company:
                 system_prompt = KURISU_COMPANY_PROMPT
             messages = [{"role": "system", "content": system_prompt}]
             if summary:
@@ -268,18 +268,18 @@ class ChatService:
                     request_messages.append({"role": "user", "content": archived})
                 if attachment_context:
                     request_messages.append({"role": "user", "content": group_view.attachment(attachment_context)})
-                nicknames = group_view.nickname_table(effective, name)
+                nicknames = group_view.nickname_table(turn.body, name)
                 if nicknames:
                     request_messages.append({"role": "user", "content": nicknames})
                 if cs_context:
                     request_messages.append({"role": "user", "content": cs_context})
-                single_author = group_view.single_author(effective)
+                single_author = group_view.single_author(turn.body)
                 if single_author:
-                    proposer = group_view.explicit_proposer(effective)
+                    proposer = group_view.explicit_proposer(turn.body)
                     fact = f"摘录中明确说出所问提议的代号为{proposer}。" if proposer else ""
                     request_messages.append({"role": "system", "content": AUTHOR_FORMAT + fact})
                     reminder = ""
-            if (single_author or not sticker_chat_ok(effective) or cs_context or turn.duel
+            if (single_author or turn.knowledge or not sticker_chat_ok(effective) or cs_context or turn.duel
                     or ((prepared is not None or attachment_context) and not text_quote_only)):
                 sticker_labels, inline_faces = (), False
             review_example = bool(reminder and self_contained_example(effective))
@@ -287,7 +287,7 @@ class ChatService:
                 reminder = KURISU_COMPANY_REMINDER
             elif review_example:
                 reminder = code_review_hint(effective)
-            elif reminder:
+            elif reminder and not turn.knowledge:
                 reminder += turn_role_cue(effective)
             decoration_policy = (
                 sticker_prompt(sticker_labels, inline=inline_faces, text=effective)
@@ -323,7 +323,7 @@ class ChatService:
             if single_author:
                 answer = group_view.author_reply(proposer or answer, name)
             elif group_view:
-                answer = group_view.verify_name_reply(effective, name, answer)
+                answer = group_view.verify_name_reply(turn.body, name, answer)
             if not answer:
                 return "没能生成正文，请稍后再试。"
             if prepared and prepared.notes:

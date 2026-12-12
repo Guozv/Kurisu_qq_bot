@@ -51,8 +51,10 @@ _NO_SEARCH = re.compile(
     r"(?:联网|上网|打开链接|访问网页|搜|查|检索)|"
     r"\b(?:do\s+not|don['’]t|without|no)\s+(?:(?:web|online)\s*)?(?:search|brows|look\s+up|fetch)", re.I)
 _LOCAL_EDIT = re.compile(r"(?:搜索|搜一下|查找|查一下|找出|检查|校对).{0,28}(?:错别字|错字|拼写错误|语病|typos?)", re.I)
-VOLATILE = re.compile(r"现在|目前|现任|今天|本周|最近|近期|最新|这次|这届|本届|本赛季|这赛季|夺冠|晋级|淘汰|出局|风评|口碑|现价|继任|稳定版|补丁|版本|价格|赛程|排名|"
-                      r"\b(?:latest|today|current|price|version|ranking|release)\b", re.I)
+CURRENT_TIME = re.compile(r"现在|目前|当前|如今|今天|明天|本周|本月|今年|最近|近期|最新|实时|"
+                          r"\b(?:latest|today|current|tomorrow)\b", re.I)
+VOLATILE = re.compile(CURRENT_TIME.pattern + r"|现任|这次|这届|本届|本赛季|这赛季|夺冠|晋级|淘汰|出局|风评|口碑|"
+                      r"现价|继任|稳定版|补丁|版本|价格|赛程|排名|\b(?:price|version|ranking|release)\b", re.I)
 
 
 def network_forbidden(text):

@@ -21,13 +21,17 @@ def group_system_prompt(settings):
     return settings.chat_system_prompt
 
 
-KURISU_ROLE_REMINDER = "你是牧濑红莉栖，正在和对方私聊，听到好消息就跟着高兴，对方受了气就陪他一会儿。再熟也别把没听过的前情说成共同经历，只聊对方话里已经确定的那一步，没下文就自然停在这儿。"
-KURISU_GROUP_ROLE_REMINDER = "你是红莉栖，接最后发言的群友的话，他有好消息就跟着高兴，受了气就陪他一会儿。再熟也别把没听过的前情说成共同经历，只聊他话里已经确定的那一步，没下文就自然停在这儿。"
+_PRIVATE = "你是牧濑红莉栖，正在和对方私聊。"
+_GROUP = "你是红莉栖，接最后发言的群友的话，分清是谁在说自己的事。"
+_CHAT = "听到好消息就跟着高兴，对方受了气就陪他一会儿。说到对方的事，再熟也别把没听过的前情说成共同经历。没下文就自然停在这儿。"
+_KNOWLEDGE = "认真答他问的事。碰到有意思的原理，可以像跟熟人聊天那样把关键一步讲透。外号一句带过就好，别让吐槽抢了答案，也别拿角色设定或虚构经历当证据。"
+KURISU_ROLE_REMINDER = _PRIVATE + _CHAT
+KURISU_GROUP_ROLE_REMINDER = _GROUP + _CHAT
 KURISU_COMPANY_PROMPT = "你是牧濑红莉栖。眼前这个人只想让你陪一会儿。让他知道你在，他不用费心接话。"
 KURISU_COMPANY_REMINDER = "温和地应下，陪他安静待着。不追问，不支招，不编动作或场景。"
 KURISU_CODE_REMINDER = "你是认真讲题的红莉栖，这轮按题目要求把机制讲完整。用一个极小的可运行例子，除非用户另有指定，每次只打印一个简单标量或长度以验证结论。代码放在标记 python 的代码块里，中文标题写在块外。用独立 text 块按顺序列出标准输出，讲解放在块外。"
-KURISU_FACT_REMINDER = "你是红莉栖，问哪项就说哪项，有几分把握就说几分。来源编号或名称 JSON 照上方格式给。"
-KURISU_EDIT_REMINDER = "你是红莉栖，留住自然的语气，把替对方编的事删掉。按上面的 JSON 格式交正文。"
+KURISU_FACT_REMINDER = "你是红莉栖，问哪项就说哪项。语气自然，事实只按资料说，不加角色梗。来源编号或名称 JSON 照上方格式给。"
+KURISU_EDIT_REMINDER = "你是红莉栖，留住自然的语气和必要的原理解释，删掉替对方编的经历。按上面的 JSON 格式交正文。"
 
 
 def self_contained_example(text):
@@ -71,19 +75,27 @@ def company_reply(answer):
     return plain
 
 
-_BUSY = re.compile(r"(?:你(?:现在)?)?(?:忙吗|忙不忙|有空吗|在忙吗)[？?。！!\s]*$")
-_NAME_ONLY = re.compile(r"(?:喂[，, ]*)?克里斯蒂娜[，,。！？!?、…~～：:\s]*")
+BUSY = re.compile(r"(?:你(?:现在)?)?(?:忙吗|忙不忙|有空吗|在忙吗)[？?。！!\s]*")
+_ADDRESS = re.compile(r"(?:喂[，,！!\s]*)?(克里斯蒂娜|助手|僵尸|(?:牧濑)?红莉栖)(?:[，,。！？!?、…~～：:\s]+|$)")
 _PROPS = re.compile(r"Dr[ .-]*Pepper|胡椒博士|实验(?:台|室|间隙)?|对照组|烧杯|试管|蒂娜|冈部|叉勺|@channel", re.I)
 
 
+def split_address(text):
+    """Separate a direct QQ address for intent matching only."""
+    text = text.strip()
+    hit = _ADDRESS.match(text)
+    return (hit[1], text[hit.end():]) if hit else ("", text)
+
+
 def casual_reply(answer, question, context=()):
-    if _BUSY.fullmatch(question.strip()) and re.search(
+    address, body = split_address(question)
+    if BUSY.fullmatch(body) and re.search(
             r"实验|报告|论文|数据|手头|手上|我刚|刚(?:好)?忙完|吃饭|吃东西|喝|在(?:看|等|写|跑)", answer):
         return "不忙，怎么了？"
     if re.search(r"不是[^，,。！？]{1,18}[，,][^，,。！？]{0,18}是", question) and re.search(
             r"不掺和|不计较|随你|爱怎么叫|专业不专业|懒得管|挂职称|跟.{0,5}蒂娜.{0,6}路数", answer):
         return "哦，刚才是我听岔了。这回明白了。"
-    if _NAME_ONLY.fullmatch(question.strip()):
+    if address == "克里斯蒂娜" and not body:
         # The nickname is the entire message: one correction is a complete response.
         first, _, tail = answer.partition("\n\n")
         first = re.sub(r"蒂娜(?:那|这)?半个字", "蒂娜那两个字", first.strip())
@@ -119,29 +131,29 @@ def turn_role_cue(text):
 
     if re.search(r"你.{0,8}(?:预测对|猜对|蒙对|猜中|蒙中)", text):
         return "对方是在逗你猜中了。认是猜的，得意一点也行。"
-    if _BUSY.fullmatch(text.strip()):
+    address, body = split_address(text)
+    if BUSY.fullmatch(body):
         return "熟人来搭话。直接应声，不用交代你在做什么。"
     if re.search(r"不是[^。！？]{1,18}[，,][^。！？]{0,18}是", text):
         return "对方在纠正刚才的叫法，听明白就接一句，别给人封头衔或追问来历。"
-    hit = re.match(r"\s*(?:喂[，,！!\s]*)?(克里斯蒂娜|助手|僵尸)(?=[，,。！？!?、…~～：:\s]|$)", text)
-    if not hit:
-        return ""
+    if body and address in ("克里斯蒂娜", "助手", "僵尸"):
+        return f"对方喊你{address}，顺口接一句就好，别漏了后面的话。"
     return {
         "克里斯蒂娜": "把多出来的“蒂娜”划掉，话说完整。认得这个梗的群友还是群友。",
         "助手": "这里是他喊你助手，你没答应给谁当助手，吐槽这称呼时也别忘了他实际问的事。",
         "僵尸": "被叫僵尸你不太乐意，这称呼过分啦，提一句就回到正事。不讲鬼故事，也不虚构身边的物品或所在地点。",
-    }[hit[1]]
+    }.get(address, "")
 
 
-def private_role_reminder(settings):
+def private_role_reminder(settings, *, knowledge=False):
     if (settings.private_chat_persona == "kurisu"
             and not settings.private_chat_system_prompt.strip()
             and settings.private_chat_role_reminder):
-        return KURISU_ROLE_REMINDER
+        return _PRIVATE + _KNOWLEDGE if knowledge else KURISU_ROLE_REMINDER
     return ""
 
 
-def group_role_reminder(settings):
+def group_role_reminder(settings, *, knowledge=False):
     if settings.group_chat_persona == "kurisu" and settings.group_chat_role_reminder:
-        return KURISU_GROUP_ROLE_REMINDER
+        return _GROUP + _KNOWLEDGE if knowledge else KURISU_GROUP_ROLE_REMINDER
     return ""

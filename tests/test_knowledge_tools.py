@@ -600,3 +600,102 @@ def test_code_review_hints_use_only_the_requested_mechanism():
 
     assert "共享内层" in code_review_hint("Python 列表别名与浅拷贝的嵌套例子")
     assert "共享内层" not in code_review_hint("Python 给个字符串切片示例和输出")
+
+
+@pytest.mark.parametrize("kind", ["private", "group"])
+@pytest.mark.parametrize("configured", [True, False])
+async def test_general_knowledge_survives_qq_generation_and_storage(tmp_path, kind, configured):
+    question = "助手，双盲是什么意思？"
+    draft = "双盲实验中，受试者和评估者都不知道分组。\n\n这样能减少预期带来的偏差。"
+    model = Model([{"content": draft}], final=draft)
+    chat, _ = setup_turn(tmp_path, model)
+    chat.search.configured = configured
+    chat.settings.private_chat_persona = chat.settings.group_chat_persona = "kurisu"
+    scope = ConversationScope(8, kind, 10 if kind == "group" else 9)
+    answer = await chat.reply(scope, 9, "甲", question, inline_faces=True)
+    assert answer == draft and not chat.search.calls
+    assert len(model.messages) + len(model.finals) == 1
+    request = model.messages[0][0] if model.messages else model.finals[0]
+    systems = "".join(m["content"] for m in request if m["role"] == "system")
+    assert "常识" in systems and "红莉栖" in request[-2]["content"]
+    assert ("群友" if kind == "group" else "私聊") in request[-2]["content"]
+    assert "没答应给谁当助手" not in systems and "[[qq:" not in systems
+    assert request[-1]["content"] == (f'成员1 说："{question}"' if kind == "group" else question)
+    with chat.db.transaction() as conn:
+        saved = json.loads(conn.execute("SELECT messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()[0])
+    assert saved[-1]["content"] == draft and "evidence_meta" not in saved[-1]
+    assert "常识" not in str(saved)
+
+
+@pytest.mark.parametrize("question", ["你好", "红莉栖，在吗？", "喂，克里斯蒂娜……", "忙吗？", "先下线了，晚安"])
+async def test_short_social_turn_has_neither_meal_instructions_nor_tools(tmp_path, question):
+    chat, turn = setup_turn(tmp_path, Model([]), question)
+    assert "挑一道菜" not in turn.policy() and not await turn.schemas()
+    assert (await turn.dispatch("web_search", {"query": "示例"}))["status"] == "denied"
+    assert not chat.search.calls
+
+
+@pytest.mark.parametrize("question", [
+    "助手，我上次是哪天去的博物馆？", "你还记得我最喜欢什么吗？", "我昨天晚饭吃了什么？",
+    "我生日是哪天？", "帮我查一下我昨天去了哪里？",
+])
+async def test_personal_experience_does_not_use_public_evidence(tmp_path, question):
+    model = Model([], final="你没跟我说过呀。")
+    chat, turn = setup_turn(tmp_path, model, question)
+    assert not turn.risk and not await turn.schemas()
+    assert (await turn.run(messages(turn), {})).text == model.final
+    assert not chat.search.calls
+
+
+@pytest.mark.parametrize("question", [
+    "我想知道为什么会有潮汐", "请解释二分查找的原理", "别联网查，什么是折射？",
+    "克里斯蒂娜，今天想听你讲讲恒星为什么发光", "陪我一会儿，顺便解释一下日食的原理",
+    "正式版和测试版有什么区别？", "我喜欢看星星，为什么星星会闪？",
+])
+async def test_stable_explanation_is_neither_a_live_claim_nor_a_social_bypass(tmp_path, question):
+    _, turn = setup_turn(tmp_path, Model([]), question)
+    assert turn.knowledge and not (turn.risk or turn.company or turn.social)
+    assert "常识" in turn.policy()
+
+
+@pytest.mark.parametrize("question", [
+    "你好，今天有什么新闻？", "助手，明天上海天气怎么样？", "我想知道现在美元兑人民币汇率是多少",
+    "晚饭吃什么先放一边，现在东京的气温是多少？", "刚下班好累，Python 最新版本是什么？",
+    "僵尸，为什么会有潮汐？请附来源。", "请联网核实光的折射原理",
+    "我喜欢 Python，最新版本是多少？", "现在英国首相是谁？", "今晚搜一下附近吃什么",
+])
+async def test_public_lookup_cannot_finish_with_an_unsupported_direct_answer(tmp_path, question):
+    model = Model([{"content": "无依据的断言"}] * 2)
+    _, turn = setup_turn(tmp_path, model, question)
+    assert turn.risk and not turn.social and "挑一道菜" not in turn.policy()
+    reply = await turn.run(messages(turn), {})
+    assert reply.text == turn.fallback() and reply.state == "unverified"
+    assert model.messages[1][1]["tool_choice"]["function"]["name"] == "web_search"
+
+
+async def test_nickname_and_source_request_keep_native_evidence_and_custom_voice(tmp_path):
+    model = Model([{"tool_calls": [call("web_search", {"query": "ExampleCam 文档"})]}],
+                  final="Chinese is supported. [[sources:1]]")
+    chat, _ = setup_turn(tmp_path, model)
+    chat.settings.private_chat_persona = "kurisu"
+    chat.settings.private_chat_system_prompt = "Answer in English."
+    question = "克里斯蒂娜，ExampleCam 支持中文吗？请附来源。"
+    answer = await chat.reply(ConversationScope(8, "private", 9), 9, "甲", question)
+    assert chat.search.calls == [("8:private:9", "ExampleCam 文档")]
+    assert "Chinese is supported." in answer and answer.count("https://example.org/item") == 1
+    for request in (model.messages[0][0], model.finals[0]):
+        assert request[0]["content"] == "Answer in English."
+        assert not any("红莉栖" in m["content"] for m in request if m["role"] == "system")
+
+
+async def test_nickname_keeps_group_author_lookup_local(tmp_path):
+    from packages.core.group_history import GroupContext
+
+    chat, turn = setup_turn(tmp_path, Model([], final="成员1"))
+    chat.settings.group_chat_persona = "kurisu"
+    context = GroupContext(turn.scope.key, (
+        {"role": "user", "speaker_id": 7, "speaker_name": "纸舟", "text": "我提议周日颁奖。"},
+        {"role": "user", "speaker_id": 9, "speaker_name": "小鱼", "text": "我赞成。"},
+    ))
+    answer = await chat.reply(turn.scope, 9, "小鱼", "克里斯蒂娜，刚才是谁提议周日颁奖的？", group_context=context)
+    assert "纸舟" in answer and "小鱼" not in answer and not chat.search.calls

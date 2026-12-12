@@ -56,10 +56,10 @@ from packages.core.vision_query import _safe_query
 from packages.core.websearch import SearchBundle, SearchClient, SearchResult, SearchUnavailable
 
 NO_LIVE_POLICY = "旧消息只说明当时说过什么。画面只谈看得见的部分。"
-PERSONAL_POLICY = "个人经历、偏好和打算只认本人说过的内容，分清转述和自述。没依据就坦白不清楚，不补前情。"
+PERSONAL_POLICY = "个人经历、偏好和打算只认当前会话中本人说过的内容，分清转述和自述。没依据就坦白不清楚，不补前情。"
 GENERAL_POLICY = (
-    "有把握的常识和稳定原理可以直接答，不要求对方先提供背景。先说结论，问原因就讲清机制和适用条件。"
-    "用例子时说明是假设，别套到对方身上。不确定的细节别猜，也别冒称查过。"
+    "问一般知识时，有把握的常识和稳定原理直接答，无需聊天记录佐证。先说结论，问原因就讲清机制和适用条件。"
+    "把假设的例子与对方的亲身经历分开。不确定的细节别猜，不编来源或冒称查过。"
 )
 POLICY = (
     "现况、精确资料和明确要求查证的内容，用本轮开放的工具核实。"
@@ -86,7 +86,7 @@ LIVE_FACT = re.compile(
     re.I,
 )
 CURRENT_ATTRIBUTE = re.compile(
-    r"版本|哪版|补丁|价格|多少钱|汇率|天气|气温|下雨|新闻|消息|进展|赛果|赛程|排名|比分|在任|获奖|冠军|"
+    r"版本|哪版|补丁|价格|多少钱|汇率|天气|气温|下雨|新闻|新消息|进展|赛果|赛程|排名|比分|在任|获奖|冠军|"
     r"是(?:谁|哪|多少|几)|发布了|上线了|"
     r"\b(?:price|weather|news|version|ranking)\b", re.I,
 )
@@ -97,10 +97,11 @@ LOOKUP = re.compile(
 PERSONAL_QUESTION = re.compile(
     r"记得我|我(?:们)?的?(?:生日|名字|偏好|喜好)|我(?:们)?(?:最|平时|以前)?(?:喜欢|爱吃|住在|去过|说过|提过)"
     r".{0,12}(?:什么|哪|谁|啥)|我(?:们)?(?:上次|那次|上周|今天|昨天|昨晚|之前|刚才|当时|哪天|什么时候)"
-    r"(?!想知道|想问|好奇).{0,24}(?:了|过|哪|什么|谁|几|吗)"
+    r"(?!想知道|想问|好奇).{0,24}(?:哪|(?<!为)什么|谁|几|啥)"
 )
-EXPLANATION = re.compile(
-    r"为什么|为何|怎么回事|怎么会|怎么形成|如何|原理|机制|区别|差别|什么是|是(?:什么|谁|哪)|多少|什么意思|什么叫|"
+CONCEPT = re.compile(r"什么是|什么意思|什么叫|区别|差别|定义|原理")
+KNOWLEDGE_QUESTION = re.compile(
+    CONCEPT.pattern + r"|为什么|为何|怎么回事|怎么会|怎么形成|如何|机制|是(?:什么|谁|哪)|多少|谁(?:发明|提出|发现)|"
     r"解释|讲解|讲讲|科普|介绍一下|推导|举例|对比|\b(?:why|explain|how does|what is)\b", re.I,
 )
 PRIVATE_SUBJECT = re.compile(
@@ -215,14 +216,13 @@ def show_sources(text, default=False):
 
 
 def needs_evidence(text):
-    """A time word alone can describe the speaker's day, not a changing public fact."""
+    """Require evidence for changing facts even when the user doesn't explicitly ask for a search."""
     if LIVE_FACT.search(text) or sports_question(text) or sentiment_question(text):
         return True
     if CURRENT_TIME.search(text) and CURRENT_ATTRIBUTE.search(text):
         return True
     # Asking about release terminology differs from identifying a particular release or creator.
-    return bool(re.search(r"稳定版|正式版|新版本|制作人|开发者", text)
-                and not re.search(r"什么是|什么意思|什么叫|区别|差别|定义|原理", text))
+    return bool(re.search(r"稳定版|正式版|新版本|制作人|开发者", text) and not CONCEPT.search(text))
 
 
 def protocol_text(text):
@@ -389,9 +389,10 @@ class KnowledgeTurn:
         self.form_source = "none"
         self.duel, self.duel_teams = duel_intent(question) if scope.kind == "group" else ("", ())
         self.context = tuple(v[:700] for v in context if isinstance(v, str))
+        editing = LOCAL_EDIT.search(question)
         self.allowed = not (
             retired_search_command(question) or network_forbidden(question)
-            or LOCAL_EDIT.search(question) or PRIVATE_SUBJECT.search(question)
+            or editing or PRIVATE_SUBJECT.search(question)
         )
         self.local_only = bool(LOCAL_RECORD.search(question))
         self.address, self.body = split_address(question)
@@ -412,14 +413,15 @@ class KnowledgeTurn:
             NAME_QUESTION.fullmatch(self.body) or (scope.kind == "group" and SINGLE_AUTHOR.fullmatch(self.body))
             or PERSONAL_QUESTION.search(subject)
         )
-        self.risk = not (recall or observation or self.social or self.personal or LOCAL_EDIT.search(question)) and bool(
+        local = recall or observation or self.social or self.personal or editing
+        self.risk = not local and bool(
             self.duel in {"result", "form"} or self.series_result or needs_evidence(question)
             or (self.allowed and (LOOKUP.search(question) or show_sources(question)))
         )
-        # This controls presentation only. An unfamiliar subject can still use the native tools.
+        # Keep tools optional for ordinary explanations. Only risk requires verified evidence.
+        task = re.sub(r"(?:不用|别|不要|不想)(?:讲|解释)(?:原理|原因)?", "", self.body)
         self.knowledge = self.risk or bool(
-            not (self.social or self.personal or recall or observation or self.local_followup or self.duel)
-            and EXPLANATION.search(self.body)
+            not (local or self.local_followup or self.duel) and KNOWLEDGE_QUESTION.search(task)
         )
         self.company = not (self.knowledge or observation or recall) and quiet_company(question)
         self.limit = 3 if COMPLEX.search(question) else 2
@@ -544,8 +546,9 @@ class KnowledgeTurn:
             return "只用本群记录。有哪一项就答哪一项，不访问外部工具。"
         if self.personal or self.recall or self.local_followup or self.observation:
             return PERSONAL_POLICY + NO_LIVE_POLICY
+        base = PERSONAL_POLICY if self.risk else GENERAL_POLICY + PERSONAL_POLICY
         if not self.allowed:
-            return "本轮不联网，不能把旧记忆说成现在的事实。" + GENERAL_POLICY + PERSONAL_POLICY + NO_LIVE_POLICY
+            return "本轮不联网，不能把旧记忆说成现在的事实。" + base + NO_LIVE_POLICY
         if self.farewell:
             return "接住这声道别，让人安心走。只说眼前这一句，不翻旧账、不交代明天的任务。表情按本轮开放的格式用。"
         if self.meal_choice:
@@ -555,7 +558,6 @@ class KnowledgeTurn:
             )
         if self.social or self.company:
             return "简短接话，不猜对方的处境，也不编自己的活动。" + PERSONAL_POLICY + NO_LIVE_POLICY
-        base = PERSONAL_POLICY if self.risk else GENERAL_POLICY + PERSONAL_POLICY
         if not getattr(self.chat.search, "configured", False) and not self.cs_names():
             return base + NO_LIVE_POLICY
         return base + POLICY

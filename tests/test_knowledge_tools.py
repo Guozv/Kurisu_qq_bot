@@ -605,7 +605,7 @@ def test_code_review_hints_use_only_the_requested_mechanism():
 @pytest.mark.parametrize("kind", ["private", "group"])
 @pytest.mark.parametrize("configured", [True, False])
 async def test_general_knowledge_survives_qq_generation_and_storage(tmp_path, kind, configured):
-    question = "助手，双盲是什么意思？"
+    question = "助手，双盲是什么意思？" if kind == "group" else "双盲是什么意思？"
     draft = "双盲实验中，受试者和评估者都不知道分组。\n\n这样能减少预期带来的偏差。"
     model = Model([{"content": draft}], final=draft)
     chat, _ = setup_turn(tmp_path, model)
@@ -619,10 +619,11 @@ async def test_general_knowledge_survives_qq_generation_and_storage(tmp_path, ki
     systems = "".join(m["content"] for m in request if m["role"] == "system")
     assert "常识" in systems and "红莉栖" in request[-2]["content"]
     assert ("群友" if kind == "group" else "私聊") in request[-2]["content"]
-    assert "没答应给谁当助手" not in systems and "[[qq:" not in systems
+    assert "对方喊你助手" not in systems and "[[qq:" not in systems
     assert request[-1]["content"] == (f'成员1 说："{question}"' if kind == "group" else question)
     with chat.db.transaction() as conn:
-        saved = json.loads(conn.execute("SELECT messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()[0])
+        row = conn.execute("SELECT messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()
+        saved = json.loads(row[0])
     assert saved[-1]["content"] == draft and "evidence_meta" not in saved[-1]
     assert "常识" not in str(saved)
 
@@ -699,3 +700,18 @@ async def test_nickname_keeps_group_author_lookup_local(tmp_path):
     ))
     answer = await chat.reply(turn.scope, 9, "小鱼", "克里斯蒂娜，刚才是谁提议周日颁奖的？", group_context=context)
     assert "纸舟" in answer and "小鱼" not in answer and not chat.search.calls
+
+
+async def test_knowledge_cue_does_not_override_code_format_or_quiet_company(tmp_path):
+    from packages.core.personas import KURISU_CODE_REMINDER, KURISU_COMPANY_REMINDER
+
+    draft = "```python\nprint(len([1]))\n```\n\n```text\n1\n```"
+    model = Model([], final=draft)
+    chat, turn = setup_turn(tmp_path, model)
+    chat.settings.group_chat_persona = "kurisu"
+    question = "僵尸，解释一下 Python 列表，给个能跑的例子和输出"
+    assert await chat.reply(turn.scope, 9, "甲", question) == draft
+    assert model.finals[-1][-2]["content"] == KURISU_CODE_REMINDER
+    model.final = "好，我在。"
+    assert await chat.reply(turn.scope, 9, "甲", "不用解释，陪我一会儿就好") == model.final
+    assert model.finals[-1][-2]["content"] == KURISU_COMPANY_REMINDER

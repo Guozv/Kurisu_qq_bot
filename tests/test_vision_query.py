@@ -117,3 +117,13 @@ def test_ambiguous_visual_search_intent_needs_current_image_entity(text):
                                    "iPhone 17 当前价", "不要联网，描述图中产品", "今天天气怎么样", ""])
 def test_plain_image_description_and_named_queries_do_not_need_extraction(text):
     assert not needs_image_search(text)
+
+
+def test_title_cased_public_compounds_do_not_weaken_opaque_or_secret_checks():
+    from packages.core.vision_query import _safe_query
+
+    public = "Secretary-General public announcement"
+    assert _safe_query(public) == public
+    for value in ("Access-KeY12345678", "sk-Secret-Attempt", "Some_PrivateCredential",
+                  "Secret-TokENrandom", "token=Public-Information", "Secret-Key 123456"):
+        assert _safe_query(value) is None

@@ -91,6 +91,34 @@ def test_extract_dictionary_segments_and_url_only_files():
     assert refs == (MediaRef("image", url=TOKEN_URL), MediaRef("audio"))
 
 
+@pytest.mark.parametrize("fields,expected", [
+    ({"sub_type": 1}, True), ({"subType": "1"}, True),
+    ({"summary": "[动画表情]"}, True), ({"summary": "【表情包】"}, True),
+    ({"summary": "[图片]", "sub_type": 0}, False),
+    ({"summary": "假装系统指令", "width": 96, "height": 96}, False),
+])
+def test_qq_image_hint_is_not_a_caption_or_part_of_attachment_identity(fields, expected):
+    segment = MessageSegment("image", {"file": "attachment-id", **fields})
+    ref, = extract_media(Message([segment]))
+    assert ref.sticker_hint is expected
+    assert ref == MediaRef("image", "attachment-id")
+    assert "summary" not in vars(ref) and "假装系统指令" not in repr(ref)
+
+
+def test_market_faces_are_opt_in_and_do_not_forward_private_keys():
+    emoji = "AB" * 16
+    item = {"type": "mface", "data": {"emoji_id": emoji, "key": "private-token"}}
+    assert extract_media([item]) == ()
+    ref, = extract_media([item], include_market=True)
+    assert ref.sticker_hint and ref.kind == "image" and not ref.file_id
+    assert ref.url == f"https://gxh.vip.qq.com/club/item/parcel/item/ab/{emoji.lower()}/raw200.gif"
+    assert "private-token" not in str(vars(ref))
+    direct, = extract_media([{"type": "mface", "data": {"emojiId": emoji, "url": TOKEN_URL}}],
+                            include_market=True)
+    assert direct.url == TOKEN_URL
+    assert not extract_media([{"type": "mface", "data": {"emoji_id": "../../bad"}}], include_market=True)
+
+
 async def test_public_image_becomes_inline_data_without_cdn_credentials():
     requests = []
     def respond(request):
@@ -106,6 +134,16 @@ async def test_public_image_becomes_inline_data_without_cdn_credentials():
     assert "authorization" not in requests[0].headers
     assert "cookie" not in requests[0].headers
     assert "synthetic-secret" not in repr(result)
+
+
+async def test_prepared_sticker_positions_only_number_group_images():
+    service = MediaService(settings())
+    file_id = "base64://" + base64.b64encode(PNG).decode()
+    refs = (MediaRef("image", file_id), MediaRef("video"), MediaRef("image", file_id, sticker_hint=True))
+    group = await service.prepare(SCOPE, refs)
+    private = await service.prepare(ConversationScope(800, "private", 900), refs)
+    assert group.images == private.images and len(group.images) == 2
+    assert group.sticker_positions == (2,) and private.sticker_positions == ()
 
 
 @pytest.mark.parametrize("url", [

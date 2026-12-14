@@ -66,6 +66,17 @@ async def test_same_group_quote_collects_images_and_preserves_original_speaker()
     assert api.calls == [("get_msg", {"message_id": "123"})]
 
 
+async def test_group_market_face_quote_keeps_its_source_and_only_one_number():
+    face = {"type": "mface", "data": {"file": "synthetic-image-id", "url": IMAGE["data"]["url"],
+                                      "key": "secret-market-key", "summary": "[动画表情]"}}
+    api = FakeNapCat({"get_msg": quoted(message=[face, IMAGE])})
+    result = await resolver(api).resolve(GROUP, 902, reply_message_id=123)
+    assert len(result.refs) == 1 and result.refs[0].sticker_hint
+    record, = json.loads(result.context)["shared_message_context"]
+    assert record["speaker_id"] == 901 and record["image_numbers"] == [1]
+    assert "secret-market-key" not in result.context and "synthetic-temporary-token" not in result.context
+
+
 @pytest.mark.parametrize("changes", [
     {"group_id": 200}, {"self_id": 801}, {"message_type": "private"}, {"group_id": None},
     {"message_id": 456}, {"message_id": True},

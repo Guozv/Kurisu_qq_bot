@@ -148,6 +148,7 @@ class GroupView:
         self.room_times = ()
         self.visible_ids = []
         self.paired_ids = set()
+        self.image_reply = ""
 
     def member(self, uid):
         if uid == self.bot:
@@ -235,7 +236,7 @@ class GroupView:
             if answer:
                 yield at, row, GroupLine(self.bot, "", answer, target, mid, True)
 
-    def dialogue(self, history, recent, now, last_update, *, as_of=None):
+    def dialogue(self, history, recent, now, last_update, *, as_of=None, image_turn=False):
         """Keep intact exchanges even if unrelated speakers intervened between them."""
         times = {str(m["message_id"]): m.get("time") for m in recent if m.get("message_id")}
         pairs = []
@@ -243,11 +244,17 @@ class GroupView:
         consumed = set()
         for i in range(len(history) - 1, 0, -1):
             user, answer = history[i - 1:i + 1]
-            if user.get("role") != "user" or answer.get("role") != "assistant" or has_image(user):
+            if user.get("role") != "user" or answer.get("role") != "assistant":
                 continue
             row = GroupLine.stored_user(user)
             if row.speaker != self.current or answer.get("reply_to_speaker_id", self.current) != self.current:
                 continue
+            if has_image(user):
+                # A new reaction may be about the answer to an earlier picture.
+                # Carry only the confirmed exchange, never reload its pixels here.
+                if not image_turn or not answer.get("message_id") or answer.get("incomplete"):
+                    continue
+                row = GroupLine(row.speaker, row.name, "[此前发过图片]", mid=row.mid)
             at = user.get("time") or times.get(row.mid) or (last_update if i == len(history) - 1 else None)
             if not isinstance(at, (float, int)) or not 0 <= now - at <= DIALOGUE_SECONDS:
                 continue
@@ -256,7 +263,8 @@ class GroupView:
             body = answer["content"].split("\n\n来源：")[0].strip()
             if not body:
                 continue
-            pairs.append((at, row, GroupLine(self.bot, "", body, self.current, reply=True), (i - 1, i)))
+            receipt = "" if answer.get("incomplete") else str(answer.get("message_id") or "")
+            pairs.append((at, row, GroupLine(self.bot, "", body, self.current, receipt, True), (i - 1, i)))
             if len(pairs) == 3:
                 break
         pairs.reverse()
@@ -273,14 +281,21 @@ class GroupView:
         if not pairs:
             self.dialogue_ids = []
             return "", recent, history
-        selected = sorted(pairs, key=lambda p: p[0])[-3:]
+        limit = 1 if image_turn else 3
+        selected = sorted(pairs, key=lambda p: p[0])[-limit:]
         self.dialogue_ids = [row.mid for _, row, _, _ in selected]
         self.dialogue_times = tuple(at for at, _, _, _ in selected)
         self.paired_ids.update(self.dialogue_ids)
         lines = []
         for _, row, answer, indexes in selected:
             self.remember(row)
-            lines.extend((self.line(row, 280), self.line(answer, 1000)))
+            lines.append(self.line(row, 280))
+            if image_turn and answer.mid:
+                # Keep our delivered reply in the assistant role. Otherwise a
+                # reaction can be mistaken for words the bot should say next.
+                self.image_reply = answer.text[:1000]
+            else:
+                lines.append(self.line(answer, 1000))
             consumed.update(indexes)
             if row.mid:
                 ids.add(row.mid)
@@ -290,7 +305,7 @@ class GroupView:
         return DIALOGUE + "\n".join(lines), other, remaining
 
     def recent(self, history, recent, question, reply_id=None, recall=False, *, parent_id="", explicit=False,
-               resolved=False, for_selection=False):
+               resolved=False, for_selection=False, image_turn=False):
         discussion = not recall and discussion_request(question)
         targeted = explicit or reply_id is not None or bool(parent_id)
         for_selection = for_selection and not (targeted or recall or MEMORY.search(question) or AUTHOR.search(question))
@@ -397,10 +412,19 @@ class GroupView:
         chosen.sort(key=lambda item: item[0])
         if discussion and not targeted and not any(not row.reply for _, _, row in chosen):
             return ""
-        for _, _, row in chosen:
+        lines = []
+        for _, line, row in chosen:
             self.remember(row)
             self.visible_ids.append(row.mid)
-        return LABEL + "\n".join(line for _, line, _ in chosen) if chosen else ""
+            # Only the platform's own reply edge establishes the previous
+            # speaker. A forwarded name, text match or quoted label cannot.
+            if (image_turn and reply_id is not None and row.mid == str(reply_id)
+                    and row.reply and row.speaker == self.bot and row.target == self.current and row in incoming
+                    and any(r.mid == parents.get(row.mid) and r.speaker == self.current for _, _, r in chosen)):
+                self.image_reply = row.text[:1000]
+            else:
+                lines.append(line)
+        return LABEL + "\n".join(lines) if lines else ""
 
     def attachment(self, context):
         try:
@@ -417,6 +441,9 @@ class GroupView:
                 continue
             label = _picture_label(ref)
             row = GroupLine(ref.get("speaker_id"), str(ref.get("speaker_name") or ""), str(ref.get("text") or ""))
+            if (self.image_reply and ref.get("source") == "quote" and row.speaker == self.bot
+                    and not label and row.text[:1000] == self.image_reply):
+                continue
             if ref.get("source") == "forward":
                 entry = f"转发条目{index}"
                 if row.name and row.name != str(row.speaker):
@@ -426,7 +453,7 @@ class GroupView:
             if self.member(row.speaker) not in self.names:
                 self.remember(row)
             lines.append(self.line(row, 1000 if ref.get("source") == "quote" and index == 1 else 180) + label)
-        return "\n".join(lines)
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     def archived_attachment(self, row=None):
         if not row or not row.references:

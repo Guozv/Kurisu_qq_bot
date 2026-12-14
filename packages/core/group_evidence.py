@@ -143,6 +143,17 @@ def metrics(turn):
                 evidence_conflict=turn.evidence_conflict or "preserved_score" in turn.review_changes
                 or "conflict" in turn.review_changes or bool(turn.bundle and turn.bundle.state == "conflicting"),
                 local_maps=sum(len(t.facts.get("maps", ())) for t in turn.active_topics))
-    if turn.want_links and turn.points:
+    if turn.backup_status:
+        data["secondary"] = turn.backup_status
+    if turn.backup_mode:
+        data["secondary_mode"] = turn.backup_mode
+    if turn.backup_changed:
+        data["secondary_changed"] = True
+    data["chat_backend"] = getattr(turn, "chat_backend", "deepseek")
+    if turn.search_errors:
+        data["search_errors"] = [code if code in {"timeout", "busy", "unavailable", "no_results", "balance",
+                                                 "unauthorized", "invalid_response"} else "other"
+                                 for code in turn.search_errors]
+    if (turn.want_links or turn.linked_sources) and turn.points:
         data["linked_sources"] = turn.linked_sources
     return data

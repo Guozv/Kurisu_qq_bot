@@ -4,7 +4,7 @@ import time
 import asyncio
 from urllib.parse import urlsplit
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from packages.core.chat import ChatService, ConversationScope, PreparedTurn
 from packages.core.competition import match_map_question
@@ -33,6 +33,8 @@ from services.steam_notifier import SteamService
 from apps.qqbot.registry import load_plugins
 from apps.qqbot.memory import GroupResets
 from apps.qqbot.transport import send_reply
+from apps.qqbot.plugins.gpt import _active_model, _gpt_status, parse_gpt_oneshot
+from packages.core.chat_backend import label as backend_label
 from packages.core.qq_commands import retired_search_command, split_command
 from apps.qqbot.help import parse_help, guide as usage_guide
 from apps.qqbot.plugins.linkreader import reply as read_webpage
@@ -61,6 +63,7 @@ class Request:
 class Context:
     router: object
     request: Request
+    defer_commit: bool = False
     settings: object = field(init=False)
     db: object = field(init=False)
     reminders: object = field(init=False)
@@ -122,19 +125,28 @@ class Router:
             return owner or command in {"hustrun", "校园跑"} or help_requested
         explicit_command = help_requested or command in {
             "steam", "bili", "pixiv", "pid", "sticker", "表情", "imagesearch", "搜图",
-            "read", "读链接", "cs", "hltv",
+            "read", "读链接", "cs", "hltv", "gpt",
         }
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
 
-    def _group_research(self, req):
-        return (req.kind == "group" and self.settings.group_chat_thinking == "enabled"
-                and isinstance(self.chat.search, SearchClient) and self.chat.search.uses_builtin_search)
+    def _research_budget(self, req):
+        if not (isinstance(self.chat.search, SearchClient) and self.chat.search.uses_builtin_search
+                and self.settings.websearch_auto):
+            return 0
+        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
+        oneshot, _ = parse_gpt_oneshot(req.text, has_media=has_media)
+        if req.kind == "group" and self.settings.group_chat_thinking == "enabled":
+            return self.settings.group_research_seconds
+        if req.kind == "private" and self.settings.private_chat_thinking == "enabled" and (oneshot or not self.web.enabled):
+            return self.settings.private_research_seconds
+        return 0
 
     def _turn_timeout(self, req):
         # Public research can follow an independent speaker check. Reserve time
         # for evidence verification and writing even when a second lookup is slow.
-        budget = self.settings.group_research_seconds + 25 if self._group_research(req) else 0
+        research = self._research_budget(req)
+        budget = research + 25 if research else 0
         if not (req.attachments or req.reply_message_id is not None or req.forward_ids or COMPLEX.search(req.text)):
             return max(35.0, budget)
         # Downloads and speech recognition precede generation and can run sequentially.
@@ -154,15 +166,17 @@ class Router:
         if retired_search_command(text):
             return None
         command, _ = split_command(text)
+        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
+        gpt_oneshot, _ = parse_gpt_oneshot(text, has_media=has_media)
         api_turn = (parse_help(text) is None
                     and command not in {"status", "状态", "feature", "group", "reset", "清空记忆", "memory"}
-                    and not any(command in plugin.commands for plugin in self.plugins))
-        timed = api_turn and not (req.kind == "private" and self.web.enabled)
+                    and (gpt_oneshot or not any(command in plugin.commands for plugin in self.plugins)))
+        timed = api_turn and (gpt_oneshot or not (req.kind == "private" and self.web.enabled))
         seconds = self._turn_timeout(req) if timed else None
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
         started = time.monotonic()
-        research = timed and self._group_research(req)
+        research = timed and bool(self._research_budget(req))
         try:
             async with asyncio.timeout(seconds * 2 if research else seconds):
                 await lock.acquire()
@@ -209,11 +223,13 @@ class Router:
         if len(text) > 6000:
             return "消息过长，请控制在 6,000 字符以内。"
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
-        ctx = Context(self, req)
+        ctx = Context(self, req, defer_commit=defer_commit)
         command, argument = split_command(text)
         command = {"帮助": "help", "状态": "status", "清空记忆": "reset"}.get(command, command)
         private_owner = owner and req.kind == "private"
-        web_private = private_owner and self.web.enabled
+        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
+        gpt_oneshot, _ = parse_gpt_oneshot(text, has_media=has_media)
+        web_private = private_owner and self.web.enabled and not gpt_oneshot
         help_topic = parse_help(text)
         if help_topic is not None:
             return usage_guide(self, req, help_topic)
@@ -267,6 +283,7 @@ class Router:
             else:
                 groups = [g for g in groups if g != group]
                 self.resets.remove_group(group)
+                self.chat.backends.clear_group(group)
                 self.steam.unsubscribe("group", group)
                 with self.db.transaction() as conn:
                     self.cs.unsubscribe_group(group, conn)
@@ -279,11 +296,15 @@ class Router:
         for plugin in self.plugins:
             if command not in plugin.commands:
                 continue
-            if forbidden:
+            if forbidden and not (plugin.name == "gpt" and gpt_oneshot):
                 return "本轮按要求不使用外部工具。"
             if plugin.owner_only and not owner or plugin.private_only and req.kind != "private":
                 return "这个功能仅供主人在私聊中使用。"
-            default = getattr(self.settings, plugin.name + "_enabled", True)
+            default = (
+                self.settings.chatgpt_chat_enabled
+                if plugin.name == "gpt"
+                else getattr(self.settings, plugin.name + "_enabled", True)
+            )
             if not plugin.manage_when_disabled and not self.db.get_state("features", plugin.name, default):
                 return "该功能已关闭。"
             try:
@@ -292,6 +313,14 @@ class Router:
                 return "参数不正确，请查看 #help。"
             except LLMUnavailable as exc:
                 return str(exc)
+        return await self._chat_turn(req, text=text, defer_commit=defer_commit)
+
+    async def _chat_turn(self, req, *, text, forced_backend=None, defer_commit=False):
+        owner = req.user_id == self.settings.owner_qq
+        scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+        private_owner = owner and req.kind == "private"
+        web_private = private_owner and self.web.enabled and not forced_backend
+        forbidden = network_forbidden(text)
         literal_chat = text.startswith(("/", "#"))
         image_query = None if literal_chat else extract_image_query(text)
         if image_query is not None and not forbidden:
@@ -304,12 +333,17 @@ class Router:
             except LinkIntentError as exc:
                 return str(exc)
             if webpage is not None:
-                return await read_webpage(ctx, webpage)
+                return await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
         prepared, attachment_context = None, ""
         intent_text = text
         if req.attachments or req.reply_message_id is not None or req.forward_ids:
             try:
-                prepared, attachment_context = await self.prepare_request_media(req, scope)
+                if forced_backend:
+                    prepared, attachment_context = await self.prepare_request_media(
+                        req, scope, allow_api=True
+                    )
+                else:
+                    prepared, attachment_context = await self.prepare_request_media(req, scope)
             except MediaUnavailable as exc:
                 return str(exc)
             if prepared.transcript:
@@ -356,6 +390,8 @@ class Router:
                 kwargs["reply_message_id"] = req.reply_message_id
             if defer_commit:
                 kwargs["defer_commit"] = True
+            if forced_backend:
+                kwargs["backend"] = forced_backend
             answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
                                            authorize_tools=lambda: self._permitted(req), **kwargs, **emotes)
             if isinstance(answer, PreparedTurn):
@@ -372,11 +408,11 @@ class Router:
             return self.stickers.decorate(req, answer.text, answer.mood, position=answer.position, inline=answer.inline)
         return answer
 
-    async def prepare_request_media(self, req, scope):
+    async def prepare_request_media(self, req, scope, *, allow_api=False):
         enabled = self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
         text_quote = req.reply_message_id is not None and not (
             req.attachments or req.forward_ids or req.has_nonchat_segments)
-        web_private = req.kind == "private" and self.web.enabled
+        web_private = req.kind == "private" and self.web.enabled and not allow_api
         map_reply = req.kind == "group" and match_map_question(req.text, (req.quoted_text,))
         if text_quote and (map_reply or not re.search(r"图|照片|截图|那张|这张", req.text)):
             if web_private and req.quoted_text:
@@ -419,7 +455,7 @@ class Router:
             if len(extra) > room:
                 notes += ("本轮图片较多，先读取其中四张；其余图片可分次引用询问。",)
         prepared = await self.chat.media.prepare(scope, refs) if refs else PreparedMedia()
-        return PreparedMedia(prepared.images, prepared.transcript, prepared.notes + notes, text_quote_only), context
+        return replace(prepared, notes=prepared.notes + notes, text_quote_only=text_quote_only), context
 
     async def optional_health(self):
         async def reachable(url):
@@ -453,7 +489,25 @@ class Router:
         with self.db.transaction() as conn:
             counts = conn.execute("SELECT status,count(*) n FROM outbox GROUP BY status").fetchall()
         lines.append("通知队列：" + ", ".join(f"{r['status']}={r['n']}" for r in counts))
-        lines.append("私聊通道：" + ("ChatGPT 网页" if self.web.enabled else "模型 API"))
+        default_backend = self.chat.backends.default()
+        private_backend = (
+            self.chat.backends.resolve(ConversationScope(self.settings.bot_qq, "private", self.settings.owner_qq))
+            if self.settings.owner_qq
+            else default_backend
+        )
+        gpt_st = _gpt_status(self.chat.gpt_llm)
+        gpt_model = _active_model(self.chat.gpt_llm, gpt_st)
+        gpt_ready = bool(gpt_st.get("connected") and gpt_st.get("plan") and gpt_model)
+        lines.append("聊天默认后端：" + backend_label(default_backend))
+        if self.web.enabled:
+            lines.append("私聊通道：ChatGPT 网页")
+        else:
+            detail = backend_label(private_backend) + (f" / {gpt_model}" if private_backend == "gpt" and gpt_model else "")
+            lines.append(f"私聊通道：模型 API（{detail}）")
+        lines.append("GPT 授权：" + (f"已连接（{gpt_model}）" if gpt_ready else "未连接"))
+        overrides = self.chat.backends.group_overrides(self.groups)
+        if overrides:
+            lines.append("群聊后端覆盖：" + ", ".join(f"{gid}={backend_label(val)}" for gid, val in overrides.items()))
         supervisor = supervisor_status(self.db)
         labels = {"online": "在线", "reconnecting": "恢复中", "transport_down": "消息连接异常",
                   "reauth_required": "需要重新扫码", "core_unhealthy": "QQ 核心异常",

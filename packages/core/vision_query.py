@@ -64,6 +64,12 @@ def _safe_query(query):
         return None
     # Opaque strings are never useful public entity names. Error class names are.
     for token in re.findall(r"[A-Za-z0-9_-]{16,}", query):
+        # A title-cased compound can be two ordinary words. Never extend
+        # this exception to identifiers containing digits, underscores or
+        # random alternating case; explicit secret and account guards ran above.
+        words = token.split("-")
+        if len(words) == 2 and all(w.isalpha() and w.istitle() and 3 <= len(w) <= 14 for w in words):
+            continue
         # Segmented public model names have a named family, a size and a variant.
         if re.fullmatch(r"[A-Za-z][A-Za-z0-9]{1,14}(?:-[A-Za-z0-9]{1,12}){2,6}", token) and re.search(
                 r"-(?:\d+(?:[BMK]|GB)|A\d+B)(?:-|$)", token, re.I):

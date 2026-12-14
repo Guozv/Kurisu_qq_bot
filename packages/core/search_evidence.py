@@ -566,7 +566,7 @@ def publisher_is_primary(row, topic):
     return False
 
 
-def ranked(results, topic, question, *, event="", today=None):
+def ranked(results, topic, question, *, event="", today=None, limit=5, protected=()):
     sport = sports_question(question)
     single_map = match_map_question(question)
     today = today or datetime.now(timezone.utc).date()
@@ -576,7 +576,8 @@ def ranked(results, topic, question, *, event="", today=None):
         attrs = sum(bool(re.search(p, body, re.I)) for ask, p in _ATTRIBUTES if re.search(ask, question, re.I))
         current = (bool(map_stat_excerpts(question, topic, row)) if single_map else
                    competition_supports(question, topic, row, event, today) if sport else False)
-        return (current, getattr(row, "direct", False), entity, attrs, publisher_is_primary(row, topic),
+        return (canonical_url(row.url) in protected, current, getattr(row, "direct", False),
+                entity, attrs, publisher_is_primary(row, topic),
                 entity_matches(topic, row.title), row.authority, row.score, bool(row.date))
     seen, bodies, domains, chosen = set(), set(), Counter(), []
     for row in sorted(results, key=score, reverse=True):
@@ -594,7 +595,7 @@ def ranked(results, topic, question, *, event="", today=None):
         seen.add(url)
         domains[domain] += 1
         chosen.append(row)
-        if len(chosen) == 5:
+        if len(chosen) == limit:
             break
     return tuple(chosen)
 
@@ -677,7 +678,7 @@ def fitted_context(bundle, numbered, complex_request=False):
     entries = []
     for idx, row in rows:
         pick = page_passages if getattr(row, "direct", False) else relevant_text
-        excerpt = pick(row.summary or row.text, bundle.query, 600)
+        excerpt = pick(row.summary or row.text, getattr(row, "retrieval_query", "") or bundle.query, 600)
         entries.append({"source": idx, "title": row.title[:180], "publisher": publisher(row.url)[:200],
                         "published_date": row.date, "event_date": row.event_date,
                         "retrieved_at": row.retrieved_at or bundle.retrieved_at, "authority": row.authority,
@@ -689,7 +690,7 @@ def fitted_context(bundle, numbered, complex_request=False):
         if room <= 0:
             break
         pick = page_passages if getattr(row, "direct", False) else relevant_text
-        excerpt = pick(row.text, bundle.query, min(room, 2000 if i < 2 else 1100))
+        excerpt = pick(row.text, getattr(row, "retrieval_query", "") or bundle.query, min(room, 2000 if i < 2 else 1100))
         if excerpt and excerpt not in entry["text"]:
             if entry["text"] in excerpt:
                 addition = excerpt

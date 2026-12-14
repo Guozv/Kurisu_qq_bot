@@ -27,6 +27,8 @@ class MediaRef:
     kind: str
     file_id: str = field(default="", repr=False)
     url: str = field(default="", repr=False)
+    # Presentation metadata must not change attachment identity or image numbering.
+    sticker_hint: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -35,9 +37,27 @@ class PreparedMedia:
     transcript: str = field(default="", repr=False)
     notes: tuple[str, ...] = ()
     text_quote_only: bool = False
+    sticker_positions: tuple[int, ...] = field(default=(), repr=False)
 
 
-def extract_media(message) -> tuple[MediaRef, ...]:
+_MARKET_ID = re.compile(r"[a-fA-F0-9]{32}\Z")
+_STICKER_SUMMARY = re.compile(r"[\[【（(](?:动画表情|原创表情|商城表情|自定义表情|表情包|表情)[\]】）)]")
+
+
+def qq_sticker_info(kind, data):
+    """Return a transport hint and optional public market URL, never QQ's caption or key."""
+    emoji = data.get("emoji_id") or data.get("emojiId")
+    if isinstance(emoji, str) and _MARKET_ID.fullmatch(emoji):
+        emoji = emoji.lower()
+        return True, f"https://gxh.vip.qq.com/club/item/parcel/item/{emoji[:2]}/{emoji}/raw200.gif"
+    summary = data.get("summary")
+    return (
+        kind == "mface" or str(data.get("sub_type", data.get("subType"))) == "1"
+        or bool(isinstance(summary, str) and len(summary) <= 120 and _STICKER_SUMMARY.search(summary))
+    ), ""
+
+
+def extract_media(message, *, include_market=False) -> tuple[MediaRef, ...]:
     """Extract references only. Permission checks must precede prepare()."""
     result = []
     for segment in message:
@@ -46,15 +66,26 @@ def extract_media(message) -> tuple[MediaRef, ...]:
         if kind == "video":
             result.append(MediaRef("video"))
             continue
-        if kind not in {"image", "record"} or not isinstance(data, dict):
+        if not isinstance(data, dict):
             continue
-        file_id = data.get("file", "")
+        market = kind == "mface" and include_market and data.get("type") != "flash"
+        if kind not in {"image", "record"} and not market:
+            continue
+        file_id = data.get("file") or (data.get("file_id") if market else "")
         url = data.get("url", "")
         file_id = file_id if isinstance(file_id, str) else ""
         url = url if isinstance(url, str) else ""
         if not url and file_id.startswith(("https://", "http://")):
             url, file_id = file_id, ""
-        result.append(MediaRef("image" if kind == "image" else "audio", file_id, url))
+        if kind == "record":
+            result.append(MediaRef("audio", file_id, url))
+            continue
+        hint, fallback = qq_sticker_info(kind, data)
+        if include_market and not url and fallback:
+            url = fallback
+        if market and not (url or file_id):
+            continue
+        result.append(MediaRef("image", file_id, url, sticker_hint=hint))
     return tuple(result)
 
 
@@ -294,10 +325,13 @@ class MediaService:
         if any(ref.kind == "audio" for ref in refs) and not getattr(self.settings, "speech_enabled", True):
             raise MediaUnavailable("语音识别功能已关闭。")
         images, notes, transcript = [], [], ""
+        sticker_positions = []
         for ref in refs:
             try:
                 if ref.kind == "image":
                     images.append(await self._image(ref))
+                    if ref.sticker_hint and scope.kind == "group":
+                        sticker_positions.append(len(images))
                 elif ref.kind == "audio":
                     transcript = await self._voice(ref)
                 elif ref.kind == "video" and not notes:
@@ -307,4 +341,4 @@ class MediaService:
             except Exception:
                 message = "语音暂时无法读取或识别，请稍后重试。" if ref.kind == "audio" else "图片暂时无法读取，请重新发送原图。"
                 raise MediaUnavailable(message) from None
-        return PreparedMedia(tuple(images), transcript, tuple(notes))
+        return PreparedMedia(tuple(images), transcript, tuple(notes), sticker_positions=tuple(sticker_positions))

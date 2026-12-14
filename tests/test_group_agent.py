@@ -725,6 +725,140 @@ async def test_conditions_survive_when_the_writer_drops_a_material_exception(sce
         assert all(condition not in m["content"] for m in request["messages"] if m["role"] == "system")
 
 
+async def test_partial_answer_keeps_conditions_without_replaying_the_research_log(scene):
+    scene.s.refine_enabled = True
+    condition = "临时展厅不开放。"
+    detail = "检索备注：预约页没有写本周的新安排。"
+    scene.search.return_value = SearchBundle(
+        "test", (SearchResult("公告", A.url, "主馆周六开放。" + condition),)
+    )
+    facts = checked(
+        dict(id=1, point="开放情况", fact="主馆周六开放。", conditions=condition, passages=["s1p1"],
+             missing="没有下个月时间表"),
+        dict(id=2, point="是否预约", missing=detail),
+    )
+    scene.replies.extend([
+        call("first", query="主馆 开放时间"), facts,
+        call("second", query="主馆 预约"), facts,
+        call("last", query="主馆 预约规则"), facts,
+        "根据目前能确认的部分，周六主馆开，临时展厅不开。预约我也没查到，不能乱猜。",
+        '{"answer":"周六主馆开，临时展厅不开。预约这事我没查到。","changes":["trim"]}',
+    ])
+    draft = await scene.send("周六开门吗，要不要预约？", defer_commit=True)
+    assert scene.search.await_count == 3
+    assert detail in str(scene.requests[2]) and detail in str(scene.requests[4])
+    writer, review = scene.requests[-2:]
+    for packet in (writer, review):
+        assert detail not in str(packet) and condition in str(packet)
+        assert "是否预约" in str(packet)
+    assert json.loads(review["messages"][-1]["content"])["missing"] == "是否预约"
+    assert draft.metrics["edit_reasons"] == ("trim",)
+    assert draft.metrics["gap_count"] == 2 and draft.metrics["supported"] == 1
+    assert draft.assistant["evidence_meta"]["state"] == "partial"
+    assert draft.assistant["content"] == draft.answer and detail not in str(draft.metrics)
+
+
+async def test_casual_interpretation_can_use_the_selected_speakers_clue_when_search_fails(scene):
+    from packages.core.group_edit import CHAT_STYLE
+
+    scene.s.refine_enabled = True
+    clue = "他总在大家讨论完以后才出现，说一句通过。"
+    group = delivered_group_output("他来得可真巧。", command=clue)
+    scene.search.side_effect = SearchUnavailable("no_results")
+    answer = "我猜是笑他总等别人忙完才来盖章。"
+    scene.replies.extend([
+        selected_task(scene, "来得可真巧", task="explain", evidence="verify"),
+        call("one", query="盖章员 梗"), call("two", query="盖章员 外号"),
+        json.dumps({"answer": answer}), '{"keep":true}',
+    ])
+    draft = await scene.send("那他们为啥叫他盖章员？", group_context=group, defer_commit=True)
+    assert draft.answer == answer
+    assert draft.metrics["supported"] == 0 and draft.metrics["review_mode"] == "unsupported"
+    assert draft.assistant["evidence_meta"]["state"] != "grounded"
+    for req in scene.requests[-2:]:
+        system, data = req["messages"]
+        assert CHAT_STYLE in system["content"] and clue not in system["content"]
+        assert clue in data["content"] and not offered(req)
+
+
+async def test_casual_edit_is_part_of_the_existing_review_without_extra_lookup(scene):
+    from packages.core.group_edit import CHAT_STYLE
+
+    scene.s.refine_enabled = True
+    scene.replies.extend([
+        '{"task":"social","evidence":"open","aim":"接梗"}',
+        "这事我不敢保证，仅代表个人意见，你这手气也太离谱了吧。",
+        '{"answer":"你这手气也太离谱了吧。","changes":["trim"]}',
+    ])
+    draft = await scene.send("我连着三次猜拳都输了哈哈", defer_commit=True)
+    assert len(scene.requests) == 3 and draft.answer == "你这手气也太离谱了吧。"
+    planner, writer, editor = scene.requests
+    assert CHAT_STYLE not in planner["messages"][0]["content"]
+    assert all(CHAT_STYLE in x["messages"][0]["content"] for x in (writer, editor))
+    assert draft.metrics["edit_reasons"] == ("trim",)
+    assert not draft.metrics["tools"] and not scene.replies
+
+
+@pytest.mark.parametrize("intent, mode", [("explain", "rewrite"), ("verify", "rewrite"), ("explain", "correct")])
+async def test_explaining_a_term_has_the_same_source_checks_as_an_explicit_fact_request(scene, intent, mode):
+    from packages.core.group_edit import DIRECT_EDIT
+
+    scene.s.refine_enabled = True
+    scene.s.group_review_mode = mode
+    fact = "观众用“收伞”来形容撤退。"
+    scene.search.return_value = SearchBundle("test", (SearchResult("解说摘录", A.url, fact),))
+    answer = "他们用收伞打比方，说的是撤退。"
+    scene.replies.extend([
+        call("lookup", query="收伞 解说含义", purpose=intent),
+        checked(dict(id=1, point="收伞含义", fact=fact, passages=["s1p1"])),
+        answer, json.dumps({"answer":answer}),
+    ])
+    draft = await scene.send("这儿的收伞怎么理解？", defer_commit=True)
+    assert draft.answer == answer and draft.metrics["supported"] == 1
+    system, source = scene.requests[-1]["messages"]
+    assert (DIRECT_EDIT in system["content"]) == (intent == "explain" and mode == "rewrite")
+    assert fact not in system["content"]
+    packet = json.loads(source["content"])
+    assert packet["verified"] == fact == packet["excerpts"][0]["text"]
+    assert len(scene.requests) == 4 and scene.search.await_count == 1
+
+
+async def test_trimming_a_complete_reply_does_not_reopen_tone_editing(scene):
+    scene.s.refine_enabled = True
+    scene.replies.extend([
+        '{"task":"social","tone":"banter","aim":"接话","evidence":"open"}',
+        "今天手气好，不过这也只是我的个人看法。",
+        '{"answer":"今天手气好。","changes":["trim"],"polish":true}',
+    ])
+    draft = await scene.send("嘿嘿，我又赢了", defer_commit=True)
+    assert draft.answer == "今天手气好。" and draft.metrics["edit_reasons"] == ("trim",)
+    assert len(scene.requests) == 3
+
+
+async def test_opinion_keeps_what_the_speaker_reported_even_when_a_short_subject_is_suggested(scene):
+    import time
+
+    now = time.time()
+    details = "新乐团第一场演出就卖完了所有门票。"
+    ctx = GroupContext(GROUP.key, (
+        dict(message_id="11", time=now-15, speaker_id=201, role="user", text=details),
+        dict(message_id="12", time=now-5, speaker_id=202, role="user", text="我的乐团取消了演出。"),
+    ), as_of=now)
+    scene.s.refine_enabled = True
+    scene.replies.extend([
+        json.dumps(dict(context_ids=[1,2], personal="none", subject_only="新乐团",
+                        task="opinion", evidence="given", use_room=False)),
+        "开场就满座，我看挺厉害。",
+        '{"answer":"头一场就卖光了，挺厉害啊。"}',
+    ])
+    draft = await scene.send("你觉得他们表现如何？", group_context=ctx, defer_commit=True)
+    assert draft.metrics["task"] == "opinion" and draft.metrics["origins"] == ("own",)
+    for request in scene.requests[1:]:
+        assert details in str(request) and "取消了演出" not in str(request)
+        assert not offered(request)
+    scene.search.assert_not_awaited()
+
+
 async def test_an_exception_with_no_backed_fact_cannot_become_the_answer(scene):
     unsupported = "没有依据的附加条件"
     scene.replies.extend([
@@ -883,11 +1017,13 @@ async def test_recovery_reads_only_a_valid_provider_page_and_never_cites_its_tit
     page = SearchResult("馆藏在哪？", B.url, "")
     scene.search.side_effect = SearchUnavailable("no_results", pages=(page,))
     scene.read.return_value = SimpleNamespace(url=B.url, text="作品在海牙的馆藏中。", truncated=False)
-    scene.replies.extend([call("a", query="展品 馆藏"), '{"read":[1]}',
+    scene.replies.extend([call("a", query="展品 馆藏"), '{"read":[1]}', '{"restricted":false}',
                           check("作品在海牙。", [1]), "在海牙。"])
     result = await scene.send("想看展品，在哪，给个链接")
     assert "在海牙" in result
-    assert "馆藏在哪" in str(scene.requests[1]) and "作品在海牙的馆藏中" in str(scene.requests[2])
+    assert "馆藏在哪" in str(scene.requests[1]) and "作品在海牙的馆藏中" in str(scene.requests[3])
+    assert "作品在海牙的馆藏中" not in str(scene.requests[2]) and not offered(scene.requests[2])
+    assert B.url in result
     scene.read.assert_awaited_once_with(B.url, query="展品 馆藏")
     assert not offered(scene.requests[1])
     assert scene.saved()[-1]["evidence_meta"]["state"] == "grounded"

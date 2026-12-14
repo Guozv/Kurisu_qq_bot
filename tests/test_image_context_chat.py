@@ -378,3 +378,38 @@ async def test_direct_image_and_quote_keep_correct_image_numbers(tmp_path):
     user = text_content(last_generation(llm)[-1])
     assert '"image_numbers": [2]' in user
     assert all_images(last_generation(llm)) == [image_for(22), image_for(23)]
+
+
+async def test_group_reaction_and_quoted_photo_have_distinct_owners_and_numbers(tmp_path):
+    _, llm, _, search, router = make_router(tmp_path, refine_enabled=False)
+    router.message_images = RecordingResolver(refs=(MediaRef("image", "23"),), context="这是我做的蛋糕")
+    await router.handle(incoming(kind="group", target_id=100, user_id=902,
+                                 attachments=(MediaRef("image", "22", sticker_hint=True),),
+                                 reply_message_id=777))
+    messages = last_generation(llm)
+    assert all_images(messages) == [image_for(22), image_for(23)]
+    policy = "".join(m["content"] for m in messages if m["role"] == "system")
+    assert "第1张标为表情" in policy and "第2张标为表情" not in policy
+    context = [m["content"] for m in messages if m["role"] == "user" and isinstance(m["content"], str)]
+    assert any("成员2" in m and "这是我做的蛋糕" in m and "2" in m.split("蛋糕")[-1] for m in context)
+    assert "这是我做的蛋糕" not in policy and not search.calls
+
+
+async def test_quoted_sticker_hint_survives_router_and_does_not_change_the_speaker(tmp_path):
+    from packages.core.media import MediaService
+
+    _, llm, _, search, router = make_router(tmp_path, refine_enabled=False)
+    def inline(i):
+        return "base64://" + image_for(i)["image_url"]["url"].split(",", 1)[1]
+
+    router.chat.media = MediaService(router.settings)
+    router.message_images = RecordingResolver(
+        refs=(MediaRef("image", inline(3), sticker_hint=True),), context="朋友发的表情")
+    await router.handle(incoming(kind="group", target_id=100, user_id=902, reply_message_id=777,
+                                 attachments=(MediaRef("image", inline(2)),)))
+    messages = last_generation(llm)
+    assert all_images(messages) == [image_for(2), image_for(3)]
+    system = "".join(m["content"] for m in messages if m["role"] == "system")
+    assert "第2张标为表情" in system and "第1张标为表情" not in system
+    assert "前1张图是成员1直接发送" in system and "朋友发的表情" not in system
+    assert not search.calls

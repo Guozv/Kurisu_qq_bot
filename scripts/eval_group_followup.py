@@ -1,6 +1,7 @@
 """Replay synthetic group threads with the configured model, fixed public evidence and no QQ.
 
 python -m scripts.eval_group_followup --live --rounds 3 > results.jsonl
+python -m scripts.eval_group_followup --live --suite casual --rounds 3 > casual.jsonl
 Only model completions leave the temporary test environment. No production DB access.
 """
 
@@ -52,6 +53,17 @@ CASES = {
     "personal": "我最后要哪个颜色？",
     "forecast": "猜一下这三个作品的最终名次，全排一下",
     "offline": "别联网，刚才你给我的第三项是什么？",
+}
+CASUAL = {
+    "meme_hint": "云杉教授是什么梗？",
+    "meme_known": "回城哥是谁啊",
+    "inside_joke": "那为啥弹幕都叫他审核员啊",
+    "day": "今天我最自律的一件事，就是闹钟一响我准时关掉。",
+    "tease": "这下急了没？",
+    "choice": "炒饭和拌面你帮我定一个，夜宵就吃它了",
+    "opinion": "你觉得他们打得怎么样？",
+    "no_result": "帮我确认一下，青栎杯决赛最后几比几？",
+    **{k: CASES[k] for k in ("banter", "pick", "forecast", "museum")},
 }
 
 
@@ -137,6 +149,17 @@ def inputs(key, now):
         return [msg(1, 201, q, 100), msg(2, 800, answer, 85, 1, 201)]
 
     cases = {
+        "meme_hint": [msg(1, 202, "我刚刷到个直播切片", 95)],
+        "meme_known": [msg(1, 201, "我在看清泉杯的直播", 84)],
+        "inside_joke": [msg(1, 201, "他每次团战都躲后面看半天，等打完才出来。", 42)],
+        "day": [],
+        "tease": [
+            *pair("猜猜我抽红还是蓝", "那我押红色。"),
+            msg(3, 201, "是蓝的哈哈哈", 25),
+        ],
+        "choice": [],
+        "opinion": [msg(1, 201, "我们校队第一次参赛就进了四强。", 56)],
+        "no_result": [],
         "pick": [
             msg(1, 201, "叉车这两队谁强", 320),
             msg(2, 201, "四个赛点", 305),
@@ -195,6 +218,10 @@ class FixedSearch(SearchClient):
         assert scope == SCOPE
         self.queries.append(query)
         rows = {
+            "meme_hint": [
+                "青柠直播间的《今天谁没交作业》盘点里，云杉教授被列在被“交作业”梗骗过的人当中。"
+            ],
+            "meme_known": ["清泉杯的观众把选手小北叫作回城哥，是在调侃他老是提前回城。"],
             "retort": ["赛前公告原定晚上开打，尚未开赛。"],
             "past": ["CS2 叉车地图英文名称为 Cache。", "NAVI 与 FURIA 在 Cache 交手两次，各胜一次。"],
             "falcons": [
@@ -209,7 +236,11 @@ class FixedSearch(SearchClient):
             query,
             tuple(
                 SearchResult(
-                    "比赛记录" if self.case != "museum" else "参观公告", f"https://example.org/{i}", t
+                    {"meme_hint": "直播间梗盘点", "meme_known": "清泉杯观众用语", "museum": "参观公告"}.get(
+                        self.case, "比赛记录"
+                    ),
+                    f"https://example.org/{i}",
+                    t,
                 )
                 for i, t in enumerate(rows, 1)
             ),
@@ -252,7 +283,8 @@ class RecordingModel(LLMClient):
         return answer
 
 
-async def probe(settings, key, run):
+async def probe(settings, key, run, *, suite="followup"):
+    question = (CASUAL if suite == "casual" else CASES)[key]
     with tempfile.TemporaryDirectory() as td:
         s = settings.model_copy(
             update=dict(
@@ -271,19 +303,20 @@ async def probe(settings, key, run):
         db = Database(s.database_path)
         cs = CsResults(s, db, source=object())
         stamp = time.time()
-        seed_match(
-            cs,
-            stamp,
-            {"retort": 1, "correct": 1, "pick": 2, "veto": 0, "old": 2}.get(key, 3),
-            veto=key != "veto",
-        )
+        if suite == "followup" or key in ("pick", "banter"):
+            seed_match(
+                cs,
+                stamp,
+                {"retort": 1, "correct": 1, "pick": 2, "veto": 0, "old": 2}.get(key, 3),
+                veto=key != "veto",
+            )
         llm = RecordingModel(s)
         llm.drafts, llm.trace = [], []
         search = FixedSearch(s)
         search.case, search.queries = key, []
         chat = ChatService(s, db, llm, search=search, cs=cs)
         ctx, kw = inputs(key, stamp)
-        result = dict(case=key, run=run, question=CASES[key])
+        result = dict(case=key, run=run, question=question)
         start = time.monotonic()
         try:
             async with asyncio.timeout(106):
@@ -292,7 +325,7 @@ async def probe(settings, key, run):
                         SCOPE,
                         201,
                         "同名",
-                        CASES[key],
+                        question,
                         message_id=888,
                         group_context=ctx,
                         defer_commit=True,
@@ -314,19 +347,22 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", required=True, action="store_true", help="调用配置的对话模型，可能产生费用")
     parser.add_argument("--rounds", type=int, choices=range(1, 6), default=3)
+    parser.add_argument("--suite", choices=("followup", "casual"), default="followup")
     parser.add_argument("cases", nargs="*")
     args = parser.parse_args()
-    if not set(args.cases).issubset(CASES):
+    cases = CASUAL if args.suite == "casual" else CASES
+    if not set(args.cases).issubset(cases):
         parser.error("未知测试编号")
     settings = Settings()
     sem = asyncio.Semaphore(2)
 
     async def one(k, n):
         async with sem:
-            print(json.dumps(await probe(settings, k, n), ensure_ascii=False), flush=True)
+            result = await probe(settings, k, n, suite=args.suite)
+            print(json.dumps(result, ensure_ascii=False), flush=True)
 
     for i in range(args.rounds):
-        await asyncio.gather(*(one(k, i + 1) for k in args.cases or CASES))
+        await asyncio.gather(*(one(k, i + 1) for k in args.cases or cases))
 
 
 if __name__ == "__main__":

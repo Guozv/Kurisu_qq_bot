@@ -109,7 +109,7 @@ def main():
                           kind="group" if group else "private", target_id=event.group_id if group else event.user_id,
                           text=event.get_plaintext(), addressed=event.is_tome(),
                           nickname=event.sender.card or event.sender.nickname or str(event.user_id),
-                          message_id=event.message_id, attachments=extract_media(event.message),
+                          message_id=event.message_id, attachments=extract_media(event.message, include_market=group),
                           reply_message_id=reply_id, forward_ids=forward_ids, message_time=event.time,
                           has_nonchat_segments=any(s.type not in CHAT_SEGMENT_TYPES for s in event.original_message),
                           quoted_text=plain_quote_text(event.reply.message) if event.reply is not None else "")

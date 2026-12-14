@@ -1,0 +1,301 @@
+"""ChatGPT OAuth Responses API adapter matching the LLMClient interface."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+
+from packages.core.chatgpt_login import API, ChatGPTLogin, LoginError
+from packages.core.llm import LLMUnavailable
+
+
+def _to_responses_input(messages):
+    instructions = []
+    items = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                instructions.append(content.strip())
+            continue
+        if role == "user":
+            parts = []
+            if isinstance(content, str):
+                parts.append({"type": "input_text", "text": content})
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    ptype = part.get("type")
+                    if ptype == "text" and isinstance(part.get("text"), str):
+                        parts.append({"type": "input_text", "text": part["text"]})
+                    elif ptype == "image_url":
+                        url = (part.get("image_url") or {}).get("url")
+                        if isinstance(url, str) and url.startswith("data:image/") and ";base64," in url:
+                            parts.append({"type": "input_image", "image_url": url})
+            if not parts:
+                parts.append({"type": "input_text", "text": ""})
+            items.append({"type": "message", "role": "user", "content": parts})
+            continue
+        if role == "assistant":
+            if isinstance(content, str) and content:
+                items.append(
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": content}],
+                    }
+                )
+            for tc in msg.get("tool_calls") or ():
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                call_id = tc.get("id")
+                name = fn.get("name") if isinstance(fn, dict) else None
+                args = fn.get("arguments", "{}") if isinstance(fn, dict) else "{}"
+                if isinstance(call_id, str) and call_id and isinstance(name, str) and name:
+                    items.append(
+                        {
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+                        }
+                    )
+            continue
+        if role == "tool":
+            call_id = msg.get("tool_call_id")
+            if isinstance(call_id, str) and call_id:
+                output = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+                items.append({"type": "function_call_output", "call_id": call_id, "output": output})
+    return "\n\n".join(instructions) or "You are a helpful assistant.", items
+
+
+def _to_responses_tools(tools, tool_choice):
+    converted = []
+    for entry in tools or ():
+        if not isinstance(entry, dict) or entry.get("type") != "function":
+            continue
+        fn = entry.get("function")
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+            continue
+        item = {
+            "type": "function",
+            "name": fn["name"],
+            "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+        }
+        if isinstance(fn.get("description"), str) and fn["description"]:
+            item["description"] = fn["description"]
+        converted.append(item)
+    choice = "auto"
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+        fn = tool_choice.get("function") or {}
+        if isinstance(fn.get("name"), str) and fn["name"]:
+            choice = {"type": "function", "name": fn["name"]}
+    elif isinstance(tool_choice, str) and tool_choice in {"auto", "none", "required"}:
+        choice = tool_choice
+    return converted, choice
+
+
+async def _completed_chat(response):
+    size = 0
+    event = []
+    finished = {}
+    response_id = None
+    async for line in response.aiter_lines():
+        size += len(line) + 1
+        if size > 4_000_000:
+            return {}
+        if line.startswith("data:"):
+            event.append(line[5:].lstrip())
+        elif not line and event:
+            data = json.loads("\n".join(event))
+            event = []
+            if not isinstance(data, dict) or data.get("type") in {
+                "error",
+                "response.failed",
+                "response.cancelled",
+                "response.incomplete",
+            }:
+                return {}
+            if data.get("type") == "response.created":
+                response_id = (data.get("response") or {}).get("id")
+            if data.get("type") == "response.output_item.done":
+                item, index = data.get("item"), data.get("output_index")
+                if not isinstance(item, dict) or type(index) is not int or not 0 <= index < 256:
+                    return {}
+                if item.get("type") in ("message", "function_call", "web_search_call"):
+                    if index in finished or item.get("status", "completed") != "completed":
+                        return {}
+                    finished[index] = item
+            if data.get("type") == "response.completed":
+                result = data.get("response")
+                if not isinstance(result, dict) or result.get("status") != "completed":
+                    return {}
+                if response_id and result.get("id") != response_id:
+                    return {}
+                if not result.get("output") and finished:
+                    result["output"] = [finished[i] for i in sorted(finished)]
+                return result
+    return {}
+
+
+def _to_assistant_message(result):
+    text_parts = []
+    tool_calls = []
+    for item in result.get("output") or ():
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "message" and item.get("role") == "assistant":
+            for part in item.get("content") or ():
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "output_text"
+                    and isinstance(part.get("text"), str)
+                ):
+                    text_parts.append(part["text"])
+        elif item.get("type") == "function_call":
+            call_id = item.get("call_id") or item.get("id")
+            name = item.get("name")
+            args = item.get("arguments", "{}")
+            if isinstance(call_id, str) and call_id and isinstance(name, str) and name:
+                tool_calls.append(
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+                        },
+                    }
+                )
+    message = {"role": "assistant", "content": "\n".join(text_parts).strip()}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return message
+
+
+def _login_error_message(exc):
+    code = str(exc)
+    if code == "disconnected":
+        return "ChatGPT 尚未完成授权，请先在连接管理页登录，或切回 DeepSeek。"
+    if code == "expired":
+        return "ChatGPT 授权已过期，请重新登录。"
+    if code == "model":
+        return "ChatGPT 尚未选择可用模型，请在连接管理页或用 #gpt model 设置。"
+    return "ChatGPT 授权暂时不可用，请检查连接状态。"
+
+
+class ChatGPTLLMClient:
+    """Async ChatGPT OAuth client presenting the same interface as LLMClient."""
+
+    def __init__(self, root, *, model="", transport=None):
+        self.login = ChatGPTLogin(root, transport=transport)
+        self.model = (model or "").strip()
+        self.transport = transport
+
+    @property
+    def configured(self):
+        try:
+            if hasattr(self.login, "status"):
+                st = self.login.status()
+                return bool(st.get("connected") and st.get("plan") and st.get("model"))
+            return True
+        except (LoginError, OSError, ValueError):
+            return False
+
+    def _select_model(self, default_model, requested):
+        candidate = (requested or self.model or "").strip()
+        if not candidate or not hasattr(self.login, "status"):
+            return default_model
+        try:
+            models = self.login.status().get("models") or {}
+            if candidate in models:
+                return candidate
+        except (LoginError, OSError, ValueError):
+            pass
+        return default_model
+
+    async def _request(self, messages, *, tools=None, tool_choice=None, model=None):
+        try:
+            access = await asyncio.to_thread(self.login.access)
+        except LoginError as exc:
+            raise LLMUnavailable(_login_error_message(exc)) from None
+        if not self.login.current(access.revision):
+            raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")
+        instructions, items = _to_responses_input(messages)
+        body = {
+            "model": self._select_model(access.model, model),
+            "store": False,
+            "stream": True,
+            "instructions": instructions,
+            "input": items,
+        }
+        converted_tools, converted_choice = _to_responses_tools(tools, tool_choice)
+        if converted_tools:
+            body["tools"] = converted_tools
+            body["tool_choice"] = converted_choice
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(90, connect=8),
+                trust_env=False,
+                follow_redirects=False,
+                transport=self.transport or httpx.AsyncHTTPTransport(retries=2, trust_env=False),
+            ) as client:
+                async with client.stream(
+                    "POST",
+                    API + "/responses",
+                    headers={"Authorization": "Bearer " + access.token, "Accept": "text/event-stream"},
+                    json=body,
+                ) as response:
+                    if response.status_code != 200:
+                        messages_by_code = {
+                            400: "ChatGPT 请求参数或模型不支持（400）。",
+                            401: "ChatGPT 授权已失效（401），请重新登录。",
+                            402: "ChatGPT 套餐额度不足（402）。",
+                            403: "ChatGPT 访问被拒绝（403）。",
+                            429: "ChatGPT 请求过于频繁（429），请稍后再试。",
+                        }
+                        raise LLMUnavailable(
+                            messages_by_code.get(
+                                response.status_code, f"ChatGPT 服务暂时不可用（HTTP {response.status_code}）。"
+                            )
+                        )
+                    result = await _completed_chat(response)
+        except LLMUnavailable:
+            raise
+        except (httpx.HTTPError, TimeoutError, OSError, ValueError, TypeError, KeyError) as exc:
+            raise LLMUnavailable(f"ChatGPT 服务暂时不可用（{type(exc).__name__}）。") from None
+        if not self.login.current(access.revision):
+            raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")
+        if not result:
+            raise LLMUnavailable("ChatGPT 未返回完整响应，请稍后再试。")
+        return _to_assistant_message(result)
+
+    async def complete(
+        self, messages, *, model=None, max_tokens=1024, temperature=0.7, thinking: str | None = None
+    ):
+        message = await self._request(messages, model=model)
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise LLMUnavailable("ChatGPT 服务暂时不可用（Empty）。")
+        return content.strip()
+
+    async def complete_message(
+        self,
+        messages,
+        *,
+        tools=None,
+        tool_choice=None,
+        model=None,
+        max_tokens=1024,
+        temperature=0.7,
+        thinking: str | None = None,
+        reasoning_effort=None,
+    ):
+        return await self._request(messages, tools=tools, tool_choice=tool_choice, model=model)

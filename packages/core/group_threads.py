@@ -319,7 +319,7 @@ async def _resolve_public(turn, data, selection, options):
     )
     try:
         async with asyncio.timeout(seconds):
-            raw = await turn.chat.llm.complete(
+            raw = await getattr(turn, "aux_llm", turn.chat.llm).complete(
                 [{"role":"system","content":task}, {"role":"user","content":json.dumps(data,ensure_ascii=False)}],
                 max_tokens=160, thinking="disabled", temperature=.1)
         result = json.loads(raw)
@@ -352,7 +352,7 @@ async def select_context(turn, messages, options):
         return anchors
     active = bool(turn.topics) and (not turn.coverage.context or any(t.current for t in turn.topics))
     if ((turn.explicit and not (turn.quoted_turn and turn.earlier or active)) or turn.has_images or turn.supplied
-            or options.get("thinking") != "enabled" or not hasattr(turn.chat.llm, "complete_message")):
+            or options.get("thinking") != "enabled" or not hasattr(getattr(turn, "llm", turn.chat.llm), "complete_message")):
         return
     rows = [] if turn.explicit else _records(messages, turn.previous_inputs, turn.paired_lines,
                                              live_times=turn.live_times, reply_times=turn.reply_times)
@@ -407,7 +407,7 @@ async def select_context(turn, messages, options):
     if turn.personal and not turn.earlier and not any(row.own and row.reply for row in rows):
         selection = {"context_ids": list(range(1, len(rows) + 1)), "personal": "memory"}
     else:
-        selection = await _pick(turn.chat.llm, prompt, options)
+        selection = await _pick(getattr(turn, "aux_llm", turn.chat.llm), prompt, options)
     first = selection
     if active:
         selection = await _resolve_public(turn, data, selection, options)
@@ -457,8 +457,13 @@ async def select_context(turn, messages, options):
         turn.attribution = True
         decision = decision.revise("attribution_only", evidence="given", needs=(), topic_ids=(), topic_use="none")
     turn.decision = decision
+    # An opinion about a speaker's own account needs what happened as well
+    # as its subject. Keep just the selected statement, never an old exchange.
+    opinion_statement = decision.task == "opinion" and any(
+        rows[i-1].own and not rows[i-1].reply for i in selected
+    )
     subject = (_subject(rows, selected, selection.get("subject_only"))
-               if not (targets or turn.attribution or turn.explicit) else "")
+               if not (targets or turn.attribution or turn.explicit or opinion_statement) else "")
     if subject and not shared and personal == "none":
         # Copy just a verifiable substring. Replaying the entire last question
         # here can cause a model to answer both the old and new requests.

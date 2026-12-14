@@ -66,6 +66,12 @@ class Settings(BaseSettings):
     websearch_auto: bool = True
     websearch_show_sources: bool = False
     group_research_seconds: float = Field(default=75, gt=0, le=180)
+    private_research_seconds: float = Field(default=180, gt=0, le=180)
+    chatgpt_search_enabled: bool = False
+    chatgpt_search_dir: Path = Path("secrets/kurisu-search")
+    chat_backend: Literal["deepseek", "gpt"] = "deepseek"
+    chatgpt_chat_enabled: bool = True
+    chatgpt_chat_model: str = ""
     group_discovery_seconds: float = Field(default=40, gt=0, le=90)
     group_verification_seconds: float = Field(default=18, gt=0, le=60)
     search_turn_seconds: float = Field(default=12, gt=0, le=120)

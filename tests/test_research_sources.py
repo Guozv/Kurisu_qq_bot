@@ -15,7 +15,7 @@ def request(decisions=('{"read":[2,1]}',)):
     settings = SimpleNamespace(group_chat_thinking="enabled", websearch_enabled=True, linkreader_enabled=True)
     model = SimpleNamespace(complete=AsyncMock(side_effect=decisions))
     reader = SimpleNamespace(read=AsyncMock(side_effect=lambda url, **kw: Page(url, "index", "页面正文 " + url[-1])))
-    sources = {i: SearchResult(f"第{i}本的标题", f"https://books.example/page/{i}", "") for i in range(1,6)}
+    sources = {i: SearchResult(f"第{i}本的标题", f"https://books.example/page/{i}", "") for i in range(1,9)}
     queries = {canonical_url(row.url): ("主题", f"关键词 {i}") for i,row in sources.items()}
     return SimpleNamespace(integrated_group=True, permitted=lambda: True, sources=sources, opened_pages=set(),
                            failed_pages=set(),
@@ -75,13 +75,14 @@ async def test_no_evidence_from_title_or_failed_read(case):
 
 
 async def test_one_turn_has_a_shared_limit_and_never_reads_the_same_page_twice():
-    turn = request(('{"read":[3,1]}', '{"read":[1,2,4]}'))
+    turn = request(('{"read":[3,1]}', '{"read":[1,2,4]}', '{"read":[4,5,6,7]}'))
     await verify_pages(turn)
     await verify_pages(turn)
     await verify_pages(turn)
-    assert turn.opened_pages == {3,1,2}
+    await verify_pages(turn)
+    assert turn.opened_pages == {1,2,3,4,5,6}
     assert turn.chat.link_reader.read.await_count == MAX_PAGES
-    assert turn.chat.llm.complete.await_count == 2
+    assert turn.chat.llm.complete.await_count == 3
 
 
 async def test_user_level_page_tool_shares_automatic_budget_and_failed_attempts(tmp_path):
@@ -101,10 +102,58 @@ async def test_user_level_page_tool_shares_automatic_budget_and_failed_attempts(
     turn.remember_pages(request().sources.values(), "展览", "展览 时间")
     await verify_pages(turn)
     assert turn.opened_pages == turn.failed_pages == {1, 2}
-    with pytest.raises(LinkReadUnavailable):
-        await turn.dispatch("read_webpage", {"source_id": 3})
-    for number in (1, 4):
+    for number in range(3,7):
+        with pytest.raises(LinkReadUnavailable):
+            await turn.dispatch("read_webpage", {"source_id": number})
+    for number in (1, 7):
         result = await turn.dispatch("read_webpage", {"source_id": number})
         assert "gap" in result
     assert not any(s["function"]["name"] == "read_webpage" for s in turn.offer(await turn.schemas()))
     assert chat.link_reader.read.await_count == MAX_PAGES == len(turn.failed_pages)
+
+
+async def test_failed_page_uses_ranked_alternate_and_independent_publishers():
+    turn = request(('{"read":[1,2],"alternates":[3,4]}',))
+    from dataclasses import replace
+
+    for i in (3, 4):
+        new = replace(turn.sources[i], url=f"https://docs{i}.example/info/{i}")
+        turn.sources[i] = new
+        turn.page_queries[canonical_url(new.url)] = ("专题", "英文名")
+
+    def read(url, **kw):
+        if url.endswith("/1"):
+            raise LinkReadUnavailable("failed")
+        return Page(url, "original", "有效证据")
+
+    turn.chat.link_reader.read.side_effect = read
+    await verify_pages(turn)
+    assert [c.args[0] for c in turn.chat.link_reader.read.await_args_list] == [
+        turn.sources[i].url for i in (1, 3, 4)
+    ]
+    assert turn.failed_pages == {1} and turn.opened_pages == {1, 3, 4}
+    assert all(row.direct and row.retrieval_query == "英文名" for row in turn.set_results.call_args.args[2])
+
+
+async def test_alternate_does_not_get_opened_when_one_requested_source_succeeds():
+    turn = request(('{"read":[1],"alternates":[2,3]}',))
+    await verify_pages(turn)
+    assert turn.opened_pages == {1}
+
+
+@pytest.mark.parametrize("readable", [True, False])
+async def test_same_document_title_on_another_host_is_a_fallback_not_an_independent_witness(readable):
+    from dataclasses import replace
+
+    turn = request(('{"read":[1,2]}',))
+    mirror = replace(turn.sources[2], url="https://mirror.example/doc", title=turn.sources[1].title.upper())
+    turn.sources[2] = mirror
+    turn.page_queries[canonical_url(mirror.url)] = ("专题", "说明")
+    if not readable:
+        turn.chat.link_reader.read.side_effect = [
+            LinkReadUnavailable("未读到正文"),
+            Page(mirror.url, "镜像", "可用正文"),
+        ]
+    await verify_pages(turn)
+    assert turn.opened_pages == ({1} if readable else {1, 2})
+    assert len(turn.set_results.call_args.args[2]) == 1

@@ -196,6 +196,25 @@ def stage(name, base, predecessor, images, env_files=()):
     print("staged", name)
 
 
+def _search_mount(role, service):
+    """Only the chat runtime can use the optional, independently authorized connection."""
+    root = (ROOT / "secrets/kurisu-search").resolve()
+    directory = "/app/secrets/kurisu-search"
+    enabled = str(service.get("environment", {}).get("CHATGPT_SEARCH_ENABLED", "")).lower() in {"1", "true", "yes", "on"}
+    mounted = False
+    for bind in service.get("volumes", []):
+        if bind.get("type") != "bind":
+            continue
+        source = Path(bind["source"]).resolve()
+        if source.is_relative_to(root) or root.is_relative_to(source) or bind.get("target") == directory:
+            if (role != "qqbot" or source != root or bind.get("target") != directory
+                    or bind.get("read_only") or mounted):
+                raise ValueError(f"{role} invalid ChatGPT connection mount")
+            mounted = True
+    if enabled and not mounted:
+        raise ValueError(f"{role} missing ChatGPT connection mount")
+
+
 def check(path):
     rendered = json.loads(compose(path, "config", "--format", "json", profiles=True))
     services = rendered["services"]
@@ -218,6 +237,7 @@ def check(path):
             if services[role].get("environment", {}).keys() - allowed:
                 raise ValueError(f"{role} has undeclared environment entries")
         for role, service in services.items():
+            _search_mount(role, service)
             binds = [v for v in service.get("volumes", []) if v.get("type") == "bind"]
             gmail = any(Path(v["source"]).resolve().is_relative_to((ROOT / "secrets/gmail").resolve())
                         or Path(v["source"]).resolve() == (ROOT / "secrets").resolve() for v in binds)

@@ -200,7 +200,7 @@ def show_sources(text, default=False):
     return default or bool(
         re.search(
             r"(?:给|发|贴|附|提供|列|要|看|求).{0,10}(?:来源|出处|原文|链接|网址|引用)|"
-            r"出处|(?:来源|参考资料)[？?]|\b(?:sources?|citations?|links?)\b",
+            r"出处|官方依据|(?:来源|参考资料)[？?]|\b(?:sources?|citations?|links?)\b",
             text,
             re.I,
         )
@@ -299,7 +299,7 @@ WEB = function_schema(
 WORLD_WEB = function_schema(
     "web_search",
     "核实你准备在回复中用到的公开事实，也适用于接话时突然拿不准的细节。"
-    "query 写公开对象与要核实的关系，必要时加时间或版本。先查关键一点，结果不够才换角度。"
+    "query 写公开对象与要核实的关系，必要时加时间或版本。独立要点可分别查，依赖前一结果时按步骤查。"
     "不要把未经证实的结论当作前提。返回带编号的资料或缺口。",
     "query", "string",
 )
@@ -315,8 +315,8 @@ WORLD_WEB["function"]["parameters"]["properties"]["need_id"] = {
     "type": "integer", "description": "若本轮已列出需要核实的项目，填对应的待核实编号。新增事实可留空。",
 }
 WORLD_WEB["function"]["parameters"]["properties"]["purpose"] = {
-    "type": "string", "enum": ["verify","forecast","score","ranking","creative","opinion"],
-    "description": "用户最终要的成品。查事实填 verify，预测比分填 score，预测名次填 ranking。不会传给搜索引擎。",
+    "type": "string", "enum": ["verify","explain","forecast","score","ranking","creative","opinion"],
+    "description": "用户最终要的成品。查事实填 verify，解释用法或笑点填 explain，预测比分填 score，预测名次填 ranking。不会传给搜索引擎。",
 }
 RESEARCH_WEB = function_schema(
     "web_search", "查证公开事实。subject 是原问题中要查的实体，query 是以这个实体开头的公开检索词。", "query", "string",
@@ -425,10 +425,25 @@ class TurnReply:
 class KnowledgeTurn:
     def __init__(
         self, chat, scope, question, coverage, *, names=(), context=(), recall=False, observation=False,
-        has_images=False, discussion=False, bot_reply=(),
+        has_images=False, discussion=False, bot_reply=(), sender=None,
+        llm=None, aux_llm=None, chat_backend="deepseek",
     ):
         self.chat, self.scope, self.question, self.coverage = chat, scope, question, coverage
+        self._llm = llm
+        self._aux_llm = aux_llm
+        self.chat_backend = chat_backend
         self.integrated_group = scope.kind == "group" and self.builtin
+        self.private_research = (scope.kind == "private" and self.builtin and
+                                 chat.settings.private_chat_thinking == "enabled" and chat.settings.websearch_auto)
+        self.native_web = self.integrated_group or self.private_research
+        self.sender = sender
+        self.public_queries = []
+        self.backup_status = ""
+        self.backup_revision = ""
+        self.backup_mode = ""
+        self.backup_notes = ""
+        self.backup_changed = False
+        self.search_errors = []
         self.decision = ContextDecision()
         self.topics = ()
         self.active_topics = ()
@@ -489,14 +504,14 @@ class KnowledgeTurn:
         self.address, self.body = split_address(question)
         # Native group tools are chosen by the model. The older completion
         # path still needs its own keyword-based public subject handling.
-        self.alias, local_alias = ((None, False) if self.integrated_group
+        self.alias, local_alias = ((None, False) if self.native_web
                                    else alias_lookup(self.body, bot_reply, self.labels))
         if recall or observation or self.map_turn or self.duel:
             self.alias = None
         if local_alias:
             self.allowed = False
-        self.nudge = not self.integrated_group and self.allowed and bool(SEARCH_NUDGE.fullmatch(self.body))
-        self.product = (None if self.integrated_group or self.alias
+        self.nudge = not self.native_web and self.allowed and bool(SEARCH_NUDGE.fullmatch(self.body))
+        self.product = (None if self.native_web or self.alias
                         else product_lookup(self.body, self.context, nudge=self.nudge))
         correction = CORRECTION.search(self.body)
         if self.product and correction:
@@ -537,10 +552,12 @@ class KnowledgeTurn:
             not (local or self.local_followup or self.duel) and KNOWLEDGE_QUESTION.search(task)
         )
         self.company = not (self.integrated_group or self.knowledge or observation or recall) and quiet_company(question)
-        self.limit = 3 if not self.integrated_group and COMPLEX.search(question) else 2
+        self.limit = 3 if not self.native_web and COMPLEX.search(question) else 2
         tool_seconds = chat.settings.search_complex_turn_seconds if self.limit == 3 else chat.settings.search_turn_seconds
         if self.integrated_group and chat.settings.group_chat_thinking == "enabled":
             tool_seconds = chat.settings.group_research_seconds
+        if self.private_research:
+            tool_seconds = chat.settings.private_research_seconds
         self.started_at = time.time()
         self.tool_deadline = time.monotonic() + tool_seconds
         self.count = 0
@@ -566,6 +583,7 @@ class KnowledgeTurn:
             and not re.search(r"优先|不行|补查|也可", question)
         )
         self.prefer_hltv = not self.integrated_group and bool(re.search(r"优先.{0,4}HLTV|先用.{0,4}HLTV", question, re.I))
+        self.citation_request = show_sources(question)
         self.want_links = show_sources(question, chat.settings.websearch_show_sources)
         self.supplied = ""
         # These affect evidence and citation formatting, never the voice or the length of a reply.
@@ -651,6 +669,48 @@ class KnowledgeTurn:
             )
         return self.scope.kind == "private"
 
+    def backup_allowed(self, *, require_reader=True):
+        """Authorization derives exclusively from the actual inbound sender and live scope."""
+        cfg = self.chat.settings
+        if not (
+            self.native_web
+            and self.chat.backup_search is not None
+            and self.scope.bot_id == cfg.bot_qq
+            and type(self.sender) is int
+            and self.sender > 0
+            and self.sender != cfg.bot_qq
+            and cfg.chatgpt_search_enabled
+            and cfg.websearch_auto
+            and not self.strict_hltv
+            and self.feature("websearch", cfg.websearch_enabled)
+            and self.permitted()
+        ):
+            return False
+        if self.scope.kind == "private":
+            if not (self.sender == cfg.owner_qq > 0 and self.scope.target_id == self.sender):
+                return False
+        elif self.scope.kind != "group":
+            return False
+        if not require_reader and self.chat_backend == "gpt":
+            return False
+        if require_reader and not (
+            self.feature("linkreader", cfg.linkreader_enabled)
+            and self.chat.link_reader is not None
+            and show_sources(self.question, default=True)
+        ):
+            return False
+        return True
+
+    def backup_current(self, *, require_reader=True):
+        try:
+            return bool(
+                self.backup_revision
+                and self.backup_allowed(require_reader=require_reader)
+                and self.chat.backup_search.login.current(self.backup_revision)
+            )
+        except (OSError, ValueError, RuntimeError):
+            return False
+
     def cs_names(self):
         q = self.question
         if self.alias:
@@ -699,7 +759,7 @@ class KnowledgeTurn:
             and self.chat.search.configured
         ):
             web = RESEARCH_WEB if self.voice_enabled and self.builtin else WEB
-            result.append(WORLD_WEB if self.integrated_group else web)
+            result.append(WORLD_WEB if self.native_web else web)
             if self.chat.link_reader and self.feature("linkreader", cfg.linkreader_enabled):
                 result.append(READ)
         mcp = self.chat.hltv_mcp
@@ -803,7 +863,8 @@ class KnowledgeTurn:
         if re.search(r"[\n。！？?]|(?<![a-zA-Z0-9])!|!(?![a-zA-Z0-9])", query) or re.search(
                 r"(?:他说|她说|群里说|原话|聊天记录)", query):
             return None
-        if self.scope.kind == "group" and (PRIVATE_CONTEXT.search(query) or re.search(r"成员\s*\d+", query)):
+        if (self.scope.kind == "group" or self.private_research) and (
+                PRIVATE_CONTEXT.search(query) or re.search(r"成员\s*\d+", query)):
             return None
         separate_echo = self.verified_echo and not (self.alias or self.product)
         if separate_echo:
@@ -841,7 +902,7 @@ class KnowledgeTurn:
             context = tuple(p for p in context if p != self.verified_echo)
         for passage in (self.question, *context, *self.private_fragments):
             quoted = " ".join(unicodedata.normalize("NFKC", passage).casefold().split())
-            if self.scope.kind == "group" and PRIVATE_CONTEXT.search(quoted):
+            if (self.scope.kind == "group" or self.private_research) and PRIVATE_CONTEXT.search(quoted):
                 # Every human fragment is still checked, including duplicates
                 # of something that was also present in a verified bot reply.
                 if SequenceMatcher(None, quoted, normalized).find_longest_match().size >= 2:
@@ -909,21 +970,24 @@ class KnowledgeTurn:
                 continue
             if self.product and not self.product.plausible_source(" ".join(clean.values())):
                 continue
-            public.append(replace(row, **clean))
+            public.append(replace(row, retrieval_query=row.retrieval_query or query, **clean))
         rows = public
+        protected = {canonical_url(self.sources[i].url) for p in self.points if p.supported and p.quotes
+                     for i in p.sources if i in self.sources}
         results = ranked(
-            rows, topic, self.evidence_question, event=self.coverage.event, today=self.today.date()
+            rows, topic, self.evidence_question, event=self.coverage.event, today=self.today.date(),
+            limit=12 if self.native_web else 5, protected=protected,
         )
-        if self.integrated_group and not (
-            self.product or self.alias or self.map_turn or self.strict_hltv
-            or ("《" in self.evidence_question and "》" in self.evidence_question)
-            or sports_question(self.evidence_question) or sentiment_question(self.question)
-            or RELEASE_QUESTION.search(self.question) or python_release_request(self.question, topic)
-        ):
+        # The index alone must not link two differently titled works. A fetched
+        # source in the original language can establish a translated identity.
+        title_requires_body = ("《" in self.evidence_question and "》" in self.evidence_question
+                               and not any(r.direct and r.text for r in results))
+        if self.native_web and not (self.map_turn or self.strict_hltv
+                                    or sports_question(self.evidence_question) or title_requires_body):
             # Cited excerpts may use translated names or describe an example introduced
             # by the model. Keep them as candidates until the group agent checks the claim.
             self.bundle = SearchBundle(query, results, state="unverified", topic=topic,
-                                       complex_request=self.limit == 3)
+                                       complex_request=self.limit == 3 or len(results) > 5, material_limit=12)
             self.reviewable_bundle = self.bundle
             self.gap = "" if results else "no_results"
             self.ledger(results)
@@ -939,7 +1003,8 @@ class KnowledgeTurn:
             state=verdict.state,
             topic=topic,
             support=verdict.support,
-            complex_request=self.limit == 3,
+            complex_request=self.limit == 3 or len(results) > 5,
+            material_limit=12 if self.native_web else 5,
         )
         if self.alias:
             if verdict.state == "grounded":
@@ -1069,7 +1134,7 @@ class KnowledgeTurn:
         ):
             return {"status": "disabled"}
         if name == "web_search":
-            if self.integrated_group and "need_id" in args:
+            if self.native_web and "need_id" in args:
                 number = args["need_id"]
                 known = {point.id: point for point in self.points}
                 if (type(number) is not int or not 1 <= number <= 8
@@ -1089,7 +1154,7 @@ class KnowledgeTurn:
                 self.blocked_queries += 1
                 self.gap = "public_query_required"
                 return {"gap": self.gap, "notice": "只保留有依据的公开实体及所问属性，不得传私人材料或 URL。"}
-            if self.integrated_group:
+            if self.native_web:
                 # Only the model's validated public terms and its selected
                 # event may enter the provider request. No domain rewrites.
                 subject = args.get("subject", "").strip()
@@ -1104,7 +1169,7 @@ class KnowledgeTurn:
             if normalized in self.queries:
                 return {"gap": "duplicate_query"}
             self.queries.update((original_key, normalized))
-            registry_lookup = not self.integrated_group and not self.alias and python_release_request(self.question, topic)
+            registry_lookup = not self.native_web and not self.alias and python_release_request(self.question, topic)
             can_use_catalog = bool(
                 self.chat.link_reader and self.feature("linkreader", cfg.linkreader_enabled)
             )
@@ -1113,15 +1178,17 @@ class KnowledgeTurn:
             try:
                 # Built-in search also generates cited text. Keep it within the shared turn budget.
                 seconds = 2 if registry_lookup else 4
-                discover = bool(self.integrated_group and can_use_catalog and not self.discovery_attempted
-                                and cfg.group_chat_thinking == "enabled" and args.get("mode") != "lookup")
+                discover = bool(self.native_web and can_use_catalog and not self.discovery_attempted
+                                and (self.private_research or cfg.group_chat_thinking == "enabled")
+                                and args.get("mode") != "lookup")
                 if self.builtin:
-                    seconds = cfg.websearch_timeout_seconds if self.integrated_group else 8
+                    seconds = cfg.websearch_timeout_seconds if self.native_web else 8
                 if discover:
                     seconds = cfg.group_discovery_seconds
                     self.discovery_attempted = True
                 async with asyncio.timeout(self.tool_remaining(seconds)):
                     self.web_calls += 1
+                    self.public_queries.append((query, args.get("need_id")))
                     if isinstance(self.chat.search, SearchClient):
                         found = await self.chat.search.search(
                             self.scope,
@@ -1133,10 +1200,11 @@ class KnowledgeTurn:
                     else:
                         found = await self.chat.search.search(self.scope, query)
             except (SearchUnavailable, TimeoutError) as error:
+                self.search_errors.append("timeout" if isinstance(error, TimeoutError) else error.code)
                 if registry_lookup and can_use_catalog and self.count < self.limit:
                     self.count += 1
                     return await self.catalog(topic, query)
-                if (self.integrated_group and can_use_catalog and self.permitted()
+                if (self.native_web and can_use_catalog and self.permitted()
                         and self.feature("websearch", cfg.websearch_enabled)
                         and isinstance(error, SearchUnavailable) and error.pages):
                     self.remember_pages(error.pages, topic, query)
@@ -1145,19 +1213,19 @@ class KnowledgeTurn:
             if not self.permitted() or not self.feature("websearch", cfg.websearch_enabled):
                 self.bundle = None
                 return {"status": "denied"}
-            if self.integrated_group and can_use_catalog and found.pages and not found.results:
+            if self.native_web and can_use_catalog and found.pages and not found.results:
                 self.remember_pages(found.pages, topic, query)
                 return {"gap": "page_read_needed"}
             prior = self.bundle.results if self.bundle else ()
             rows = (*prior, *found.results)
             subject = args.get("subject", "").strip()
-            if not self.integrated_group and self.builtin and not (self.alias or self.product or public_sport or self.map_turn):
+            if not self.native_web and self.builtin and not (self.alias or self.product or public_sport or self.map_turn):
                 if (subject and subject.casefold() in query.casefold() and subject.casefold() in self.body.casefold()
                         and any(entity_matches(subject, row.text) for row in rows)):
                     topic = subject
                 topic = source_spelling(topic, rows)
             self.set_results(topic, query, rows)
-            if self.integrated_group and can_use_catalog and found.pages:
+            if self.native_web and can_use_catalog and found.pages:
                 self.remember_pages(found.pages, topic, query)
             declared_event = any(self.bundle.results[i - 1].event_date for i in self.bundle.support)
             exact_date = bool(
@@ -1182,11 +1250,12 @@ class KnowledgeTurn:
         if name == "read_webpage":
             if type(args.get("source_id")) is not int:
                 return {"status": "source_not_available"}
-            if self.integrated_group and (args["source_id"] in self.opened_pages or len(self.opened_pages) >= MAX_PAGES):
+            if self.native_web and (args["source_id"] in self.opened_pages or len(self.opened_pages) >= MAX_PAGES):
                 return {"gap": "source_already_attempted_or_limit"}
             row = self.sources.get(args["source_id"])
             if (
                 not row
+                or row.provider == "chatgpt" and not self.backup_current()
                 or not self.chat.link_reader
                 or not self.feature("linkreader", cfg.linkreader_enabled)
             ):
@@ -1200,17 +1269,21 @@ class KnowledgeTurn:
             except (LinkIntentError, ValueError):
                 return {"status": "source_not_available"}
             try:
-                async with asyncio.timeout(self.tool_remaining(10 if self.integrated_group else 2)):
-                    page = await self.chat.link_reader.read(url)
+                async with asyncio.timeout(self.tool_remaining(10 if self.native_web else 2)):
+                    if self.native_web and page_query:
+                        page = await self.chat.link_reader.read(url, query=page_query[1])
+                    else:
+                        page = await self.chat.link_reader.read(url)
             except (LinkReadUnavailable, TimeoutError, OSError, ValueError):
                 self.failed_pages.add(args["source_id"])
                 raise
-            if (not self.permitted() or not self.feature("linkreader", cfg.linkreader_enabled)
+            if (not self.permitted() or row.provider == "chatgpt" and not self.backup_current()
+                    or not self.feature("linkreader", cfg.linkreader_enabled)
                     or not self.feature("websearch", cfg.websearch_enabled)):
                 return {"status": "denied"}
             topic, query = page_query or (self.bundle.topic, self.bundle.query)
             prior = self.bundle.results if self.bundle else ()
-            copied = with_page(replace(row, direct=True, summary=""), page, query)
+            copied = with_page(replace(row, direct=True, summary="", retrieval_query=query), page, query)
             self.set_results(
                 topic, query, (copied, *(r for r in prior if r.url != row.url)),
             )
@@ -1272,6 +1345,8 @@ class KnowledgeTurn:
         )
 
     def evidence_allowed(self):
+        if self.bundle and any(r.provider == "chatgpt" for r in self.bundle.results) and not self.backup_current():
+            return False
         return (self.permitted()
                 and (not self.bundle or self.feature("websearch", self.chat.settings.websearch_enabled))
                 and (not self.bundle or not any(getattr(r, "direct", False) for r in self.bundle.results)
@@ -1332,7 +1407,13 @@ class KnowledgeTurn:
                 text = re.split(r"(?:\n\s*|(?<=[。！？])\s*)" + heading, text, flags=re.I)[0].strip()
             if not text and state in {"grounded", "tool_grounded"}:
                 state = "partial"
-            if self.want_links and state in {"grounded", "tool_grounded"}:
+            backup_used = tuple(i for i in used_ids if bundle and 1 <= i <= len(bundle.results)
+                                and bundle.results[i - 1].provider == "chatgpt")
+            if backup_used and state == "grounded" and show_sources(self.question, default=True):
+                # Only append validated links after all generated URLs have been removed.
+                # Keep them with the supported answer, including partial answers.
+                text += self.checked_sources(used_ids if self.want_links else backup_used)
+            elif self.want_links and state in {"grounded", "tool_grounded"}:
                 if self.coverage.fact:
                     text += "\n\n来源：\n" + self.coverage.match["source"]
                 elif bundle:
@@ -1345,7 +1426,7 @@ class KnowledgeTurn:
                     elif not ids:
                         primary = re.split(r"(?<=[。！？])|(?<=\.)\s+", text, maxsplit=1)[0].strip()
                         ids = citation_ids(bundle, primary)
-                    if self.integrated_group and self.points:
+                    if self.native_web and self.points:
                         text += self.checked_sources(used_ids)
                     else:
                         text += bundle.sources_text(ids)
@@ -1365,7 +1446,7 @@ class KnowledgeTurn:
                 if self.want_links:
                     text += "\n" + fact.source
                 state, source, as_of = "grounded", self.form_source, fact.day
-        if self.integrated_group and self.missing and state in {"grounded", "tool_grounded"}:
+        if self.native_web and self.missing and state in {"grounded", "tool_grounded"}:
             state = "partial"
         return TurnReply(
             text or "",
@@ -1390,6 +1471,14 @@ class KnowledgeTurn:
         return self.bundle.sources_text(used, labels=labels)
 
     @property
+    def llm(self):
+        return self._llm or getattr(self.chat, "llm", None)
+
+    @property
+    def aux_llm(self):
+        return self._aux_llm or self.llm
+
+    @property
     def builtin(self):
         return isinstance(self.chat.search, SearchClient) and self.chat.search.uses_builtin_search
 
@@ -1404,7 +1493,7 @@ class KnowledgeTurn:
             if budget > 0:
                 try:
                     async with asyncio.timeout(budget):
-                        brief = await self.chat.llm.complete([
+                        brief = await self.llm.complete([
                             {"role": "system", "content": (
                                 '把最后一句真正需要的答案浓缩为一个结论。输出 JSON 对象，例 {"answer":"金星自转周期比公转周期长"}。'
                                 'answer 写主语和最直接的答案，随口一问只选一个最有解释力的原因，约二十字。'
@@ -1444,7 +1533,7 @@ class KnowledgeTurn:
         context = await self.speaking_context(context, question, policy, decoration, reminder)
         if reminder and self.builtin:
             gen = {**gen, "thinking": "disabled", "temperature": min(gen.get("temperature", .7), .65)}
-        return await self.chat.llm.complete(context, max_tokens=self.chat.settings.llm_max_tokens, **gen)
+        return await self.llm.complete(context, max_tokens=self.chat.settings.llm_max_tokens, **gen)
 
     async def conversational_answer(self, messages, gen, reminder, decoration, text):
         if not (self.builtin and reminder and gen.get("thinking") == "enabled" and text):
@@ -1590,7 +1679,8 @@ class KnowledgeTurn:
                 "你就是对话里的机器人。先把他问的那一项答出来，能用半句说清就到这儿。认真追问再展开。"
                 "对方补了条件就回到原问题。能答多少先答多少，别反复盘问。你的猜测和追问不算他说过的事。无关插话略过。"
             )
-        if self.integrated_group:
+        if self.integrated_group or (self.private_research and self.permitted()
+                                    and hasattr(self.llm, "complete_message")):
             from packages.core.group_agent import reply
 
             result = await reply(self, messages, gen, role_reminder, decoration_policy)
@@ -1602,7 +1692,7 @@ class KnowledgeTurn:
 
     async def answer_from_context(self, result, messages, gen, reminder):
         # The evidence state belongs to the ledger. It is never a chat message.
-        if self.integrated_group:
+        if self.integrated_group or (self.private_research and self.web_calls):
             from packages.core.group_agent import unverified_reply
 
             answer = await unverified_reply(self, result, messages, gen, reminder)
@@ -1629,7 +1719,7 @@ class KnowledgeTurn:
             if budget > 0:
                 try:
                     async with asyncio.timeout(budget):
-                        draft = await self.chat.llm.complete([
+                        draft = await self.llm.complete([
                             {"role": "system", "content": policy + "只提炼有把握的答案和不确定处，供接下来聊天参考。"},
                             *messages[1:],
                         ], max_tokens=self.chat.settings.llm_max_tokens, **gen)
@@ -1659,7 +1749,7 @@ class KnowledgeTurn:
             offered = list(self.hltv_requested.values())
         elif not self.integrated_group and self.hltv_attempted and not self.hltv_ok and not self.strict_hltv:
             offered = [t for t in tools if t["function"]["name"] in {"web_search", "read_webpage"}]
-        if not self.sources or (self.integrated_group and
+        if not self.sources or (self.native_web and
                                 (len(self.opened_pages) >= MAX_PAGES or not self.sources.keys() - self.opened_pages)):
             offered = [t for t in offered if t["function"]["name"] != "read_webpage"]
         return offered
@@ -1710,7 +1800,7 @@ class KnowledgeTurn:
                         and name in schemas
                         and self.valid_args(args, schemas[name])
                     ):
-                        if self.integrated_group and (name in GROUP_READ_TOOLS or name in {"web_search", "read_webpage"}):
+                        if self.native_web and (name in GROUP_READ_TOOLS or name in {"web_search", "read_webpage"}):
                             self.tool_names.append(name)
                         result = await self.dispatch(name, args)
                 except (
@@ -1723,7 +1813,7 @@ class KnowledgeTurn:
                     OSError,
                     RuntimeError,
                 ) as exc:
-                    if (name == "web_search" and isinstance(exc, SearchUnavailable)
+                    if (not self.native_web and name == "web_search" and isinstance(exc, SearchUnavailable)
                             and exc.code == "balance"):
                         if self.hltv_ok or (self.bundle and self.bundle.state == "grounded"):
                             break
@@ -1751,7 +1841,7 @@ class KnowledgeTurn:
         tools = await self.schemas()
         if self.alias and WEB not in tools and RESEARCH_WEB not in tools:
             return self.finish(None)
-        if not tools or not hasattr(self.chat.llm, "complete_message"):
+        if not tools or not hasattr(self.llm, "complete_message"):
             if self.local_only and self.coverage.status not in {"covered", "terminal"}:
                 return self.finish(None)
             requires_verification = self.risk and self.duel != "prediction" and not (
@@ -1762,7 +1852,12 @@ class KnowledgeTurn:
             if requires_verification:
                 return self.finish(None)
             try:
-                text = await self.chat._answer(initial, self.scope, gen, role_reminder=role_reminder)
+                if self.llm is getattr(self.chat, "llm", None):
+                    text = await self.chat._answer(initial, self.scope, gen, role_reminder=role_reminder)
+                else:
+                    text = await self.chat._answer(
+                        initial, self.scope, gen, role_reminder=role_reminder, llm=self.llm
+                    )
             except (LLMUnavailable, TimeoutError):
                 return self.finish(None)
             conversation = initial if self.duel or self.coverage.fact else messages
@@ -1822,7 +1917,7 @@ class KnowledgeTurn:
                                  else remaining(self.chat.settings.llm_timeout_seconds, 8.0))
                 try:
                     async with asyncio.timeout(model_seconds):
-                        message = await self.chat.llm.complete_message(thread, **kw)
+                        message = await self.llm.complete_message(thread, **kw)
                 except TimeoutError:
                     break
                 if not isinstance(message, dict):

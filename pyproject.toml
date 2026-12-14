@@ -8,6 +8,7 @@ dependencies = [
   "nonebot-adapter-onebot>=2.4,<3",
   "pydantic-settings>=2.7,<3",
   "httpx>=0.28,<1",
+  "PyJWT[crypto]>=2.10,<3",
   "curl_cffi>=0.17,<1",
   "cairosvg>=2.7,<3",
   "mcp>=1.9,<2",

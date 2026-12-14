@@ -10,6 +10,8 @@ x-kurisu-role-env:
      CHAT_SYSTEM_PROMPT, CS_ENABLED, DATA_DIR, DDL_ENABLED, FLARESOLVERR_IDLE_SECONDS,
      FLARESOLVERR_URL, GROUP_CHAT_PERSONA, GROUP_CHAT_ROLE_REMINDER, GROUP_CHAT_TEMPERATURE,
      GROUP_CHAT_THINKING, GROUP_REVIEW_MODE, GROUP_CONTEXT_ENABLED,
+     GROUP_RESEARCH_SECONDS, PRIVATE_RESEARCH_SECONDS, GROUP_DISCOVERY_SECONDS,
+     GROUP_VERIFICATION_SECONDS, CHATGPT_SEARCH_ENABLED,
      GROUP_CONTEXT_MAX_CHARS, GROUP_CONTEXT_MESSAGES, HLTV_MCP_URL,
      "HLTV_TOOL_MODE=${HLTV_TOOL_MODE:-local}", HUSTRUN_ENABLED, HUSTRUN_PUBLIC_URL,
      IMAGESEARCH_ENABLED, IMAGESEARCH_TIMEOUT_SECONDS, IMAGE_HISTORY_MAX_BYTES,
@@ -114,6 +116,9 @@ services:
     <<: *runtime
     environment: *qqbot-env
     command: [python, -m, apps.qqbot]
+    volumes:
+      - ./data:/app/data
+      - ./secrets/kurisu-search:/app/secrets/kurisu-search
     healthcheck:
       test: [CMD, python, -m, packages.core.health, qqbot, "60"]
       interval: 30s

@@ -118,6 +118,7 @@ class ResolvedMessageImages:
 @dataclass
 class _Collection:
     max_images: int
+    include_market: bool = False
     refs: list = field(default_factory=list, repr=False)
     records: list = field(default_factory=list, repr=False)
     notes: list = field(default_factory=list)
@@ -195,8 +196,8 @@ class MessageImageResolver:
         texts = []
         for segment in segments:
             kind, data = _segment(segment)
-            if kind == "image":
-                for ref in extract_media([segment]):
+            if kind == "image" or (kind == "mface" and state.include_market):
+                for ref in extract_media([segment], include_market=state.include_market):
                     if ref not in state.refs and len(state.refs) < state.max_images:
                         state.refs.append(ref)
                     if ref in state.refs and state.refs.index(ref) + 1 not in image_numbers:
@@ -227,7 +228,7 @@ class MessageImageResolver:
         if (scope.bot_id != self.settings.bot_qq or scope.kind == "private"
                 and (user_id != scope.target_id or user_id != self.settings.owner_qq)):
             raise MediaUnavailable("无法读取当前聊天范围以外的图片。")
-        state = _Collection(min(4, self.settings.media_max_images))
+        state = _Collection(min(4, self.settings.media_max_images), include_market=scope.kind == "group")
         quoted_text = ""
         try:
             async with asyncio.timeout(20):

@@ -9,7 +9,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.llm import LLMUnavailable
 from packages.core.media import PreparedMedia
-from packages.core.refine import REVIEW_POLICY
+from packages.core.refine import GROUP_IMAGE_REVIEW, REVIEW_POLICY
 from packages.core.websearch import SearchBundle, SearchResult
 
 
@@ -64,7 +64,8 @@ async def test_image_review_preserves_same_model_images_and_group_identity(tmp_p
     first, second = llm.complete.await_args_list
     assert first.kwargs == second.kwargs and second.kwargs["model"] == "vision-test"
     first_request, second_request = first.args[0], second.args[0]
-    assert {"role": "system", "content": REVIEW_POLICY} in second_request
+    review = GROUP_IMAGE_REVIEW if scope.kind == "group" else REVIEW_POLICY
+    assert {"role": "system", "content": review} in second_request
     initial_content, review_content = first_request[-1]["content"], second_request[-1]["content"]
     assert initial_content[1:] == review_content[1:] == [IMAGE]
     assert DRAFT in review_content[0]["text"] and "本群原发言者" in json.dumps(second_request, ensure_ascii=False)

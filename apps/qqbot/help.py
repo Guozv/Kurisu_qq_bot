@@ -35,6 +35,8 @@ ALIASES = {
     "media": "multimodal",
     "黑名单": "blacklist",
     "网页": "web",
+    "gpt": "gpt",
+    "模型": "gpt",
     "ping": "example",
     "聊天": "chat",
     "记忆": "chat",
@@ -55,7 +57,12 @@ def visible(plugin, req, owner):
 
 
 def enabled(router, name):
-    return router.db.get_state("features", name, getattr(router.settings, name + "_enabled", True))
+    default = (
+        router.settings.chatgpt_chat_enabled
+        if name == "gpt"
+        else getattr(router.settings, name + "_enabled", True)
+    )
+    return router.db.get_state("features", name, default)
 
 
 def campus_guide(owner):
@@ -98,7 +105,7 @@ def guide(router, req, argument):
             lines.extend(
                 [
                     "聊天：私聊主人直接发消息；群聊请 @机器人或回复它的消息。",
-                    "已允许群内，#help、-help、#steam、#bili、#pixiv、#pid、#表情、#sticker、#搜图、#imagesearch、#读链接、#read、#cs、#hltv 可直接发送；其他命令请 @机器人。",
+                    "已允许群内，#help、-help、#gpt、#steam、#bili、#pixiv、#pid、#表情、#sticker、#搜图、#imagesearch、#读链接、#read、#cs、#hltv 可直接发送；其他命令请 @机器人。",
                 ]
             )
         lines.append("可用功能（按当前会话权限显示）：")
@@ -127,6 +134,7 @@ def guide(router, req, argument):
             "聊天使用指南\n私聊主人可直接发送文字，群里请 @机器人或回复它的消息。\n"
             "各群和私聊分别保存上下文；图片可以直接发送、引用原消息，或继续询问本会话历史图片。\n"
             f"{reset}。\n时效问题可直接提问，需要来源时请说明。"
+            "\n#gpt 你的问题 — 单次使用 GPT 回复（群内可直接发送，不改默认）。"
             "\n#搜图 关键词 — 搜索并发送一张图片；-help 表情 查看表情库；-help 润色 查看复核说明。"
             "\n#读链接 网址 [问题] — 概括公开网页或按问题阅读。"
             "\n-help 图片 查看图片理解和语音识别状态。"
@@ -151,6 +159,7 @@ def guide(router, req, argument):
             "#group allow 群号、#group remove 群号、#group list 管理群允许名单。\n"
             "#group grant-reset|revoke-reset 群号 QQ号 授予或撤销整群记忆重置权限。\n"
             "-help 黑名单 查看屏蔽指定群成员回复的方法。\n"
+            "#gpt status|on|off|default|private|group|models|model — 管理各会话 DeepSeek / GPT 聊天后端。\n"
             "#steam subscribe 群号、#steam unsubscribe 群号 管理允许群的Steam订阅。"
         )
     plugin = next(

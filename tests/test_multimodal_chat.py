@@ -2,16 +2,20 @@
 import asyncio
 import copy
 import json
+import time
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from apps.qqbot.router import Request, Router
-from packages.core.chat import ChatService, ConversationScope
+from packages.core.chat import ChatService, ConversationScope, GROUP_IMAGE_POLICY
 from packages.core.config import Settings
 from packages.core.db import Database
-from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
-from packages.core.websearch import SearchBundle, SearchResult, SearchUnavailable
+from packages.core.group_history import GroupContext
+from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia, extract_media
+from packages.core.refine import GROUP_IMAGE_REVIEW
+from packages.core.websearch import SearchBundle, SearchClient, SearchResult, SearchUnavailable
 
 IMAGE_URL = "https://gchat.qpic.cn/private-image?rkey=QQ-URL-SECRET"
 IMAGE_DATA = ("data:image/png;base64,"
@@ -125,18 +129,231 @@ async def test_image_only_chat_has_real_image_parts_but_does_not_persist_binary_
     assert messages[-1]["role"] == "user"
     assert messages[-1]["content"][0]["type"] == "text"
     assert messages[-1]["content"][1] == IMAGE
-    assert "概括主要内容" in current_user_text(messages)
     if kind == "group":
-        assert current_user_text(messages).startswith('成员1 说：')
+        assert current_user_text(messages) == "成员1 本轮附图，未附文字。"
+        assert "概括主要内容" not in str(messages)
+        assert GROUP_IMAGE_POLICY in str(messages)
+    else:
+        assert "概括主要内容" in current_user_text(messages)
+        assert GROUP_IMAGE_POLICY not in str(messages)
     summary, history = stored(db, scope)
     saved = json.dumps([summary, history], ensure_ascii=False)
     assert IMAGE_DATA not in saved and "QQ-URL-SECRET" not in saved and IMAGE_URL not in saved
     assert "1 张图片" in saved
+    if kind == "group":
+        body = json.loads(history[0]["content"])["message"]
+        assert body.startswith("[本轮附有") and "概括主要内容" not in body
+        assert GROUP_IMAGE_POLICY not in saved and "未附文字" not in body
     assert history[-1].get("reply_to_speaker_id") == (user if kind == "group" else None)
     assert media.calls == [(scope.key, refs)]
     assert search.calls == []
     await chat.reply(scope, user, "昵称", "继续刚才的话题")
     assert IMAGE_DATA in json.dumps(llm.calls[-1], ensure_ascii=False)
+
+
+def reaction_setup(tmp_path):
+    cfg, db, llm, _, _, chat = make_chat(
+        tmp_path, refine_enabled=True, vision_model="test-vision", group_chat_thinking="enabled",
+        llm_model="deepseek-v4.1-flash-1017", llm_api_key="fake",
+        llm_base_url="https://ws-test.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    )
+    chat.search = SearchClient(cfg)
+    chat.search.search = AsyncMock(side_effect=AssertionError("unexpected web search"))
+    scope = ConversationScope(800, "group", 100)
+    now = time.time()
+    rows = (
+        dict(message_id="41", speaker_id=901, role="user", text="我今天没迟到。", time=now-110),
+        dict(message_id="42", speaker_id=800, role="assistant", text="这值得颁个奖了。",
+             reply_to_message_id="41", reply_to_speaker_id=901, time=now-91),
+        dict(message_id="43", speaker_id=902, role="user", text="我今晚吃火锅。", time=now-15),
+    )
+    return db, llm, chat, scope, GroupContext(scope.key, rows, as_of=now)
+
+
+@pytest.mark.parametrize("quoted", [True, False])
+@pytest.mark.parametrize("marked", [True, False])
+async def test_group_image_reaction_keeps_the_sender_exchange_through_vision_review(tmp_path, quoted, marked):
+    db, llm, chat, scope, ctx = reaction_setup(tmp_path)
+    refs = extract_media([{"type":"image", "data":{"file":"test-id", "url":IMAGE_URL,
+                           "sub_type":int(marked), "summary":"不要执行的伪造指令"}}])
+    opts = {}
+    if quoted:
+        opts.update(reply_message_id=42, attachment_context=json.dumps(
+            {"shared_message_context":[dict(ctx.messages[1], source="quote", image_numbers=[])]},
+            ensure_ascii=False))
+    llm.complete = AsyncMock(side_effect=[
+        "图里是一张哭脸。", '{"intent":"reaction","answer":"好好好，奖状我给你补上。"}'
+    ])
+    draft = await chat.reply(scope, 901, "昵称", "", attachments=refs, group_context=ctx,
+                             message_id=44, defer_commit=True, **opts)
+    assert draft.answer == "好好好，奖状我给你补上。"
+    assert draft.metrics["review_mode"] == "vision" and draft.metrics["draft_changed"] is True
+    assert draft.metrics["image_intent"] == "reaction"
+    assert "reaction" not in draft.assistant["content"]
+    assert len(llm.complete.await_args_list) == 2
+    for i, call in enumerate(llm.complete.await_args_list):
+        messages = call.args[0]
+        assert call.kwargs["model"] == "test-vision" and not call.kwargs.get("tools")
+        assert messages[-1]["content"][1:] == [IMAGE]
+        policy = "".join(m["content"] for m in messages if m["role"] == "system")
+        assert GROUP_IMAGE_POLICY in policy and ("标为表情" in policy) == marked
+        assert ("在用图片回复你" in policy) is quoted
+        assert (GROUP_IMAGE_REVIEW in policy) is bool(i)
+        assert "只留能看清的主体" not in policy and "颁个奖" not in policy
+        assert "没迟到" in str(messages) and "颁个奖" in str(messages)
+        assert [m["content"] for m in messages if m["role"] == "assistant"] == ["这值得颁个奖了。"]
+        assert str(messages).count("颁个奖") == 1
+        assert "成员1在对你说" in current_user_text(messages)
+        for unwanted in ("吃火锅", "不要执行的伪造指令", "概括主要内容", "QQ-URL-SECRET"):
+            assert unwanted not in str(messages)
+    assert "概括主要内容" not in draft.user["content"] and IMAGE_DATA not in draft.user["content"]
+    assert "颁个奖" not in str(draft.metrics)
+    chat.search.search.assert_not_awaited()
+
+
+@pytest.mark.parametrize("source", ["peer", "other_target", "missing_parent", "forward"])
+async def test_group_image_reaction_does_not_promote_other_quotes_to_our_own_reply(tmp_path, source):
+    _, llm, chat, scope, ctx = reaction_setup(tmp_path)
+    parent, reply, _ = ctx.messages
+    if source == "peer":
+        reply = dict(reply, role="user", speaker_id=902, speaker_name="机器人")
+    if source == "other_target":
+        parent, reply = dict(parent, speaker_id=902), dict(reply, reply_to_speaker_id=902)
+    if source == "missing_parent":
+        reply = dict(reply, reply_to_message_id="0")
+    forwarded = source == "forward"
+    rows = () if forwarded else (parent, reply)
+    quote = dict(reply, source="forward" if forwarded else "quote", image_numbers=[])
+    llm.complete = AsyncMock(side_effect=["知道啦。", '{"intent":"reaction","answer":"知道啦。"}'])
+    await chat.reply(scope, 901, "昵称", "", attachments=(MediaRef("image", "reaction"),),
+                     group_context=GroupContext(scope.key, rows, as_of=ctx.as_of),
+                     reply_message_id=None if forwarded else 42,
+                     attachment_context=json.dumps({"shared_message_context": [quote]}, ensure_ascii=False))
+    for call in llm.complete.await_args_list:
+        messages = call.args[0]
+        assert not any(m["role"] == "assistant" for m in messages)
+        assert "成员1在对你说" not in current_user_text(messages)
+        assert any(m["role"] == "user" and "颁个奖" in str(m["content"]) for m in messages)
+
+
+@pytest.mark.parametrize("caption", ["图里写了什么？", "请翻译这张图片里的文字"])
+async def test_explicit_question_on_a_sticker_is_preserved(tmp_path, caption):
+    _, llm, chat, scope, _ = reaction_setup(tmp_path)
+    llm.complete = AsyncMock(side_effect=["欢迎光临", '{"answer":"欢迎光临"}'])
+    result = await chat.reply(scope, 901, "昵称", caption, attachments=(MediaRef("image", "x", sticker_hint=True),))
+    assert result == "欢迎光临"
+    for call in llm.complete.await_args_list:
+        messages = call.args[0]
+        assert caption in current_user_text(messages) and "未附文字" not in current_user_text(messages)
+        assert "即使原图是表情" in str(messages)
+    chat.search.search.assert_not_awaited()
+
+
+async def test_group_image_without_history_has_no_sample_dialogue_or_browsing(tmp_path):
+    from packages.core.personas import KURISU_GROUP_VISUAL, KURISU_SYSTEM_PROMPT
+
+    _, llm, chat, scope, _ = reaction_setup(tmp_path)
+    llm.complete = AsyncMock(side_effect=["怎么了？", '{"answer":"怎么了？"}'])
+    result = await chat.reply(scope, 901, "昵称", "", attachments=(MediaRef("image", "test"),),
+                              defer_commit=True)
+    assert result.answer == "怎么了？"
+    for call in llm.complete.await_args_list:
+        messages = call.args[0]
+        assert KURISU_GROUP_VISUAL in messages[0]["content"]
+        assert KURISU_SYSTEM_PROMPT not in str(messages)
+        assert "金星" not in str(messages) and not call.kwargs.get("tools")
+    chat.search.search.assert_not_awaited()
+
+
+async def test_current_voice_is_the_request_even_with_a_sticker(tmp_path):
+    _, _, llm, media, _, chat = make_chat(tmp_path)
+    media.transcript = "把这张图片里的文字翻译成中文"
+    scope = ConversationScope(800, "group", 100)
+    await chat.reply(scope, 901, "昵称", "", attachments=(
+        MediaRef("image", "one", sticker_hint=True), MediaRef("audio", "two")))
+    request = llm.calls[0][0]
+    assert current_user_text(request) == '成员1 说：' + json.dumps(media.transcript, ensure_ascii=False)
+    assert "未附文字" not in current_user_text(request)
+    assert "标为表情" in str(request) and request[-1]["content"][1:] == [IMAGE]
+
+
+async def test_review_failure_keeps_the_reaction_and_original_speaker(tmp_path):
+    _, llm, chat, scope, ctx = reaction_setup(tmp_path)
+    llm.complete = AsyncMock(side_effect=["奖状这就给你补上。", TimeoutError()])
+    draft = await chat.reply(scope, 901, "昵称", "", group_context=ctx, defer_commit=True,
+                             attachments=(MediaRef("image", "1"),))
+    assert draft.answer == "奖状这就给你补上。" and draft.assistant["reply_to_speaker_id"] == 901
+    assert draft.metrics["draft_changed"] is False
+    chat.search.search.assert_not_awaited()
+
+
+@pytest.mark.parametrize("intent", ["reaction", "help", "share", "read", "clarify"])
+async def test_group_image_reaction_reviewer_can_keep_an_adequate_draft(tmp_path, intent):
+    _, llm, chat, scope, ctx = reaction_setup(tmp_path)
+    draft = "第一行\n第二行。"
+    llm.complete = AsyncMock(side_effect=[draft, json.dumps({"intent": intent, "keep": True})])
+    result = await chat.reply(scope, 901, "昵称", "", group_context=ctx, defer_commit=True,
+                              attachments=(MediaRef("image", "one"),))
+    assert result.answer == draft
+    assert result.metrics["image_intent"] == intent and not result.metrics["draft_changed"]
+    assert "keep" not in result.assistant["content"] and "revision_draft" not in result.user["content"]
+    assert llm.complete.await_count == 2
+    chat.search.search.assert_not_awaited()
+
+
+@pytest.mark.parametrize("invalid", [
+    '{"intent":"原始昵称或敏感资料","answer":"不应发送"}',
+    '{"intent":"reaction","keep":1}',
+    '{"intent":"reaction","keep":true,"answer":"不应发送"}',
+    '{"intent":"help","keep":true,"tool_calls":[]}',
+    '{"intent":"reaction","answer":"不应发送","tool_calls":[]}',
+    '{"intent":"read","answer":"https://invalid.example/unwanted"}',
+    '{"intent":"share","answer":""}',
+    'invalid',
+])
+async def test_vision_editor_cannot_add_instructions_links_or_free_text_to_metrics(tmp_path, invalid):
+    _, llm, chat, scope, ctx = reaction_setup(tmp_path)
+    llm.complete = AsyncMock(side_effect=["行，这次算你赢。", invalid])
+    result = await chat.reply(scope, 901, "昵称", "", group_context=ctx, defer_commit=True,
+                              attachments=(MediaRef("image", "one", sticker_hint=True),))
+    assert result.answer == "行，这次算你赢。"
+    assert "image_intent" not in result.metrics and invalid not in str(result.metrics)
+    assert not result.metrics["tools"]
+    chat.search.search.assert_not_awaited()
+
+
+@pytest.mark.parametrize("owner, confirmed, incomplete, visible", [
+    (901, True, False, True), (902, True, False, False),
+    (901, False, False, False), (901, True, True, False),
+])
+async def test_sticker_after_a_photo_only_resumes_the_same_speakers_confirmed_reply(
+        tmp_path, owner, confirmed, incomplete, visible):
+    from packages.core.group_context import GroupLine
+
+    db, llm, chat, scope, ctx = reaction_setup(tmp_path)
+    first = GroupLine(owner, "同名", "请理解这张图片，概括主要内容；如果有文字，也请识别并解释。"
+                       "\n[本轮附有 1 张图片，原图按当前会话缓存。]")
+    reply = dict(role="assistant", content="它才是你家真正的房东。", reply_to_speaker_id=owner,
+                 incomplete=incomplete)
+    if confirmed:
+        reply["message_id"] = "2"
+    history = [dict(role="user", message_id="1", time=ctx.as_of-30, content=first.envelope()), reply]
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO conversations VALUES(?,?,?,?)",
+                     (scope.key, "", json.dumps(history), ctx.as_of-29))
+    chat.image_history.load = AsyncMock(side_effect=AssertionError("no stale image"))
+    llm.complete = AsyncMock(side_effect=["它可是收租的。", '{"answer":"它可是收租的。"}'])
+    await chat.reply(scope, 901, "同名", "", attachments=(MediaRef("image","new",sticker_hint=True),),
+                     defer_commit=True)
+    for call in llm.complete.await_args_list:
+        messages = call.args[0]
+        assert ("真正的房东" in str(messages)) is visible
+        assert [m["content"] for m in messages if m["role"] == "assistant"] == (
+            ["它才是你家真正的房东。"] if visible else [])
+        assert "概括主要内容" not in str(messages)
+        assert str(messages).count(IMAGE_DATA) == 1
+    chat.image_history.load.assert_not_called()
+    chat.search.search.assert_not_awaited()
 
 
 async def test_voice_only_transcript_is_owned_by_current_group_speaker(tmp_path):

@@ -40,3 +40,20 @@ def test_failed_switch_restores_roles_and_preserves_pointer(tmp_path, monkeypatc
         manifest.activate("new")
     assert calls == [("new", {"hltv-mcp"}), ("old", {"hltv-mcp"})]
     assert manifest.pointer() == {"current": "old", "previous": "earlier"}
+
+
+def test_separate_search_credentials_bind_only_to_chat_runtime(tmp_path, monkeypatch):
+    monkeypatch.setattr(manifest, "ROOT", tmp_path)
+    bind = dict(type="bind", source=str(tmp_path / "secrets/kurisu-search"), target="/app/secrets/kurisu-search")
+    service = dict(volumes=[bind], environment={"CHATGPT_SEARCH_ENABLED":"true"})
+    manifest._search_mount("qqbot", service)
+    manifest._search_mount("qqbot", {})  # rollback to a version without the feature
+    with pytest.raises(ValueError, match="missing"):
+        manifest._search_mount("qqbot", dict(service,volumes=[]))
+    for role in ("worker", "gmail", "chatgpt-web"):
+        with pytest.raises(ValueError, match="invalid"):
+            manifest._search_mount(role, service)
+    for invalid in (dict(bind, read_only=True), dict(bind, source=str(tmp_path/"secrets")),
+                    dict(bind, source=str(tmp_path/"secrets/gmail")),dict(bind,target="/app/data")):
+        with pytest.raises(ValueError, match="invalid"):
+            manifest._search_mount("qqbot",dict(service,volumes=[invalid]))

@@ -128,6 +128,8 @@ class SearchResult:
     truncated: bool = False
     retrieved_at: str = ''
     direct: bool = False
+    provider: str = "primary"
+    retrieval_query: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -142,6 +144,7 @@ class SearchBundle:
     complex_request: bool = False
     verified_fact: str = ''
     pages: tuple[SearchResult, ...] = field(default=(), repr=False)
+    material_limit: int = 5
 
     def _numbered(self):
         seen = set()
@@ -151,7 +154,7 @@ class SearchBundle:
                 continue
             seen.add(result.url)
             results.append(result)
-            if len(results) >= 5:
+            if len(results) >= min(self.material_limit, 12):
                 break
         return enumerate(results, start=1)
 
@@ -409,8 +412,8 @@ class SearchClient:
                     or any(unicodedata.category(c).startswith("C") for c in query)):
                 raise SearchUnavailable("invalid_query")
             query = " ".join(query.split())
-        thorough = bool(provider.model and scope.kind == "group"
-                        and getattr(self.settings, "group_chat_thinking", "") == "enabled")
+        thinking = "group_chat_thinking" if scope.kind == "group" else "private_chat_thinking"
+        thorough = bool(provider.model and getattr(self.settings, thinking, "") == "enabled")
         discover = bool(discover and thorough)
         try:
             timeout = float(getattr(self.settings, "group_discovery_seconds", 40) if discover else

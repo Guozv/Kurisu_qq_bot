@@ -696,7 +696,6 @@ class KnowledgeTurn:
         if require_reader and not (
             self.feature("linkreader", cfg.linkreader_enabled)
             and self.chat.link_reader is not None
-            and show_sources(self.question, default=True)
         ):
             return False
         return True
@@ -1407,13 +1406,7 @@ class KnowledgeTurn:
                 text = re.split(r"(?:\n\s*|(?<=[。！？])\s*)" + heading, text, flags=re.I)[0].strip()
             if not text and state in {"grounded", "tool_grounded"}:
                 state = "partial"
-            backup_used = tuple(i for i in used_ids if bundle and 1 <= i <= len(bundle.results)
-                                and bundle.results[i - 1].provider == "chatgpt")
-            if backup_used and state == "grounded" and show_sources(self.question, default=True):
-                # Only append validated links after all generated URLs have been removed.
-                # Keep them with the supported answer, including partial answers.
-                text += self.checked_sources(used_ids if self.want_links else backup_used)
-            elif self.want_links and state in {"grounded", "tool_grounded"}:
+            if self.want_links and state in {"grounded", "tool_grounded"}:
                 if self.coverage.fact:
                     text += "\n\n来源：\n" + self.coverage.match["source"]
                 elif bundle:

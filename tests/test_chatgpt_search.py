@@ -225,7 +225,7 @@ async def test_owner_group_and_private_find_answer_through_independent_research(
         [call(), '{"claims":[{"id":1,"fact":"周日开到五点。","passages":["s1p1"]}]}', "周日开到五点。"]
     )
     draft = await scene.chat.reply(scope, 201, "用户甲", "博物馆星期天开到几点？", defer_commit=True)
-    assert "周日开到五点" in draft.answer and B in draft.answer
+    assert "周日开到五点" in draft.answer and "来源：" not in draft.answer and B not in draft.answer
     assert scene.backup.discover.await_count == 1
     assert scene.backup.discover.await_args.args == (["博物馆 周日 开放时间"],)
     assert draft.metrics["secondary"] == "read" and draft.metrics["supported"] == 1
@@ -255,7 +255,6 @@ async def test_grounded_primary_never_spends_owner_plan(scene):
         (202, ConversationScope(800, "private", 202), "查证"),
         (201, ConversationScope(800, "group", 105), "搜一下"),
         (201, GROUP, "别联网，直接聊"),
-        (201, GROUP, "查这家博物馆，不要链接"),
         (201, GROUP, "只用 HLTV 工具查"),
         (201, GROUP, "我叫什么名字"),
     ],
@@ -526,7 +525,7 @@ async def test_allowed_group_peer_uses_gpt_supplement(scene):
         [call(), '{"claims":[{"id":1,"fact":"周日开到五点。","passages":["s1p1"]}]}', "周日开到五点。"]
     )
     draft = await scene.chat.reply(GROUP, 202, "用户乙", "博物馆星期天开到几点？", defer_commit=True)
-    assert "周日开到五点" in draft.answer and B in draft.answer
+    assert "周日开到五点" in draft.answer and "来源：" not in draft.answer and B not in draft.answer
     assert scene.backup.discover.await_count == 1
     assert scene.backup.discover.await_args.args == (["博物馆 周日 开放时间"],)
     assert draft.metrics["secondary"] == "read"
@@ -553,7 +552,7 @@ async def test_evidence_conflict_triggers_gpt_supplement_and_passes_notes_to_che
         ]
     )
     draft = await scene.chat.reply(GROUP, 202, "用户乙", "博物馆星期天开到几点？", defer_commit=True)
-    assert "周日开到五点" in draft.answer and B in draft.answer
+    assert "周日开到五点" in draft.answer and "来源：" not in draft.answer and B not in draft.answer
     assert scene.backup.discover.await_count == 1
     assert scene.backup.discover.await_args.kwargs["conflict"] is True
     assert "GPT补充核对意见" in str(scene.requests[2])
@@ -588,7 +587,7 @@ async def test_supplement_falls_back_to_gpt_summary_when_pages_unreadable_and_fa
             [call(), '{"claims":[{"id":1,"fact":"周日开到五点。","passages":["s1p1"]}]}', "周日开到五点。"]
         )
         draft = await scene.chat.reply(GROUP, 202, "用户乙", "博物馆星期天开到几点？", defer_commit=True)
-        assert "周日开到五点" in draft.answer and B in draft.answer
+        assert "周日开到五点" in draft.answer and "来源：" not in draft.answer and B not in draft.answer
         assert draft.metrics["secondary"] == "advised"
         assert draft.metrics["secondary_mode"] == "supplement"
 
@@ -729,3 +728,26 @@ async def test_audit_draft_blocks_private_leaks(scene):
     assert await audit_draft(turn, "默认端口是 8080", focus="成员1问的端口") is None
     assert await audit_draft(turn, "QQ 123456 的端口是 8080", focus="某协议端口") is None
     scene.backup.audit.assert_not_awaited()
+
+
+async def test_sources_attached_only_when_explicitly_requested(scene):
+    scene.replies.extend(
+        [
+            call(),
+            '{"restricted":false}',
+            '{"claims":[{"id":1,"fact":"周日开到五点。","passages":["s1p1"]}]}',
+            "周日开到五点。",
+            call(),
+            '{"claims":[{"id":1,"fact":"周日开到五点。","passages":["s1p1"]}]}',
+            "周日开到五点。",
+        ]
+    )
+    with_sources = await scene.chat.reply(
+        GROUP, 202, "用户乙", "博物馆星期天开到几点，给来源", defer_commit=True
+    )
+    assert "周日开到五点" in with_sources.answer and "来源：" in with_sources.answer and B in with_sources.answer
+
+    no_sources = await scene.chat.reply(
+        GROUP, 202, "用户乙", "博物馆星期天开到几点，不要链接", defer_commit=True
+    )
+    assert "周日开到五点" in no_sources.answer and "来源：" not in no_sources.answer and B not in no_sources.answer

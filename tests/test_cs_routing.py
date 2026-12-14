@@ -163,11 +163,12 @@ def captured_panels(monkeypatch):
     async def capture(report, timezone, reader, asset_reader):
         from packages.core.cs_presentation import prepare_cs_package
         summary, _, source, _ = prepare_cs_package(report, timezone, render_cards=False)
-        return summary, [PNG_PREFIX] * 2, source, ["经典战绩", "详细战绩"]
+        captions = [f"{scope} · {kind}战绩" for scope in ("图 2 · Inferno", "全场") for kind in ("经典", "详细")]
+        return summary, [PNG_PREFIX] * 4, source, captions
     monkeypatch.setattr("packages.core.notifications.original_cs_package", capture)
 
 
-async def test_dispatcher_sends_score_then_two_png_nodes_and_hltv_source_only_once(state, captured_panels):
+async def test_dispatcher_sends_final_map_and_series_in_one_forward(state, captured_panels):
     s, db = state
     store, packages = PackageStore(), []
 
@@ -194,14 +195,16 @@ async def test_dispatcher_sends_score_then_two_png_nodes_and_hltv_source_only_on
     payload = packages[0]
     assert payload["group_id"] == 301
     nodes = [node["data"]["content"][0] for node in payload["messages"]]
-    assert [node["type"] for node in nodes] == ["text", "image", "image", "text"]
+    assert [node["type"] for node in nodes] == ["text", "image", "image", "image", "image", "text"]
     lines = nodes[0]["data"]["text"].splitlines()
-    assert lines[0] == "赛果速报" and lines[1] == "Alliance 2-0 magic"
-    assert "13-7" in lines[2]
-    for node in nodes[1:3]:
+    assert lines[:3] == ["赛果速报", "全场 · Alliance 2-0 magic", "图 2 · 炼狱小镇 Alliance 13-7 magic"]
+    assert [node["data"]["content"][1]["data"]["text"] for node in payload["messages"][1:-1]] == [
+        "图 2 · Inferno · 经典战绩", "图 2 · Inferno · 详细战绩", "全场 · 经典战绩", "全场 · 详细战绩",
+    ]
+    for node in nodes[1:-1]:
         raw = node["data"]["file"]
         assert raw.startswith("base64://") and base64.b64decode(raw[9:]).startswith(PNG_PREFIX)
-    assert MATCH_URL in nodes[3]["data"]["text"]
+    assert MATCH_URL in nodes[-1]["data"]["text"]
     with db.connect() as conn:
         assert conn.execute("SELECT status FROM outbox").fetchone()[0] == "sent"
 
@@ -266,3 +269,7 @@ async def test_cs_sender_rejects_an_external_link_or_untyped_file(state):
         await client.send_cs_result(301, "赛果速报", [PNG_PREFIX], "https://example.org/matches/2")
     with pytest.raises(ValueError):
         await client.send_cs_result(301, "赛果速报", [b"http://example.org/a.png"], MATCH_URL)
+    with pytest.raises(ValueError):
+        await client.send_cs_result(301, "赛果速报", [PNG_PREFIX] * 5, MATCH_URL)
+    with pytest.raises(ValueError):
+        await client.send_cs_result(301, "赛果速报", [PNG_PREFIX] * 4, MATCH_URL, ["缺少图注"])

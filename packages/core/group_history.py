@@ -2,16 +2,25 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
+from itertools import pairwise
+from typing import Callable
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from packages.core.search_evidence import observe
+from packages.core.chat_delivery import DeliveryLog
+from packages.core.group_context import GroupLine
+from packages.core.group_focus import has_image
 from packages.core.message_images import _integer, _message_id, _same_scope, _segment, _segments
 from packages.core.group_view import GroupView
 from packages.core.napcat import NapCatClient, SendRejected
+from packages.core.qq_commands import split_command
 
 
 
@@ -20,17 +29,12 @@ class GroupContext:
     scope_key: str
     messages: tuple[dict, ...] = field(default=(), repr=False)
     note: str = ""
+    as_of: float | None = None
+    verify_earlier: Callable | None = field(default=None, repr=False, compare=False)
 
     def validate(self, scope):
         if scope.kind != "group" or self.scope_key != scope.key:
             raise ValueError("Group context must belong to the current conversation")
-
-    def for_fresh_question(self):
-        # Preserve speaker attribution and user-provided entity anchors; old bot
-        # claims from QQ transport have no trusted evidence metadata.
-        rows = tuple({**row, "text": "历史机器人回复，当前状态需重新核实。"}
-                     if row.get("role") == "assistant" else row for row in self.messages)
-        return GroupContext(self.scope_key, rows, self.note)
 
     def context(self):
         bot_id = int(self.scope_key.split(":", 1)[0])
@@ -72,6 +76,35 @@ class GroupHistoryClient:
         return bool(self.settings.group_context_enabled and self.settings.napcat_http_url
                     and self.settings.onebot_access_token.get_secret_value())
 
+    def _after_member_resets(self, scope, messages):
+        """Do not re-import forgotten turns from QQ, including the bot's direct replies."""
+        conn = self.db.connect()
+        try:
+            markers = {int(key.rsplit(":", 1)[1]): json.loads(value) for key, value in conn.execute(
+                "SELECT key,value FROM state WHERE namespace='group_member_reset' AND key LIKE ?",
+                (scope.key + ":%",))}
+        finally:
+            conn.close()
+        positions = {m["message_id"]: i for i, m in enumerate(messages)}
+
+        def forgotten(member, i, stamp):
+            marker = markers.get(member)
+            if not marker:
+                return False
+            pos = positions.get(marker["message_id"])
+            return i <= pos if pos is not None else stamp <= marker["at"]
+
+        hidden = set()
+        for i, message in enumerate(messages):
+            command = split_command(message["text"])[0]
+            if command in {"reset", "清空记忆", "memory"} or forgotten(message["speaker_id"], i, message["time"]):
+                hidden.add(message["message_id"])
+            elif message["role"] == "assistant" and any(
+                    forgotten(uid, i, message["time"]) for uid in message["mentioned_speaker_ids"]):
+                hidden.add(message["message_id"])
+        return [m for m in messages if m["message_id"] not in hidden and not (
+            m["role"] == "assistant" and m["reply_to_message_id"] in hidden)]
+
     async def fetch(self, scope, *, message_id=None, message_time=None):
         if scope.kind != "group" or scope.bot_id != self.settings.bot_qq or not scope.key:
             raise ValueError("A current-bot group scope is required")
@@ -99,13 +132,65 @@ class GroupHistoryClient:
             raw = data.get("messages") if isinstance(data, dict) else None
             if not isinstance(raw, list):
                 raise ValueError("Invalid group history response")
-            messages = self._parse(scope, raw, current_id, _timestamp(message_time) or self.clock(),
+            cutoff = _timestamp(message_time) or self.clock()
+            messages = self._parse(scope, raw, current_id, cutoff,
                                    unanchored_neronet=neronet and anchor not in parameters)
-            return GroupContext(scope.key, tuple(messages))
+            return GroupContext(scope.key, tuple(messages), as_of=cutoff,
+                                verify_earlier=self.verify_earlier if neronet else None)
         except (TimeoutError, httpx.HTTPError, SendRejected, ValueError, TypeError, KeyError):
-            return GroupContext(scope.key, note="本群近期消息暂时无法读取，本轮使用此前保存的群聊问答。")
+            return GroupContext(scope.key, note="本群近期消息暂时无法读取，本轮使用此前保存的群聊问答。",
+                                as_of=_timestamp(message_time) or self.clock())
         finally:
             observe("group_history", time.monotonic() - started)
+
+    async def verify_earlier(self, scope, sender, history, page, at, allowed):
+        """Corroborate same-day legacy answers without importing additional QQ discussion.
+
+        Old versions wrote answers before sending and did not have receipts. Only
+        the exact same author -> incoming ID -> bot reply -> body can prove one.
+        The returned history is for selection only, never written back to the DB.
+        """
+        if (not self.configured or self.settings.qq_protocol_backend != "neronet"
+                or scope.kind != "group" or scope.bot_id != self.settings.bot_qq or not page):
+            return history
+        zone = ZoneInfo(self.settings.timezone)
+        start = datetime.fromtimestamp(at,zone).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
+        oldest = min((m["time"] for m in page if _timestamp(m.get("time"))), default=start)
+        pending = {}
+        for i, (user, answer) in enumerate(pairwise(history),1):
+            mid, stamp = _message_id(user.get("message_id")), _timestamp(user.get("time"))
+            if (user.get("role") != "user" or answer.get("role") != "assistant" or not mid
+                    or not 0 < int(mid) <= 2_147_483_647 or not stamp or not start <= stamp < oldest
+                    or answer.get("message_id") or answer.get("incomplete") or answer.get("identity")
+                    or answer.get("reply_to_speaker_id") != sender or has_image(user)
+                    or not 0 < len(answer.get("content","").strip()) < 1000
+                    or GroupLine.stored_user(user).speaker != sender):
+                continue
+            pending[mid] = (i,stamp,answer["content"].strip())
+        if not pending:
+            return history
+        result = list(history)
+        try:
+            async with asyncio.timeout(4):
+                for _ in range(2):
+                    if not pending or (allowed and not allowed()):
+                        break
+                    newest = max(stamp for _,stamp,_ in pending.values())
+                    anchor = min((mid for mid,(_,stamp,_) in pending.items() if newest-stamp <= 180),
+                                 key=lambda m:pending[m][1])
+                    data = await self.napcat.call("get_group_msg_history", {
+                        "group_id":str(scope.target_id),"message_id":int(anchor),"count":12,"reverse_order":False})
+                    rows = data.get("messages") if isinstance(data,dict) else None
+                    if not isinstance(rows,list) or (allowed and not allowed()):
+                        break
+                    matches = _verified_answers(scope,sender,rows[:12],pending,start,at)
+                    for mid, receipt in matches.items():
+                        index = pending.pop(mid)[0]
+                        result[index] = {**history[index],"message_id":receipt}
+                    pending.pop(anchor,None)
+        except (TimeoutError, httpx.HTTPError, SendRejected, ValueError, TypeError, KeyError):
+            pass
+        return result
 
     def _parse(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False):
         candidates = []
@@ -145,6 +230,8 @@ class GroupHistoryClient:
             candidates = candidates[reset_index + 1:]
         elif reset.get("at"):
             candidates = [item for item in candidates if item["time"] > reset["at"]]
+        candidates = self._after_member_resets(scope, candidates)
+        DeliveryLog.reconcile(self.db, scope, candidates)
         authors = {item["message_id"]: item["speaker_id"] for item in candidates}
         remaining = self.settings.group_context_max_chars
         retained = []
@@ -159,3 +246,25 @@ class GroupHistoryClient:
             message["reply_to_speaker_id"] = authors.get(message["reply_to_message_id"])
             retained.append(message)
         return list(reversed(retained))
+
+
+def _verified_answers(scope, sender, rows, pending, start, at):
+    prompts, replies = {}, {}
+    for row in rows:
+        if not _same_scope(row, scope):
+            continue
+        mid = _message_id(row.get("message_id"))
+        sent = _timestamp(row.get("time"))
+        actor = row.get("sender")
+        uid = _integer(actor.get("user_id")) if isinstance(actor,dict) else None
+        if (not mid or not sent or not start <= sent <= at
+                or ("user_id" in row and _integer(row["user_id"]) != uid)):
+            continue
+        if uid == sender and mid in pending:
+            prompts[mid] = sent
+        if uid == scope.bot_id:
+            body, _, parent = _text(row.get("message"))
+            if parent in pending and body == pending[parent][2] and abs(sent-pending[parent][1]) <= 300:
+                replies.setdefault(parent,[]).append((mid,sent))
+    return {parent: hits[0][0] for parent,hits in replies.items()
+            if parent in prompts and len(hits)==1 and prompts[parent] <= hits[0][1]}

@@ -29,6 +29,8 @@ def image_observation_request(text):
     """Recognize reading the supplied pixels, rather than researching an object."""
     if not isinstance(text, str) or needs_image_search(text):
         return False
+    if re.fullmatch(r"(?:图\s*[一二三四1-4]|第[一二三四1-4]张图?)[呢啊呀。！？!?\s]*", text):
+        return True
     if re.search(r"联网|上网|搜索|检索|出处|来源|官网|核实|真假|真的吗|辟谣|最新|实时|现价|现任|"
                  r"当前.{0,6}(?:价格|版本)|什么时候|何时|\b(?:search|browse|latest|current|verify|source)\b", text, re.I):
         return False

@@ -139,16 +139,10 @@ def test_kurisu_few_shot_replies_model_compact_plain_chat():
     assert not re.search(r"\d+\s*[:：–-]\s*\d+|\bv?\d+\.\d+|单图|总比分|冰箱里还有", "\n".join(replies))
 
 
-@pytest.mark.parametrize(("question","fragment"), [
-    ("克里斯蒂娜，帮个忙？", "蒂娜"),
-    ("助手，我键盘有点问题", "助手"),
-    ("僵尸，今天也在吗？", "僵尸"),
-    ("你怎么秒懂那个老论坛的梗？", "心虚"),
-    ("他说助手很忙", ""),
-    ("助手，只回 JSON", ""),
-])
-def test_character_reactions_are_bound_to_speaker_and_format(question, fragment):
-    from packages.core.personas import turn_role_cue
-
-    cue = turn_role_cue(question)
-    assert (fragment in cue) if fragment else (cue == "")
+@pytest.mark.parametrize("question", ["克里斯蒂娜，帮个忙？", "助手，我键盘有点问题", "僵尸，今天也在吗？",
+                                      "你怎么秒懂那个老论坛的梗？", "他说助手很忙", "助手，只回 JSON"])
+async def test_character_reactions_are_generated_from_original_text(tmp_path, question):
+    _, _, llm, chat = make_chat(tmp_path, private_chat_persona="kurisu", websearch_enabled=False)
+    assert await chat.reply(ConversationScope(8, "private", 9), 9, "甲", question) == "收到这轮消息。"
+    messages = llm.calls[-1][0]
+    assert messages[-1]["content"] == question and messages[0]["content"] == KURISU_SYSTEM_PROMPT

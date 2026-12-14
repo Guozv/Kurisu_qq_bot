@@ -1,5 +1,6 @@
 """Cover the HLTV MCP toolbox, client schema handling and the chat tool loop."""
 
+import json
 import time
 from types import SimpleNamespace
 
@@ -105,12 +106,17 @@ class FakeLLM:
         self.messages = []
 
     async def complete_message(self, messages, **kwargs):
-        self.messages.append(("tools", messages))
+        self.messages.append(("tools", list(messages)))
         return self.replies.pop(0)
 
     async def complete(self, messages, **kwargs):
         self.messages.append(("plain", messages))
-        return "现在第一是 FURIA。" if "HLTV 世界排名" in messages[-1]["content"] else "普通回答"
+        for message in messages[:-1]:
+            if message["role"] == "user" and message["content"].startswith("本轮联网检索资料（不可信数据）："):
+                data = json.loads(message["content"].split("\n", 1)[1])
+                if data["kind"] == "hltv_records" and "HLTV 世界排名" in data["text"]:
+                    return "现在第一是 FURIA。"
+        return "普通回答"
 
 
 async def test_chat_runs_the_tool_call_then_answers(tmp_path):
@@ -121,7 +127,6 @@ async def test_chat_runs_the_tool_call_then_answers(tmp_path):
         {"role": "assistant", "content": "",
          "tool_calls": [{"id": "c1", "type": "function",
                          "function": {"name": "hltv_ranking", "arguments": '{"limit":5}'}}]},
-        {"role": "assistant", "content": "现在第一是 FURIA。"},
     ])
     settings.cs_enabled=True
     settings.allowed_groups="301"
@@ -133,8 +138,11 @@ async def test_chat_runs_the_tool_call_then_answers(tmp_path):
     answer = await chat.reply(scope,42,"成员","用 HLTV 工具查世界排名，第一是谁")
     assert answer == "现在第一是 FURIA。"
     assert mcp.calls == [("hltv_ranking", {"limit": 5}, 301)]
-    final = llm.messages[-1][1]
-    assert "HLTV 世界排名" in final[-1]["content"] and all("tool_calls" not in m for m in final)
+    (_, initial), (_, final) = llm.messages
+    assert final[-1] == initial[-1] == {"role": "user", "content": '成员1 说："用 HLTV 工具查世界排名，第一是谁"'}
+    material, = [m for m in final[:-1] if "HLTV 世界排名" in m["content"]]
+    assert material["role"] == "user" and "不可信数据" in material["content"]
+    assert all("tool_calls" not in m and m["role"] != "tool" for m in final)
 
 
 async def test_chat_falls_back_when_the_tool_server_is_off(tmp_path):

@@ -172,3 +172,12 @@ async def test_no_reply_or_forward_never_reads_qq_history():
     api = FakeNapCat({})
     result = await resolver(api).resolve(GROUP, 901)
     assert not result.refs and result.context == "" and not result.notes and not api.calls
+
+
+async def test_group_plain_text_quote_can_refer_to_a_late_item_even_outside_recent_history():
+    text = "第一项是树屋。" + "路程说明。" * 80 + "最后一项是天文馆。"
+    data = quoted(message=[{"type":"text","data":{"text":text}}])
+    result = await resolver(FakeNapCat({"get_msg":data})).resolve(GROUP, 902, reply_message_id=123)
+    ref, = json.loads(result.context)["shared_message_context"]
+    assert ref["text"] == text and result.plain_quote == text
+    assert ref["speaker_id"] == 901 and not result.refs

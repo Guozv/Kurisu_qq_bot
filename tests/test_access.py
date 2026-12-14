@@ -135,7 +135,7 @@ async def test_reset_affects_only_current_scope(router):
     await router.handle(request("private-secret"))
     await router.handle(request("alpha-secret", kind="group", user=901, target=100))
     await router.handle(request("beta-secret", kind="group", user=902, target=200))
-    assert "清空" in await router.handle(request("#reset", kind="group", user=901, target=100))
+    assert "已清空" in await router.handle(request("#memory reset me", kind="group", user=901, target=100))
     await router.handle(request("fresh-alpha", kind="group", user=901, target=100))
     assert "alpha-secret" not in json.dumps(router.llm.calls[-1])
     await router.handle(request("private-follow-up"))

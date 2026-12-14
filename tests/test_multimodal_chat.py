@@ -241,8 +241,10 @@ async def test_group_search_with_an_image_preserves_identity_and_keeps_search_da
     assert len(media.calls) == 1
     messages, _ = llm.calls[-1]
     assert messages[-1]["content"][1] == IMAGE
-    body = current_user_text(messages)
-    assert body.startswith("成员1 ") and "本轮已核对资料" in body
+    assert messages[-1] == llm.calls[0][0][-1]
+    assert current_user_text(messages) == '成员1 说："查 Python 图片处理文档，给我来源"'
+    material, = [m for m in messages[:-1] if "WEB-RESULT-MARKER" in str(m["content"])]
+    assert material["role"] == "user" and "不可信" in material["content"]
     _, history = stored(db, ConversationScope(800, "group", 100))
     assert "WEB-RESULT-MARKER" not in json.dumps(history, ensure_ascii=False)
     assert IMAGE_DATA not in json.dumps(history, ensure_ascii=False)
@@ -276,7 +278,7 @@ async def test_search_failure_cannot_generate_a_fake_answer_or_sources(tmp_path,
     router.chat.search = failed
     llm.query="Python 发布公告"
     result = await router.handle(request("帮我核实 Python 发布公告"))
-    assert result == "这事我还真说不准呢。"
+    assert result == f"这是一条正常回复 {len(llm.calls)}。"
     assert "来源：" not in result and "http" not in result
     assert len(failed.calls)==1
     assert stored(db,ConversationScope(800,"private",900))[1][-1]["evidence_meta"]["state"]=="unverified"
@@ -286,7 +288,7 @@ async def test_explicit_natural_search_is_not_silently_replaced_when_unconfigure
     _, _, llm, _, _, router = make_router(tmp_path)
     router.chat.search = FakeSearch(configured=False, error="not_configured")
     result = await router.handle(request("帮我联网搜索 Python 新版本"))
-    assert result == "这事我还真说不准呢。" and not router.chat.search.calls
+    assert result == f"这是一条正常回复 {len(llm.calls)}。" and not router.chat.search.calls
 
 
 async def test_regular_chat_and_ddl_drafts_do_not_trigger_search(tmp_path):
@@ -320,7 +322,7 @@ async def test_help_and_feature_switches_work_without_touching_media_or_search(t
     assert await router.handle(request("#search Python")) is None
     assert search.calls == [] and llm.calls == []
     result = await router.handle(request("帮我联网搜索 Python 最新版"))
-    assert result == "这事我还真说不准呢。" and not search.calls
+    assert result == f"这是一条正常回复 {len(llm.calls)}。" and not search.calls
 
 
 async def test_router_voice_ddl_is_transcribed_once_and_uses_the_existing_confirmation_flow(tmp_path):

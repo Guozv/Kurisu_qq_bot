@@ -13,6 +13,108 @@ TEAM_ALIASES = {
     "mouz": ("MOUZ", "mousesports", "老鼠队"),
 }
 CS_DOMAIN = re.compile(r"(?<![a-z0-9])(?:cs2?|hltv|counter[- ]strike)(?![a-z0-9])|反恐精英|瑞士轮", re.I)
+# A numbered 图 can also be a photo. Keep the ordinal separate from the
+# surrounding match vocabulary, and never parse “八图合计” as “图八”.
+MAP_QUERY = re.compile(
+    r"图\s*([一二三四五六七八九1-9])(?![0-9])|第\s*([一二三四五六七八九1-9])\s*张?图"
+    r"|(?<![第\d])([一二三四五1-5])图(?!汇总|合计|总计|平均|均值|数据|统计)"
+    r"|(?<![a-z])map\s*#?([1-9])(?!\d)", re.I,
+)
+DECIDING_MAP = re.compile(r"末图|最后(?:一|1)?张?图|决胜图|决胜局|回家局|生死局|淘汰局")
+MATCH_LANGUAGE = re.compile(
+    r"rating|ADR|KAST|K[ /-]D|BO[135]|比赛|赛事|战队|选手|比分|赛点|首杀|淘汰赛|"
+    r"全场|系列赛|单图|地图池|加时赛|八强|(?:多|[二三四五六七八九十\d]+)张?(?:地图|图).{0,6}(?:汇总|均值|平均)", re.I,
+)
+PHOTO_LANGUAGE = re.compile(r"照片|截图|图片|相片|原图|图[里中上]|颜色|色块|构图|画面|像素|本轮附有")
+MAP_POLICY = (
+    "这里的图指比赛地图。按当前补充的图号理解追问，区分单图、系列赛全场和整项赛事的多图汇总。"
+    "只用同一选手、同场、同图、同指标的资料核对。不能拿其他图或赛事均值反驳对方的单图数据。"
+    "追问补了图号，引用里的汇总数字仍然只属于汇总。缺少同图证据时，不肯定也不否定该图的具体数值。"
+    "旧回答混淆范围就简短认错。缺单图证据时，评价可按对方给的数值作假设，别说已核实，别编比赛细节。"
+)
+
+
+def map_number(text):
+    match = MAP_QUERY.search(text)
+    if match:
+        digit = next(v for v in match.groups() if v)
+        return int(digit) if digit.isdecimal() else "一二三四五六七八九".index(digit) + 1
+    english = re.search(r"\b(first|second|third|fourth|fifth) map\b", text, re.I)
+    if english:
+        return ("first", "second", "third", "fourth", "fifth").index(english[1].lower()) + 1
+
+
+def match_map_question(text, context=()):
+    """Resolve short map references even when there is no local CS subscription."""
+    if PHOTO_LANGUAGE.search(text):
+        return False
+    if DECIDING_MAP.search(text):
+        return True
+    if not ("单图" in text or map_number(text)):
+        return False
+    for s in (text, *context[:2]):
+        if PHOTO_LANGUAGE.search(s):
+            return False
+        if CS_DOMAIN.search(s) or MATCH_LANGUAGE.search(s) or DECIDING_MAP.search(s) or teams_in(s):
+            return True
+    return False
+
+
+_AGGREGATE = re.compile(
+    r"汇总|合计|总计|平均|均值|整届|整体|整场|全场|系列赛|赛事(?:总|数据|统计)|"
+    r"(?<!第)(?:[二三四五六七八九十]+|\d+)\s*张?(?:地图|图)|"
+    r"\b(?:overall|average|across|combined|series|tournament|event|all maps|\d+\s+maps)\b", re.I,
+)
+_RATING = re.compile(r"rating\s*(?:[23]\.0\s*)?(?:[:：为是达]|of|was|is)?\s*(?![23]\.0\b)\d\.\d+|"
+                     r"\d\.\d+\s*(?:的\s*)?rating", re.I)
+
+
+def map_stat_excerpts(question, topic, row):
+    """Do not join a map mentioned in one sentence to an unrelated aggregate."""
+    number = map_number(question)
+    rating = re.search("rating", question, re.I)
+    title_map = map_number(row.title) if not _AGGREGATE.search(row.title) else None
+    excerpts = []
+    for part in (row.title, row.summary, row.text):
+        for clause in re.split(r"[。！？!?；;\n]|\.\s+", part):
+            if not mentions(clause, topic) or _AGGREGATE.search(clause):
+                continue
+            identified = map_number(clause) or title_map
+            if number:
+                if identified != number:
+                    continue
+            elif not (DECIDING_MAP.search(clause) or re.search(r"deciding map|decider", clause, re.I)
+                      or ("单图" in question and not DECIDING_MAP.search(question) and identified)):
+                continue
+            if rating and not any(mentions(piece, topic) and _RATING.search(piece)
+                                  for piece in re.split(r"[，,]", clause)):
+                continue
+            excerpts.append(clause.strip())
+    return tuple(dict.fromkeys(excerpts))
+
+
+def repeats_aggregate_rating(text, context):
+    """Check the original scope even if the reply drops all aggregate wording."""
+    def figures(value):
+        return {n.rstrip("0") for n in re.findall(r"(?<!\d)\d+\.\d+(?!\d)", value)}
+
+    claimed = figures(text)
+    return bool(claimed) and any(
+        _AGGREGATE.search(anchor) and re.search(r"rating|评分", anchor, re.I) and claimed & figures(anchor)
+        for anchor in context[:2]
+    )
+
+
+def aggregate_refutation(text, question):
+    """A different aggregate is not a substitute, even without an explicit denial."""
+    if not _AGGREGATE.search(text) or re.search(
+        r"不能|没法|无法|不该|不代表|不矛盾|不冲突|混淆|混了|搞混|两码事|不同|两个口径", text
+    ):
+        return False
+    figures = r"(?<!\d)\d+\.\d+(?!\d)"
+    return bool(set(re.findall(figures, text)) - set(re.findall(figures, question)))
+
+
 OTHER_GAME = re.compile(
     r"dota\s*2?|英雄联盟|王者荣耀|\bLOL\b|valorant|无畏契约|足球|篮球|美式橄榄球|\bNFL\b|\bNBA\b", re.I
 )

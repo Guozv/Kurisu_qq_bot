@@ -184,6 +184,18 @@ async def test_reset_time_is_used_when_reset_message_is_older_than_the_fetched_w
     assert [item["text"] for item in context.messages] == ["新内容"]
 
 
+async def test_self_reset_filters_only_forgotten_history_including_bot_replies(tmp_path):
+    reply = message(2, user_id=800)
+    reply["message"] = [{"type": "reply", "data": {"id": "1"}}, {"type": "text", "data": {"text": "旧答"}}]
+    settings, db, _, client = make(tmp_path, [{"messages": [
+        message(1, "旧问"), reply, message(3, "别人的话", user_id=902),
+        message(4, "#memory reset me"), message(5, "从这里开始"),
+    ]}])
+    await ChatService(settings, db, Model()).clear_member(SCOPE, 901, message_id=4)
+    context = await client.fetch(SCOPE, message_time=1000)
+    assert [item["text"] for item in context.messages] == ["别人的话", "从这里开始"]
+
+
 @pytest.mark.parametrize("req", [
     incoming(addressed=False), incoming(target_id=999), incoming(bot_id=801),
     incoming(kind="private", target_id=900, user_id=901),
@@ -278,3 +290,74 @@ async def test_history_timeout_returns_a_note_without_leaking_or_stalling(tmp_pa
     client.napcat = Slow()
     context = await client.fetch(SCOPE)
     assert context.note and not context.messages
+
+
+async def test_transport_links_pair_a_delivered_response_with_the_original_speaker(tmp_path):
+    from packages.core.group_view import GroupView
+
+    items = [
+        message(1, "#agenda 确认顺序", user_id=902, time=970),
+        message(2, "另一位的安排", user_id=903, time=975),
+        message(3, user_id=800, time=980, message=[
+            {"type":"reply", "data":{"id":"1"}},
+            {"type":"at", "data":{"qq":"902"}},
+            {"type":"text", "data":{"text":"第一项开幕，第二项观展。"}},
+        ]),
+        message(4, "第二个呢", user_id=902, time=1000),
+    ]
+    *_, client = make(tmp_path, [{"messages":items}])
+    ctx = await client.fetch(SCOPE, message_id=4, message_time=1000)
+    view = GroupView(800, 902)
+    dialogue, recent, active = view.dialogue([], ctx.messages, 1000, 0, as_of=ctx.as_of)
+    assert "成员1 " in dialogue and "#agenda" in dialogue and "第二项观展" in dialogue
+    assert "同名成员" not in dialogue and "902" not in dialogue
+    assert [r["message_id"] for r in recent] == ["2"] and not active
+    assert not view.room_pairs
+
+
+def transport_pair(uid=902, at=1000):
+    return [{"role":"user", "speaker_id":uid, "speaker_name":"同名", "text":"#list", "time":at-10, "message_id":"12"},
+            {"role":"assistant", "speaker_id":800, "text":"甲、乙、丙", "time":at, "message_id":"13",
+             "reply_to_message_id":"12", "reply_to_speaker_id":uid}]
+
+
+@pytest.mark.parametrize("change", [
+    {"speaker_id": 999}, {"reply_to_message_id": "unknown"}, {"reply_to_speaker_id": 999},
+    {"time": 965}, {"time": 1060}, {"time": None}, {"message_id": ""}, {"role": "user"},
+])
+def test_never_infer_reply_ownership_from_adjacent_lines_or_names(change):
+    from packages.core.group_view import GroupView
+
+    data = transport_pair()
+    data[-1].update(change)
+    view = GroupView(800, 902)
+    assert not view.dialogue([], data, 1050, 0, as_of=1050)[0]
+    assert not view.room_pairs
+
+
+def test_replaying_real_message_ids_deduplicates_the_saved_exchange_and_keeps_order():
+    from packages.core.group_context import GroupLine
+    from packages.core.group_view import GroupView
+
+    transport = transport_pair()
+    saved = [{"role":"user", "time":990, "message_id":"12", "content":GroupLine(902, "同名", "#list").envelope()},
+             {"role":"assistant", "content":"甲、乙、丙", "reply_to_speaker_id":902}]
+    newer = transport_pair(at=1015)
+    newer[0].update(message_id="14", text="#books")
+    newer[1].update(message_id="15", reply_to_message_id="14", text="一、二、三")
+    view = GroupView(800, 902)
+    dialogue, remaining, archive = view.dialogue(saved, transport+newer, 1020, 0, as_of=1020)
+    assert dialogue.count("甲、乙、丙") == 1
+    assert dialogue.index("甲、乙、丙") < dialogue.index("一、二、三")
+    assert not remaining and not archive
+    saved[-1]["identity"] = True
+    assert not view.dialogue(saved, transport, 1020, 0)[0]
+
+
+def test_expired_and_unlinked_outputs_do_not_survive_the_live_lookback():
+    from packages.core.group_view import GroupView
+
+    view = GroupView(800, 902)
+    old = transport_pair()
+    assert not view.dialogue([], old, 2200, 0, as_of=2200)[0]
+    assert not view.dialogue([], old[1:], 1010, 0, as_of=1010)[0]

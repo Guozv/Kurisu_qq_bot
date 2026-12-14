@@ -1,11 +1,13 @@
 import re
+from functools import partial
 import time
 import asyncio
 from urllib.parse import urlsplit
 import json
 from dataclasses import dataclass, field
 
-from packages.core.chat import ChatService, ConversationScope
+from packages.core.chat import ChatService, ConversationScope, PreparedTurn
+from packages.core.competition import match_map_question
 from packages.core.knowledge import COMPLEX
 from packages.core.search_evidence import network_forbidden, observe, turn_deadline
 from packages.core.cs_results import CsResults
@@ -24,11 +26,13 @@ from packages.core.group_history import GroupHistoryClient
 from packages.core.bilibili import BiliJobs
 from packages.core.pixiv import PixivJobs
 from packages.core.reply_blacklist import GroupReplyBlacklist
-from packages.core.websearch import SearchUnavailable
+from packages.core.websearch import SearchClient, SearchUnavailable
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
 from apps.qqbot.registry import load_plugins
+from apps.qqbot.memory import GroupResets
+from apps.qqbot.transport import send_reply
 from packages.core.qq_commands import retired_search_command, split_command
 from apps.qqbot.help import parse_help, guide as usage_guide
 from apps.qqbot.plugins.linkreader import reply as read_webpage
@@ -102,6 +106,7 @@ class Router:
         self.link_reader = LinkReader(settings)
         self.chat.link_reader = self.link_reader
         self.group_history = GroupHistoryClient(settings, db)
+        self.resets = GroupResets(self)
 
     @property
     def groups(self):
@@ -122,9 +127,16 @@ class Router:
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
 
+    def _group_research(self, req):
+        return (req.kind == "group" and self.settings.group_chat_thinking == "enabled"
+                and isinstance(self.chat.search, SearchClient) and self.chat.search.uses_builtin_search)
+
     def _turn_timeout(self, req):
+        # Public research can follow an independent speaker check. Reserve time
+        # for evidence verification and writing even when a second lookup is slow.
+        budget = self.settings.group_research_seconds + 25 if self._group_research(req) else 0
         if not (req.attachments or req.reply_message_id is not None or req.forward_ids or COMPLEX.search(req.text)):
-            return 35.0
+            return max(35.0, budget)
         # Downloads and speech recognition precede generation and can run sequentially.
         media = sum(ref.kind in {"image", "audio"} for ref in req.attachments)
         audio = any(ref.kind == "audio" for ref in req.attachments)
@@ -133,9 +145,9 @@ class Router:
         preparation = media * self.settings.media_timeout_seconds
         if audio:
             preparation += self.settings.speech_timeout_seconds
-        return max(60.0, preparation + 20.0)
+        return max(60.0, preparation + max(20.0, budget))
 
-    async def handle(self, req: Request):
+    async def handle(self, req: Request, *, send=None):
         if not self._permitted(req):
             return None
         text = req.text.lstrip()
@@ -145,32 +157,51 @@ class Router:
         api_turn = (parse_help(text) is None
                     and command not in {"status", "状态", "feature", "group", "reset", "清空记忆", "memory"}
                     and not any(command in plugin.commands for plugin in self.plugins))
-        if api_turn and not (req.kind == "private" and self.web.enabled):
-            seconds = self._turn_timeout(req)
-            started = time.monotonic()
-            try:
-                with turn_deadline(seconds):
-                    async with asyncio.timeout(seconds):
-                        return await self._locked_handle(req)
-            except TimeoutError:
-                return "这次没能在时限内完成，请稍后再试。" if self._permitted(req) else None
-            finally:
-                observe("turn", time.monotonic() - started)
-        return await self._locked_handle(req)
-
-    async def _locked_handle(self, req):
+        timed = api_turn and not (req.kind == "private" and self.web.enabled)
+        seconds = self._turn_timeout(req) if timed else None
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
-        queued = time.monotonic()
         lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
-        async with lock:
-            observe('queue', time.monotonic() - queued)
-            # Recheck access after earlier requests finish processing.
-            if not self._permitted(req):
+        started = time.monotonic()
+        research = timed and self._group_research(req)
+        try:
+            async with asyncio.timeout(seconds * 2 if research else seconds):
+                await lock.acquire()
+        except TimeoutError:
+            # Do not initiate a new send while an earlier delivery owns the scope.
+            return None if send or not self._permitted(req) else "这次没能在时限内完成，请稍后再试。"
+        try:
+            observe("queue", time.monotonic() - started)
+            if not self._permitted(req) or (send and self.chat.deliveries.seen(scope, req)):
                 return None
-            answer = await self._handle_authorized(req)
-            return answer if self._permitted(req) else None
+            kwargs = {"defer_commit": True} if send else {}
+            if timed:
+                # An independent speaker gets a full research window after queueing.
+                budget = seconds if research else max(.001, seconds - (time.monotonic() - started))
+                try:
+                    with turn_deadline(budget):
+                        async with asyncio.timeout(budget):
+                            answer = await self._handle_authorized(req, **kwargs)
+                except TimeoutError:
+                    answer = "这次没能在时限内完成，请稍后再试。"
+                finally:
+                    observe("turn", time.monotonic() - started)
+            else:
+                answer = await self._handle_authorized(req, **kwargs)
+            if not send:
+                return answer if self._permitted(req) else None
+            if not answer:
+                return None
+            draft = answer if isinstance(answer, PreparedTurn) else None
+            if draft:
+                answer = draft.answer
+                draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+            return await send_reply(self.chat.deliveries, scope, req, answer, send,
+                                    lambda: self._permitted(req), metrics=draft.metrics if draft else None,
+                                    on_confirm=partial(self.chat.confirm, draft) if draft else None)
+        finally:
+            lock.release()
 
-    async def _handle_authorized(self, req):
+    async def _handle_authorized(self, req, *, defer_commit=False):
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
         if not text and not req.attachments and req.reply_message_id is None and not req.forward_ids:
@@ -191,12 +222,20 @@ class Router:
             return "图片和语音聊天功能已关闭。"
         if req.attachments and not sticker_command and web_private:
             return "图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。"
-        if command == "memory" and argument != "reset":
-            return "使用 #memory reset 清空当前会话记忆。"
         if command in {"reset", "memory"}:
+            args = argument.split()
+            if command == "memory":
+                if args[:1] != ["reset"]:
+                    return ("使用 #memory reset me 清空自己的本群记忆。" if req.kind == "group"
+                            else "使用 #memory reset 清空当前会话记忆。")
+                args = args[1:]
             if web_private:
                 return "当前使用 ChatGPT 网页会话；发送 #web new 开始新对话，原网页对话会保留。"
             try:
+                if req.kind == "group":
+                    return await self.resets.handle(scope, req, args)
+                if args:
+                    return "使用 #memory reset 清空当前私聊记忆。"
                 await self.chat.clear(scope, message_id=req.message_id)
             except MediaUnavailable as exc:
                 return str(exc)
@@ -216,6 +255,8 @@ class Router:
                     self.chat.search.invalidate()
                 return f"{parts[0]} 已{'开启' if parts[1] == 'on' else '关闭'}。"
             groups = self.groups
+            if parts[:1] in (["grant-reset"], ["revoke-reset"]):
+                return self.resets.manage(parts)
             if argument == "list":
                 return "允许的群：" + (", ".join(map(str, groups)) or "无")
             if len(parts) != 2 or parts[0] not in {"allow", "remove"} or not parts[1].isdigit() or int(parts[1]) <= 0:
@@ -225,6 +266,7 @@ class Router:
                 groups = sorted(set(groups + [group]))
             else:
                 groups = [g for g in groups if g != group]
+                self.resets.remove_group(group)
                 self.steam.unsubscribe("group", group)
                 with self.db.transaction() as conn:
                     self.cs.unsubscribe_group(group, conn)
@@ -312,8 +354,13 @@ class Router:
                 kwargs["message_id"] = req.message_id
             if req.kind == "group" and req.reply_message_id is not None:
                 kwargs["reply_message_id"] = req.reply_message_id
+            if defer_commit:
+                kwargs["defer_commit"] = True
             answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
                                            authorize_tools=lambda: self._permitted(req), **kwargs, **emotes)
+            if isinstance(answer, PreparedTurn):
+                answer.answer = self._decorate_chat(req, answer.answer) or answer.assistant["content"]
+                return answer
             return self._decorate_chat(req, answer)
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             return str(exc)
@@ -330,7 +377,8 @@ class Router:
         text_quote = req.reply_message_id is not None and not (
             req.attachments or req.forward_ids or req.has_nonchat_segments)
         web_private = req.kind == "private" and self.web.enabled
-        if text_quote and not re.search(r"图|照片|截图|那张|这张", req.text):
+        map_reply = req.kind == "group" and match_map_question(req.text, (req.quoted_text,))
+        if text_quote and (map_reply or not re.search(r"图|照片|截图|那张|这张", req.text)):
             if web_private and req.quoted_text:
                 # Browser chat only receives the current user text, as before.
                 return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""

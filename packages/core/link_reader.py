@@ -13,6 +13,7 @@ from bs4 import BeautifulSoup
 
 from packages.core.link_intent import LinkIntentError, normalize_link_url
 from packages.core.network import destination_allowed
+from packages.core.search_evidence import page_passages
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_TEXT_CHARS = 14_000
@@ -105,7 +106,7 @@ def _compact_text(value: str) -> str:
     return "\n".join(line for raw in value.splitlines() if (line := " ".join(raw.split())))
 
 
-def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None) -> Page:
+def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query: str = "") -> Page:
     title = url.host
     if mime in {"text/html", "application/xhtml+xml"}:
         soup = BeautifulSoup(body, "html.parser", from_encoding=charset)
@@ -126,7 +127,9 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None) -> Pag
             text = body.decode("utf-8-sig", errors="replace")
     text = _compact_text(text)
     truncated = len(text) > MAX_TEXT_CHARS
-    text = text[:MAX_TEXT_CHARS].rstrip()
+    # Search terms are applied locally, never added to the HTTP request.
+    # Select from the entire bounded body before truncating long documentation.
+    text = (page_passages(text, query, MAX_TEXT_CHARS) if query else text[:MAX_TEXT_CHARS]).rstrip()
     if not text or not any(char.isalnum() for char in text):
         raise LinkReadUnavailable("这个页面没有可读正文，可能需要登录或由网页脚本加载。")
     title = " ".join(_compact_text(title).split())[:MAX_TITLE_CHARS] or url.host
@@ -139,7 +142,7 @@ class LinkReader:
         self.transport = transport
         self.slots = asyncio.Semaphore(2)
 
-    async def read(self, url: str) -> Page:
+    async def read(self, url: str, *, query: str = "") -> Page:
         current = _validate_url(url)
         try:
             async with asyncio.timeout(TOTAL_TIMEOUT):
@@ -150,13 +153,13 @@ class LinkReader:
                         headers={"User-Agent": "Kurisu Link Reader/1.0", "Accept-Encoding": "identity",
                                  "Connection": "close"},
                     ) as client:
-                        return await self._read_redirects(client, current)
+                        return await self._read_redirects(client, current, query)
         except (TimeoutError, httpx.TimeoutException):
             raise LinkReadUnavailable("读取网页超时，请稍后再试。") from None
         except (httpx.HTTPError, OSError, ValueError, RecursionError):
             raise LinkReadUnavailable(UNREACHABLE) from None
 
-    async def _read_redirects(self, client, current):
+    async def _read_redirects(self, client, current, query=""):
         for hop in range(MAX_REDIRECTS + 1):
             response = await self._fetch(client, current)
             try:
@@ -179,7 +182,7 @@ class LinkReader:
                 if mime not in WEB_TYPES:
                     raise LinkReadUnavailable(UNSUPPORTED)
                 body = await _body(response, MAX_BODY_BYTES)
-                return await asyncio.to_thread(_extract, current, mime, body, response.charset_encoding)
+                return await asyncio.to_thread(_extract, current, mime, body, response.charset_encoding, query)
             finally:
                 await response.aclose()
         raise LinkReadUnavailable("网页跳转次数过多或跳转地址有误。")

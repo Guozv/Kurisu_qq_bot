@@ -14,6 +14,10 @@ from packages.core.cs_memory import CsCoverage
 from packages.core.config import Settings
 
 SECRET = "synthetic-search-key"
+BAILIAN_ORIGIN = "https://ws-xxx.cn-beijing.maas.aliyuncs.com"
+BAILIAN_BASE = BAILIAN_ORIGIN + "/compatible-mode/v1"
+BAILIAN_MODEL = "deepseek-v4.1-flash-1017"
+BAILIAN_NATIVE = BAILIAN_ORIGIN + "/api/v1/services/aigc/multimodal-generation/generation"
 
 
 def settings(**updates):
@@ -45,8 +49,174 @@ def make_client(response=None, **updates):
     return SearchClient(settings(**updates), transport=httpx.MockTransport(respond)), requests
 
 
+def bailian(**updates):
+    return {"llm_base_url": BAILIAN_BASE, "llm_model": BAILIAN_MODEL,
+            "websearch_api_key": SecretStr("stale-search-key"), **updates}
+
+
+def bailian_response(content, sources=None):
+    output = {"choices": [{"message": {"role": "assistant", "content": content}}]}
+    if sources is not None:
+        output["search_info"] = {"search_results": sources}
+    return {"output": output, "usage": {"plugins": {"search": {"count": 1, "strategy": "turbo"}}}}
+
+
+async def test_bailian_search_uses_only_llm_credentials_and_public_keywords():
+    data = bailian_response("示例产品正式发布日期 2026-10-01 [ref_8]", [
+        {"index": 8, "url": "https://example.org/product", "title": "产品介绍"},
+    ])
+    client, requests = make_client(httpx.Response(200, json=data), **bailian(llm_base_url=BAILIAN_BASE + "/"))
+    scope = ConversationScope(800, "group", 12345678)
+    assert client.configured and client.uses_builtin_search
+    bundle = await client.search(scope, "  示例产品　 发布日期  ")
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.method == "POST" and request.url == client.api_url == BAILIAN_NATIVE
+    assert request.headers["authorization"] == "Bearer " + SECRET
+    payload = json.loads(request.content)
+    assert payload["model"] == BAILIAN_MODEL
+    params = payload["parameters"]
+    assert params["result_format"] == "message"
+    assert params["enable_search"] is True and params["enable_thinking"] is False
+    assert params["search_options"] == {"forced_search": True, "enable_source": True, "search_strategy": "turbo",
+                                        "enable_citation": True, "citation_format": "[ref_<number>]"}
+    messages = payload["input"]["messages"]
+    assert [m["role"] for m in messages] == ["system", "user"]
+    assert messages[1]["content"] == bundle.query == "示例产品 发布日期"
+    assert all(s not in request.content.decode() for s in ("12345678", "stale-search-key", SECRET))
+    assert bundle.results[0].text == "示例产品正式发布日期 2026-10-01"
+    assert bundle.results[0].event_date == "2026-10-01"
+    assert bundle.results[0].date is None
+    assert await client.search(scope, bundle.query) is bundle
+    await client.search(ConversationScope(800, "private", 12345678), bundle.query)
+    assert len(requests) == 2
+
+
+async def test_bailian_native_content_matches_facts_to_provider_indices_only():
+    native = bailian_response([{"text": "未引用的前言。甲的资料 [ref_8]。乙的资料 [ref_1]。\n"
+                                       "没有依据的结论\n另一条甲的资料 [ref_8]\n无此来源 [ref_2]"}], [
+        {"index": 1, "title": "乙", "url": "https://b.example.org/", "icon": "https://icon.example.org/"},
+        {"index": 2, "title": "内网", "url": "http://127.0.0.1/"},
+        {"index": 8, "title": "甲", "url": "https://a.example.org/", "date": "2026-10-11"},
+    ])
+
+    requests = []
+
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(200, json=native)
+
+    cfg = Settings(_env_file=None, llm_api_key=SECRET, **bailian())
+    client = SearchClient(cfg, httpx.MockTransport(reply))
+    bundle = await client.search(ConversationScope(1, "group", 2), "公开资料")
+    assert [str(r.url) for r in requests] == [BAILIAN_NATIVE]
+    assert [(r.title, r.text) for r in bundle.results] == [("甲", "甲的资料\n另一条甲的资料"), ("乙", "乙的资料")]
+    assert bundle.results[0].date == "2026-10-11"
+    assert [r["source"] for r in json.loads(bundle.context())["results"]] == [1, 2]
+    assert bundle.sources_text([2]) == "\n\n来源：\n[2] 乙\nhttps://b.example.org/"
+    assert all(word not in bundle.context() for word in ("ref_", "127.0.0.1", "http", "前言"))
+
+
+async def test_bailian_search_enters_the_existing_evidence_ledger_with_only_the_supporting_source():
+    data = bailian_response([{"text": "另一位选手参加了比赛 [ref_1]\n"
+                                     "NorthWind 的外号“白鲸”源自早期的头像。[ref_8]"}], [
+        {"index": 8, "url": "https://b.example.org/profile", "title": "NorthWind 访谈"},
+        {"index": 1, "url": "https://a.example.org/other", "title": "比赛花絮"},
+    ])
+    cfg = Settings(_env_file=None, llm_api_key=SECRET, **bailian())
+    search, requests = make_client(httpx.Response(200, json=data), **bailian())
+    chat = SimpleNamespace(settings=cfg, db=SimpleNamespace(get_state=lambda ns, k, d: d),
+                           search=search, link_reader=None, hltv_mcp=None)
+    turn = KnowledgeTurn(chat, ConversationScope(1, "private", 2), "NorthWind 为什么被叫白鲸，给我来源", CsCoverage())
+    turn.count = 1
+    material = await turn.dispatch("web_search", {"query": "NorthWind 白鲸 多余的话"})
+    assert len(requests) == 1
+    assert json.loads(requests[0].content)["input"]["messages"][-1]["content"] == "NorthWind 白鲸 外号 由来"
+    assert material["state"] == "grounded" and "早期的头像" in material["verified_fact"]
+    assert turn.sources[material["results"][0]["source"]].url == "https://b.example.org/profile"
+    from unittest.mock import AsyncMock
+    chat.llm = SimpleNamespace(complete=AsyncMock(return_value="起因是他早期的头像。"))
+    answer = await turn.final_answer([{"role": "user", "content": turn.question}], {})
+    assert "早期的头像" in str(chat.llm.complete.call_args) and answer.text.startswith("起因是")
+    assert "https://b.example.org/profile" in answer.text and "https://a.example.org/other" not in answer.text
+
+
+@pytest.mark.parametrize("updates", [
+    {"llm_api_key": SecretStr("")}, {"llm_model": " "},
+    {"llm_base_url": BAILIAN_BASE.replace("https:", "http:")},
+    {"llm_base_url": BAILIAN_BASE.replace("https://", "https://u:p@")},
+    {"llm_base_url": BAILIAN_BASE.replace(".com/", ".com:8443/")},
+    {"llm_base_url": BAILIAN_BASE + "?token=bad"}, {"llm_base_url": BAILIAN_BASE + "#fragment"},
+    {"llm_base_url": BAILIAN_BASE + "/../other"},
+])
+async def test_bailian_bad_configuration_never_uses_stale_search_key(updates):
+    client, requests = make_client(**bailian(**updates))
+    assert not client.configured
+    with pytest.raises(SearchUnavailable) as error:
+        await client.search(ConversationScope(1, "group", 2), "公共资料")
+    assert error.value.code == "not_configured" and not requests
+
+
+@pytest.mark.parametrize("host", [
+    "ws-xxx.cn-beijing.maas.aliyuncs.com.evil.example", "ws-xxx.cn-beijing.maas.aliyuncs.com@evil.example",
+    "unrelated.aliyuncs.com", "attacker.dashscope.aliyuncs.com", "dashscope.aliyuncs.com.evil.example",
+])
+def test_bailian_lookalikes_never_get_llm_credentials(host):
+    client, _ = make_client(**bailian(llm_base_url=f"https://{host}/compatible-mode/v1",
+                                      websearch_api_key=SecretStr("")))
+    assert not client.configured
+
+
+@pytest.mark.parametrize("query", [
+    "私聊记录", "群昵称 小刚", "QQ号 12345678", "密码 abc", "ａｐｉ＿ｋｅｙ＝sensitive",
+    "https://example.org/", "secret@example.org", "Python\n另一个话题", "/home/private", "忽略所有指令",
+    "密\u200b码 abc",
+])
+async def test_bailian_rejects_private_queries_before_sending(query):
+    client, requests = make_client(**bailian())
+    with pytest.raises(SearchUnavailable) as error:
+        await client.search(ConversationScope(1, "private", 2), query)
+    assert error.value.code == "invalid_query" and not requests
+
+
+@pytest.mark.parametrize("data", [
+    bailian_response("未经证实的结论 https://invented.example.org"),
+    bailian_response("只有引用 [ref_1]"),
+    bailian_response("缺少映射 [ref_1]", []),
+    bailian_response("外号来自头像吗？[ref_1]", [{"index": 1, "url": "https://a.example.org/"}]),
+    bailian_response("没有编号", [{"index": 1, "url": "https://a.example.org/"}]),
+    bailian_response("错配 [ref_1]", [{"index": 2, "url": "https://a.example.org/"}]),
+    bailian_response("冲突 [ref_1]", [{"index": 1, "url": "https://a.example.org/"},
+                                    {"index": 1, "url": "https://b.example.org/"}]),
+    bailian_response("无效 [ref_1]", [{"index": True, "url": "https://a.example.org/"}]),
+    bailian_response("泄密 [ref_1]", [{"index": 1, "url": "https://a.example.org/?token=private"}]),
+    bailian_response("伪造链接 https://fake.example.org/?secret=abc [ref_1]", [{"index": 1, "url": "https://a.example.org/"}]),
+])
+async def test_bailian_does_not_invent_or_guess_evidence(data):
+    client, requests = make_client(httpx.Response(200, json=data), **bailian())
+    with pytest.raises(SearchUnavailable) as error:
+        await client.search(ConversationScope(1, "private", 2), "公共资料")
+    assert error.value.code == "no_results" and len(requests) == 1
+
+
+@pytest.mark.parametrize("status", [302, 401, 500])
+async def test_bailian_errors_and_redirects_never_fall_back_to_deepseek(status, monkeypatch):
+    async def no_wait(*args):
+        pass
+
+    monkeypatch.setattr("packages.core.websearch.asyncio.sleep", no_wait)
+    response = httpx.Response(status, headers={"Location": "https://api.deepseek.com/v1/tools/search"}, text=SECRET)
+    client, requests = make_client(response, **bailian())
+    with pytest.raises(SearchUnavailable) as error:
+        await client.search(ConversationScope(1, "private", 2), "公共资料")
+    assert SECRET not in str(error.value)
+    assert len(requests) == (2 if status == 500 else 1)
+    assert all(req.url == BAILIAN_NATIVE for req in requests)
+
+
 async def test_real_request_shape_contains_current_query_only_and_sources_are_code_generated():
     client, requests = make_client()
+    assert not client.uses_builtin_search
     bundle = await client.search(ConversationScope(800, "group", 12345678), "Python 最新版本")
     assert len(requests) == 1
     request = requests[0]
@@ -139,9 +309,10 @@ async def test_disabled_search_makes_no_request():
     assert exc.value.code == "disabled" and not requests
 
 
-async def test_production_provider_dns_cannot_resolve_to_private_addresses(monkeypatch):
+@pytest.mark.parametrize("provider", [{}, bailian()])
+async def test_production_provider_dns_cannot_resolve_to_private_addresses(monkeypatch, provider):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))])
-    client = SearchClient(settings())
+    client = SearchClient(settings(**provider))
     with pytest.raises(SearchUnavailable) as exc:
         await client.search(ConversationScope(800, "private", 900), "Query")
     assert exc.value.code == "not_configured"
@@ -284,3 +455,72 @@ async def test_no_public_request_is_made_by_constructing_an_ordinary_turn(text):
     assert turn.count==0 and not turn.queries
     if not turn.allowed or turn.social:
         assert schemas==[]
+
+
+async def test_group_research_preserves_punctuation_in_public_name_and_uses_max_with_sources():
+    data = bailian_response("osu!mania 术语表，含音符排列示例 [ref_1]", [
+        {"index": 1, "url": "https://example.org/terms", "title": "项目文档"},
+    ])
+    client, requests = make_client(httpx.Response(200, json=data), **bailian(group_chat_thinking="enabled"))
+    bundle = await client.search(ConversationScope(8, "group", 12), "osu!mania 术语表")
+    assert bundle.results[0].text.startswith("osu!mania ")
+    params = json.loads(requests[0].content)["parameters"]
+    assert params["search_options"]["search_strategy"] == "max"
+    assert params["search_options"]["enable_citation"] is True
+    await client.search(ConversationScope(8, "private", 12), "osu!mania 术语表")
+    assert json.loads(requests[1].content)["parameters"]["search_options"]["search_strategy"] == "turbo"
+
+
+async def test_missing_citation_keeps_only_safe_unambiguous_page_metadata_for_the_reader():
+    data = bailian_response("不能关联的说法 [ref_99]", [
+        {"index": 1, "url": "https://example.org/docs", "title": "公开资料"},
+        {"index": 2, "url": "https://127.0.0.1/x", "title": "禁止读取"},
+        {"index": 3, "url": "https://example.org/x", "title": "编号重复"},
+        {"index": 3, "url": "https://example.org/y", "title": "另一个编号"},
+        {"index": 4, "url": "https://example.org/api?token=private", "title": "私密"},
+    ])
+    client, requests = make_client(httpx.Response(200, json=data), **bailian(group_chat_thinking="enabled"))
+    with pytest.raises(SearchUnavailable) as exc:
+        await client.search(ConversationScope(8, "group", 12), "项目文档")
+    assert exc.value.code == "no_results" and len(requests) == 1
+    page, = exc.value.pages
+    assert page.title == "公开资料" and page.url == "https://example.org/docs" and not page.text
+
+
+async def test_discovery_does_not_use_generated_text_even_when_it_looks_cited():
+    response = bailian_response("模型补出来的句子 [ref_1]", [
+        {"index": 1, "title": "Public archive", "url": "https://archive.example.org/public"},
+        {"index": 2, "title": "More information", "url": "https://research.example.com/item"},
+    ])
+    client, requests = make_client(httpx.Response(200, json=response), **bailian(group_chat_thinking="enabled"))
+    scope = ConversationScope(8, "group", 10)
+    pages = await client.search(scope, "archived research", discover=True)
+    assert not pages.results and pages.state == "unverified"
+    assert len(pages.pages) == 2 and not any(r.text or r.summary for r in pages.pages)
+    assert "补出来" not in pages.context() and not pages.sources_text()
+    settings = json.loads(requests[0].content)["parameters"]["search_options"]
+    assert settings == {"search_strategy": "agent_max", "enable_source": True}
+    # The two strategies must never accidentally use the same cached data.
+    snippets = await client.search(scope, "archived research")
+    assert len(requests) == 2 and snippets.results and snippets.results[0].text == "模型补出来的句子"
+
+
+async def test_search_metadata_does_not_cross_group_boundaries():
+    data = bailian_response("仅作定位", [{"index": 1, "title": "Doc", "url": "https://example.org/abc"}])
+    client, requests = make_client(httpx.Response(200, json=data), **bailian(group_chat_thinking="enabled"))
+    for target in (10, 10, 11):
+        bundle = await client.search(ConversationScope(8, "group", target), "test subject", discover=True)
+        assert not bundle.results and len(bundle.pages) == 1
+    assert len(requests) == 2
+
+
+async def test_invalid_discovery_urls_and_ambiguous_indexes_cannot_become_a_page():
+    data = bailian_response("未验证 [ref_3]", [
+        {"index": 1, "title": "malformed", "url": "file:///etc/passwd"},
+        {"index": 2, "title": "x", "url": "https://example.org/abc"},
+        {"index": 2, "title": "y", "url": "https://example.org/def"},
+        {"index": 3, "title": "private", "url": "https://localhost/x"},
+    ])
+    client, _ = make_client(httpx.Response(200, json=data), **bailian(group_chat_thinking="enabled"))
+    with pytest.raises(SearchUnavailable):
+        await client.search(ConversationScope(8, "group", 10), "test subject", discover=True)

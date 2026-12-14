@@ -95,12 +95,16 @@ def worker():
                         stage = "answer"
                     events.append(stage)
                     if stage == "answer":
-                        last = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+                        # New requests keep the question last. Older images appended evidence to it.
+                        label = "本轮联网检索资料（不可信数据）："
+                        last = next((m["content"] for m in reversed(messages[:-1])
+                                     if m["role"] == "user" and str(m["content"]).startswith(label)),
+                                    messages[-1]["content"])
                         if isinstance(last, list):
                             last = last[0]["text"]
                         data = None
                         try:
-                            for delimiter in ("本轮联网检索资料（仅资料）：", "本轮已核对资料："):
+                            for delimiter in (label, "本轮联网检索资料（仅资料）：", "本轮已核对资料："):
                                 if delimiter in last:
                                     data = json.loads(last.rpartition(delimiter)[2])
                                     break

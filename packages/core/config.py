@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     private_chat_role_reminder: bool = True
     group_chat_persona: Literal["default", "kurisu"] = "default"
     group_chat_role_reminder: bool = True
+    group_review_mode: Literal["correct", "rewrite"] = "rewrite"
     group_context_enabled: bool = True
     group_context_messages: int = Field(default=40, ge=1, le=100)
     group_context_max_chars: int = Field(default=12000, ge=1000, le=30000)
@@ -64,6 +65,9 @@ class Settings(BaseSettings):
     websearch_enabled: bool = True
     websearch_auto: bool = True
     websearch_show_sources: bool = False
+    group_research_seconds: float = Field(default=75, gt=0, le=180)
+    group_discovery_seconds: float = Field(default=40, gt=0, le=90)
+    group_verification_seconds: float = Field(default=18, gt=0, le=60)
     search_turn_seconds: float = Field(default=12, gt=0, le=120)
     search_complex_turn_seconds: float = Field(default=20, gt=0, le=180)
     websearch_api_url: str = "https://api.deepseek.com/v1/tools/search"
@@ -85,6 +89,7 @@ class Settings(BaseSettings):
     ddl_enabled: bool = True
     ddl_poll_seconds: float = Field(default=15, ge=1)
     steam_enabled: bool = True
+    aidaily_enabled: bool = False
     cs_enabled: bool = False
     flaresolverr_url: str = ""
     flaresolverr_idle_seconds: int = Field(default=0, ge=0, le=600)

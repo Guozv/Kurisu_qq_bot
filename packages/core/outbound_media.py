@@ -97,12 +97,17 @@ def sticker_answer_ok(text: str) -> bool:
     return _sticker_text_ok(text, 160)
 
 
-def sticker_prompt(labels: tuple[str, ...], *, inline=False, text="") -> str:
+def sticker_prompt(labels: tuple[str, ...], *, inline=False, text="", compact=False) -> str:
     goodnight = bool(re.search(r"(?:^|[，,。！!\s])晚安(?:[呀啦啊~～，,。！!\s]|$)|我先(?:去)?睡.{0,8}明天", text))
     milestone = bool(re.search(r"终于|总算|盼了.{0,5}(?:好久|很久)|(?:织完|拼完|做完|跑完).{0,5}第一|拼上啦|成功啦|得奖", text))
     loud = bool(re.search(r"哈{3,}|[！!]{2,}|笑翻|笑出声", text))
     teased = bool(re.search(r"嘴硬|可爱|纠正名字|夸我|猜中|秒懂|看穿|偷偷|穿反|闹笑话|手滑|弄反|你笑我|把.{1,12}当(?:成|作)", text))
     loud = loud or (len(text.strip()) >= 16 and text.rstrip().endswith(("！", "!")) and not (goodnight or teased))
+    if compact and (inline or labels) and not (loud or teased or goodnight or milestone):
+        forms = ["内联 [[qq:名称]]"] if inline else []
+        if labels:
+            forms.append("独立一行 [[表情包:前:标签]] 或 [[表情包:后:标签]]，标签可选" + "、".join(labels))
+        return "默认纯文字。情绪贴切时最多选一种，" + " 或 ".join(forms) + "。"
     lines = ["普通 QQ 对话默认发纯文字。普通打招呼、提问、关心、推荐和随口说件事，直接回话就够了。只有下述情绪贴切才加一种。"]
     if inline:
         if loud:

@@ -428,3 +428,112 @@ async def test_resuming_after_days_does_not_republish_old_watched_or_unseen_resu
     assert source.calls.count(("detail", MATCH_URL)) == 1
     assert ("detail", OTHER_URL) not in source.calls
     assert not outbox(db)
+
+
+async def test_chat_sees_only_recent_sent_bp_for_its_subscribed_group(data):
+    from packages.core.chat import ConversationScope
+    from packages.core.cs_memory import recent_deliveries
+
+    cs, db, source, _ = data
+    publish(cs, db)
+    source.detail[MATCH_URL] = snapshot(state="upcoming", veto=("1. magic removed Inferno",))
+    await cs.tick()
+    row = next(item for item in outbox(db) if ":veto:" in item["dedupe_key"])
+    scope = ConversationScope(cs.settings.bot_qq, "group", 1001)
+    start = row["created_at"] - 1
+    assert not recent_deliveries(cs, scope, start)
+    with db.transaction() as conn:
+        conn.execute("UPDATE outbox SET status='sent' WHERE id=?", (row["id"],))
+    assert recent_deliveries(cs, scope, start) == [row["body"]]
+    assert not recent_deliveries(cs, ConversationScope(scope.bot_id, "group", 1002), start)
+    assert not recent_deliveries(cs, scope, start + 90)
+    cs.unsubscribe(1001, "team", 101)
+    assert not recent_deliveries(cs, scope, start)
+
+
+async def test_stage_warmup_is_independent_of_delivery_and_survives_discovery(data):
+    from dataclasses import replace
+    from packages.core.cs_results import CHAT_STAGE_TTL
+
+    cs, db, source, clock = data
+    publish(cs, db)
+    pending = candidate(state="upcoming", start_at=clock() + 86400)
+    source.detail[MATCH_URL] = replace(snapshot(state="upcoming", best_of=5), stage="Grand final")
+    cs._save_chat_schedule([pending], clock())
+    assert not source.calls
+    await cs.refresh_chat_stage()
+    clock.advance(181)
+    cs._save_chat_schedule([pending], clock())
+    await CsResults(cs.settings, db, source=source, clock=clock).refresh_chat_stage()
+    cache, = db.get_state("cs", "chat_schedule")["matches"]
+    assert cache["stage"] == "Grand final" and cache["best_of"] == 5
+    assert source.calls == [("detail", MATCH_URL)]
+    clock.advance(CHAT_STAGE_TTL)
+    cs._save_chat_schedule([pending], clock())
+    await cs.refresh_chat_stage()
+    assert len(source.calls) == 2
+    with closing(db.connect()) as conn:
+        assert not conn.execute("SELECT 1 FROM cs_watches").fetchone()
+    assert not outbox(db)
+
+
+@pytest.mark.parametrize("change", ["teams", "event", "revoke", "disable", "different_page", "started"])
+async def test_stage_must_match_current_subscription_and_teams_after_download(data, change):
+    from dataclasses import replace
+    cs, db, source, clock = data
+    publish(cs, db)
+    row = candidate(state="upcoming", start_at=clock() + 7200)
+    cs._save_chat_schedule([row], clock())
+
+    async def fetch(url):
+        if change == "teams":
+            cs._save_chat_schedule([replace(row, team_ids=(101, 120))], clock())
+        if change == "event":
+            cs._save_chat_schedule([replace(row, event_id=40)], clock())
+        if change == "revoke":
+            cs.unsubscribe(1001, "team", 101)
+        if change == "disable":
+            db.set_state("features", "cs", False)
+        return snapshot(state="live" if change == "started" else "upcoming",
+                        match_id=23 if change == "different_page" else MATCH_ID)
+
+    source.match = fetch
+    await cs.refresh_chat_stage()
+    saved, = db.get_state("cs", "chat_schedule")["matches"]
+    assert not saved.get("stage") and not saved.get("best_of")
+    assert not outbox(db)
+
+
+async def test_stage_warmup_skips_stale_and_distant_matches_respects_provider_backoff(data):
+    cs, db, source, clock = data
+    publish(cs, db)
+    pending = candidate(state="upcoming", start_at=clock() + 85000)
+    cs._save_chat_schedule([pending], clock())
+    clock.advance(600)
+    await cs.refresh_chat_stage()
+    cs._save_chat_schedule([candidate(state="upcoming", start_at=clock() + 86400 * 3)], clock())
+    await cs.refresh_chat_stage()
+    cs._save_chat_schedule([pending], clock())
+    db.set_state("cs", "polling", {"retry_at": clock() + 60})
+    await cs.refresh_chat_stage()
+    assert not source.calls
+    clock.advance(61)
+    source.detail[MATCH_URL] = HltvError("rate_limited", retry_after=350)
+    await cs.refresh_chat_stage()
+    clock.advance(90)
+    await cs.refresh_chat_stage()
+    assert len(source.calls) == 1
+    assert db.get_state("cs", "stage_retry") > clock()
+
+
+@pytest.mark.parametrize("broken", ["not-json", "null", '{"matches":[{"match_id": [], "stage_until": "?"}]}'])
+async def test_discovery_rebuilds_bad_stage_cache_without_affecting_score_poll(data, broken):
+    cs, db, source, clock = data
+    publish(cs, db)
+    with db.transaction() as conn:
+        conn.execute("INSERT OR REPLACE INTO state VALUES ('cs', 'chat_schedule', ?)", (broken,))
+    source.schedule = [candidate(state="upcoming", start_at=clock()+3600)]
+    assert await cs.tick() == "ready"
+    row, = db.get_state("cs", "chat_schedule")["matches"]
+    assert row["match_id"] == MATCH_ID and "stage" not in row
+    assert not outbox(db)

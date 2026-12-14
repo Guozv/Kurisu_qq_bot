@@ -484,6 +484,8 @@ def prepare_cs_package(report: dict, timezone: str, *, render_cards=True) -> tup
         started = datetime.fromtimestamp(stamp, tz=ZoneInfo(timezone)).strftime("%m-%d %H:%M")
 
     headline = f"{teams[0]} {series[0]}-{series[1]} {teams[1]}"
+    if is_series:
+        headline = f"全场 · {headline}"
     line = "无已确认的地图比分"
     images = []
     notes = []
@@ -491,6 +493,8 @@ def prepare_cs_package(report: dict, timezone: str, *, render_cards=True) -> tup
         number, name, score, players = played[-1]
         label = MAP_NAMES.get(name.casefold(), name)
         line = f"{label} {teams[0]} {score[0]}-{score[1]} {teams[1]}"
+        if is_series:
+            line = f"图 {number} · {line}"
         if render_cards:
             images.append(_paint_card(f"Map {number}   /   {name}", teams, score,
                                       _rows(players, team_ids, "map"), [], logos=logos, style="map"))

@@ -81,12 +81,14 @@ async def test_soft_expiry_stops_batch_and_returns_controlled_gap(tmp_path):
         return SearchBundle("DemoCam", (SearchResult("DemoCam", "https://example.org", "支持中文"),))
 
     router.chat.search.search.side_effect = delayed_search
+    llm.complete.return_value = "DemoCam 的中文支持还得看对应版本。"
 
     with turn_deadline(15):
         answer = await turn.run([{"role": "user", "content": "DemoCam 官方文档支持中文吗"}], {})
     assert answer.text and answer.state != "grounded"
     router.chat.search.search.assert_awaited_once()
-    llm.complete.assert_not_awaited()
+    llm.complete.assert_awaited_once()
+    assert answer.text == llm.complete.return_value
 
 
 async def test_hard_timeout_cancels_work_and_does_not_commit_half_turn(tmp_path, monkeypatch):
@@ -105,3 +107,36 @@ async def test_hard_timeout_cancels_work_and_does_not_commit_half_turn(tmp_path,
     assert "时限" in answer and cancelled.is_set()
     assert history(router.db) is None
     assert not router.request_locks["8:group:10"].locked()
+
+
+def test_group_research_reserves_time_for_full_lookups_and_review_without_changing_private_budget(tmp_path):
+    from packages.core.websearch import SearchClient
+    router, _ = setup(tmp_path, group_chat_thinking="enabled", group_research_seconds=65,
+                      llm_base_url="https://ws-test.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                      llm_model="deepseek-v4.1-flash-1017", llm_api_key="test")
+    router.chat.search = SearchClient(router.settings)
+    assert router._turn_timeout(request()) == 90
+    assert router._turn_timeout(request(reply_message_id=1)) >= 90 + 4*15
+    assert router._turn_timeout(Request(8, 9, "private", 9, "你好")) == 35
+
+
+async def test_waiting_for_another_speaker_does_not_spend_the_new_research_deadline(tmp_path, monkeypatch):
+    from packages.core.websearch import SearchClient
+    from packages.core.search_evidence import remaining
+    router, _ = setup(tmp_path, group_chat_thinking="enabled",
+                      llm_base_url="https://ws-test.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                      llm_model="deepseek-v4.1-flash-1017", llm_api_key="test")
+    router.chat.search = SearchClient(router.settings)
+    monkeypatch.setattr(router, "_turn_timeout", lambda req: .5)
+    windows = []
+    async def answer(req):
+        windows.append(remaining(1))
+        return req.text
+    monkeypatch.setattr(router, "_handle_authorized", answer)
+    lock = router.request_locks.setdefault("8:group:10", asyncio.Lock())
+    async with lock:
+        task = asyncio.create_task(router.handle(request(text="第二个问题")))
+        await asyncio.sleep(.17)
+    assert await task == "第二个问题"
+    assert len(windows) == 1 and windows[0] > .4
+    assert not lock.locked()

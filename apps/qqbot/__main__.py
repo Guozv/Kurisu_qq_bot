@@ -10,15 +10,16 @@ from nonebot.exception import IgnoredException
 from starlette.responses import JSONResponse
 
 from apps.qqbot.router import Request, Router
+from apps.qqbot.transport import send_reply
 from apps.qqbot.background import run_plugin_task
+from packages.core.chat import ConversationScope
 from packages.core.config import Settings
 from packages.core.db import Database
-from packages.core.napcat import NapCatClient, SendUncertain
+from packages.core.napcat import NapCatClient
 from packages.core.notifications import Dispatcher
 from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
 from packages.core.media import extract_media
 from packages.core.message_images import CHAT_SEGMENT_TYPES, extract_message_links, plain_quote_text
-from packages.core.outbound_media import outbound_plan, rejected_image_fallback
 from packages.core.qq_probe import probe
 
 
@@ -36,6 +37,7 @@ def main():
 
     @driver.on_startup
     async def startup():
+        router.chat.deliveries.recover()
         db.set_state("diagnostics", "onebot_connection", {"connected": False, "at": time.time()})
         async def background():
             while True:
@@ -89,8 +91,16 @@ def main():
 
     @matcher.handle()
     async def message(bot: Bot, event: MessageEvent):
-        handler_error = None
+        attempted = False
         req = None
+
+        async def send(message, **kwargs):
+            nonlocal attempted
+            if not attempted:
+                attempted = True
+                owner_phase(db, settings, event, "routed")
+            return await bot.send(event, message, **kwargs)
+
         try:
             owner_phase(db, settings, event, "received")
             group = isinstance(event, GroupMessageEvent)
@@ -113,63 +123,25 @@ def main():
                 if not router._permitted(req):
                     owner_phase(db, settings, event, "no_reply")
                     return
-            answer = await router.handle(req)
-        except Exception as exc:
-            handler_error = type(exc).__name__
-            logger.warning("Message handler error: {}", handler_error)
-            owner_phase(db, settings, event, "handler_failed", error_type=handler_error)
-            answer = ("处理失败，请稍后重试。" if is_owner(settings, event)
-                      and getattr(event, "message_type", None) == "private" else None)
-        if not answer:
-            owner_phase(db, settings, event, "no_reply", error_type=handler_error)
-            return
-        owner_phase(db, settings, event, "routed", error_type=handler_error)
-        parts_sent = 0
-        parts_total = 0
-        send_error = None
-        try:
-            parts = outbound_plan(answer)
-            parts_total = len(parts)
-            if not parts:
+            result = await router.handle(req, send=send)
+            if result is None:
                 owner_phase(db, settings, event, "no_reply")
                 return
-            quoted = False
-            has_body = any(part.body for part in parts)
-            for part in parts:
-                if req is not None and not router._permitted(req):
-                    owner_phase(db, settings, event, "no_reply", parts_sent=parts_sent, parts_total=parts_total)
-                    return
-                quote = isinstance(event, GroupMessageEvent) and not quoted and (part.body or not has_body)
-                try:
-                    receipt = await bot.send(event, part.message, reply_message=quote, at_sender=quote)
-                    if part.media:
-                        message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
-                        if type(message_id) not in (int, str) or not message_id:
-                            raise SendUncertain("QQ media reply receipt was missing")
-                    quoted |= quote
-                    parts_sent += 1
-                except Exception as exc:
-                    fallbacks = rejected_image_fallback(answer, part, exc)
-                    if fallbacks:
-                        for fallback in fallbacks:
-                            if not router._permitted(req):
-                                return
-                            await bot.send(event, fallback.message, reply_message=quote, at_sender=quote)
-                            quote = False
-                        parts_sent += 1
-                        continue
-                    if not part.optional:
-                        raise
-                    # Never retry an uncertain image send. A failed optional
-                    # image must not swallow the body of a before-sticker reply.
-                    send_error = type(exc).__name__
-                    logger.warning("Optional sticker send failed: {}", send_error)
+            owner_phase(db, settings, event, "send_failed" if result.error else "sent",
+                        error_type=result.error or None, parts_sent=result.parts_sent, parts_total=result.parts_total)
         except Exception as exc:
-            # No blind retry: the API response might have been lost after delivery.
-            send_error = type(exc).__name__
-            logger.warning("QQ reply send failed: {}", send_error)
-        owner_phase(db, settings, event, "send_failed" if send_error else "sent",
-                    error_type=send_error or handler_error, parts_sent=parts_sent, parts_total=parts_total)
+            error = type(exc).__name__
+            logger.warning("Message handler error: {}", error)
+            owner_phase(db, settings, event, "handler_failed", error_type=error)
+            # Never send a second message if a transport attempt may already have succeeded.
+            if not attempted and req is not None and is_owner(settings, event) and req.kind == "private":
+                try:
+                    scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+                    await send_reply(router.chat.deliveries, scope, req, "处理失败，请稍后重试。",
+                                     send, lambda: router._permitted(req))
+                    owner_phase(db, settings, event, "handler_failed", error_type=error)
+                except Exception as send_exc:
+                    logger.warning("Error notice send failed: {}", type(send_exc).__name__)
 
     app = driver.server_app
 

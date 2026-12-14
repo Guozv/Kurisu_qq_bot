@@ -199,12 +199,14 @@ class NapCatClient:
             "content": [{"type": "text", "data": {"text": text}}],
         }} for text in [title, *nodes]]
 
-    async def send_forward(self, kind, target_id, title, nodes, *, name="Kurisu · Pixiv"):
+    async def send_forward(self, kind, target_id, title, nodes, *, name="Kurisu · Pixiv", require_receipt=False):
         if kind not in {"private", "group"} or type(target_id) is not int or target_id <= 0:
             raise ValueError("Invalid forward target")
         messages = self._forward_messages(title, nodes, name)
         target = "user_id" if kind == "private" else "group_id"
         action = "send_private_forward_msg" if kind == "private" else "send_group_forward_msg"
+        if require_receipt:
+            return await self._media_call(action, {target: target_id, "messages": messages}, timeout=60)
         try:
             return await self.call(action, {target: target_id, "messages": messages})
         except SendRejected:
@@ -218,7 +220,8 @@ class NapCatClient:
         return await self.send_forward("group", group_id, title, nodes, name="Kurisu · Steam")
 
     async def send_cs_result(self, group_id, summary, images, source_url, captions=None, *, owner_preview=False):
-        if (type(group_id) is not int or group_id <= 0 or not isinstance(images, list) or len(images) > 2
+        # A finished series can include classic and detailed tables for both the last map and the series.
+        if (type(group_id) is not int or group_id <= 0 or not isinstance(images, list) or len(images) > 4
                 or any(type(image) is not bytes or len(image) > 1024 * 1024
                        or not image.startswith(b"\x89PNG\r\n\x1a\n") for image in images)
                 or captions is not None and (not isinstance(captions, list) or len(captions) != len(images))

@@ -2,6 +2,8 @@ import json
 
 import httpx
 
+from packages.core.websearch import uses_workspace
+
 
 class LLMUnavailable(RuntimeError):
     pass
@@ -27,7 +29,11 @@ class LLMClient:
         if thinking is not None:
             if not isinstance(thinking, str) or thinking not in {"enabled", "disabled"}:
                 raise LLMUnavailable("思考模式配置无效。")
-            payload["thinking"] = {"type": thinking}
+            if (payload["model"] == "deepseek-v4.1-flash-1017"
+                    and uses_workspace(self.settings)):
+                payload["enable_thinking"] = thinking == "enabled"
+            else:
+                payload["thinking"] = {"type": thinking}
         if tools:
             payload["tools"] = list(tools)
             payload["tool_choice"] = tool_choice or "auto"
@@ -60,13 +66,18 @@ class LLMClient:
         return content.strip()
 
     async def complete_message(self, messages, *, tools=None, tool_choice=None, model=None, max_tokens=1024,
-                               temperature=0.7, thinking: str | None = None):
+                               temperature=0.7, thinking: str | None = None, reasoning_effort=None):
         """Return the raw assistant message so tool calls can be executed."""
         if not self.configured:
             raise LLMUnavailable("请在配置文件填写 LLM_BASE_URL 和 LLM_MODEL。")
-        return await self._message(self._payload(
+        payload = self._payload(
             messages, model=model, max_tokens=max_tokens, temperature=temperature,
-            thinking=thinking, tools=tools, tool_choice=tool_choice))
+            thinking=thinking, tools=tools, tool_choice=tool_choice)
+        # The workspace DeepSeek model uses enable_thinking. Avoid adding an
+        # unsupported parameter to other compatible endpoints or visual models.
+        if payload.get("enable_thinking") and reasoning_effort is not None:
+            payload["reasoning_effort"] = reasoning_effort
+        return await self._message(payload)
 
     async def summarize(self, text):
         truncated = len(text) > 20000

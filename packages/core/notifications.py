@@ -1,7 +1,9 @@
 import asyncio
 import json
+import re
 import time
 
+from packages.core import ai_daily_delivery
 from packages.core.bilibili import BILI_STAGING, BiliError, BiliJobs
 from packages.core.cs_screenshots import original_cs_package
 from packages.core.napcat import SendRejected, SendUncertain, TempSessionUnavailable
@@ -57,6 +59,8 @@ class Dispatcher:
             return self.hustrun.notification_allowed(row)
         if feature == "cs":
             return self.cs_results is not None and self.cs_results.delivery_allowed(row)
+        if feature == ai_daily_delivery.FEATURE:
+            return ai_daily_delivery.allowed(self.settings, self.db, row)
         allowed = self.db.get_state("access", "groups", self.settings.group_ids)
         permitted = ((row["target_kind"] == "private" and row["target_id"] == self.settings.owner_qq)
                      or (row["target_kind"] == "group" and row["target_id"] in allowed and feature in {"steam", "bili", "pixiv"}))
@@ -90,7 +94,9 @@ class Dispatcher:
                        and getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet")
             conn.execute("UPDATE outbox SET status='sending',attempts=attempts+1,last_error=? WHERE id=?",
                          (BILI_STAGING if staging else None, row["id"]))
-        if row["message_format"] in MEDIA_FORMATS:
+        if row["message_format"] in MEDIA_FORMATS or (
+            row["message_format"] == "forward" and row["dedupe_key"].startswith("aidaily:")
+        ):
             self.media_task = asyncio.create_task(self._send(dict(row)))
             return "media_uploading"
         await self._send(dict(row))
@@ -174,7 +180,18 @@ class Dispatcher:
                 if not self.permitted(row):
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
-            if feature == "bili" and row["message_format"] in {"video", "file"}:
+            if feature == ai_daily_delivery.FEATURE:
+                if row["message_format"] == "forward":
+                    payload = json.loads(row["body"])
+                    receipt = await self.client.send_forward(
+                        "private", row["target_id"], payload["title"], payload["nodes"],
+                        name="Kurisu · AI 日报", require_receipt=True)
+                else:
+                    receipt = await self.client.send("private", row["target_id"], row["body"])
+                message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+                if not re.fullmatch(r"-?[1-9][0-9]*", str(message_id)):
+                    raise SendUncertain("Missing AI daily receipt")
+            elif feature == "bili" and row["message_format"] in {"video", "file"}:
                 jobs = BiliJobs(self.settings, self.db)
                 url, name, caption, size, checksum = jobs.prepare_media(row)
                 options = {}
@@ -254,6 +271,8 @@ class Dispatcher:
         with self.db.transaction() as conn:
             updated = conn.execute("UPDATE outbox SET status=?,last_error=?,next_attempt=? WHERE id=? AND status='sending'",
                                    (status, error, next_attempt, row["id"]))
+            if status == "sent" and updated.rowcount and feature == ai_daily_delivery.FEATURE:
+                ai_daily_delivery.acknowledged(self.settings, self.db, conn, row, message_id)
             if status == "sent" and updated.rowcount and caption:
                 if pixiv_delivery:
                     self.db.enqueue(row["dedupe_key"] + ":caption", row["target_kind"], row["target_id"],

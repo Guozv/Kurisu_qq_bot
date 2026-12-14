@@ -1,5 +1,6 @@
-"""Capture the two official scoreboards in their original page styles."""
+"""Capture HLTV's classic and detailed scoreboards for the played map and series."""
 import asyncio
+from dataclasses import dataclass
 from io import BytesIO
 import logging
 from urllib.parse import urlsplit
@@ -11,6 +12,15 @@ from packages.core.cs_hltv import HltvError, _MAP_SLUGS, _map_key, _source_link
 from packages.core.cs_presentation import MAX_IMAGE_BYTES, prepare_cs_package
 
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class _Scoreboard:
+    label: str
+    keys: set[str]
+    detail_url: str | None
+    classic: bytes | None = None
+    detailed: bytes | None = None
 
 
 def _report_document(html):
@@ -87,27 +97,45 @@ async def _load(page, url):
     return await page.evaluate("Array.from(document.styleSheets).some(s => s.href)")
 
 
-async def _panels(page, report, source, panels):
-    if not await _load(page, source):
-        return
-    series = report["kind"] == "series"
-    name = "all" if series else _map_key(report["maps"][-1]["name"])
-    scope = "全场" if series else report["maps"][-1]["name"]
-    if series:
-        anchors = page.get_by_role("link", name="Detailed stats", exact=True)
-        kind = "series_stats"
-    else:
-        holders = page.locator(".mapholder:not(.simulated-map)")
-        holder = holders.nth(report["maps"][-1]["number"] - 1)
-        if not await holder.count() or _map_key(await holder.locator(".mapname").inner_text()) != name:
-            return
-        anchors = holder.locator("a.results-stats[href]")
-        kind = "map"
+async def _detail_link(anchors, kind):
     links = await anchors.evaluate_all("as => as.map(a => a.href)")
     detail = {_source_link(url, kind, relative=False) for url in links} - {None}
-    scope_keys = {name}
-    if not series and len(detail) == 1:
-        scope_keys.add(str(next(iter(detail))[0]))
+    return detail.pop() if len(detail) == 1 else None
+
+
+async def _map_scope(page, game):
+    # HLTV also lists veto simulations and unplayed maps after a sweep.
+    holder = page.locator(".mapholder:not(.simulated-map)").nth(game["number"] - 1)
+    names = await holder.locator(".mapname").all_text_contents()
+    name = _map_key(game["name"])
+    if not name or len(names) != 1 or _map_key(names[0]) != name:
+        return None
+    detail = await _detail_link(holder.locator("a.results-stats[href]"), "map")
+    keys = {name}
+    if detail:
+        keys.add(str(detail[0]))
+    return _Scoreboard(f"图 {game['number']} · {game['name']}", keys, detail[1] if detail else None)
+
+
+async def _scoreboards(page, report):
+    maps = report["maps"]
+    game = await _map_scope(page, maps[-1]) if maps else None
+    if report["kind"] == "map":
+        return [game] if game else []
+
+    anchors = page.get_by_role("link", name="Detailed stats", exact=True)
+    detail = await _detail_link(anchors, "series_stats")
+    series = _Scoreboard("全场", {"all"}, detail[1] if detail else None)
+    if game and len(maps) > 1:
+        return [game, series]
+    if game:
+        # A BO1 has only one set of results. Either tab/link may be present.
+        series.keys.update(game.keys)
+        series.detail_url = series.detail_url or game.detail_url
+    return [series]
+
+
+async def _classic_image(page, scope_keys):
     for section in await page.locator(".stats-content, #all-content").all():
         key = await section.get_attribute("data-map") or await section.get_attribute("id") or ""
         key = _map_key(key.removesuffix("-content"))
@@ -119,17 +147,16 @@ async def _panels(page, report, source, panels):
         if not await tables.count():
             tables = section.locator("table.stats-table:visible")
         if image := await _tables_image(tables):
-            panels.append((f"{scope} · 经典战绩", source, image))
-        break
-    if len(detail) != 1:
-        return
-    _, url = detail.pop()
+            return image
+
+
+async def _detail_image(page, url, match_id):
     if not await _load(page, url):
         return
     parent = page.locator("a.match-page-link, .match-page-link a")
     backlinks = await parent.evaluate_all("as => as.map(a => a.href)")
     matches = [_source_link(link, "match") for link in backlinks]
-    if not any(match and match[0] == report["match_id"] for match in matches):
+    if not any(match and match[0] == match_id for match in matches):
         return
     tables = page.locator("table.stats-table.totalstats:visible")
     if not await tables.count():
@@ -141,8 +168,36 @@ async def _panels(page, report, source, panels):
             t.style.setProperty('width', '1050px', 'important');
             t.style.setProperty('table-layout', 'auto', 'important');
         }""")
-    if image := await _tables_image(tables):
-        panels.append((f"{scope} · 详细战绩", url, image))
+    return await _tables_image(tables)
+
+
+async def _panels(page, report, source, panels):
+    from playwright.async_api import Error
+
+    if not await _load(page, source):
+        return
+    boards = await _scoreboards(page, report)
+    # Collect both classic tables before leaving the match page. Keep each pair
+    # together in the forward even if a later detail request times out.
+    try:
+        for board in boards:
+            try:
+                board.classic = await _classic_image(page, board.keys)
+            except Error:
+                log.info("HLTV classic scoreboard unavailable for %s", board.label)
+        for board in boards:
+            if not board.detail_url:
+                continue
+            try:
+                board.detailed = await _detail_image(page, board.detail_url, report["match_id"])
+            except Error:
+                log.info("HLTV detailed scoreboard unavailable for %s", board.label)
+    finally:
+        for board in boards:
+            if board.classic:
+                panels.append((f"{board.label} · 经典战绩", source, board.classic))
+            if board.detailed:
+                panels.append((f"{board.label} · 详细战绩", board.detail_url, board.detailed))
 
 
 async def original_cs_package(report, timezone, reader=None, asset_reader=None):

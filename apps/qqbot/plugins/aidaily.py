@@ -1,0 +1,40 @@
+"""AI reports for the configured owner's private conversation only."""
+from apps.qqbot.registry import BackgroundTaskSpec, PluginSpec
+from packages.core.ai_daily_delivery import DailyDigest, FEATURE
+
+GUIDE = """AI 日报 · 仅限主人私聊
+#AI日报 查看最近一期速览
+#AI日报 详细 重新获取同一期合并转发
+#AI日报 状态 查看更新与投递状态
+#feature aidaily on 开启每天上午推送，off 关闭。"""
+
+
+def _digest(app):
+    return DailyDigest(app.settings, app.db, app.llm)
+
+
+async def handle(ctx, command, argument):
+    if ctx.kind != "private" or ctx.user_id != ctx.settings.owner_qq or ctx.request.target_id != ctx.user_id:
+        return None
+    digest = _digest(ctx.router)
+    action = argument.strip()
+    if action == "状态":
+        return digest.status()
+    if not ctx.db.get_state("features", FEATURE, ctx.settings.aidaily_enabled):
+        return "AI 日报已关闭。发送 #feature aidaily on 可开启。"
+    if action == "详细":
+        if digest.request_detail(ctx.request.message_id):
+            return None  # The forward is the reply.
+        return "还没有可用的 AI 日报。"
+    if not action:
+        return digest.latest().get("brief", "还没有可用的 AI 日报。")
+    return GUIDE
+
+
+async def collect(app):
+    await _digest(app).tick()
+
+
+PLUGIN = PluginSpec(FEATURE, "AI 日报", {"AI日报": "查看速览、详细版和状态"}, handle,
+                    owner_only=True, private_only=True, manage_when_disabled=True, guide=GUIDE,
+                    background_tasks=(BackgroundTaskSpec("digest", 120, collect),))

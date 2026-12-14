@@ -57,7 +57,7 @@ def test_last_map_and_series_images_use_final_order_and_real_aggregate_stats(rep
 
     monkeypatch.setattr(cs_presentation, "_paint_card", record)
     summary, images, _, _ = cs_presentation.prepare_cs_package(report, "Asia/Hong_Kong")
-    assert summary.splitlines()[1:3] == ["Alliance 2-0 magic", "炼狱小镇 Alliance 13-7 magic"]
+    assert summary.splitlines()[1:3] == ["全场 · Alliance 2-0 magic", "图 2 · 炼狱小镇 Alliance 13-7 magic"]
     assert images == [b"Map 2   /   Inferno", b"Match complete"]
     assert observed[0][0] == "Map 2   /   Inferno" and observed[0][5]["style"] == "map"
     assert observed[1][0] == "Match complete" and observed[1][5]["style"] == "series"

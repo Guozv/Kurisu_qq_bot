@@ -150,9 +150,14 @@ async def collect(router):
     await router.cs.tick()
 
 
+async def refresh_stages(router):
+    await router.cs.refresh_chat_stage()
+
+
 PLUGIN = PluginSpec(
     "cs", "CS2 赛果订阅、今日赛程与群播报", {"cs": "查看今日赛程，或管理 HLTV 赛果订阅"}, handle,
     owner_only=False, private_only=False, config_keys=("CS_ENABLED",),
-    background_tasks=(BackgroundTaskSpec("hltv", 5, collect, run_when_disabled=True),),
+    background_tasks=(BackgroundTaskSpec("hltv", 5, collect, run_when_disabled=True),
+                      BackgroundTaskSpec("stages", 60, refresh_stages)),
     guide=USAGE, manage_when_disabled=True,
 )

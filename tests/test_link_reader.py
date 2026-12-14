@@ -210,3 +210,27 @@ async def test_timeout_includes_dns(monkeypatch):
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", slow)
     with pytest.raises(LinkReadUnavailable, match="超时"):
         await make_reader(lambda _: pytest.fail("DNS timed out")).read("https://article.example/post")
+
+
+async def test_research_can_locate_a_passage_beyond_the_normal_page_preview_without_exporting_the_query(monkeypatch):
+    set_dns(monkeypatch, {"article.example": [EXAMPLE_IP]})
+    body = ("old details " * 2700) + "Asterion numeric comparison " + ("appendix " * 1800)
+    requests = []
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, text=body, headers={"Content-Type": "text/plain"})
+    reader = make_reader(respond)
+    direct = await reader.read("https://article.example/guide")
+    found = await reader.read("https://article.example/guide", query="Asterion")
+    assert direct.truncated and found.truncated
+    assert "Asterion" not in direct.text and "Asterion" in found.text
+    assert len(found.text) <= 14000
+    assert all("Asterion" not in str(r.url) + str(r.headers) and not r.content for r in requests)
+
+
+def test_long_document_selection_is_bounded_and_keeps_neighbouring_conditions():
+    from packages.core.search_evidence import page_passages
+    text = "通用章节说明" * 2510 + "资料开放申请，只有登记读者可以申请。本月开放到周五。" + "通用章节说明"*2600
+    snippet = page_passages(text, "读者申请开放时间", 1600)
+    assert "登记读者可以申请。本月开放到周五" in snippet
+    assert len(snippet) <= 1600

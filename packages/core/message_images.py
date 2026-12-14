@@ -236,6 +236,10 @@ class MessageImageResolver:
                     if quoted is not None:
                         quoted_text = plain_quote_text(quoted.get("message") or quoted.get("content"))
                         await self._message(state, quoted, "quote", 0)
+                        if scope.kind == "group" and quoted_text and state.records:
+                            # A confirmed text reply can refer to the last item in
+                            # a list. Keep the same window as the group history.
+                            state.records[0]["text"] = quoted_text[:1000]
                 for value in forward_ids[:MAX_LOOKUPS]:
                     if identifier := _forward_id(value):
                         await self._forward(state, identifier, 0)

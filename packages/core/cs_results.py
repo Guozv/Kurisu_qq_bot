@@ -25,6 +25,8 @@ WATCH_LIFETIME = DELIVERY_SECONDS
 DETAILS_PER_TICK = 4
 STAGE_SECONDS = 300
 STAGE_LIMIT = 8
+CHAT_STAGE_TTL = 6 * 3600
+CHAT_STAGE_HORIZON = 48 * 3600
 STAGE_CONCURRENCY = 3
 VETO_WINDOW = 900
 CHAT_SCHEDULE_LIMIT = 400
@@ -171,6 +173,17 @@ def _today_schedule(candidates, rules, now, timezone):
 def _read_state(conn, namespace, key, default):
     row = conn.execute("SELECT value FROM state WHERE namespace=? AND key=?", (namespace, key)).fetchone()
     return json.loads(row[0]) if row else default
+
+
+def _chat_schedule(conn):
+    # This optional cache must never interrupt primary match discovery.
+    try:
+        snapshot = _read_state(conn, "cs", "chat_schedule", {})
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("matches"), list):
+        return {}
+    return snapshot
 
 
 def _score(value):
@@ -368,6 +381,10 @@ class CsResults:
             rules = self._rules(conn)
             if not rules:
                 return
+            previous = _chat_schedule(conn)
+            cached = {item["match_id"]: item for item in previous.get("matches", ())
+                      if isinstance(item, dict) and _identifier(item.get("match_id"))
+                      and type(item.get("stage_until")) in (int, float) and item["stage_until"] > now}
             matches = {}
             for candidate in candidates[:CHAT_SCHEDULE_LIMIT]:
                 if candidate.state not in {"upcoming", "live"} or not _identifier(candidate.match_id):
@@ -388,8 +405,71 @@ class CsResults:
                     "event_name": _clean(candidate.event_name, 120), "start_at": stamp,
                     "state": candidate.state, "url": link[1],
                 }
+                old = cached.get(candidate.match_id)
+                if (old and old.get("url") == link[1] and old.get("event_id") == event_id
+                        and old.get("team_ids") == list(team_ids)):
+                    matches[candidate.match_id].update({k: old[k] for k in ("stage", "best_of", "stage_until")
+                                                        if k in old})
             conn.execute("INSERT OR REPLACE INTO state VALUES ('cs','chat_schedule',?)",
                          (_json({"observed_at": now, "matches": list(matches.values())}),))
+
+    def _chat_fixture(self, conn, now):
+        if not self._enabled(conn):
+            return None, []
+        snapshot = _chat_schedule(conn)
+        observed = snapshot.get("observed_at")
+        if type(observed) not in (int, float) or not 0 <= now - observed <= 2 * DISCOVERY_SECONDS:
+            return None, []
+        rules = self._rules(conn)
+        fixtures = [m for m in snapshot["matches"] if isinstance(m, dict) and m.get("state") == "upcoming"
+                    and _identifier(m.get("match_id")) and _identifier(m.get("event_id"))
+                    and isinstance(m.get("team_ids"), list) and len(m["team_ids"]) == 2
+                    and all(_identifier(i) for i in m["team_ids"]) and isinstance(m.get("url"), str)
+                    and type(m.get("start_at")) in (int, float) and now < m["start_at"] <= now + CHAT_STAGE_HORIZON
+                    and type(m.get("stage_until", 0)) in (int, float) and m.get("stage_until", 0) <= now
+                    and any(_matches_rule(r, m["event_id"], m["team_ids"]) for r in rules)]
+        return snapshot, sorted(fixtures, key=lambda m: m["start_at"])
+
+    async def refresh_chat_stage(self):
+        """Warm one subscribed fixture off the score polling and chat paths."""
+        now = self.clock()
+        with closing(self.db.connect()) as conn:
+            polling = _read_state(conn, "cs", "polling", {})
+            if now < max(polling.get("retry_at") or 0, _read_state(conn, "cs", "stage_retry", 0)):
+                return
+            _, candidates = self._chat_fixture(conn, now)
+        if not candidates:
+            return
+        item = candidates[0]
+        url = item["url"]
+        link = _source_link(url, "match", relative=False)
+        if not link or link[0] != item["match_id"]:
+            return
+        stage, best_of = "", None
+        try:
+            match = await self.source.match(url)
+            if (match.match_id == item["match_id"] and match.state == "upcoming"
+                    and match.event_id == item["event_id"]
+                    and list(match.team_ids) == item["team_ids"]):
+                stage, best_of = _clean(match.stage, 180), match.best_of
+        except HltvError as error:
+            if error.code in {"blocked", "rate_limited"}:
+                delay = ERROR_DELAYS[error.code]
+                if type(error.retry_after) in (int, float) and math.isfinite(error.retry_after):
+                    delay = max(delay, error.retry_after)
+                self.db.set_state("cs", "stage_retry", self.clock() + delay)
+                return
+        # Discovery can replace the list or subscriptions while the request is in flight.
+        with self.db.transaction() as conn:
+            now = self.clock()
+            snapshot, current = self._chat_fixture(conn, now)
+            for row in current:
+                if row == item:
+                    row.update(stage=stage, best_of=best_of,
+                               stage_until=now + (CHAT_STAGE_TTL if stage else STAGE_SECONDS))
+                    conn.execute("UPDATE state SET value=? WHERE namespace='cs' AND key='chat_schedule'",
+                                 (_json(snapshot),))
+                    break
 
     def _discover(self, schedule, results, now, previous):
         baseline = previous is None

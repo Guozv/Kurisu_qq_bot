@@ -23,6 +23,14 @@ CREATE TABLE IF NOT EXISTS conversations (
  scope TEXT PRIMARY KEY, summary TEXT NOT NULL DEFAULT '', messages TEXT NOT NULL DEFAULT '[]',
  updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat_deliveries (
+ id TEXT PRIMARY KEY, scope TEXT NOT NULL, sender INTEGER NOT NULL, incoming TEXT,
+ created_at REAL NOT NULL, state TEXT NOT NULL CHECK(state IN ('generated','sent','failed','uncertain')),
+ body_total INTEGER NOT NULL, receipts TEXT NOT NULL DEFAULT '[]', optional_state TEXT NOT NULL DEFAULT 'none',
+ fingerprint TEXT, verified INTEGER NOT NULL DEFAULT 0, metrics TEXT NOT NULL DEFAULT '{}',
+ UNIQUE(scope,sender,incoming)
+);
+CREATE INDEX IF NOT EXISTS chat_deliveries_age ON chat_deliveries(created_at);
 """
 
 

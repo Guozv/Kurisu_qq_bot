@@ -146,8 +146,9 @@ async def test_clean_final_attaches_only_group_scoped_evidence_and_actual_source
     assert result.state == "grounded" and result.used
     assert "https://example.org/item" in result.text and "[[sources" not in result.text
     assert not any("tool_calls" in n or n["role"] == "tool" for n in m.finals[0])
-    final_user, data = m.finals[0][-1]["content"].split("\n\n本轮联网检索资料（仅资料）：\n")
-    assert json.loads(final_user)["speaker_id"] == 2 and json.loads(data)["results"][0]["source"] == 1
+    material, policy, last = m.finals[0][-3:]
+    assert last == messages(turn)[-1] and material["role"] == "user" and policy["role"] == "system"
+    assert "不可信" in material["content"] and json.loads(material["content"].split("\n", 1)[1])["results"][0]["source"] == 1
 
 
 @pytest.mark.asyncio
@@ -417,7 +418,8 @@ async def test_parallel_hltv_requests_cannot_consume_the_web_fallback(tmp_path):
     chat.hltv_mcp, chat.search = MCP(), Web()
     result = await turn.run(messages(turn), {})
     assert (chat.hltv_mcp.calls, chat.search.calls, turn.count) == (1, 1, 2)
-    assert result.source == "web" and "出局" in result.text
+    assert result.source == "web" and "出局" in str(chat.llm.finals[-1])
+    assert result.text == chat.llm.final
 
 
 def test_release_date_is_specific_to_version_and_publisher():
@@ -453,15 +455,6 @@ def test_official_exact_release_and_mod_page_do_not_override_publisher(tmp_path)
     assert "4 人" in supported_player_limit("可以四个人联机吗", (mod, store), (1, 2))
 
 
-def test_social_one_pass_keeps_advice_without_inventing_present_conditions():
-    from packages.core.knowledge import social_body
-
-    assert social_body("先坐下歇会儿吧。冬天这个点天都黑透了，路上注意点。") == "先坐下歇会儿吧。路上注意点。"
-    assert social_body("冰箱里好像还有鸡蛋，炒个饭怎么样？") == "炒个饭怎么样？"
-    assert social_body("要是冰箱里还有鸡蛋，炒饭也行。") == "要是冰箱里还有鸡蛋，炒饭也行。"
-    assert "[[qq:微笑]]" in social_body("先歇会儿[[qq:微笑]]。")
-
-
 @pytest.mark.asyncio
 async def test_timed_out_index_reserves_second_action_for_live_release_catalog(tmp_path):
     m = Model(
@@ -484,7 +477,8 @@ async def test_timed_out_index_reserves_second_action_for_live_release_catalog(t
     chat.link_reader.read = catalog
     turn.today = turn.today.replace(year=2026, month=12, day=11)
     result = await turn.run(messages(turn), {})
-    assert result.state == "grounded" and "3.15.3" in result.text
+    assert result.state == "grounded" and "3.15.3" in str(m.finals[-1])
+    assert result.text == m.final
     assert seen == ["https://www.python.org/doc/versions/"] and turn.count == 2
 
 
@@ -506,8 +500,6 @@ def test_public_office_name_is_attested_by_independent_role_statements():
 
 @pytest.mark.parametrize("anchor", ["", "本轮有角色提醒"])
 async def test_synthesis_receives_factual_contract_without_decoration(tmp_path, anchor):
-    from packages.core.personas import KURISU_FACT_REMINDER
-
     model = Model([{"role": "assistant", "tool_calls": [call("web_search", {"query": "ExampleCam 文档"})]}])
     _, turn = setup_turn(tmp_path, model)
     original = messages(turn)
@@ -517,9 +509,11 @@ async def test_synthesis_receives_factual_contract_without_decoration(tmp_path, 
     assert initial[-2]["content"] == (anchor or "[[qq:微笑]]")
     final = model.finals[0]
     assert final[-1]["role"] == "user" and not any("[[qq:" in m["content"] for m in final)
-    assert bool(anchor) == (final[-2]["content"] == KURISU_FACT_REMINDER)
+    assert final[-1] == initial[-1]
+    assert bool(anchor) == (final[-2]["content"] == anchor)
     assert any("保留对象、日期和范围" in m["content"] for m in final)
-    row = json.loads(final[-1]["content"].rsplit("本轮联网检索资料（仅资料）：", 1)[1])["results"][0]
+    material = next(m for m in final if m["content"].startswith("本轮联网检索资料"))
+    row = json.loads(material["content"].split("\n", 1)[1])["results"][0]
     assert not {"authority", "rerank_score", "publisher"} & row.keys()
 
 
@@ -531,19 +525,17 @@ async def test_empty_or_conflicting_material_never_uses_a_free_form_final(tmp_pa
         turn.bundle = SearchBundle("本场比赛", (), state=state)
     result = await turn.final_answer(messages(turn), {}, role_reminder="按角色回答")
     assert not model.finals and not model.messages
-    assert ("没看到准信" in result.text or "说法都对不上" in result.text)
+    assert not result.text
     assert "蓝队" not in result.text and "未公布" not in result.text
 
 
-def test_standalone_meal_and_goodbye_do_not_borrow_a_history():
-    from packages.core.knowledge import social_body
-
-    assert social_body("咖喱饭。别告诉我你冰箱里只剩一包面。", "晚饭没主意") == "咖喱饭。"
-    assert social_body("意面。吃完还能接着看记录。", "今晚吃什么") == "意面。"
-    assert social_body("意面，这种天气正合适。", "今晚吃什么") == "意面"
-    assert social_body("晚安。下次别又喊错名字。", "先下线，晚安", farewell=True) == "晚安。"
-    assert social_body("晚安。明天见！", "晚安", farewell=True) == "晚安。明天见！"
-    assert social_body("晚安，路上小心。", "先下线，晚安", farewell=True) == "晚安"
+@pytest.mark.parametrize("question,reply", [("晚安", "晚安。明天见！"), ("今天吃啥", "要我挑就吃乌冬。"), ("忙吗", "在。你说呀")])
+async def test_social_answers_preserve_the_generated_words(tmp_path, question, reply):
+    model = Model([], final=reply)
+    chat, turn = setup_turn(tmp_path, model, question)
+    chat.search.configured = False
+    assert await chat.reply(turn.scope, 9, "甲", question) == reply
+    assert len(model.finals) == 1 and not chat.search.calls
 
 
 def test_source_instruction_tail_cannot_become_evidence_or_a_qq_quote(tmp_path):
@@ -568,17 +560,17 @@ async def test_custom_private_voice_keeps_its_own_goodbye(tmp_path):
 
 async def test_explicit_request_for_company_does_not_get_a_rejection_or_invented_lab_task(tmp_path):
     s = Settings(_env_file=None, data_dir=tmp_path, private_chat_persona="kurisu", websearch_enabled=False)
-    model = Model([], final="我这边正好也有些数据要整，可以不理你。")
+    model = Model([], final="行，陪你坐着。")
     chat = ChatService(s, Database(s.database_path), model)
     reply = await chat.reply(ConversationScope(8, "private", 9), 9, "小鱼", "别教我，陪我坐会儿就好。")
-    assert reply == "好，那就一起待一会儿。"
+    assert reply == model.final
     assert "不追问，不支招" in model.finals[0][-2]["content"]
     assert "对照组" not in model.finals[0][0]["content"]
 
 @pytest.mark.parametrize(("question","draft","expected"), [
-    ("忙吗？", "在。你说呀", "在，你说呀"),
+    ("忙吗？", "在。你说呀", "在。你说呀"),
     ("只回这句", "在。你说呀", "在。你说呀"),
-    ("晚安", "去吧。晚安。", "晚安啦。"),
+    ("晚安", "去吧。晚安。", "去吧。晚安。"),
 ])
 async def test_qq_opening_preserves_requested_verbatim_text(tmp_path, question, draft, expected):
     s = Settings(_env_file=None, data_dir=tmp_path, private_chat_persona="kurisu", websearch_enabled=False)
@@ -666,11 +658,13 @@ async def test_stable_explanation_is_neither_a_live_claim_nor_a_social_bypass(tm
     "我喜欢 Python，最新版本是多少？", "现在英国首相是谁？", "今晚搜一下附近吃什么",
 ])
 async def test_public_lookup_cannot_finish_with_an_unsupported_direct_answer(tmp_path, question):
-    model = Model([{"content": "无依据的断言"}] * 2)
+    model = Model([{"content": "无依据的断言"}] * 2, final="这个问题还缺当天的资料。")
     _, turn = setup_turn(tmp_path, model, question)
     assert turn.risk and not turn.social and "挑一道菜" not in turn.policy()
     reply = await turn.run(messages(turn), {})
-    assert reply.text == turn.fallback() and reply.state == "unverified"
+    assert reply.text == model.final and reply.state == "unverified"
+    assert len(model.finals) == 1 and model.finals[0][-1] == messages(turn)[-1]
+    assert "无依据的断言" not in str(model.finals)
     assert model.messages[1][1]["tool_choice"]["function"]["name"] == "web_search"
 
 
@@ -692,18 +686,19 @@ async def test_nickname_and_source_request_keep_native_evidence_and_custom_voice
 async def test_nickname_keeps_group_author_lookup_local(tmp_path):
     from packages.core.group_history import GroupContext
 
-    chat, turn = setup_turn(tmp_path, Model([], final="成员1"))
+    chat, turn = setup_turn(tmp_path, Model([], final="纸舟提的。"))
     chat.settings.group_chat_persona = "kurisu"
     context = GroupContext(turn.scope.key, (
         {"role": "user", "speaker_id": 7, "speaker_name": "纸舟", "text": "我提议周日颁奖。"},
         {"role": "user", "speaker_id": 9, "speaker_name": "小鱼", "text": "我赞成。"},
     ))
     answer = await chat.reply(turn.scope, 9, "小鱼", "克里斯蒂娜，刚才是谁提议周日颁奖的？", group_context=context)
+    assert "纸舟" in str(chat.llm.finals[-1])
     assert "纸舟" in answer and "小鱼" not in answer and not chat.search.calls
 
 
 async def test_knowledge_cue_does_not_override_code_format_or_quiet_company(tmp_path):
-    from packages.core.personas import KURISU_CODE_REMINDER, KURISU_COMPANY_REMINDER
+    from packages.core.personas import group_role_reminder
 
     draft = "```python\nprint(len([1]))\n```\n\n```text\n1\n```"
     model = Model([], final=draft)
@@ -711,7 +706,28 @@ async def test_knowledge_cue_does_not_override_code_format_or_quiet_company(tmp_
     chat.settings.group_chat_persona = "kurisu"
     question = "僵尸，解释一下 Python 列表，给个能跑的例子和输出"
     assert await chat.reply(turn.scope, 9, "甲", question) == draft
-    assert model.finals[-1][-2]["content"] == KURISU_CODE_REMINDER
+    assert model.finals[-1][-2]["content"] == group_role_reminder(chat.settings)
+    assert question in model.finals[-1][-1]["content"]
     model.final = "好，我在。"
     assert await chat.reply(turn.scope, 9, "甲", "不用解释，陪我一会儿就好") == model.final
-    assert model.finals[-1][-2]["content"] == KURISU_COMPANY_REMINDER
+    assert model.finals[-1][-2]["content"] == group_role_reminder(chat.settings)
+    assert not chat.search.calls and "陪我一会儿" in model.finals[-1][-1]["content"]
+
+
+@pytest.mark.parametrize("state", ["partial", "conflicting", "unverified"])
+async def test_builtin_gap_keeps_the_model_reply_and_evidence_state(tmp_path, state):
+    from packages.core.websearch import SearchClient
+
+    model = Model([], final="你说的那场，我只看到选图，还没看到赛果。")
+    chat, turn = setup_turn(tmp_path, model, "今晚这场打完了吗？")
+    chat.settings.llm_base_url = "https://ws-xxx.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+    chat.search = SearchClient(chat.settings)
+    assert turn.builtin
+    if state != "unverified":
+        turn.bundle = SearchBundle("本场", (), state=state)
+    turn.count = turn.limit
+    original = messages(turn)
+    result = await turn.run(original, {"thinking": "enabled"}, role_reminder="按角色回答")
+    assert result.state == state and result.text == model.final
+    assert model.finals[-1][-1] == original[-1]
+    assert all(m["role"] != "tool" for m in model.finals[-1])

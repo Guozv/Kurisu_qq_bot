@@ -121,6 +121,8 @@ def guide(router, req, argument):
         return "当前私聊仅开放校园跑指南，请发送 -help 校园跑。"
     if topic == "chat":
         reset = "#web new 开始新对话" if private_owner and router.web.enabled else "#reset 清空当前会话记忆"
+        if req.kind == "group":
+            reset = "#memory reset me 仅清空自己的本群记忆。主人或本群获授权者可用 #reset 发起整群重置，需要再次确认"
         return (
             "聊天使用指南\n私聊主人可直接发送文字，群里请 @机器人或回复它的消息。\n"
             "各群和私聊分别保存上下文；图片可以直接发送、引用原消息，或继续询问本会话历史图片。\n"
@@ -147,6 +149,7 @@ def guide(router, req, argument):
             "管理指南（主人私聊）\n#status 查看后台服务、通知队列和QQ连接状态。\n"
             "#feature 功能名 on|off 开关功能，例如 #feature steam on。\n"
             "#group allow 群号、#group remove 群号、#group list 管理群允许名单。\n"
+            "#group grant-reset|revoke-reset 群号 QQ号 授予或撤销整群记忆重置权限。\n"
             "-help 黑名单 查看屏蔽指定群成员回复的方法。\n"
             "#steam subscribe 群号、#steam unsubscribe 群号 管理允许群的Steam订阅。"
         )

@@ -1,0 +1,89 @@
+"""Send one generated reply, with independent acknowledgements for body and decoration."""
+import asyncio
+import logging
+
+from nonebot.adapters.onebot.v11.exception import ActionFailed
+
+from packages.core.message_images import _message_id
+from packages.core.napcat import SendRejected, SendUncertain
+from packages.core.outbound_media import outbound_plan, rejected_image_fallback
+
+logger = logging.getLogger(__name__)
+
+
+def _failure(exc):
+    rejected = isinstance(exc, SendRejected) or (
+        isinstance(exc, ActionFailed) and exc.info.get("status") == "failed"
+        and type(exc.info.get("retcode")) is int and exc.info["retcode"] != 0)
+    return "failed" if rejected else "uncertain"
+
+
+async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None):
+    parts = outbound_plan(answer)
+    report = log.begin(scope, req, parts, metrics)
+    if report is None:
+        return  # Another handler already claimed the same incoming message.
+    quoted = False
+    has_body = any(p.body for p in parts)
+    if not parts:
+        report.state = "failed"
+        report.error = "EmptyReply"
+    try:
+        while parts:
+            part = parts.pop(0)
+            quote = scope.kind == "group" and not quoted and (part.body or not has_body)
+            if not permitted():
+                if part.optional and report.state == "sent":
+                    report.optional_state = "skipped"
+                else:
+                    report.state = "failed"
+                    if part.optional:
+                        report.optional_state = "skipped"
+                report.error = "AccessRevoked"
+                break
+            # Some adapters mutate message segments when inserting mentions.
+            body = part.message.extract_plain_text() if part.body else ""
+            try:
+                async with asyncio.timeout(30):
+                    receipt = await send(part.message, reply_message=quote, at_sender=quote)
+                mid = _message_id(receipt.get("message_id")) if isinstance(receipt, dict) else None
+                if not mid:
+                    raise SendUncertain("Missing QQ receipt")
+            except (Exception, asyncio.CancelledError) as exc:
+                fallback = rejected_image_fallback(answer, part, exc)
+                if fallback:
+                    report.total += len(fallback) - 1
+                    report.parts_total += len(fallback) - 1
+                    parts[:0] = fallback
+                    continue
+                report.error = type(exc).__name__
+                if part.optional:
+                    report.optional_state = _failure(exc)
+                else:
+                    report.state = _failure(exc)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                logger.warning("QQ %s send failed: %s", "sticker" if part.optional else "body", report.error)
+                if part.optional:
+                    continue
+                break
+            quoted |= quote
+            report.parts_sent += 1
+            if part.optional:
+                report.optional_state = "sent"
+            else:
+                report.receipts.append(mid)
+                report.text += body
+                if len(report.receipts) == report.total:
+                    report.state = "sent"
+                # Retain an acknowledged prefix even if the next part is interrupted.
+                log.record(report)
+    finally:
+        if report.state == "generated":
+            report.state = "failed"
+        if any(part.optional for part in parts) and report.optional_state == "none":
+            report.optional_state = "skipped"
+        log.record(report)
+        if report.text and on_confirm:
+            await on_confirm(report)
+    return report

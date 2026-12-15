@@ -591,3 +591,68 @@ async def test_gpt_isolated_pipeline_hltv_mcp_tools_group_vs_private(tmp_path):
     )
     assert "不调用工具" in no_net_ans
     assert "tools" not in env.gpt_requests[3]
+
+
+async def test_gpt_group_preserves_full_timeline_across_quotes_old_messages_and_summary(tmp_path):
+    import time
+    from packages.core.group_history import GroupContext
+
+    now = time.time()
+    scope = ConversationScope(800, "group", 101)
+    msgs = [
+        {"message_id": "10", "time": now - 1800, "speaker_id": 203, "speaker_name": "丙", "role": "user", "text": "队友打S就软脚"},
+        {"message_id": "11", "time": now - 1700, "speaker_id": 203, "speaker_name": "丙", "role": "user", "text": "[图片]"},
+        {"message_id": "12", "time": now - 1500, "speaker_id": 202, "speaker_name": "乙", "role": "user", "text": "本质菊花S"},
+        {"message_id": "13", "time": now - 1400, "speaker_id": 204, "speaker_name": "丁", "role": "user", "text": "啥意思"},
+        {"message_id": "14", "time": now - 1300, "speaker_id": 202, "speaker_name": "乙", "role": "user", "text": "你猜呢"},
+        {"message_id": "15", "time": now - 1200, "speaker_id": 202, "speaker_name": "乙", "role": "user", "text": "还有别的话题吗"},
+        {"message_id": "16", "time": now - 1100, "speaker_id": 203, "speaker_name": "丙", "role": "user", "text": "宗宗领域"},
+        {"message_id": "17", "time": now - 120, "speaker_id": 202, "speaker_name": "乙", "role": "user", "text": "1"},
+        {"message_id": "18", "time": now - 100, "speaker_id": 800, "speaker_name": "kurisu", "role": "assistant", "text": "在呢，刚才那题我还没答。", "reply_to_speaker_id": 202},
+        {"message_id": "19", "time": now - 80, "speaker_id": 202, "speaker_name": "乙", "role": "user", "text": "先看前面的梗"},
+        {"message_id": "20", "time": now - 40, "speaker_id": 203, "speaker_name": "丙", "role": "user", "text": "我也想知道"},
+    ]
+    ctx = GroupContext(scope.key, tuple(msgs), as_of=now)
+
+    env = _setup_router(
+        tmp_path,
+        gpt_sse=[
+            _completed_sse("当然看到了，你之前说的「本质菊花S」我一直记着呢。"),
+            _completed_sse("哼，刚才的问题我当然敢接。"),
+        ],
+    )
+    # Seed a member summary that does NOT match memory trigger keywords.
+    summary_payload = json.dumps(
+        {"version": 1, "members": [{"speaker_id": 202, "speaker_name": "乙", "summary": "喜欢在群里考机器人CS2冷梗"}], "unattributed": ""},
+        ensure_ascii=False,
+    )
+    with env.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO conversations VALUES(?,?,?,?)",
+            (scope.key, summary_payload, "[]", now - 200),
+        )
+
+    # 1) Quoting bot message "18" after an unquoted break ("17" = "1") must NOT discard earlier messages or >15m context.
+    quoted_ans = await env.router.chat.reply(
+        scope, 202, "乙", "牛魔的不会翻聊天记录", group_context=ctx, reply_message_id="18", backend="gpt"
+    )
+    assert "本质菊花S" in quoted_ans
+    assert len(env.gpt_requests) == 1
+    sent_payload = json.dumps(env.gpt_requests[0]["input"], ensure_ascii=False)
+    assert "队友打S就软脚" in sent_payload
+    assert "[图片]" in sent_payload
+    assert "本质菊花S" in sent_payload
+    assert "宗宗领域" in sent_payload
+    assert "(本轮直接引用)" in sent_payload
+    assert "本轮成员1直接引用的消息" in sent_payload
+    assert "喜欢在群里考机器人CS2冷梗" in sent_payload
+
+    # 2) Unquoted message with no keyword overlap ("敢回答吗") still receives the full chronological timeline.
+    follow_ans = await env.router.chat.reply(
+        scope, 202, "乙", "敢回答吗", group_context=ctx, backend="gpt"
+    )
+    assert "敢接" in follow_ans
+    sent_payload2 = json.dumps(env.gpt_requests[1]["input"], ensure_ascii=False)
+    assert "队友打S就软脚" in sent_payload2
+    assert "本质菊花S" in sent_payload2
+    assert "[图片]" in sent_payload2

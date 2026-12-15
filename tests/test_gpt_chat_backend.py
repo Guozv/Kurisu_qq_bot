@@ -177,6 +177,14 @@ async def test_chatgpt_llm_payload_multimodal_tools_and_streaming(tmp_path):
     assert any(item.get("type") == "function_call" for item in captured[1]["input"])
     assert any(item.get("type") == "function_call_output" for item in captured[1]["input"])
 
+    # Native web_search only (without function tools) omits tool_choice and appends web_search spec.
+    responses.append(_completed_sse("已联网确认。"))
+    ws_reply = await client.complete_message(messages, web_search=True)
+    assert "已联网确认" in ws_reply["content"]
+    ws_body = captured[-1]
+    assert ws_body["tools"] == [{"type": "web_search", "external_web_access": True}]
+    assert "tool_choice" not in ws_body
+
 
 @pytest.mark.parametrize("problem", ["http_401", "http_429", "incomplete", "revoked", "disconnected"])
 async def test_chatgpt_llm_error_handling_fails_closed(tmp_path, problem):
@@ -272,9 +280,7 @@ async def test_per_scope_persistence_shared_memory_and_group_removal(tmp_path):
         tmp_path,
         ds_replies=["DS切回后接续"],
         gpt_sse=[
-            _completed_sse('{"aim":"闲聊","task":"social","evidence":"open","needs":[]}'),
             _completed_sse("哼，群101由我GPT红莉栖接管了。"),
-            _completed_sse('{"keep":true}'),
         ],
     )
     # Set group 101 to GPT, keep group 102 following default (DeepSeek).
@@ -292,7 +298,10 @@ async def test_per_scope_persistence_shared_memory_and_group_removal(tmp_path):
         Request(800, 202, "group", 101, "你好呀", message_id=1),
         send=AsyncMock(return_value={"message_id": "2001"}),
     )
-    assert env.gpt_requests and "牧濑红莉栖" in env.gpt_requests[1]["instructions"]
+    assert len(env.gpt_requests) == 1
+    assert "牧濑红莉栖" in env.gpt_requests[0]["instructions"]
+    assert {"type": "web_search", "external_web_access": True} in env.gpt_requests[0]["tools"]
+    assert "select_context" not in env.gpt_requests[0]["instructions"]
     row = env.db.connect().execute("SELECT metrics FROM chat_deliveries WHERE id=?", (draft101.id,)).fetchone()
     assert json.loads(row[0])["chat_backend"] == "gpt"
 
@@ -463,3 +472,122 @@ async def test_group_summary_compaction_prefers_deepseek_when_configured(tmp_pat
     assert "最新一轮GPT回复" in reply
     assert len(env.gpt_requests) == 1
     assert len(env.ds_requests) == 1
+
+
+async def test_gpt_isolated_pipeline_bypasses_knowledge_turn_and_strips_utm_links(tmp_path, monkeypatch):
+    from packages.core.outbound_media import StickerHint
+    import packages.core.chat as chat_mod
+    import packages.core.knowledge as knowledge_mod
+
+    monkeypatch.setattr(
+        knowledge_mod.KnowledgeTurn,
+        "run",
+        AsyncMock(side_effect=AssertionError("KnowledgeTurn.run must not be called in GPT mode")),
+    )
+    monkeypatch.setattr(
+        chat_mod,
+        "refine_reply",
+        AsyncMock(side_effect=AssertionError("refine_reply must not be called in GPT mode")),
+    )
+
+    env = _setup_router(
+        tmp_path,
+        gpt_sse=[
+            _completed_sse(
+                "Vitality 这波确实离谱 ([虎扑](https://bbs.hupu.com/644599108-2.html?utm_source=openai))，"
+                "具体还得看图二表现。\n来源：\n[1] [虎扑](https://bbs.hupu.com/644599108-2.html?utm_source=openai)"
+            ),
+            _completed_sse(
+                "链接在这：[5EPlay](https://csgo.5eplay.com/article/123?utm_source=openai)"
+            ),
+            _completed_sse("哼，本天才才没有被你夸到呢[[qq:偷笑]]"),
+        ],
+    )
+    env.settings.group_chat_thinking = "disabled"
+    env.settings.private_chat_thinking = "disabled"
+    # Even when group_chat_thinking is disabled, GPT turns get a research timeout budget.
+    assert env.router._research_budget(Request(800, 202, "group", 101, "#gpt 查一下比赛")) == env.settings.group_research_seconds
+
+    await env.router.handle(Request(800, 201, "private", 201, "#gpt group 101 gpt"))
+    assert env.router._research_budget(Request(800, 202, "group", 101, "问个事")) == env.settings.group_research_seconds
+
+    no_link = await env.router.chat.reply(ConversationScope(800, "group", 101), 202, "乙", "apEX 最近怎么回事")
+    assert "utm_source=openai" not in no_link
+    assert "来源：" not in no_link
+    assert "Vitality 这波确实离谱" in no_link
+
+    with_link = await env.router.chat.reply(
+        ConversationScope(800, "group", 101), 202, "乙", "把刚才那条报道附链接发我"
+    )
+    assert "https://csgo.5eplay.com/article/123?utm_source=openai" in with_link
+
+    sticker_out = await env.router.chat.reply(
+        ConversationScope(800, "private", 201),
+        201,
+        "主人",
+        "红莉栖真聪明",
+        inline_faces=True,
+        backend="gpt",
+    )
+    assert isinstance(sticker_out, StickerHint)
+    assert sticker_out.inline and sticker_out.inline[0].face_id == 20
+    assert not env.ds_requests
+
+
+async def test_gpt_isolated_pipeline_hltv_mcp_tools_group_vs_private(tmp_path):
+    from packages.core.hltv_mcp_tools import GROUP_TOOLS, TOOLS
+
+    all_tool_defs = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": f"tool {name}",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        for name in TOOLS
+    ]
+    mcp_calls = []
+
+    async def fake_call(fn_name, args, *, group_id=None):
+        mcp_calls.append((fn_name, args, group_id))
+        return {"ok": True, "tool": fn_name, "score": "13-9"}
+
+    env = _setup_router(
+        tmp_path,
+        gpt_sse=[
+            _completed_sse(tool_calls=[("c_veto", "hltv_veto", {"team": "Vitality"})]),
+            _completed_sse("Vitality 这场图一打了 13-9，BP 占优。"),
+            _completed_sse("私聊只能用非群聊 CS 工具。"),
+            _completed_sse("不联网也不调用工具。"),
+        ],
+    )
+    env.settings.cs_enabled = True
+    env.router.chat.hltv_mcp = SimpleNamespace(
+        enabled=True,
+        tools=AsyncMock(return_value=all_tool_defs),
+        call=AsyncMock(side_effect=fake_call),
+    )
+
+    group_ans = await env.router.chat.reply(
+        ConversationScope(800, "group", 101), 202, "乙", "查下 Vitality 的 veto", backend="gpt"
+    )
+    assert "13-9" in group_ans
+    assert mcp_calls == [("hltv_veto", {"team": "Vitality"}, 101)]
+    group_tool_names = {t.get("name") for t in env.gpt_requests[0]["tools"] if t.get("type") == "function"}
+    assert group_tool_names == set(TOOLS)
+    assert {"type": "web_search", "external_web_access": True} in env.gpt_requests[0]["tools"]
+
+    priv_ans = await env.router.chat.reply(
+        ConversationScope(800, "private", 201), 201, "主人", "查下最新排名", backend="gpt"
+    )
+    assert "CS 工具" in priv_ans
+    priv_tool_names = {t.get("name") for t in env.gpt_requests[2]["tools"] if t.get("type") == "function"}
+    assert priv_tool_names == set(TOOLS) - GROUP_TOOLS
+
+    no_net_ans = await env.router.chat.reply(
+        ConversationScope(800, "group", 101), 202, "乙", "别联网也别查，只聊两句", backend="gpt"
+    )
+    assert "不调用工具" in no_net_ans
+    assert "tools" not in env.gpt_requests[3]

@@ -131,14 +131,26 @@ class Router:
                 and not self.blacklist.blocked(req.target_id, req.user_id))
 
     def _research_budget(self, req):
+        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
+        oneshot, _ = parse_gpt_oneshot(req.text, has_media=has_media)
+        backends = getattr(self.chat, "backends", None)
+        resolved = backends.resolve(ConversationScope(req.bot_id, req.kind, req.target_id)) if backends else "deepseek"
+        if oneshot or resolved == "gpt":
+            if req.kind == "private" and self.web.enabled and not oneshot:
+                return 0
+            if self.settings.websearch_auto or self.settings.cs_enabled:
+                return (
+                    self.settings.group_research_seconds
+                    if req.kind == "group"
+                    else self.settings.private_research_seconds
+                )
+            return 0
         if not (isinstance(self.chat.search, SearchClient) and self.chat.search.uses_builtin_search
                 and self.settings.websearch_auto):
             return 0
-        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
-        oneshot, _ = parse_gpt_oneshot(req.text, has_media=has_media)
         if req.kind == "group" and self.settings.group_chat_thinking == "enabled":
             return self.settings.group_research_seconds
-        if req.kind == "private" and self.settings.private_chat_thinking == "enabled" and (oneshot or not self.web.enabled):
+        if req.kind == "private" and self.settings.private_chat_thinking == "enabled" and not self.web.enabled:
             return self.settings.private_research_seconds
         return 0
 

@@ -334,6 +334,61 @@ class ChatService:
                     previous = line.text
                 if isinstance(previous, str):
                     fragments.append(previous[:1000])
+            if active_backend == "gpt":
+                from packages.core.gpt_chat import run_gpt_chat
+
+                media_policy = ""
+                if group_images:
+                    media_policy = _group_image_policy(attachments, prepared, bool(attachment_context), bool(focus.bot_reply))
+                elif (available_images or transcript or missing_history
+                      or (not group_view and attachment_context and not text_quote_only)):
+                    media_policy = MEDIA_POLICY
+                draft = await run_gpt_chat(
+                    self,
+                    scope=scope,
+                    user_id=user_id,
+                    name=name,
+                    effective=effective,
+                    attachments=attachments,
+                    prepared=prepared,
+                    images=images,
+                    transcript=transcript,
+                    text_quote_only=text_quote_only,
+                    group_images=group_images,
+                    image_only=image_only,
+                    attachment_context=attachment_context,
+                    message_id=message_id,
+                    group_context=group_context,
+                    sticker_labels=sticker_labels,
+                    inline_faces=inline_faces,
+                    reply_message_id=reply_message_id,
+                    authorize_tools=authorize_tools,
+                    defer_commit=defer_commit,
+                    row=row,
+                    summary=summary,
+                    history=history,
+                    view=view,
+                    focus=focus,
+                    recent=recent,
+                    active=active,
+                    recall=recall,
+                    fresh=fresh,
+                    display_sources=display_sources,
+                    group_view=group_view,
+                    rendered_history=rendered_history,
+                    missing_history=missing_history,
+                    available_images=available_images,
+                    image_question=image_question,
+                    cs_context=cs_context,
+                    coverage=coverage,
+                    names=names,
+                    media_policy=media_policy,
+                    prepared_turn_cls=PreparedTurn,
+                )
+                if defer_commit:
+                    return draft
+                warning = await self._save(draft)
+                return draft.assistant["content"] + warning if warning else draft.answer
             turn = KnowledgeTurn(self, scope, effective, coverage, names=names, context=anchors,
                                  recall=recall, observation=observation, has_images=bool(available_images),
                                  discussion=ambient, bot_reply=focus.bot_reply if focus else (), sender=user_id,

@@ -221,7 +221,7 @@ class ChatGPTLLMClient:
             pass
         return default_model
 
-    async def _request(self, messages, *, tools=None, tool_choice=None, model=None):
+    async def _request(self, messages, *, tools=None, tool_choice=None, model=None, web_search: bool = False):
         try:
             access = await asyncio.to_thread(self.login.access)
         except LoginError as exc:
@@ -237,9 +237,12 @@ class ChatGPTLLMClient:
             "input": items,
         }
         converted_tools, converted_choice = _to_responses_tools(tools, tool_choice)
+        if web_search:
+            converted_tools = [*converted_tools, {"type": "web_search", "external_web_access": True}]
         if converted_tools:
             body["tools"] = converted_tools
-            body["tool_choice"] = converted_choice
+            if tools and converted_choice:
+                body["tool_choice"] = converted_choice
         try:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(90, connect=8),
@@ -297,5 +300,12 @@ class ChatGPTLLMClient:
         temperature=0.7,
         thinking: str | None = None,
         reasoning_effort=None,
+        web_search: bool = False,
     ):
-        return await self._request(messages, tools=tools, tool_choice=tool_choice, model=model)
+        return await self._request(
+            messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            model=model,
+            web_search=web_search,
+        )

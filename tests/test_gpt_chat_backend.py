@@ -300,6 +300,7 @@ async def test_per_scope_persistence_shared_memory_and_group_removal(tmp_path):
     )
     assert len(env.gpt_requests) == 1
     assert "牧濑红莉栖" in env.gpt_requests[0]["instructions"]
+    assert "不渲染 Markdown" in env.gpt_requests[0]["instructions"]
     assert {"type": "web_search", "external_web_access": True} in env.gpt_requests[0]["tools"]
     assert "select_context" not in env.gpt_requests[0]["instructions"]
     row = env.db.connect().execute("SELECT metrics FROM chat_deliveries WHERE id=?", (draft101.id,)).fetchone()

@@ -26,6 +26,7 @@ PLAN = "chatgpt.tokens.use.direct"
 SCOPES = "openid profile email offline_access resource.invoke " + PLAN
 DEFAULT_DIR = Path("secrets/kurisu-search")
 DYNAMIC = "dynamic_agent_client"
+_CONNECT_BACKOFF = (0.25, 0.5, 1.0)
 
 
 class LoginError(RuntimeError):
@@ -97,16 +98,24 @@ class ChatGPTLogin:
     def _request(self, method, url, **kwargs):
         stage = "exchange" if url == TOKEN else "keys" if url.endswith("jwks.json") else "service"
         try:
-            with httpx.Client(
-                timeout=httpx.Timeout(30, connect=10),
-                # Retry connection establishment only, never replay a one-use
-                # grant after it has been sent to the token endpoint.
-                transport=self.transport or httpx.HTTPTransport(retries=2, trust_env=False),
-                follow_redirects=False,
-                trust_env=False,
-            ) as client:
-                response = client.request(method, url, **kwargs)
-                if response.status_code != 200:
+            response = None
+            for attempt in range(len(_CONNECT_BACKOFF) + 1):
+                try:
+                    with httpx.Client(
+                        timeout=httpx.Timeout(30, connect=10),
+                        # Retry connection establishment only, never replay a one-use
+                        # grant after it has been sent to the token endpoint.
+                        transport=self.transport or httpx.HTTPTransport(retries=2, trust_env=False),
+                        follow_redirects=False,
+                        trust_env=False,
+                    ) as client:
+                        response = client.request(method, url, **kwargs)
+                    break
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    if attempt >= len(_CONNECT_BACKOFF):
+                        raise
+                    time.sleep(_CONNECT_BACKOFF[attempt])
+            if response.status_code != 200:
                     try:
                         error = response.json().get("error")
                         code = error.get("code") if isinstance(error, dict) else error
@@ -117,10 +126,10 @@ class ChatGPTLogin:
                     except (ValueError, AttributeError):
                         pass
                     raise LoginError(f"{stage}_http_{response.status_code}")
-                obj = response.json() if response.content else {}
-                if not isinstance(obj, dict):
-                    raise ValueError
-                return obj
+            obj = response.json() if response.content else {}
+            if not isinstance(obj, dict):
+                raise ValueError
+            return obj
         except httpx.TimeoutException:
             raise LoginError(stage + "_timeout") from None
         except (httpx.HTTPError, OSError):

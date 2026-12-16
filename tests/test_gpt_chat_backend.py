@@ -656,3 +656,97 @@ async def test_gpt_group_preserves_full_timeline_across_quotes_old_messages_and_
     assert "队友打S就软脚" in sent_payload2
     assert "本质菊花S" in sent_payload2
     assert "[图片]" in sent_payload2
+
+
+async def test_chatgpt_clients_retry_connect_errors_only_and_map_refresh_errors(tmp_path, monkeypatch):
+    import packages.core.chatgpt_llm as llm_mod
+    import packages.core.chatgpt_login as login_mod
+    import packages.core.chatgpt_search as search_mod
+
+    monkeypatch.setattr(llm_mod, "_CONNECT_BACKOFF", (0, 0, 0))
+    monkeypatch.setattr(login_mod, "_CONNECT_BACKOFF", (0, 0, 0))
+    monkeypatch.setattr(search_mod, "_CONNECT_BACKOFF", (0, 0, 0))
+
+    # 1) ChatGPTLLMClient: retries ConnectError up to 3 times (4 attempts), then succeeds.
+    llm_attempts = {"count": 0}
+
+    def llm_post(req):
+        llm_attempts["count"] += 1
+        if llm_attempts["count"] < 3:
+            raise httpx.ConnectError("TLS UNEXPECTED_EOF_WHILE_READING", request=req)
+        return _completed_sse("TLS 握手重连后正常回复。")
+
+    client, _ = _make_gpt_client(tmp_path, llm_post)
+    out = await client.complete([{"role": "user", "content": "hi"}])
+    assert "正常回复" in out
+    assert llm_attempts["count"] == 3
+
+    # 2) ChatGPTLLMClient: ReadTimeout is NEVER retried (no replay of sent request).
+    read_attempts = {"count": 0}
+
+    def read_timeout_post(req):
+        read_attempts["count"] += 1
+        raise httpx.ReadTimeout("read timed out", request=req)
+
+    client_rt, _ = _make_gpt_client(tmp_path, read_timeout_post)
+    with pytest.raises(LLMUnavailable) as rt_exc:
+        await client_rt.complete([{"role": "user", "content": "hi"}])
+    assert "ReadTimeout" in str(rt_exc.value)
+    assert read_attempts["count"] == 1
+
+    # 3) ChatGPTLLMClient: exhausts 4 ConnectError attempts cleanly.
+    exhaust_attempts = {"count": 0}
+
+    def always_connect_fail(req):
+        exhaust_attempts["count"] += 1
+        raise httpx.ConnectError("EOF", request=req)
+
+    client_ex, _ = _make_gpt_client(tmp_path, always_connect_fail)
+    with pytest.raises(LLMUnavailable) as ex_exc:
+        await client_ex.complete([{"role": "user", "content": "hi"}])
+    assert "ConnectError" in str(ex_exc.value)
+    assert exhaust_attempts["count"] == 4
+
+    # 4) ChatGPTLogin._request: retries ConnectError during token refresh / API call, never ReadTimeout.
+    login_attempts = {"count": 0}
+
+    def sync_transport(req):
+        login_attempts["count"] += 1
+        if login_attempts["count"] == 1:
+            raise httpx.ConnectError("TLS EOF", request=req)
+        return httpx.Response(200, json={"ok": True})
+
+    login = login_mod.ChatGPTLogin(tmp_path / "l1", transport=httpx.MockTransport(sync_transport))
+    assert login._request("GET", "https://api.openai.com/v1/models") == {"ok": True}
+    assert login_attempts["count"] == 2
+
+    login_rt_attempts = {"count": 0}
+
+    def sync_rt(req):
+        login_rt_attempts["count"] += 1
+        raise httpx.ReadTimeout("timeout", request=req)
+
+    login_rt = login_mod.ChatGPTLogin(tmp_path / "l2", transport=httpx.MockTransport(sync_rt))
+    with pytest.raises(LoginError, match="timeout"):
+        login_rt._request("POST", login_mod.TOKEN)
+    assert login_rt_attempts["count"] == 1
+
+    # 5) Error mapping distinguishes refresh network jitter vs expired grant.
+    assert "刷新授权时网络异常" in llm_mod._login_error_message(LoginError("exchange_network"))
+    assert "刷新授权时网络异常" in llm_mod._login_error_message(LoginError("exchange_timeout"))
+    assert "已过期或失效" in llm_mod._login_error_message(LoginError("invalid_grant"))
+
+    # 6) ChatGPTSearch._call: retries ConnectError safely.
+    search_attempts = {"count": 0}
+
+    def search_post(req):
+        search_attempts["count"] += 1
+        if search_attempts["count"] == 1:
+            raise httpx.ConnectError("TLS EOF", request=req)
+        return _completed_sse('{"findings":"ok"}')
+
+    search = search_mod.ChatGPTSearch(tmp_path / "creds", transport=httpx.MockTransport(search_post))
+    search.login = client.login
+    res, rev, err = await search._call(instructions="sys", content="q", web_search=False, allowed=lambda: True)
+    assert err == "" and rev == "rev-1" and isinstance(res, dict)
+    assert search_attempts["count"] == 2

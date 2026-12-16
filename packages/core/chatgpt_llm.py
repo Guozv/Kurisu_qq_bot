@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 
 import httpx
 
 from packages.core.chatgpt_login import API, ChatGPTLogin, LoginError
 from packages.core.llm import LLMUnavailable
+
+logger = logging.getLogger(__name__)
+_CONNECT_BACKOFF = (0.25, 0.5, 1.0)
+_SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
 
 def _to_responses_input(messages):
@@ -184,10 +190,14 @@ def _login_error_message(exc):
     code = str(exc)
     if code == "disconnected":
         return "ChatGPT 尚未完成授权，请先在连接管理页登录，或切回 DeepSeek。"
-    if code == "expired":
-        return "ChatGPT 授权已过期，请重新登录。"
+    if code in ("expired", "invalid_grant", "invalid_client"):
+        return "ChatGPT 授权已过期或失效，请重新登录。"
     if code == "model":
         return "ChatGPT 尚未选择可用模型，请在连接管理页或用 #gpt model 设置。"
+    if code.endswith(("_network", "_timeout")) and _SAFE_CODE_RE.fullmatch(code):
+        return f"ChatGPT 刷新授权时网络异常（{code}），请稍后重试。"
+    if _SAFE_CODE_RE.fullmatch(code):
+        return f"ChatGPT 授权暂时不可用（{code}），请检查连接状态。"
     return "ChatGPT 授权暂时不可用，请检查连接状态。"
 
 
@@ -225,6 +235,7 @@ class ChatGPTLLMClient:
         try:
             access = await asyncio.to_thread(self.login.access)
         except LoginError as exc:
+            logger.warning("ChatGPT login access failed: %s", exc)
             raise LLMUnavailable(_login_error_message(exc)) from None
         if not self.login.current(access.revision):
             raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")
@@ -244,35 +255,46 @@ class ChatGPTLLMClient:
             if tools and converted_choice:
                 body["tool_choice"] = converted_choice
         try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(90, connect=8),
-                trust_env=False,
-                follow_redirects=False,
-                transport=self.transport or httpx.AsyncHTTPTransport(retries=2, trust_env=False),
-            ) as client:
-                async with client.stream(
-                    "POST",
-                    API + "/responses",
-                    headers={"Authorization": "Bearer " + access.token, "Accept": "text/event-stream"},
-                    json=body,
-                ) as response:
-                    if response.status_code != 200:
-                        messages_by_code = {
-                            400: "ChatGPT 请求参数或模型不支持（400）。",
-                            401: "ChatGPT 授权已失效（401），请重新登录。",
-                            402: "ChatGPT 套餐额度不足（402）。",
-                            403: "ChatGPT 访问被拒绝（403）。",
-                            429: "ChatGPT 请求过于频繁（429），请稍后再试。",
-                        }
-                        raise LLMUnavailable(
-                            messages_by_code.get(
-                                response.status_code, f"ChatGPT 服务暂时不可用（HTTP {response.status_code}）。"
-                            )
-                        )
-                    result = await _completed_chat(response)
+            for attempt in range(len(_CONNECT_BACKOFF) + 1):
+                try:
+                    async with httpx.AsyncClient(
+                        timeout=httpx.Timeout(90, connect=8),
+                        trust_env=False,
+                        follow_redirects=False,
+                        transport=self.transport or httpx.AsyncHTTPTransport(retries=2, trust_env=False),
+                    ) as client:
+                        async with client.stream(
+                            "POST",
+                            API + "/responses",
+                            headers={"Authorization": "Bearer " + access.token, "Accept": "text/event-stream"},
+                            json=body,
+                        ) as response:
+                            if response.status_code != 200:
+                                messages_by_code = {
+                                    400: "ChatGPT 请求参数或模型不支持（400）。",
+                                    401: "ChatGPT 授权已失效（401），请重新登录。",
+                                    402: "ChatGPT 套餐额度不足（402）。",
+                                    403: "ChatGPT 访问被拒绝（403）。",
+                                    429: "ChatGPT 请求过于频繁（429），请稍后再试。",
+                                }
+                                raise LLMUnavailable(
+                                    messages_by_code.get(
+                                        response.status_code,
+                                        f"ChatGPT 服务暂时不可用（HTTP {response.status_code}）。",
+                                    )
+                                )
+                            result = await _completed_chat(response)
+                    break
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    if attempt >= len(_CONNECT_BACKOFF):
+                        raise
+                    if not self.login.current(access.revision):
+                        raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。") from None
+                    await asyncio.sleep(_CONNECT_BACKOFF[attempt])
         except LLMUnavailable:
             raise
         except (httpx.HTTPError, TimeoutError, OSError, ValueError, TypeError, KeyError) as exc:
+            logger.warning("ChatGPT responses request failed: %s", type(exc).__name__)
             raise LLMUnavailable(f"ChatGPT 服务暂时不可用（{type(exc).__name__}）。") from None
         if not self.login.current(access.revision):
             raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")

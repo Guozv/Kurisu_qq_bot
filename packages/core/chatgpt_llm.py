@@ -285,16 +285,23 @@ class ChatGPTLLMClient:
                                 )
                             result = await _completed_chat(response)
                     break
-                except (httpx.ConnectError, httpx.ConnectTimeout):
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError) as exc:
                     if attempt >= len(_CONNECT_BACKOFF):
                         raise
+                    logger.warning(
+                        "ChatGPT responses transient %s (attempt %d/%d): %s",
+                        type(exc).__name__,
+                        attempt + 1,
+                        len(_CONNECT_BACKOFF) + 1,
+                        str(exc)[:160],
+                    )
                     if not self.login.current(access.revision):
                         raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。") from None
                     await asyncio.sleep(_CONNECT_BACKOFF[attempt])
         except LLMUnavailable:
             raise
         except (httpx.HTTPError, TimeoutError, OSError, ValueError, TypeError, KeyError) as exc:
-            logger.warning("ChatGPT responses request failed: %s", type(exc).__name__)
+            logger.warning("ChatGPT responses request failed: %s: %s", type(exc).__name__, str(exc)[:160])
             raise LLMUnavailable(f"ChatGPT 服务暂时不可用（{type(exc).__name__}）。") from None
         if not self.login.current(access.revision):
             raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")

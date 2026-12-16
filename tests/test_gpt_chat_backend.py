@@ -750,3 +750,51 @@ async def test_chatgpt_clients_retry_connect_errors_only_and_map_refresh_errors(
     res, rev, err = await search._call(instructions="sys", content="q", web_search=False, allowed=lambda: True)
     assert err == "" and rev == "rev-1" and isinstance(res, dict)
     assert search_attempts["count"] == 2
+
+
+async def test_chatgpt_llm_stream_drop_retries_and_exhaustion(tmp_path, monkeypatch):
+    import packages.core.chatgpt_llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "_CONNECT_BACKOFF", (0, 0, 0))
+
+    # 1) Retries transient RemoteProtocolError + ReadError up to 3 retries and succeeds on 4th attempt.
+    stream_attempts = {"count": 0}
+
+    def flaky_stream_post(req):
+        stream_attempts["count"] += 1
+        if stream_attempts["count"] in (1, 2):
+            raise httpx.RemoteProtocolError("peer closed connection without sending complete message body", request=req)
+        if stream_attempts["count"] == 3:
+            raise httpx.ReadError("stream reset by proxy", request=req)
+        return _completed_sse("流式重连第4次成功返回。")
+
+    client, _ = _make_gpt_client(tmp_path, flaky_stream_post)
+    ans = await client.complete([{"role": "user", "content": "hi"}])
+    assert "第4次成功返回" in ans
+    assert stream_attempts["count"] == 4
+
+    # 2) 4 consecutive RemoteProtocolError exhaust retries and raise LLMUnavailable(RemoteProtocolError).
+    drop_attempts = {"count": 0}
+
+    def always_drop_post(req):
+        drop_attempts["count"] += 1
+        raise httpx.RemoteProtocolError("incomplete chunked read", request=req)
+
+    client_drop, _ = _make_gpt_client(tmp_path, always_drop_post)
+    with pytest.raises(LLMUnavailable) as drop_exc:
+        await client_drop.complete([{"role": "user", "content": "hi"}])
+    assert "RemoteProtocolError" in str(drop_exc.value)
+    assert drop_attempts["count"] == 4
+
+    # 3) ReadTimeout stays strictly single-attempt.
+    rt_attempts = {"count": 0}
+
+    def read_timeout_post(req):
+        rt_attempts["count"] += 1
+        raise httpx.ReadTimeout("timed out", request=req)
+
+    client_rt, _ = _make_gpt_client(tmp_path, read_timeout_post)
+    with pytest.raises(LLMUnavailable) as rt_exc:
+        await client_rt.complete([{"role": "user", "content": "hi"}])
+    assert "ReadTimeout" in str(rt_exc.value)
+    assert rt_attempts["count"] == 1

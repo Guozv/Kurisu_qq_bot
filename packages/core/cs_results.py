@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from packages.core.cs_hltv import HltvClient, HltvError, _clean, _source_link
 from packages.core.cs_presentation import prepare_veto_text
+from packages.core.cs_top20 import CsTop20Service
 
 DISCOVERY_SECONDS = 180
 DETAIL_SECONDS = 60
@@ -215,6 +216,7 @@ class CsResults:
         self.lock = asyncio.Lock()
         self._stage_cache = {}
         self.db.execute_script(SCHEMA)
+        self.top20 = CsTop20Service(settings, db, source=self.source, clock=clock)
 
     def _enabled(self, conn):
         return _read_state(conn, "features", "cs", getattr(self.settings, "cs_enabled", False)) is True
@@ -250,6 +252,7 @@ class CsResults:
         conn.execute("DELETE FROM cs_subscriptions WHERE group_id=?", (group_id,))
         conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? "
                      "AND dedupe_key LIKE 'cs:%' AND status='pending'", (group_id,))
+        self.top20.unsubscribe_group(group_id, conn)
 
     def subscriptions(self, group_id=None):
         with closing(self.db.connect()) as conn:
@@ -337,6 +340,8 @@ class CsResults:
         return report
 
     def delivery_allowed(self, row):
+        if row["dedupe_key"].startswith("cs:top20:"):
+            return self.top20.delivery_allowed(row)
         try:
             if row["message_format"] == "image_forward":
                 self._delivery(row)

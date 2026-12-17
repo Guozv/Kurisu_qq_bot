@@ -872,7 +872,7 @@ class HltvClient:
         """Read one named HLTV page (ranking, search, profile) outside the match path."""
         parts = _parts(url, relative=False)
         if parts is None or not parts.path.startswith(
-                ("/ranking", "/search", "/player/", "/team/", "/stats/", "/events")):
+                ("/ranking", "/search", "/player/", "/team/", "/stats/", "/events", "/news/")):
             raise HltvError("invalid")
         if self.transport is not None:
             return await self._download_http(url)

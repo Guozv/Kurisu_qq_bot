@@ -94,6 +94,13 @@ class Router:
         self.cs = CsResults(settings, db)
         self.chat = ChatService(settings, db, self.llm, cs=self.cs,
                                 hltv_mcp=hltv_tools(settings, self.cs))
+        self.cs.top20.llm_getter = lambda: (
+            self.chat.gpt_llm
+            if self.chat.gpt_llm is not None
+            and getattr(self.chat.gpt_llm, "configured", False)
+            and self.db.get_state("features", "gpt", getattr(self.settings, "chatgpt_chat_enabled", True))
+            else self.llm
+        )
         self.reminders = ReminderService(settings, db, self.llm)
         self.steam = SteamService(settings, db)
         self.bili = BiliJobs(settings, db)

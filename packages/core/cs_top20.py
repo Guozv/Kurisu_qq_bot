@@ -314,6 +314,47 @@ class CsTop20Service:
             )
             return bool(changed)
 
+    def subscribe_groups(self, group_ids) -> dict:
+        unique_groups = list(dict.fromkeys(group_ids))
+        if not unique_groups or not all(_identifier(gid) for gid in unique_groups):
+            raise ValueError("请填写有效的 QQ 群号。")
+        now = self.clock()
+        with self.db.transaction() as conn:
+            allowed = self._allowed_groups(conn)
+            if any(gid not in allowed for gid in unique_groups):
+                raise ValueError("群号不在允许名单中。")
+            added = 0
+            existing = 0
+            for gid in unique_groups:
+                if conn.execute(
+                    "INSERT OR IGNORE INTO cs_top20_subscriptions VALUES(?,?)",
+                    (gid, now),
+                ).rowcount:
+                    added += 1
+                else:
+                    existing += 1
+            return {"added": added, "existing": existing, "groups": unique_groups}
+
+    def unsubscribe_groups(self, group_ids) -> dict:
+        unique_groups = list(dict.fromkeys(group_ids))
+        if not unique_groups or not all(_identifier(gid) for gid in unique_groups):
+            raise ValueError("请填写有效的 QQ 群号。")
+        with self.db.transaction() as conn:
+            removed = 0
+            missing = 0
+            for gid in unique_groups:
+                changed = conn.execute("DELETE FROM cs_top20_subscriptions WHERE group_id=?", (gid,)).rowcount
+                conn.execute(
+                    "UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? "
+                    "AND dedupe_key LIKE 'cs:top20:%' AND status='pending'",
+                    (gid,),
+                )
+                if changed:
+                    removed += 1
+                else:
+                    missing += 1
+            return {"removed": removed, "missing": missing, "groups": unique_groups}
+
     def unsubscribe_group(self, group_id: int, conn=None) -> None:
         if conn is None:
             with self.db.transaction() as tx:

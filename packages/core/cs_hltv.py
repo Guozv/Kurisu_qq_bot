@@ -122,6 +122,20 @@ class HltvMatch:
     veto: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class HltvEvent:
+    """One HLTV Big Event or featured ongoing tournament."""
+
+    event_id: int
+    name: str
+    url: str
+    start_at: float | None = None
+    end_at: float | None = None
+    location: str = ""
+    prize: str = ""
+    ongoing: bool = False
+
+
 def _parts(value: str, *, relative: bool):
     if not isinstance(value, str) or not 1 <= len(value) <= 1024 or re.search(r"[\x00-\x20\x7f\\]", value):
         return None
@@ -709,6 +723,79 @@ def parse_hltv_map_stats(html: bytes | str, *, match_id=None, team_ids=None, sco
     return _players(soup, actual_ids, (first[1], second[1]))
 
 
+def _event_timestamps(anchor: Tag) -> tuple[float | None, float | None]:
+    stamps = [ts for span in anchor.select("[data-unix]") if (ts := _timestamp(span.get("data-unix"))) is not None]
+    start_at = stamps[0] if stamps else None
+    end_at = stamps[1] if len(stamps) >= 2 else start_at
+    return start_at, end_at
+
+
+def _is_non_match_event(name: str, url: str, teams_text: str = "") -> bool:
+    return ("hltv awards" in name.casefold()
+            or "/hltv-awards" in url.casefold()
+            or teams_text.strip() == "-")
+
+
+def parse_hltv_big_events(html: bytes | str) -> tuple[HltvEvent, ...]:
+    """Parse featured ongoing and upcoming HLTV Big Events from /events HTML."""
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.select_one(".events-page, .big-events, .ongoing-events-holder") is None:
+        raise HltvError("invalid")
+    seen: dict[int, HltvEvent] = {}
+
+    for anchor in soup.select("#FEATURED a.ongoing-event[href]"):
+        link = _source_link(anchor.get("href"), "event")
+        if link is None:
+            continue
+        event_id, url = link
+        name = _text(anchor.select_one(".event-name-small .text-ellipsis, .event-name-small, .event-name"), 120)
+        if not name:
+            img = anchor.select_one("img[alt], img[title]")
+            if img is not None:
+                name = _clean(img.get("alt") or img.get("title"), 120)
+        if not name or _is_non_match_event(name, url) or event_id in seen:
+            continue
+        start_at, end_at = _event_timestamps(anchor)
+        location = _text(anchor.select_one(".big-event-location, .location-span"), 80)
+        if location.casefold() in _INVALID_TEXT:
+            location = ""
+        seen[event_id] = HltvEvent(
+            event_id=event_id, name=name, url=url,
+            start_at=start_at, end_at=end_at, location=location, ongoing=True,
+        )
+
+    for anchor in soup.select(".big-events a.big-event[href], .big-events a[href]"):
+        link = _source_link(anchor.get("href"), "event")
+        if link is None or link[0] in seen:
+            continue
+        event_id, url = link
+        name = _text(anchor.select_one(".big-event-name"), 120)
+        if not name:
+            continue
+        prize, teams_val = "", ""
+        for val_node, desc_node in zip(anchor.select(".col-value"), anchor.select(".col-desc"), strict=False):
+            desc = _text(desc_node, 80).casefold()
+            val = _text(val_node, 60)
+            if desc.startswith("prize"):
+                if val.casefold() not in _INVALID_TEXT and val.casefold() != "other":
+                    prize = val
+            elif desc.startswith("teams"):
+                teams_val = val
+        if _is_non_match_event(name, url, teams_val):
+            continue
+        location = _text(anchor.select_one(".big-event-location"), 80)
+        if location.casefold() in _INVALID_TEXT:
+            location = ""
+        start_at, end_at = _event_timestamps(anchor)
+        seen[event_id] = HltvEvent(
+            event_id=event_id, name=name, url=url,
+            start_at=start_at, end_at=end_at, location=location, prize=prize, ongoing=False,
+        )
+
+    ordered = sorted(seen.values(), key=lambda ev: (not ev.ongoing, ev.start_at is None, ev.start_at or 0.0, ev.event_id))
+    return tuple(ordered[:100])
+
+
 def _retry_after(value: str | None) -> float | None:
     if not value or len(value) > 96:
         return None
@@ -869,6 +956,10 @@ class HltvClient:
     async def list_results(self) -> tuple[HltvCandidate, ...]:
         html = await self._download(HLTV_ORIGIN + "/results")
         return await asyncio.to_thread(parse_hltv_list, html, results=True)
+
+    async def list_big_events(self) -> tuple[HltvEvent, ...]:
+        html = await self.fetch(HLTV_ORIGIN + "/events")
+        return await asyncio.to_thread(parse_hltv_big_events, html)
 
     async def fetch(self, url: str) -> bytes:
         """Read one named HLTV page (ranking, search, profile) outside the match path."""

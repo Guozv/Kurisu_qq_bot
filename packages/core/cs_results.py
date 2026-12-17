@@ -31,6 +31,7 @@ CHAT_STAGE_HORIZON = 48 * 3600
 STAGE_CONCURRENCY = 3
 VETO_WINDOW = 900
 CHAT_SCHEDULE_LIMIT = 400
+BIG_EVENTS_CACHE_SECONDS = 300
 _LOG = logging.getLogger(__name__)
 
 
@@ -215,6 +216,7 @@ class CsResults:
         self.detailed = bool(getattr(self.source, "solver", ""))
         self.lock = asyncio.Lock()
         self._stage_cache = {}
+        self._big_events_cache = None
         self.db.execute_script(SCHEMA)
         self.top20 = CsTop20Service(settings, db, source=self.source, clock=clock)
 
@@ -228,6 +230,55 @@ class CsResults:
     def _rules(self, conn):
         allowed = self._allowed_groups(conn)
         return [dict(row) for row in conn.execute("SELECT * FROM cs_subscriptions") if row["group_id"] in allowed]
+
+    def _subscriber_groups(self, conn) -> list[int]:
+        allowed = self._allowed_groups(conn)
+        row = conn.execute(
+            "SELECT value FROM state WHERE namespace='cs' AND key='subscriber_groups'"
+        ).fetchone()
+        if row is not None:
+            try:
+                values = json.loads(row[0])
+            except (TypeError, ValueError):
+                values = []
+            if not isinstance(values, list):
+                values = []
+            return sorted({g for g in values if _identifier(g) and g in allowed})
+        groups = {row["group_id"] for row in conn.execute("SELECT DISTINCT group_id FROM cs_subscriptions")}
+        try:
+            groups.update(row["group_id"] for row in conn.execute("SELECT DISTINCT group_id FROM cs_top20_subscriptions"))
+        except sqlite3.OperationalError:
+            pass
+        return sorted(groups & allowed)
+
+    def subscriber_groups(self) -> list[int]:
+        with closing(self.db.connect()) as conn:
+            return self._subscriber_groups(conn)
+
+    def add_subscriber_group(self, group_id: int) -> bool:
+        if not _identifier(group_id):
+            raise ValueError("请填写有效的 QQ 群号。")
+        with self.db.transaction() as conn:
+            if group_id not in self._allowed_groups(conn):
+                raise ValueError("群号不在允许名单中。")
+            groups = set(self._subscriber_groups(conn))
+            added = group_id not in groups
+            groups.add(group_id)
+            conn.execute("INSERT OR REPLACE INTO state VALUES ('cs','subscriber_groups',?)",
+                         (_json(sorted(groups)),))
+            return added
+
+    def remove_subscriber_group(self, group_id: int) -> bool:
+        if not _identifier(group_id):
+            raise ValueError("请填写有效的 QQ 群号。")
+        with self.db.transaction() as conn:
+            groups = set(self._subscriber_groups(conn))
+            if group_id not in groups:
+                return False
+            groups.discard(group_id)
+            conn.execute("INSERT OR REPLACE INTO state VALUES ('cs','subscriber_groups',?)",
+                         (_json(sorted(groups)),))
+            return True
 
     def subscribe(self, group_id, kind, source_id):
         if not _identifier(group_id) or not _identifier(source_id) or kind not in {"team", "event"}:
@@ -245,6 +296,50 @@ class CsResults:
             return bool(conn.execute("DELETE FROM cs_subscriptions WHERE group_id=? AND kind=? AND source_id=?",
                                      (group_id, kind, source_id)).rowcount)
 
+    def subscribe_groups(self, group_ids, kind, source_ids) -> dict:
+        unique_groups = list(dict.fromkeys(group_ids))
+        unique_sources = list(dict.fromkeys(source_ids))
+        if (kind not in {"team", "event"} or not unique_groups or not unique_sources
+                or not all(_identifier(gid) for gid in unique_groups)
+                or not all(_identifier(sid) for sid in unique_sources)):
+            raise ValueError("无效的赛事订阅。")
+        now = self.clock()
+        with self.db.transaction() as conn:
+            allowed = self._allowed_groups(conn)
+            if any(gid not in allowed for gid in unique_groups):
+                raise ValueError("群号不在允许名单中。")
+            added = 0
+            existing = 0
+            for gid in unique_groups:
+                for sid in unique_sources:
+                    if conn.execute("INSERT OR IGNORE INTO cs_subscriptions VALUES(?,?,?,?)",
+                                    (gid, kind, sid, now)).rowcount:
+                        added += 1
+                    else:
+                        existing += 1
+            return {"added": added, "existing": existing,
+                    "groups": unique_groups, "sources": unique_sources}
+
+    def unsubscribe_groups(self, group_ids, kind, source_ids) -> dict:
+        unique_groups = list(dict.fromkeys(group_ids))
+        unique_sources = list(dict.fromkeys(source_ids))
+        if (kind not in {"team", "event"} or not unique_groups or not unique_sources
+                or not all(_identifier(gid) for gid in unique_groups)
+                or not all(_identifier(sid) for sid in unique_sources)):
+            raise ValueError("无效的赛事订阅。")
+        with self.db.transaction() as conn:
+            removed = 0
+            missing = 0
+            for gid in unique_groups:
+                for sid in unique_sources:
+                    if conn.execute("DELETE FROM cs_subscriptions WHERE group_id=? AND kind=? AND source_id=?",
+                                    (gid, kind, sid)).rowcount:
+                        removed += 1
+                    else:
+                        missing += 1
+            return {"removed": removed, "missing": missing,
+                    "groups": unique_groups, "sources": unique_sources}
+
     def unsubscribe_group(self, group_id, conn=None):
         if conn is None:
             with self.db.transaction() as tx:
@@ -252,6 +347,18 @@ class CsResults:
         conn.execute("DELETE FROM cs_subscriptions WHERE group_id=?", (group_id,))
         conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? "
                      "AND dedupe_key LIKE 'cs:%' AND status='pending'", (group_id,))
+        row = conn.execute(
+            "SELECT value FROM state WHERE namespace='cs' AND key='subscriber_groups'"
+        ).fetchone()
+        if row is not None:
+            try:
+                values = json.loads(row[0])
+            except (TypeError, ValueError):
+                values = []
+            if isinstance(values, list):
+                updated = sorted({g for g in values if _identifier(g) and g != group_id})
+                conn.execute("INSERT OR REPLACE INTO state VALUES ('cs','subscriber_groups',?)",
+                             (_json(updated),))
         self.top20.unsubscribe_group(group_id, conn)
 
     def subscriptions(self, group_id=None):
@@ -260,17 +367,28 @@ class CsResults:
         return sorted((r for r in rules if group_id is None or r["group_id"] == group_id),
                       key=lambda r: (r["group_id"], r["kind"], r["source_id"]))
 
+    async def big_events(self, *, refresh: bool = False):
+        now = self.clock()
+        cached = self._big_events_cache
+        if not refresh and cached is not None and cached[0] > now:
+            return cached[1]
+        events = await self.source.list_big_events()
+        self._big_events_cache = (now + BIG_EVENTS_CACHE_SECONDS, events)
+        return events
+
     def status(self):
         with closing(self.db.connect()) as conn:
             rules = self._rules(conn)
             meta = _read_state(conn, "cs", "polling", {})
             enabled = self._enabled(conn)
+            sub_groups = len(self._subscriber_groups(conn))
             tracked = sum(1 for row in conn.execute("SELECT event_id,team_ids FROM cs_watches WHERE closed=0 "
                                                    "AND seen_at>=?", (self.clock() - WATCH_LIFETIME,))
                           if any(_matches_rule(rule, row["event_id"], json.loads(row["team_ids"])) for rule in rules))
         state = ("disabled" if not enabled else "idle" if not rules else
                  meta.get("state", "awaiting_first_poll"))
         return {"state": state, "tracked_matches": tracked, "subscriptions": len(rules),
+                "subscriber_groups": sub_groups,
                 "last_success_at": meta.get("last_success_at"), "retry_at": meta.get("retry_at")}
 
     async def _stage(self, url, now):

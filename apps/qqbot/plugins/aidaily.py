@@ -9,8 +9,19 @@ GUIDE = """AI 日报 · 仅限主人私聊
 #feature aidaily on 开启每天上午推送，off 关闭。"""
 
 
+def _daily_llm(app):
+    gpt_llm = getattr(getattr(app, "chat", None), "gpt_llm", None)
+    if (
+        gpt_llm is not None
+        and getattr(gpt_llm, "configured", False)
+        and app.db.get_state("features", "gpt", getattr(app.settings, "chatgpt_chat_enabled", True))
+    ):
+        return gpt_llm
+    return app.llm
+
+
 def _digest(app):
-    return DailyDigest(app.settings, app.db, app.llm)
+    return DailyDigest(app.settings, app.db, _daily_llm(app))
 
 
 async def handle(ctx, command, argument):

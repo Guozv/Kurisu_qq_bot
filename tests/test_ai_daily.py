@@ -387,3 +387,79 @@ async def test_owner_private_command_permissions_and_cache_only_reads(app):
     assert "已关闭" in await bot.handle(replace(command, text="#AI日报 详细"))
     assert "已开启" in await bot.handle(replace(command, text="#feature aidaily on"))
     app.llm.complete.assert_awaited_once()
+
+
+async def test_aidaily_plugin_uses_gpt_when_configured_and_allows_longer_summaries(app):
+    from apps.qqbot.plugins.aidaily import _digest
+
+    bot = Router(app.s, app.db, llm=app.llm)
+    gpt_stub = SimpleNamespace(configured=True, complete=AsyncMock())
+    bot.chat.gpt_llm = gpt_stub
+
+    # Uses GPT when configured and features:gpt is enabled.
+    app.db.set_state("features", "gpt", True)
+    assert _digest(bot).llm is gpt_stub
+
+    # Falls back to default DeepSeek llm when feature is disabled or GPT is unconfigured.
+    app.db.set_state("features", "gpt", False)
+    assert _digest(bot).llm is bot.llm
+    app.db.set_state("features", "gpt", True)
+    gpt_stub.configured = False
+    assert _digest(bot).llm is bot.llm
+    gpt_stub.configured = True
+
+    # Longer brief (~60 chars), detail (~320 chars), comment (~160 chars) are accepted and render under QQ limits.
+    long_brief = "OpenAI 今日正式向全量开发者开放新一代推理模型与实时调试工作流" * 1 + "，并将单次工具调用上下文窗口扩大至 128K。"
+    long_detail = (
+        "新版本在底层调度上把多步工具调用与结构化校验拆分到独立执行队列中，显著降低了长链路任务在高并发场景下的超时率。"
+        "官方基准显示，典型代码重构与多文档摘要场景的端到端延迟下降约三成，同时在工具参数校验失败时支持就地局部重试而不丢失前序状态。"
+        "此次更新还针对跨仓库检索和大规模上下文增量缓存做了内存隔离优化，避免了旧版在多线程协同生成时偶发的状态污染或重复拉取问题。"
+        "不过当前免费层与低阶套餐仍限制并发任务数量，部分旧版 SDK 协议头也需要手动升级兼容，生产迁移前建议先压测配额消耗与账单上限。"
+    )
+    long_comment = (
+        "把长链路校验拆成独立状态机确实比盲目堆上下文稳得多，尤其对工程落地最头疼的中途断链很有帮助；"
+        "但免费层和低阶套餐的并发配额依旧收得很紧，真要放进团队生产流水线里，还得先把限流与兜底降级策略跑通再切流量。"
+    )
+    assert 40 <= len(long_brief) <= 180
+    assert 200 <= len(long_detail) <= 900
+    assert 100 <= len(long_comment) <= 320
+
+    doc = {
+        "items": [
+            {
+                "id": i,
+                "category": "开发",
+                "title": f"重点更新条目 {i}：推理调度器全面升级并扩展开发者上下文能力",
+                "brief": long_brief if i == 1 else f"第 {i} 条摘要聚焦核心架构调整与近期发布的时间线细节说明。",
+                "detail": long_detail,
+            }
+            for i in range(1, 13)
+        ],
+        "pick": 1,
+        "comment": long_comment,
+    }
+    gpt_stub.complete.return_value = json.dumps(doc, ensure_ascii=False)
+    issue = await generate(_digest(bot).llm, edition())
+    brief_text, forward = issue.render()
+    assert long_brief in brief_text
+    assert long_comment in brief_text
+    assert len(brief_text) < 3500
+    assert all(len(node) < 3500 for node in forward["nodes"])
+
+    # Outputs exceeding updated limits still fail validation.
+    over_doc = {
+        "items": [
+            {
+                "id": 1,
+                "category": "开发",
+                "title": "过长测试",
+                "brief": "简" * 181,
+                "detail": long_detail,
+            }
+        ],
+        "pick": 1,
+        "comment": long_comment,
+    }
+    gpt_stub.complete.side_effect = [json.dumps(over_doc, ensure_ascii=False), LLMUnavailable("stop")]
+    with pytest.raises(InvalidIssue):
+        await generate(_digest(bot).llm, edition(1))

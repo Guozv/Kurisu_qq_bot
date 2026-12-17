@@ -98,7 +98,7 @@ def _news(page, channel, day):
                 break
         for tag in block.select("h3, button, svg, script, style, a"):
             tag.decompose()
-        text = _clean(block.get_text(" ", strip=True).removesuffix("来源"), 650)
+        text = _clean(block.get_text(" ", strip=True).removesuffix("来源"), 1600)
         if text:
             rows.append(Story(CHANNELS[channel], title, text, url, related=related))
     return rows
@@ -118,7 +118,7 @@ def _papers(body, day):
             published = date.fromisoformat(str(paper.get("publishedAt"))[:10])
         except ValueError:
             continue
-        title, text = _clean(paper.get("title"), 200), _clean(paper.get("summary"), 1200)
+        title, text = _clean(paper.get("title"), 200), _clean(paper.get("summary"), 1800)
         if day - WEEK <= published <= day and title and text:
             rows.append(Story("论文", title, text, f"https://arxiv.org/abs/{pid}", published.isoformat()))
     return rows

@@ -17,8 +17,8 @@ PROMPT = """你是给开发者写中文 AI 日报的技术编辑。只根据本�
 先在心里选齐条目并按重要性排序。新闻和论文候选充足时必须选满12条。其中尽量包含两条 section 为论文的近一周研究，以大模型、搜索、编程为先，不要只选新闻中的论文报道。
 只返回一个 JSON 对象，格式如下
 {"items":[{"rank":1,"id":1,"category":"开发","title":"简洁具体的标题","brief":"一句话点名对象及变化","detail":"两句背景和影响"}],"pick":1,"comment":"红莉栖的短评"}
-rank 从 1 逐个编号到目标条数，id 是原候选的整数编号。category 只能选模型、开发、开源、产品、行业、论文、技术。section 为论文的标为论文，其他研究标为技术。标题短而明确。brief 是正文第一句，约 30 字，点名具体对象和变化，不要用代词起头。detail 只写接下来的两句，每句约 30 个汉字，一句核心细节，一句影响或限制，不重复 brief，不需要写全所有数据。三句合计含英文和标点约 120 字，最多 160 字。每段信息密度要高，但不要堆术语，没证据的内容省掉。不要复述来源的整段文字。
-pick 为你挑选的前五条之一的候选 id。comment 是牧濑红莉栖本人对该条的判断，约 35～65 字，有技术观点，像对熟人说话，别编亲测经历。短评需针对有依据的细节，不把特定评测当成普遍规律。只写一次点评。所有字段都用纯文本，不写编号、标签、链接、来源脚注、Markdown 或 QQ 控制标记。"""
+rank 从 1 逐个编号到目标条数，id 是原候选的整数编号。category 只能选模型、开发、开源、产品、行业、论文、技术。section 为论文的标为论文，其他研究标为技术。标题短而明确。brief 是正文第一句（同时用于速览），约 40～65 字，直接点名具体对象、核心动作和最关键的变化或数据，不要用代词起头。detail 写 3～5 句扎实详细的中文展开，总计约 200～340 字（最多 600 字），不重复 brief：先讲清核心技术机制、版本亮点、关键指标或论文方法，再说明适用范围、背景对比、实际工程影响或限制边界；有依据的关键数字、日期和版本尽量保留，没证据的内容省掉，不要复述来源的整段文字。
+pick 为你挑选的前五条之一的候选 id。comment 是牧濑红莉栖本人对该条的深度短评，约 100～180 字，有清晰的技术判断、工程/行业权衡与落地看点，像对熟人说话，别编亲测经历。短评需针对有依据的细节，不把特定评测当成普遍规律。只写一次点评。所有字段都用纯文本，不写编号、标签、链接、来源脚注、Markdown（如 **、- 等符号）或 QQ 控制标记。"""
 
 
 class InvalidIssue(ValueError):
@@ -92,7 +92,7 @@ def _parse(raw, edition):
         if type(idx) is not int or not 1 <= idx <= len(edition.stories) or idx in indexes:
             raise InvalidIssue("编号无效或重复")
         original = edition.stories[idx - 1]
-        title = _text(entry.get("title"), 72)
+        title = _text(entry.get("title"), 100)
         url = canonical_url(original.url)
         if title.casefold() in titles or url in urls:
             raise InvalidIssue("重复条目")
@@ -101,8 +101,8 @@ def _parse(raw, edition):
             category = "技术"
         if category not in LABELS:
             raise InvalidIssue("类别不符")
-        brief = _text(entry.get("brief"), 100)
-        detail = _text(entry.get("detail"), 360, 38)
+        brief = _text(entry.get("brief"), 180)
+        detail = _text(entry.get("detail"), 900, 38)
         items.append(Item(category, title, brief, detail, original.url, original.paper_date))
         indexes.append(idx)
         titles.add(title.casefold())
@@ -113,7 +113,7 @@ def _parse(raw, edition):
     if pick not in indexes[:5]:
         raise InvalidIssue("点评应引用前五条中的候选 id")
     return Issue(edition.day.isoformat(), tuple(items), indexes.index(pick),
-                 _text(doc.get("comment"), 130), edition.stories[pick - 1].related)
+                 _text(doc.get("comment"), 320), edition.stories[pick - 1].related)
 
 
 async def generate(llm, edition: Edition, previous=(), *, attempts=2):
@@ -130,10 +130,10 @@ async def generate(llm, edition: Edition, previous=(), *, attempts=2):
     best = None
     for _ in range(attempts):
         try:
-            async with asyncio.timeout(105):
+            async with asyncio.timeout(180):
                 raw = await llm.complete([{"role": "system", "content": PROMPT + quota + guidance},
                                           {"role": "user", "content": data}],
-                                         max_tokens=5400, temperature=.25, thinking="disabled")
+                                         max_tokens=8192, temperature=.25, thinking="disabled")
             issue = _parse(raw, edition)
             if len(issue.items) == target and (not papers or any(s.paper_date for s in issue.items)):
                 return issue

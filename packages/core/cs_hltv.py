@@ -723,6 +723,9 @@ def _retry_after(value: str | None) -> float | None:
         return None
 
 
+_FETCH_PATHS = ("/ranking", "/search", "/player/", "/team/", "/stats/", "/events", "/news/")
+
+
 class HltvClient:
     def __init__(self, settings=None, *, transport=None, browser=None, solver=None, solver_transport=None):
         # Settings is accepted for the same construction pattern as other sources.
@@ -799,8 +802,7 @@ class HltvClient:
                                                   allow_redirects=redirects) as response:
                     if redirects:
                         landed = _parts(str(response.url), relative=False)
-                        if landed is None or not landed.path.startswith(
-                                ("/ranking", "/search", "/player/", "/team/", "/stats/", "/events")):
+                        if landed is None or not landed.path.startswith(_FETCH_PATHS):
                             raise HltvError("invalid")
                     status = response.status_code
                     if status in (401, 403) or response.headers.get("cf-mitigated", "").casefold() == "challenge":
@@ -871,8 +873,7 @@ class HltvClient:
     async def fetch(self, url: str) -> bytes:
         """Read one named HLTV page (ranking, search, profile) outside the match path."""
         parts = _parts(url, relative=False)
-        if parts is None or not parts.path.startswith(
-                ("/ranking", "/search", "/player/", "/team/", "/stats/", "/events", "/news/")):
+        if parts is None or not parts.path.startswith(_FETCH_PATHS):
             raise HltvError("invalid")
         if self.transport is not None:
             return await self._download_http(url)

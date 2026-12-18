@@ -36,9 +36,10 @@ _JUDGE_PROMPTS = {
         "判断时同时看上面近期群聊讨论整体和最新一条消息。你的发言会作为普通群消息直接发在群里，不引用也不 @ 任何人。\n"
         "适合发言（REPLY）：\n"
         "- 群友在聊明显与你、AI、科学、游戏、CS、编程或需要解答的问题相关，且话题开放、你接话或对整段讨论发表简短评论会很自然。\n"
+        "- 若最新消息附带了值得讨论的截图/照片（如成绩、战绩、有趣资讯），或大家正在围观近期刚发的 `[图片]` 且你有实质内容可评，也可 REPLY。\n"
         "不适合发言（SKIP）：\n"
         "- 两三个人明显在点对点沟通私事，或拿不准是否该插嘴。\n"
-        "- 整段上下文加最新消息只是纯水群敷衍词（如单发 6、+1、嗯、哦、？）、命令刷屏，或你自己刚连着发过言且没人继续。\n"
+        "- 孤立无意义的表情包连发、整段上下文加最新消息只是纯水群敷衍词（如单发 6、+1、嗯、哦、？）、命令刷屏，或你自己刚连着发过言且没人继续。\n"
         "拿不准时选择 SKIP。严格只输出一个英文单词：REPLY 或 SKIP。"
     ),
     "normal": (
@@ -47,22 +48,23 @@ _JUDGE_PROMPTS = {
         "适合发言（REPLY）：\n"
         "- 群友正在聊游戏、赛事、AI/技术、课程/考试/实习/日常趣事、八卦吐槽，或提出了有意思的观点/问题/玩笑；\n"
         "- 就算最新那句只是很短的附和或感叹（如“牛逼”“羡慕”“真的假的”“确实”），只要上面紧挨着的讨论本身有梗、有趣或有槽可吐，你就可以顺着整段讨论直接发一句评论或接话；\n"
+        "- 群友发了一张有内容/有梗的图片或截图（游戏战绩、成绩单、聊天梗图、网页报错、日常照片等），或者上面近期消息里刚出现了 `[图片]` 且后面有人接「牛逼/羡慕/真的假的」在讨论它（生成回复时会自动加载那张图片），都适合顺势看图评一句；\n"
         "- 哪怕主要是两三个群友在来回聊、用了“你/他”，只要是群内公开闲聊（不是私事交接），你能用红莉栖的口吻自然点评、吐槽、追问或附和一句，就可以 REPLY。\n"
         "不适合发言（SKIP）：\n"
-        "- 前后都没有实际话题、只有极短无信息量的敷衍字符（如单发 6、+1、嗯、哦、好、？、。）；\n"
+        "- 前后都没有实际话题、只有极短无信息量的敷衍字符（如单发 6、+1、嗯、哦、好、？、。），或毫无信息量/无聊刷屏的孤立小表情包；\n"
         "- 明确点名某人办理私事（转钱、约线下碰头、发通知确认、抢红包口令等）；\n"
         "- 指令刷屏、完全看不懂的残缺碎片，或你自己刚连续发言且群友还没推进新话头。\n"
-        "注意：系统已另行控制冷却时间，只要冷却已过且群里又有新话头或新讨论，不必因很久前发过言而刻意沉默；觉得真人看一眼多半会顺口搭腔或吐槽一句时就 REPLY。\n"
+        "注意：系统已另行控制冷却时间，只要冷却已过且群里又有新话头或新图片，不必因很久前发过言而刻意沉默；觉得真人看一眼多半会顺口搭腔或吐槽一句时就 REPLY。\n"
         "严格只输出一个英文单词：REPLY 或 SKIP，不要输出任何其他解释。"
     ),
     "high": (
         "你是 QQ 群里非常活跃的群友「牧濑红莉栖」。当前没有人直接 @ 你，但该群已开启【高频积极】自动发言模式，请你多结合上面的近期群聊讨论找机会自然插话或发表评论。\n"
         "你的发言会作为普通群消息直接发到群里，不会引用也不 @ 任何人。\n"
         "适合发言（REPLY）：\n"
-        "- 只要上面的近期讨论或最新消息带有话题、情绪、吐槽、玩梗、讨论、分享或疑问，即使最新一句很短（如“确实”“牛逼”“哈哈”），只要上面正在聊的内容能让你用红莉栖人设自然评论、调侃或反问一句，都优先选择 REPLY。\n"
+        "- 只要上面的近期讨论或最新消息带有话题、情绪、吐槽、玩梗、讨论、分享或疑问，哪怕只是发了一张有趣的截图/梗图/照片（包括前面刚发了 `[图片]` 后面大家在议论），只要能让你用红莉栖人设自然评论、调侃或反问一句，都优先选择 REPLY。\n"
         "- 即使只有两人在公开互怼或聊日常，只要不涉及具体两人的私下事务，也尽量积极搭腔或评一句。\n"
         "仅以下情况选择 SKIP：\n"
-        "- 上下文和最新消息加起来完全没有可聊话题，只是孤立的敷衍词或标点（6、+1、嗯、哦、？、。）；\n"
+        "- 孤立无趣的小表情包刷屏，或上下文和最新消息加起来完全没有可聊话题、只是孤立敷衍词或标点（6、+1、嗯、哦、？、。）；\n"
         "- 明确的一对一私务/转账/约时间或指令刷屏；\n"
         "- 群里最新几句全是你自己连续刷屏、完全没别人开口。\n"
         "除上述明显不合适场景外，优先选择 REPLY。严格只输出一个英文单词：REPLY 或 SKIP。"
@@ -252,7 +254,14 @@ def format_judge_context(scope, req, group_context, timezone: str, *, profiles=N
         removed = lines.pop(0)
         total_chars -= len(removed) + 1
 
-    latest = GroupLine(req.user_id, str(req.nickname or req.user_id)[:100], req.text.strip()[:500])
+    latest_text = req.text.strip()[:500]
+    if not latest_text:
+        image_refs = tuple(
+            ref for ref in getattr(req, "attachments", ()) if getattr(ref, "kind", None) == "image"
+        )
+        if image_refs:
+            latest_text = "[表情包]" if all(getattr(ref, "sticker_hint", False) for ref in image_refs) else "[图片]"
+    latest = GroupLine(req.user_id, str(req.nickname or req.user_id)[:100], latest_text)
     latest_line = group_view.line(latest, 500)
     profile_context = ""
     if profiles is not None and scope.kind == "group":
@@ -274,7 +283,9 @@ def format_judge_context(scope, req, group_context, timezone: str, *, profiles=N
     return "\n\n".join(sections)
 
 
-async def should_auto_reply(chat, scope, req, *, group_context=None, level: str | None = None) -> bool:
+async def should_auto_reply(
+    chat, scope, req, *, group_context=None, level: str | None = None, images: tuple = ()
+) -> bool:
     """Decide whether Kurisu should chime in on an unaddressed group message."""
     active_backend = chat.backends.resolve(scope)
     resolved_level = normalize_level(level) if level is not None else ""
@@ -291,9 +302,10 @@ async def should_auto_reply(chat, scope, req, *, group_context=None, level: str 
         chat.settings.timezone,
         profiles=getattr(chat, "profiles", None),
     )
+    user_content = [{"type": "text", "text": context_text}, *images] if images else context_text
     messages = [
         {"role": "system", "content": _JUDGE_PROMPTS[resolved_level]},
-        {"role": "user", "content": context_text},
+        {"role": "user", "content": user_content},
     ]
     try:
         if active_backend == "gpt":
@@ -302,9 +314,20 @@ async def should_auto_reply(chat, scope, req, *, group_context=None, level: str 
             if chat.gpt_llm is None or not chat.gpt_llm.configured:
                 return False
             raw = await asyncio.wait_for(chat.gpt_llm.complete(messages), timeout=30.0)
-        else:
+        elif images and getattr(chat.settings, "vision_model", ""):
             raw = await asyncio.wait_for(
-                chat.llm.complete(messages, max_tokens=16, temperature=0.1, thinking="disabled"),
+                chat.llm.complete(
+                    messages,
+                    model=chat.settings.vision_model,
+                    max_tokens=16,
+                    temperature=0.1,
+                ),
+                timeout=15.0,
+            )
+        else:
+            text_messages = [messages[0], {"role": "user", "content": context_text}]
+            raw = await asyncio.wait_for(
+                chat.llm.complete(text_messages, max_tokens=16, temperature=0.1, thinking="disabled"),
                 timeout=15.0,
             )
     except (LLMUnavailable, TimeoutError, Exception) as exc:

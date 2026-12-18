@@ -24,6 +24,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.group_history import GroupContext
 from packages.core.llm import LLMUnavailable
+from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
 
 
 class FakeClock:
@@ -429,3 +430,144 @@ async def test_autoreply_owner_commands_and_cleanup(tmp_path):
     await ask("#自动回复 开启 102")
     await ask("#group remove 102")
     assert router.autoreply.enabled(102) is False
+
+
+async def test_autoreply_pure_image_multimodal_and_prefetched_reuse(tmp_path):
+    clock = FakeClock()
+    seen_calls = []
+
+    def gpt_fn(messages, **kwargs):
+        seen_calls.append((messages, kwargs))
+        if len(seen_calls) == 1:
+            return "REPLY"
+        return "这截图数据挺离谱的。"
+
+    router, _, _ = _make_router(
+        tmp_path,
+        gpt_complete=gpt_fn,
+        history_messages=(
+            {"message_id": "29", "speaker_id": 201, "speaker_name": "Alice", "text": "刚出分了", "time": 1797000000},
+        ),
+    )
+    router.autoreply = AutoReplyStore(router.settings, router.db, clock=clock)
+    router.autoreply.set_enabled(101, True)
+    router.chat.backends.set_group(101, "gpt")
+
+    img_ref = MediaRef("image", url="https://gchat.qpic.cn/score.png")
+    fake_img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    router.chat.media.prepare = AsyncMock(return_value=PreparedMedia(images=(fake_img,)))
+
+    req = Request(
+        800,
+        202,
+        "group",
+        101,
+        "",
+        addressed=False,
+        nickname="Bob",
+        message_id=31,
+        message_time=1797000020,
+        attachments=(img_ref,),
+    )
+
+    # Disabled multimodal rejects pure image cleanly
+    router.db.set_state("features", "multimodal", False)
+    assert router._auto_reply_eligible(req) is False
+    assert await router.handle(req) is None
+    assert router.chat.media.prepare.await_count == 0
+
+    router.db.set_state("features", "multimodal", True)
+    sent_payloads = []
+
+    async def fake_send(message, **kwargs):
+        sent_payloads.append((message.extract_plain_text(), kwargs))
+        return {"message_id": 7010}
+
+    report = await router.handle(req, send=fake_send)
+    assert report is not None and report.state == "sent"
+    assert sent_payloads == [("这截图数据挺离谱的。", {"reply_message": False, "at_sender": False})]
+    # Pre-judge image download was reused for generation without downloading twice
+    assert router.chat.media.prepare.await_count == 1
+    assert len(seen_calls) == 2
+    judge_content = seen_calls[0][0][1]["content"]
+    assert isinstance(judge_content, list)
+    assert "[图片]" in judge_content[0]["text"]
+    assert judge_content[1] == fake_img
+    gen_last_user = next(m for m in reversed(seen_calls[1][0]) if m["role"] == "user")
+    assert isinstance(gen_last_user["content"], list) and fake_img in gen_last_user["content"]
+
+    # Download failure on pure image aborts before judge LLM
+    clock.advance(100)
+    router.chat.media.prepare = AsyncMock(side_effect=MediaUnavailable("fail"))
+    req2 = Request(800, 202, "group", 101, "", addressed=False, nickname="Bob", message_id=32, attachments=(img_ref,))
+    assert await router.handle(req2) is None
+    assert len(seen_calls) == 2
+
+
+async def test_autoreply_scheme_b_recent_group_images_and_deepseek_vision_judge(tmp_path):
+    clock = FakeClock()
+    seen_calls = []
+
+    def gpt_fn(messages, **kwargs):
+        seen_calls.append((messages, kwargs))
+        if len(seen_calls) == 1:
+            return "REPLY"
+        return "这图看着确实离谱。"
+
+    router, db, _ = _make_router(tmp_path, gpt_complete=gpt_fn)
+    router.autoreply = AutoReplyStore(router.settings, router.db, clock=clock)
+    router.autoreply.set_enabled(101, True)
+    router.chat.backends.set_group(101, "gpt")
+
+    stale_ref = MediaRef("image", url="https://gchat.qpic.cn/stale.png")
+    fresh_ref = MediaRef("image", url="https://gchat.qpic.cn/fresh.png")
+    sticker_ref = MediaRef("image", url="https://gchat.qpic.cn/sticker.png", sticker_hint=True)
+    ctx = GroupContext(
+        "800:group:101",
+        messages=(
+            {"message_id": "39", "speaker_id": 201, "speaker_name": "Alice", "text": "旧图 [图片]", "time": 1000.0},
+            {"message_id": "40", "speaker_id": 201, "speaker_name": "Alice", "text": "刚出分的图 [图片]", "time": 1950.0},
+            {"message_id": "41", "speaker_id": 203, "speaker_name": "Charlie", "text": "[图片]", "time": 1970.0},
+        ),
+        as_of=2000.0,
+        recent_images=(
+            {"message_id": "39", "time": 1000.0, "speaker_id": 201, "speaker_name": "Alice", "text": "旧图 [图片]", "refs": (stale_ref,)},
+            {"message_id": "40", "time": 1950.0, "speaker_id": 201, "speaker_name": "Alice", "text": "刚出分的图 [图片]", "refs": (fresh_ref,)},
+            {"message_id": "41", "time": 1970.0, "speaker_id": 203, "speaker_name": "Charlie", "text": "[图片]", "refs": (sticker_ref,)},
+        ),
+    )
+    router.group_history = SimpleNamespace(configured=True, fetch=AsyncMock(return_value=ctx))
+    png_1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    fresh_img = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_1x1}"}}
+    router.chat.media.prepare = AsyncMock(return_value=PreparedMedia(images=(fresh_img,)))
+
+    req = Request(800, 202, "group", 101, "牛逼", addressed=False, nickname="Bob", message_id=42, message_time=2000)
+    reply = await router.handle(req)
+    assert reply == "这图看着确实离谱。"
+
+    # Only the fresh non-sticker image was downloaded after judge said REPLY
+    assert router.chat.media.prepare.await_count == 1
+    _, prepared_refs = router.chat.media.prepare.await_args.args
+    assert prepared_refs == (fresh_ref,)
+    assert len(seen_calls) == 2
+    assert isinstance(seen_calls[0][0][1]["content"], str)  # Text-only judge when current message has no image
+    gen_texts = "\n".join(m["content"] for m in seen_calls[1][0] if isinstance(m.get("content"), str))
+    assert "刚出分的图" in gen_texts
+    gen_last_user = next(m for m in reversed(seen_calls[1][0]) if m["role"] == "user")
+    assert isinstance(gen_last_user["content"], list) and fresh_img in gen_last_user["content"]
+
+    # DeepSeek vision judge uses vision_model without thinking='disabled' when images are passed
+    router.chat.backends.set_group(101, "deepseek")
+    ds_calls = []
+    router.chat.llm.complete = AsyncMock(side_effect=lambda msgs, **kw: (ds_calls.append((msgs, kw)), "REPLY")[1])
+    router.chat.settings = router.chat.settings.model_copy(update={"vision_model": "vision-x"})
+    assert await should_auto_reply(router.chat, ConversationScope(800, "group", 101), req, images=(fresh_img,)) is True
+    assert ds_calls[-1][1]["model"] == "vision-x"
+    assert "thinking" not in ds_calls[-1][1]
+
+    # Falls back to text judge if vision_model is unconfigured
+    router.chat.settings = router.chat.settings.model_copy(update={"vision_model": ""})
+    assert await should_auto_reply(router.chat, ConversationScope(800, "group", 101), req, images=(fresh_img,)) is True
+    assert ds_calls[-1][1]["thinking"] == "disabled"
+    assert isinstance(ds_calls[-1][0][1]["content"], str)
+    _ = db

@@ -155,8 +155,15 @@ class Router:
         if not self.autoreply.enabled(req.target_id):
             return False
         stripped = req.text.strip()
-        if not stripped or len(stripped) > 2000:
+        if len(stripped) > 2000:
             return False
+        if not stripped:
+            has_image = any(ref.kind == "image" for ref in req.attachments)
+            vision_on = bool(
+                self.settings.vision_enabled
+                and self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
+            )
+            return has_image and vision_on
         if split_command(stripped)[0] or stripped.startswith("/") or parse_help(stripped) is not None or retired_search_command(stripped):
             return False
         return True
@@ -220,7 +227,20 @@ class Router:
             if not self._auto_reply_eligible(req):
                 return None
             level = self.autoreply.config(req.target_id)["level"]
-            if not await should_auto_reply(self.chat, scope, req, group_context=group_context, level=level):
+            prefetched_media = None
+            judge_images = ()
+            if any(ref.kind == "image" for ref in req.attachments):
+                pre_prepared, pre_ctx, pre_refs = await self._prepare_auto_reply_media(
+                    req, scope, group_context, include_recent=False
+                )
+                if not req.text.strip() and (pre_prepared is None or not pre_prepared.images):
+                    return None
+                if pre_prepared and pre_prepared.images:
+                    prefetched_media = (pre_prepared, pre_ctx, pre_refs)
+                    judge_images = pre_prepared.images
+            if not await should_auto_reply(
+                self.chat, scope, req, group_context=group_context, level=level, images=judge_images
+            ):
                 return None
             started = time.monotonic()
             seconds = self._turn_timeout(req)
@@ -233,6 +253,7 @@ class Router:
                             defer_commit=bool(send),
                             auto_reply=True,
                             prefetched_group_context=group_context,
+                            prefetched_media=prefetched_media,
                         )
             except TimeoutError:
                 return None
@@ -429,7 +450,15 @@ class Router:
         return await self._chat_turn(req, text=text, defer_commit=defer_commit)
 
     async def _chat_turn(
-        self, req, *, text, forced_backend=None, defer_commit=False, auto_reply=False, prefetched_group_context=None
+        self,
+        req,
+        *,
+        text,
+        forced_backend=None,
+        defer_commit=False,
+        auto_reply=False,
+        prefetched_group_context=None,
+        prefetched_media=None,
     ):
         owner = req.user_id == self.settings.owner_qq
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
@@ -453,7 +482,15 @@ class Router:
                     return await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
         prepared, attachment_context = None, ""
         intent_text = text
-        if not auto_reply and (req.attachments or req.reply_message_id is not None or req.forward_ids):
+        if auto_reply:
+            if not self.db.get_state("features", "chat", self.settings.chat_enabled):
+                return None
+            prepared, attachment_context, _ = await self._prepare_auto_reply_media(
+                req, scope, prefetched_group_context, prefetched=prefetched_media, include_recent=True
+            )
+            if not text and (prepared is None or not prepared.images):
+                return None
+        elif req.attachments or req.reply_message_id is not None or req.forward_ids:
             try:
                 if forced_backend:
                     prepared, attachment_context = await self.prepare_request_media(
@@ -490,7 +527,8 @@ class Router:
             answer = await self.web.reply(text, bot_id=req.bot_id, message_id=req.message_id, **emotes)
             return self._decorate_chat(req, answer)
         try:
-            kwargs = {"attachments": req.attachments} if (not auto_reply and req.attachments) else {}
+            image_attachments = tuple(ref for ref in req.attachments if ref.kind == "image") if auto_reply else req.attachments
+            kwargs = {"attachments": image_attachments} if ((not auto_reply or prepared is not None) and image_attachments) else {}
             if req.kind == "group":
                 if prefetched_group_context is not None:
                     kwargs["group_context"] = prefetched_group_context
@@ -531,6 +569,141 @@ class Router:
                 return None
             return self.stickers.decorate(req, answer.text, answer.mood, position=answer.position, inline=answer.inline)
         return answer
+
+    async def _prepare_auto_reply_media(self, req, scope, group_context, *, prefetched=None, include_recent=True):
+        """Best-effort multimodal loading for auto-reply (current, quoted, and recent group images)."""
+        if not (
+            self.settings.vision_enabled
+            and self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
+        ):
+            return None, "", ()
+
+        max_images = max(1, self.settings.media_max_images)
+
+        def _merge(base: PreparedMedia | None, extra: PreparedMedia | None) -> PreparedMedia | None:
+            if extra is None or not extra.images:
+                return base
+            if base is None:
+                return extra
+            offset = len(base.images)
+            return PreparedMedia(
+                images=base.images + extra.images,
+                transcript=base.transcript,
+                notes=base.notes + extra.notes,
+                text_quote_only=False,
+                sticker_positions=base.sticker_positions + tuple(pos + offset for pos in extra.sticker_positions),
+            )
+
+        if prefetched is not None:
+            prepared, context, used_refs = prefetched
+            seen_refs = list(used_refs)
+        else:
+            prepared, context = None, ""
+            current_refs = tuple(ref for ref in req.attachments if ref.kind == "image")[:max_images]
+            seen_refs = list(current_refs)
+            if current_refs:
+                try:
+                    prepared = await self.chat.media.prepare(scope, current_refs)
+                except MediaUnavailable:
+                    prepared = None
+
+        if include_recent and (req.reply_message_id is not None or req.forward_ids):
+            try:
+                resolved = await self.message_images.resolve(
+                    scope,
+                    req.user_id,
+                    reply_message_id=req.reply_message_id,
+                    forward_ids=req.forward_ids,
+                )
+            except (MediaUnavailable, TimeoutError):
+                resolved = None
+            if resolved is not None:
+                resolved_images = tuple(ref for ref in resolved.refs if ref.kind == "image")
+                existing_count = len(prepared.images) if prepared else 0
+                room = max(0, max_images - existing_count)
+                chosen = tuple(ref for ref in resolved_images if ref not in seen_refs)[:room]
+                extra_prepared = None
+                if chosen:
+                    try:
+                        extra_prepared = await self.chat.media.prepare(scope, chosen)
+                    except MediaUnavailable:
+                        extra_prepared = None
+                seen_refs.extend(chosen)
+                prepared = _merge(prepared, extra_prepared)
+                if resolved.context:
+                    try:
+                        data = json.loads(resolved.context)
+                    except (TypeError, ValueError):
+                        data = {}
+                    prepared_count = len(prepared.images) if prepared else 0
+                    ref_to_num = {ref: idx + 1 for idx, ref in enumerate(seen_refs[:prepared_count])}
+                    for record in data.get("shared_message_context", []):
+                        nums = []
+                        for old_n in record.get("image_numbers", []):
+                            if 1 <= old_n <= len(resolved.refs):
+                                ref = resolved.refs[old_n - 1]
+                                mapped = ref_to_num.get(ref)
+                                if mapped and mapped not in nums:
+                                    nums.append(mapped)
+                        record["image_numbers"] = nums
+                    context = json.dumps(data, ensure_ascii=False)
+
+        if include_recent and group_context is not None and getattr(group_context, "recent_images", ()):
+            existing_count = len(prepared.images) if prepared else 0
+            recent_room = min(2, max(0, max_images - existing_count))
+            if recent_room > 0:
+                cutoff = group_context.as_of or req.message_time or time.time()
+                recent_pairs: list[tuple[dict, MediaRef]] = []
+                for entry in reversed(group_context.recent_images):
+                    if len(recent_pairs) >= recent_room:
+                        break
+                    stamp = entry.get("time")
+                    if not isinstance(stamp, (int, float)) or not -5 <= (cutoff - stamp) <= 180:
+                        continue
+                    for ref in reversed(entry.get("refs") or ()):
+                        if ref.kind != "image" or ref.sticker_hint or ref in seen_refs:
+                            continue
+                        seen_refs.append(ref)
+                        recent_pairs.append((entry, ref))
+                        if len(recent_pairs) >= recent_room:
+                            break
+                recent_pairs.reverse()
+                if recent_pairs:
+                    extra_refs = tuple(ref for _, ref in recent_pairs)
+                    try:
+                        extra_prepared = await self.chat.media.prepare(scope, extra_refs)
+                    except MediaUnavailable:
+                        extra_prepared = None
+                    if extra_prepared and extra_prepared.images:
+                        offset = len(prepared.images) if prepared else 0
+                        prepared = _merge(prepared, extra_prepared)
+                        records: list[dict] = []
+                        if context:
+                            try:
+                                records = list(json.loads(context).get("shared_message_context") or [])
+                            except (TypeError, ValueError):
+                                records = []
+                        grouped: dict[str, dict] = {}
+                        for idx, (entry, _ref) in enumerate(recent_pairs[: len(extra_prepared.images)], start=1):
+                            mid = str(entry.get("message_id") or "")
+                            num = offset + idx
+                            rec = grouped.get(mid)
+                            if rec is None:
+                                rec = {
+                                    "source": "recent_group",
+                                    "speaker_id": entry.get("speaker_id"),
+                                    "speaker_name": entry.get("speaker_name") or "",
+                                    "text": entry.get("text") or "",
+                                    "image_numbers": [num],
+                                }
+                                grouped[mid] = rec
+                                records.append(rec)
+                            else:
+                                rec["image_numbers"].append(num)
+                        if records:
+                            context = json.dumps({"shared_message_context": records}, ensure_ascii=False)
+
+        return prepared, context, tuple(seen_refs)
 
     async def prepare_request_media(self, req, scope, *, allow_api=False):
         enabled = self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)

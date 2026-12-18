@@ -361,3 +361,34 @@ def test_expired_and_unlinked_outputs_do_not_survive_the_live_lookback():
     old = transport_pair()
     assert not view.dialogue([], old, 2200, 0, as_of=2200)[0]
     assert not view.dialogue([], old[1:], 1010, 0, as_of=1010)[0]
+
+
+async def test_fetch_captures_non_bot_recent_image_refs_and_skips_bot_or_reset(tmp_path):
+    rows = [
+        message(1, user_id=901, time=900, message=[{"type": "image", "data": {"file": "reset.png"}}]),
+        message(2, user_id=901, time=910, text="#reset"),
+        message(
+            3,
+            user_id=901,
+            time=950,
+            message=[
+                {"type": "text", "data": {"text": "看战绩"}},
+                {"type": "image", "data": {"url": "https://gchat.qpic.cn/a.png"}},
+            ],
+        ),
+        message(4, user_id=800, time=960, message=[{"type": "image", "data": {"file": "bot.png"}}]),
+        message(
+            5,
+            user_id=902,
+            time=970,
+            message=[{"type": "image", "data": {"file": "meme.png", "sub_type": "1"}}],
+        ),
+    ]
+    _, db, _, client = make(tmp_path, [{"messages": rows}])
+    db.set_state("group_context_reset", SCOPE.key, {"message_id": "2", "at": 910})
+    context = await client.fetch(SCOPE, message_id=6, message_time=1000)
+    assert [item["message_id"] for item in context.recent_images] == ["3", "5"]
+    assert context.recent_images[0]["text"] == "看战绩 [图片]"
+    assert context.recent_images[0]["refs"][0].url == "https://gchat.qpic.cn/a.png"
+    assert context.recent_images[0]["refs"][0].sticker_hint is False
+    assert context.recent_images[1]["refs"][0].sticker_hint is True

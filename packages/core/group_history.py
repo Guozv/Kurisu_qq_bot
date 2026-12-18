@@ -17,6 +17,7 @@ from packages.core.search_evidence import observe
 from packages.core.chat_delivery import DeliveryLog
 from packages.core.group_context import GroupLine
 from packages.core.group_focus import has_image
+from packages.core.media import extract_media
 from packages.core.message_images import _integer, _message_id, _same_scope, _segment, _segments
 from packages.core.group_view import GroupView
 from packages.core.napcat import NapCatClient, SendRejected
@@ -31,6 +32,7 @@ class GroupContext:
     note: str = ""
     as_of: float | None = None
     verify_earlier: Callable | None = field(default=None, repr=False, compare=False)
+    recent_images: tuple[dict, ...] = field(default=(), repr=False)
 
     def validate(self, scope):
         if scope.kind != "group" or self.scope_key != scope.key:
@@ -133,10 +135,13 @@ class GroupHistoryClient:
             if not isinstance(raw, list):
                 raise ValueError("Invalid group history response")
             cutoff = _timestamp(message_time) or self.clock()
-            messages = self._parse(scope, raw, current_id, cutoff,
-                                   unanchored_neronet=neronet and anchor not in parameters)
+            messages, recent_images = self._parse_with_images(
+                scope, raw, current_id, cutoff,
+                unanchored_neronet=neronet and anchor not in parameters,
+            )
             return GroupContext(scope.key, tuple(messages), as_of=cutoff,
-                                verify_earlier=self.verify_earlier if neronet else None)
+                                verify_earlier=self.verify_earlier if neronet else None,
+                                recent_images=recent_images)
         except (TimeoutError, httpx.HTTPError, SendRejected, ValueError, TypeError, KeyError):
             return GroupContext(scope.key, note="本群近期消息暂时无法读取，本轮使用此前保存的群聊问答。",
                                 as_of=_timestamp(message_time) or self.clock())
@@ -193,8 +198,14 @@ class GroupHistoryClient:
         return result
 
     def _parse(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False):
+        return self._parse_with_images(
+            scope, raw, current_id, cutoff_time, unanchored_neronet=unanchored_neronet
+        )[0]
+
+    def _parse_with_images(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False):
         candidates = []
         seen = set()
+        image_refs_by_id: dict[str, tuple] = {}
         # Count is also checked locally when a backend ignores the requested limit.
         for message in raw[-201:]:
             if not _same_scope(message, scope):
@@ -208,7 +219,13 @@ class GroupHistoryClient:
             if "user_id" in message and _integer(message["user_id"]) != speaker_id:
                 continue
             seen.add(identifier)
-            text, mentioned, reply_id = _text(message.get("message"))
+            raw_segments = message.get("message")
+            text, mentioned, reply_id = _text(raw_segments)
+            image_refs = tuple(
+                ref for ref in extract_media(_segments(raw_segments), include_market=True) if ref.kind == "image"
+            )
+            if image_refs:
+                image_refs_by_id[identifier] = image_refs
             name = sender.get("card") or sender.get("nickname") or str(speaker_id)
             candidates.append({"message_id": identifier, "time": stamp, "speaker_id": speaker_id,
                                "speaker_name": str(name)[:100], "role": "assistant" if speaker_id == scope.bot_id else "user",
@@ -245,7 +262,20 @@ class GroupHistoryClient:
             message.pop("sequence")
             message["reply_to_speaker_id"] = authors.get(message["reply_to_message_id"])
             retained.append(message)
-        return list(reversed(retained))
+        ordered = list(reversed(retained))
+        recent_images = tuple(
+            {
+                "message_id": item["message_id"],
+                "time": item["time"],
+                "speaker_id": item["speaker_id"],
+                "speaker_name": item["speaker_name"],
+                "text": item["text"][:160],
+                "refs": image_refs_by_id[item["message_id"]],
+            }
+            for item in ordered
+            if item.get("role") != "assistant" and image_refs_by_id.get(item["message_id"])
+        )
+        return ordered, recent_images
 
 
 def _verified_answers(scope, sender, rows, pending, start, at):

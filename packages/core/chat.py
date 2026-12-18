@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from packages.core.llm import LLMUnavailable
 from packages.core.autoreply import AUTO_REPLY_HINT
 from packages.core.chat_backend import ChatBackendStore
+from packages.core.group_profiles import GroupProfileStore
 from packages.core.chat_delivery import DeliveryLog
 from packages.core.knowledge import PERSONAL_POLICY, KnowledgeTurn, clean_source_footer, show_sources
 from packages.core.competition import repeats_aggregate_rating
@@ -116,7 +117,7 @@ def _group_image_policy(attachments, prepared, has_context, reply_to_bot):
 
 
 class ChatService:
-    def __init__(self, settings, db, llm, *, media=None, search=None, cs=None, hltv_mcp=None, gpt_llm=None):
+    def __init__(self, settings, db, llm, *, media=None, search=None, cs=None, hltv_mcp=None, gpt_llm=None, profiles=None):
         self.settings, self.db, self.llm = settings, db, llm
         self.cs = cs
         self.link_reader = None
@@ -125,6 +126,7 @@ class ChatService:
         # Persisted feature switches override environment defaults at the caller.
         self.search = search or SearchClient(settings.model_copy(update={"websearch_enabled": True}))
         self.backends = ChatBackendStore(settings, db)
+        self.profiles = profiles if profiles is not None else GroupProfileStore(settings, db)
         self.backup_search = None
         if settings.chatgpt_search_enabled:
             from packages.core.chatgpt_search import ChatGPTSearch
@@ -507,6 +509,14 @@ class ChatService:
                     if turn.personal and nicknames == turn.speaker_card:
                         turn.identity = True
                     request_messages.append({"role": "user", "content": nicknames})
+                profile_context = self.profiles.render_context(
+                    scope.target_id,
+                    group_view,
+                    turn.body,
+                    active_uids=(user_id, *group_view.members.keys()),
+                )
+                if profile_context:
+                    request_messages.append({"role": "user", "content": profile_context})
                 if cs_context:
                     request_messages.append({"role": "user", "content": cs_context})
                 single_author = group_view.single_author(turn.body)

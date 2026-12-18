@@ -146,6 +146,8 @@ class Router:
             return False
         if self.blacklist.blocked(req.target_id, req.user_id):
             return False
+        if self.chat.profiles.is_bot(req.target_id, req.user_id):
+            return False
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
             return False
         if not self.db.get_state("features", "autoreply", getattr(self.settings, "autoreply_enabled", True)):
@@ -392,6 +394,7 @@ class Router:
                 self.resets.remove_group(group)
                 self.chat.backends.clear_group(group)
                 self.autoreply.clear_group(group)
+                self.chat.profiles.clear_group(group)
                 self.steam.unsubscribe("group", group)
                 with self.db.transaction() as conn:
                     self.cs.unsubscribe_group(group, conn)
@@ -632,6 +635,11 @@ class Router:
         else:
             enabled_auto = self.autoreply.enabled_groups(self.groups)
             lines.append("群聊自动回复：" + (", ".join(map(str, enabled_auto)) if enabled_auto else "未开启"))
+        if not self.chat.profiles.feature_enabled():
+            lines.append("群成员画像：全局已关闭")
+        else:
+            enabled_profiles = self.chat.profiles.enabled_groups(self.groups)
+            lines.append("群成员画像：" + (", ".join(map(str, enabled_profiles)) if enabled_profiles else "未开启"))
         supervisor = supervisor_status(self.db)
         labels = {"online": "在线", "reconnecting": "恢复中", "transport_down": "消息连接异常",
                   "reauth_required": "需要重新扫码", "core_unhealthy": "QQ 核心异常",

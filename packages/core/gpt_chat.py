@@ -378,6 +378,17 @@ async def run_gpt_chat(
         nicknames = group_view.nickname_table(body, name)
         if nicknames:
             request_messages.append({"role": "user", "content": nicknames})
+        profiles = getattr(chat, "profiles", None)
+        if profiles is not None:
+            profile_text = "\n".join(part for part in (body, effective) if part)
+            profile_context = profiles.render_context(
+                scope.target_id,
+                group_view,
+                profile_text,
+                active_uids=(user_id, *group_view.members.keys()),
+            )
+            if profile_context:
+                request_messages.append({"role": "user", "content": profile_context})
         if cs_context:
             request_messages.append({"role": "user", "content": cs_context})
         single_author = group_view.single_author(body)

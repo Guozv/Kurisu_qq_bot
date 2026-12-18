@@ -155,7 +155,7 @@ def _format_stamp(stamp, zone) -> str:
     return ""
 
 
-def format_judge_context(scope, req, group_context, timezone: str) -> str:
+def format_judge_context(scope, req, group_context, timezone: str, *, profiles=None) -> str:
     zone = ZoneInfo(timezone)
     group_view = GroupView(scope.bot_id, req.user_id)
     raw_messages = tuple(group_context.messages) if group_context and group_context.messages else ()
@@ -190,9 +190,20 @@ def format_judge_context(scope, req, group_context, timezone: str) -> str:
 
     latest = GroupLine(req.user_id, str(req.nickname or req.user_id)[:100], req.text.strip()[:500])
     latest_line = group_view.line(latest, 500)
+    profile_context = ""
+    if profiles is not None and scope.kind == "group":
+        profile_context = profiles.render_context(
+            scope.target_id,
+            group_view,
+            "\n".join([*lines, str(req.quoted_text or ""), latest_line]),
+            active_uids=(req.user_id, *group_view.members.keys()),
+            compact=True,
+        )
     sections = []
     if lines:
         sections.append("近期群聊片段：\n" + "\n".join(lines))
+    if profile_context:
+        sections.append(profile_context)
     if req.quoted_text:
         sections.append("该消息引用的内容：\n" + str(req.quoted_text).strip()[:300])
     sections.append("最新待判断的群消息（未直接 @ 你）：\n" + latest_line)
@@ -202,7 +213,13 @@ def format_judge_context(scope, req, group_context, timezone: str) -> str:
 async def should_auto_reply(chat, scope, req, *, group_context=None) -> bool:
     """Decide whether Kurisu should chime in on an unaddressed group message."""
     active_backend = chat.backends.resolve(scope)
-    context_text = format_judge_context(scope, req, group_context, chat.settings.timezone)
+    context_text = format_judge_context(
+        scope,
+        req,
+        group_context,
+        chat.settings.timezone,
+        profiles=getattr(chat, "profiles", None),
+    )
     messages = [
         {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
         {"role": "user", "content": context_text},

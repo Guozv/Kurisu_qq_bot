@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from packages.core.llm import LLMUnavailable
+from packages.core.autoreply import AUTO_REPLY_HINT
 from packages.core.chat_backend import ChatBackendStore
 from packages.core.chat_delivery import DeliveryLog
 from packages.core.knowledge import PERSONAL_POLICY, KnowledgeTurn, clean_source_footer, show_sources
@@ -223,7 +224,8 @@ class ChatService:
 
     async def reply(self, scope, user_id, name, text, *, attachments=(), prepared_media=None,
                     attachment_context="", message_id=None, group_context=None, sticker_labels=(), inline_faces=False,
-                    reply_message_id=None, authorize_tools=None, defer_commit=False, backend=None):
+                    reply_message_id=None, authorize_tools=None, defer_commit=False, backend=None,
+                    auto_reply=False):
         async with self.lock(scope):
             if group_context is not None:
                 group_context.validate(scope)
@@ -383,6 +385,7 @@ class ChatService:
                     coverage=coverage,
                     names=names,
                     media_policy=media_policy,
+                    auto_reply=auto_reply,
                     prepared_turn_cls=PreparedTurn,
                 )
                 if defer_commit:
@@ -487,7 +490,8 @@ class ChatService:
             request_messages.append({"role": "system", "content": current_time + (PERSONAL_POLICY if planning_policy else policy)})
             single_author = False
             if scope.kind == "group":
-                request_messages.append({"role": "system", "content": RULES})
+                rules_msg = RULES + ("\n" + AUTO_REPLY_HINT if auto_reply else "")
+                request_messages.append({"role": "system", "content": rules_msg})
                 if turn.supplied:
                     records = group_view.line(GroupLine(user_id, name, turn.supplied))
                     dialogue = archived = attachment = ""
@@ -610,6 +614,8 @@ class ChatService:
             output = (decoration if (decoration.mood or decoration.inline) and answer == decoration.text
                       and sticker_answer_ok(answer) else answer)
             metrics = group_metrics(turn) if turn.integrated_group or turn.private_research and turn.web_calls else {}
+            if auto_reply:
+                metrics["auto_reply"] = True
             if turn.integrated_group and image_review:
                 metrics["image_intent"] = image_review["intent"]
             draft = PreparedTurn(scope, user_id, output, user_message, assistant_message,

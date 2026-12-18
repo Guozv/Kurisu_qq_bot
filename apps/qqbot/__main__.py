@@ -120,7 +120,7 @@ def main():
                     logger.warning("Sticker observation failed: {}", type(exc).__name__)
                 # Observation is independent of reply authorization. Do not
                 # even enter routing for a learn-only group/event.
-                if not router._permitted(req):
+                if not router._can_handle(req):
                     owner_phase(db, settings, event, "no_reply")
                     return
             result = await router.handle(req, send=send)

@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass, field, replace
 
 from packages.core.chat import ChatService, ConversationScope, PreparedTurn
+from packages.core.autoreply import AutoReplyStore, should_auto_reply
 from packages.core.competition import match_map_question
 from packages.core.knowledge import COMPLEX
 from packages.core.search_evidence import network_forbidden, observe, turn_deadline
@@ -92,6 +93,7 @@ class Router:
         self.settings, self.db = settings, db
         self.llm = llm or LLMClient(settings)
         self.cs = CsResults(settings, db)
+        self.autoreply = AutoReplyStore(settings, db)
         self.chat = ChatService(settings, db, self.llm, cs=self.cs,
                                 hltv_mcp=hltv_tools(settings, self.cs))
         self.cs.top20.llm_getter = lambda: (
@@ -137,6 +139,29 @@ class Router:
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
 
+    def _auto_reply_eligible(self, req: Request) -> bool:
+        if req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id:
+            return False
+        if req.kind != "group" or req.addressed or req.target_id not in self.groups:
+            return False
+        if self.blacklist.blocked(req.target_id, req.user_id):
+            return False
+        if not self.db.get_state("features", "chat", self.settings.chat_enabled):
+            return False
+        if not self.db.get_state("features", "autoreply", getattr(self.settings, "autoreply_enabled", True)):
+            return False
+        if not self.autoreply.enabled(req.target_id):
+            return False
+        stripped = req.text.strip()
+        if not stripped or len(stripped) > 2000:
+            return False
+        if split_command(stripped)[0] or stripped.startswith("/") or parse_help(stripped) is not None or retired_search_command(stripped):
+            return False
+        return True
+
+    def _can_handle(self, req: Request) -> bool:
+        return self._permitted(req) or self._auto_reply_eligible(req)
+
     def _research_budget(self, req):
         has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
         oneshot, _ = parse_gpt_oneshot(req.text, has_media=has_media)
@@ -178,9 +203,72 @@ class Router:
             preparation += self.settings.speech_timeout_seconds
         return max(60.0, preparation + max(20.0, budget))
 
+    async def _handle_auto_reply(self, req: Request, scope: ConversationScope, lock: asyncio.Lock, *, send=None):
+        async with lock:
+            if not self._auto_reply_eligible(req) or not self.autoreply.can_check(req.target_id):
+                return None
+            if send and self.chat.deliveries.seen(scope, req):
+                return None
+            self.autoreply.mark_checked(req.target_id)
+            group_context = (
+                await self.group_history.fetch(scope, message_id=req.message_id, message_time=req.message_time)
+                if self.group_history.configured
+                else None
+            )
+            if not self._auto_reply_eligible(req):
+                return None
+            if not await should_auto_reply(self.chat, scope, req, group_context=group_context):
+                return None
+            started = time.monotonic()
+            seconds = self._turn_timeout(req)
+            try:
+                with turn_deadline(seconds):
+                    async with asyncio.timeout(seconds):
+                        answer = await self._chat_turn(
+                            req,
+                            text=req.text.strip(),
+                            defer_commit=bool(send),
+                            auto_reply=True,
+                            prefetched_group_context=group_context,
+                        )
+            except TimeoutError:
+                return None
+            finally:
+                observe("turn", time.monotonic() - started)
+            if not answer or not self._auto_reply_eligible(req):
+                return None
+            if not send:
+                self.autoreply.mark_replied(req.target_id)
+                return answer
+            draft = answer if isinstance(answer, PreparedTurn) else None
+            if draft:
+                answer = draft.answer
+                draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+            report = await send_reply(
+                self.chat.deliveries,
+                scope,
+                req,
+                answer,
+                send,
+                lambda: self._auto_reply_eligible(req),
+                metrics=draft.metrics if draft else None,
+                on_confirm=partial(self.chat.confirm, draft) if draft else None,
+            )
+            if report is not None and (report.parts_sent > 0 or report.state == "sent"):
+                self.autoreply.mark_replied(req.target_id)
+            return report
+
     async def handle(self, req: Request, *, send=None):
-        if not self._permitted(req):
+        direct = self._permitted(req)
+        is_auto = (not direct) and self._auto_reply_eligible(req)
+        if not direct and not is_auto:
             return None
+        if is_auto:
+            scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+            lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
+            if lock.locked() or not self.autoreply.can_check(req.target_id):
+                return None
+            return await self._handle_auto_reply(req, scope, lock, send=send)
         text = req.text.lstrip()
         if retired_search_command(text):
             return None
@@ -303,6 +391,7 @@ class Router:
                 groups = [g for g in groups if g != group]
                 self.resets.remove_group(group)
                 self.chat.backends.clear_group(group)
+                self.autoreply.clear_group(group)
                 self.steam.unsubscribe("group", group)
                 with self.db.transaction() as conn:
                     self.cs.unsubscribe_group(group, conn)
@@ -334,28 +423,32 @@ class Router:
                 return str(exc)
         return await self._chat_turn(req, text=text, defer_commit=defer_commit)
 
-    async def _chat_turn(self, req, *, text, forced_backend=None, defer_commit=False):
+    async def _chat_turn(
+        self, req, *, text, forced_backend=None, defer_commit=False, auto_reply=False, prefetched_group_context=None
+    ):
         owner = req.user_id == self.settings.owner_qq
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         private_owner = owner and req.kind == "private"
         web_private = private_owner and self.web.enabled and not forced_backend
         forbidden = network_forbidden(text)
         literal_chat = text.startswith(("/", "#"))
-        image_query = None if literal_chat else extract_image_query(text)
-        if image_query is not None and not forbidden:
-            if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
-                return "搜图功能已关闭。"
-            return await self.image_search.reply(scope, image_query)
-        if not literal_chat and not forbidden and not req.attachments:
-            try:
-                webpage = extract_link_request(text)
-            except LinkIntentError as exc:
-                return str(exc)
-            if webpage is not None:
-                return await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
+        check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
+        if not auto_reply:
+            image_query = None if literal_chat else extract_image_query(text)
+            if image_query is not None and not forbidden:
+                if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
+                    return "搜图功能已关闭。"
+                return await self.image_search.reply(scope, image_query)
+            if not literal_chat and not forbidden and not req.attachments:
+                try:
+                    webpage = extract_link_request(text)
+                except LinkIntentError as exc:
+                    return str(exc)
+                if webpage is not None:
+                    return await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
         prepared, attachment_context = None, ""
         intent_text = text
-        if req.attachments or req.reply_message_id is not None or req.forward_ids:
+        if not auto_reply and (req.attachments or req.reply_message_id is not None or req.forward_ids):
             try:
                 if forced_backend:
                     prepared, attachment_context = await self.prepare_request_media(
@@ -374,13 +467,13 @@ class Router:
         natural_ddl = (personal_ddl or "提醒我" in intent_text or ddl_action or ddl_subject or
                        (re.search(r"明天|后天|下周|本周|周[一二三四五六日天]|\d+[月日号]", intent_text)
                         and re.search(r"交|提交|完成|截止|提醒", intent_text)))
-        if not literal_chat and private_owner and not web_private and natural_ddl and self.db.get_state("features", "ddl", self.settings.ddl_enabled):
+        if not auto_reply and not literal_chat and private_owner and not web_private and natural_ddl and self.db.get_state("features", "ddl", self.settings.ddl_enabled):
             try:
                 return await self.reminders.handle(req.user_id, intent_text)
             except LLMUnavailable as exc:
                 return str(exc)
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
-            return "聊天功能已关闭，可以使用 #help 查看其他功能。"
+            return None if auto_reply else "聊天功能已关闭，可以使用 #help 查看其他功能。"
         use_emotes = (sticker_chat_ok(text) and self.stickers.enabled()
                       and not (req.attachments or req.forward_ids or req.has_nonchat_segments)
                       and (prepared is None or prepared.text_quote_only))
@@ -392,13 +485,16 @@ class Router:
             answer = await self.web.reply(text, bot_id=req.bot_id, message_id=req.message_id, **emotes)
             return self._decorate_chat(req, answer)
         try:
-            kwargs = {"attachments": req.attachments} if req.attachments else {}
-            if req.kind == "group" and self.group_history.configured:
-                kwargs["group_context"] = await self.group_history.fetch(
-                    scope, message_id=req.message_id, message_time=req.message_time,
-                )
-                if not self._permitted(req):
-                    return None
+            kwargs = {"attachments": req.attachments} if (not auto_reply and req.attachments) else {}
+            if req.kind == "group":
+                if prefetched_group_context is not None:
+                    kwargs["group_context"] = prefetched_group_context
+                elif self.group_history.configured:
+                    kwargs["group_context"] = await self.group_history.fetch(
+                        scope, message_id=req.message_id, message_time=req.message_time,
+                    )
+                    if not check_perm():
+                        return None
             if prepared is not None:
                 kwargs["prepared_media"] = prepared
             if attachment_context:
@@ -411,18 +507,22 @@ class Router:
                 kwargs["defer_commit"] = True
             if forced_backend:
                 kwargs["backend"] = forced_backend
+            if auto_reply:
+                kwargs["auto_reply"] = True
             answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
-                                           authorize_tools=lambda: self._permitted(req), **kwargs, **emotes)
+                                           authorize_tools=check_perm, **kwargs, **emotes)
             if isinstance(answer, PreparedTurn):
                 answer.answer = self._decorate_chat(req, answer.answer) or answer.assistant["content"]
                 return answer
             return self._decorate_chat(req, answer)
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
+            if auto_reply:
+                return None
             return str(exc)
 
     def _decorate_chat(self, req, answer):
         if isinstance(answer, StickerHint):
-            if not self._permitted(req):
+            if not self._can_handle(req):
                 return None
             return self.stickers.decorate(req, answer.text, answer.mood, position=answer.position, inline=answer.inline)
         return answer
@@ -527,6 +627,11 @@ class Router:
         overrides = self.chat.backends.group_overrides(self.groups)
         if overrides:
             lines.append("群聊后端覆盖：" + ", ".join(f"{gid}={backend_label(val)}" for gid, val in overrides.items()))
+        if not self.db.get_state("features", "autoreply", getattr(self.settings, "autoreply_enabled", True)):
+            lines.append("群聊自动回复：全局已关闭")
+        else:
+            enabled_auto = self.autoreply.enabled_groups(self.groups)
+            lines.append("群聊自动回复：" + (", ".join(map(str, enabled_auto)) if enabled_auto else "未开启"))
         supervisor = supervisor_status(self.db)
         labels = {"online": "在线", "reconnecting": "恢复中", "transport_down": "消息连接异常",
                   "reauth_required": "需要重新扫码", "core_unhealthy": "QQ 核心异常",

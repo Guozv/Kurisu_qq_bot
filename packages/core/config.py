@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     llm_temperature_enabled: bool = True
     llm_max_tokens: int = Field(default=2048, ge=128, le=16384)
     chat_enabled: bool = True
+    autoreply_enabled: bool = True
     refine_enabled: bool = True
     refine_timeout_seconds: float = Field(default=8, gt=0, le=8)
     sticker_enabled: bool = True

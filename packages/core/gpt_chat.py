@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from packages.core.autoreply import AUTO_REPLY_HINT
 from packages.core.group_context import GroupLine, normalize_group_reply
 from packages.core.group_focus import has_image
 from packages.core.group_view import AUTHOR_FORMAT
@@ -272,6 +273,7 @@ async def run_gpt_chat(
     coverage,
     names: list,
     media_policy: str = "",
+    auto_reply: bool = False,
     prepared_turn_cls=None,
 ):
     """Run an isolated GPT-native reply turn while sharing SQLite conversation memory."""
@@ -409,6 +411,8 @@ async def run_gpt_chat(
     )
 
     guidance = ["".join(time_parts), _PLAIN_CHAT_RULE]
+    if auto_reply:
+        guidance.append(AUTO_REPLY_HINT)
     if reminder:
         guidance.append(reminder)
     if decoration_policy:
@@ -512,6 +516,8 @@ async def run_gpt_chat(
         "hltv_tools": tuple(used_hltv),
         "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
+    if auto_reply:
+        metrics["auto_reply"] = True
     return prepared_turn_cls(
         scope,
         user_id,

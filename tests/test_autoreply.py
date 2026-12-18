@@ -13,7 +13,9 @@ from packages.core.autoreply import (
     AUTO_REPLY_HINT,
     DEFAULT_CHECK_INTERVAL,
     DEFAULT_COOLDOWN,
+    DEFAULT_LEVEL,
     AutoReplyStore,
+    format_judge_context,
     parse_judge_decision,
     should_auto_reply,
 )
@@ -55,6 +57,7 @@ def test_autoreply_store_persistence_clamping_and_throttling(tmp_path):
         "enabled": False,
         "cooldown": DEFAULT_COOLDOWN,
         "check_interval": DEFAULT_CHECK_INTERVAL,
+        "level": DEFAULT_LEVEL,
     }
     assert store.enabled(101) is False
     assert store.can_check(101) is False
@@ -66,16 +69,19 @@ def test_autoreply_store_persistence_clamping_and_throttling(tmp_path):
 
     store.set_cooldown(101, 60)
     store.set_check_interval(101, 15)
-    assert store.config(101) == {"enabled": True, "cooldown": 60, "check_interval": 15}
+    store.set_level(101, "高")
+    assert store.config(101) == {"enabled": True, "cooldown": 60, "check_interval": 15, "level": "high"}
 
     with pytest.raises(ValueError):
         store.set_cooldown(101, 5)
     with pytest.raises(ValueError):
         store.set_check_interval(101, 999)
+    with pytest.raises(ValueError):
+        store.set_level(101, "ultra")
 
     # Corrupted state values clamp cleanly
-    db.set_state("autoreply", "group:102", {"enabled": 1, "cooldown": 99999, "check_interval": -3})
-    assert store.config(102) == {"enabled": True, "cooldown": 3600, "check_interval": 5}
+    db.set_state("autoreply", "group:102", {"enabled": 1, "cooldown": 99999, "check_interval": -3, "level": "bad"})
+    assert store.config(102) == {"enabled": True, "cooldown": 3600, "check_interval": 5, "level": "normal"}
 
     # Check interval throttling
     store.mark_checked(101)
@@ -175,6 +181,13 @@ async def test_should_auto_reply_follows_backend_and_handles_failures(tmp_path):
     assert await should_auto_reply(router.chat, scope, req, group_context=ctx) is False
     assert len(gpt_calls) == 1
 
+    # Level selection switches judge system prompt
+    router.autoreply.set_level(101, "high")
+    await should_auto_reply(router.chat, scope, req, group_context=ctx)
+    assert "高频积极" in gpt_calls[-1][0][0]["content"]
+    await should_auto_reply(router.chat, scope, req, group_context=ctx, level="low")
+    assert "低频克制" in gpt_calls[-1][0][0]["content"]
+
     # Timeout / error must fail silently with False
     router.chat.gpt_llm.complete = AsyncMock(side_effect=LLMUnavailable("down"))
     assert await should_auto_reply(router.chat, scope, req, group_context=ctx) is False
@@ -263,9 +276,19 @@ async def test_router_autoreply_gpt_delivery_saves_memory_and_hint(tmp_path):
     assert report is not None
     assert report.state == "sent"
     assert report.parts_sent == 1
-    assert sent_payloads == [("这题关键看边界条件。", {"reply_message": True, "at_sender": True})]
+    assert sent_payloads == [("这题关键看边界条件。", {"reply_message": False, "at_sender": False})]
 
-    # Verify AUTO_REPLY_HINT injected on GPT generation call & metrics["auto_reply"] saved
+    # Verify judge context highlights plain group send & discussion commenting,
+    # and AUTO_REPLY_HINT injected on GPT generation call & metrics["auto_reply"] saved
+    judge_preview = format_judge_context(
+        ConversationScope(800, "group", 101),
+        req,
+        router.group_history.fetch.return_value,
+        router.settings.timezone,
+    )
+    assert "不引用也不 @ 任何人" in judge_preview
+    assert "发表评论" in judge_preview
+
     assert len(seen_calls) == 2
     gen_sys = "\n".join(m["content"] for m in seen_calls[1][0] if m["role"] == "system" and isinstance(m.get("content"), str))
     assert AUTO_REPLY_HINT in gen_sys
@@ -276,6 +299,18 @@ async def test_router_autoreply_gpt_delivery_saves_memory_and_hint(tmp_path):
         assert json.loads(row["metrics"])["auto_reply"] is True
         convo = conn.execute("SELECT messages FROM conversations WHERE scope='800:group:101'").fetchone()
         assert convo is not None and "我也卡在混合边界这儿了" in convo["messages"]
+
+    # Addressed group replies still quote by default
+    addressed_payloads = []
+
+    async def fake_send_addressed(message, **kwargs):
+        addressed_payloads.append((message.extract_plain_text(), kwargs))
+        return {"message_id": 7002}
+
+    req_addressed = Request(800, 202, "group", 101, "红莉栖你怎么看", addressed=True, nickname="Bob", message_id=22)
+    rep_addressed = await router.handle(req_addressed, send=fake_send_addressed)
+    assert rep_addressed is not None and rep_addressed.state == "sent"
+    assert addressed_payloads == [("这题关键看边界条件。", {"reply_message": True, "at_sender": True})]
 
 
 async def test_router_autoreply_deepseek_hint_pre_gates_and_silent_errors(tmp_path):
@@ -373,10 +408,13 @@ async def test_autoreply_owner_commands_and_cleanup(tmp_path):
     global_status = await ask("#status")
     assert "群聊自动回复：101" in global_status
 
-    # Cooldown & interval commands
+    # Cooldown, interval & level commands
     assert "冷却已设为 45 秒" in await ask("#自动回复 冷却 101 45")
     assert "判断间隔已设为 10 秒" in await ask("#自动回复 间隔 101 10")
-    assert router.autoreply.config(101) == {"enabled": True, "cooldown": 45, "check_interval": 10}
+    assert "频率已设为「高」" in await ask("#自动回复 频率 101 高")
+    assert router.autoreply.config(101) == {"enabled": True, "cooldown": 45, "check_interval": 10, "level": "high"}
+    assert "频率 高" in await ask("#自动回复")
+    assert "低、标准 或 高" in await ask("#自动回复 频率 101 invalid")
     assert "10-3600" in await ask("#自动回复 冷却 101 3")
     assert "5-600" in await ask("#自动回复 间隔 101 999")
 

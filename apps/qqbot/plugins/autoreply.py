@@ -6,6 +6,9 @@ import re
 
 from apps.qqbot.registry import PluginSpec
 from packages.core.autoreply import (
+    DEFAULT_CHECK_INTERVAL,
+    DEFAULT_COOLDOWN,
+    LEVEL_LABELS,
     MAX_CHECK_INTERVAL,
     MAX_COOLDOWN,
     MIN_CHECK_INTERVAL,
@@ -18,8 +21,9 @@ USAGE = (
     "#自动回复 [状态] · 查看总开关与各获准群配置（也可写 #autoreply status）\n"
     "#自动回复 开启 群号1 [群号2...] · 开启指定群的智能自动回复\n"
     "#自动回复 关闭 群号1 [群号2...] 或 全部 · 关闭指定群或全部群的自动回复\n"
-    f"#自动回复 冷却 群号 秒数 · 设置回复冷却（{MIN_COOLDOWN}-{MAX_COOLDOWN} 秒，默认 120）\n"
-    f"#自动回复 间隔 群号 秒数 · 设置判断间隔（{MIN_CHECK_INTERVAL}-{MAX_CHECK_INTERVAL} 秒，默认 25）\n"
+    f"#自动回复 冷却 群号 秒数 · 设置回复冷却（{MIN_COOLDOWN}-{MAX_COOLDOWN} 秒，默认 {DEFAULT_COOLDOWN}）\n"
+    f"#自动回复 间隔 群号 秒数 · 设置判断间隔（{MIN_CHECK_INTERVAL}-{MAX_CHECK_INTERVAL} 秒，默认 {DEFAULT_CHECK_INTERVAL}）\n"
+    "#自动回复 频率 群号 低|标准|高 · 设置判断积极度（默认 标准，支持 low/normal/high）\n"
     "全局总开关由 #feature autoreply on|off 控制。"
 )
 
@@ -30,6 +34,7 @@ _DISABLE_WORDS = frozenset({"关闭", "关", "停用", "off", "disable"})
 _ALL_WORDS = frozenset({"全部", "所有", "所有群", "all"})
 _COOLDOWN_WORDS = frozenset({"冷却", "cd", "cooldown"})
 _INTERVAL_WORDS = frozenset({"间隔", "检测间隔", "check", "interval"})
+_LEVEL_WORDS = frozenset({"频率", "积极度", "概率", "level", "mode"})
 
 
 def _parse_group_id(token: str) -> int:
@@ -70,8 +75,9 @@ async def handle(ctx, command, argument):
             cfg = store.config(gid)
             eff = backends.group_override(gid) or default_backend
             state_label = "已开启" if cfg["enabled"] else "未开启"
+            level_label = LEVEL_LABELS.get(cfg["level"], cfg["level"])
             lines.append(
-                f"群 {gid}：{state_label} · 冷却 {cfg['cooldown']} 秒 · 判断间隔 {cfg['check_interval']} 秒 · 后端 {backend_label(eff)}"
+                f"群 {gid}：{state_label} · 频率 {level_label} · 冷却 {cfg['cooldown']} 秒 · 判断间隔 {cfg['check_interval']} 秒 · 后端 {backend_label(eff)}"
             )
         return "\n".join(lines)
 
@@ -174,6 +180,22 @@ async def handle(ctx, command, argument):
             return str(exc)
         note = "" if cfg["enabled"] else "（当前该群自动回复尚未开启，可用 #自动回复 开启 群号）"
         return f"群 {gid} 的自动回复判断间隔已设为 {cfg['check_interval']} 秒。{note}"
+
+    if sub in _LEVEL_WORDS:
+        if len(parts) != 3:
+            return "用法：#自动回复 频率 群号 低|标准|高（或 low/normal/high）"
+        try:
+            gid = _parse_group_id(parts[1])
+        except ValueError as exc:
+            return str(exc)
+        if gid not in allowed_set:
+            return "该群不在允许名单中。"
+        try:
+            cfg = store.set_level(gid, parts[2])
+        except ValueError as exc:
+            return str(exc)
+        note = "" if cfg["enabled"] else "（当前该群自动回复尚未开启，可用 #自动回复 开启 群号）"
+        return f"群 {gid} 的自动回复频率已设为「{LEVEL_LABELS[cfg['level']]}」。{note}"
 
     return USAGE
 

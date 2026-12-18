@@ -219,7 +219,8 @@ class Router:
             )
             if not self._auto_reply_eligible(req):
                 return None
-            if not await should_auto_reply(self.chat, scope, req, group_context=group_context):
+            level = self.autoreply.config(req.target_id)["level"]
+            if not await should_auto_reply(self.chat, scope, req, group_context=group_context, level=level):
                 return None
             started = time.monotonic()
             seconds = self._turn_timeout(req)
@@ -255,6 +256,7 @@ class Router:
                 lambda: self._auto_reply_eligible(req),
                 metrics=draft.metrics if draft else None,
                 on_confirm=partial(self.chat.confirm, draft) if draft else None,
+                quote_reply=False,
             )
             if report is not None and (report.parts_sent > 0 or report.state == "sent"):
                 self.autoreply.mark_replied(req.target_id)

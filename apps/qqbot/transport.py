@@ -18,7 +18,7 @@ def _failure(exc):
     return "failed" if rejected else "uncertain"
 
 
-async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None):
+async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None, quote_reply: bool = True):
     parts = outbound_plan(answer)
     report = log.begin(scope, req, parts, metrics)
     if report is None:
@@ -31,7 +31,7 @@ async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, 
     try:
         while parts:
             part = parts.pop(0)
-            quote = scope.kind == "group" and not quoted and (part.body or not has_body)
+            quote = quote_reply and scope.kind == "group" and not quoted and (part.body or not has_body)
             if not permitted():
                 if part.optional and report.state == "sent":
                     report.optional_state = "skipped"

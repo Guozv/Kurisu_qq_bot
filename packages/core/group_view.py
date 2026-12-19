@@ -440,6 +440,7 @@ class GroupView:
             if not isinstance(ref, dict):
                 continue
             label = _picture_label(ref)
+            limit = 2800 if ref.get("share_cards") is True else 180
             row = GroupLine(ref.get("speaker_id"), str(ref.get("speaker_name") or ""), str(ref.get("text") or ""))
             if (self.image_reply and ref.get("source") == "quote" and row.speaker == self.bot
                     and not label and row.text[:1000] == self.image_reply):
@@ -448,11 +449,11 @@ class GroupView:
                 entry = f"转发条目{index}"
                 if row.name and row.name != str(row.speaker):
                     self.names[entry] = row.name
-                lines.append(entry + " 正文：" + quoted(row.text[:180]) + label)
+                lines.append(entry + " 正文：" + quoted(row.text[:limit]) + label)
                 continue
             if self.member(row.speaker) not in self.names:
                 self.remember(row)
-            lines.append(self.line(row, 1000 if ref.get("source") == "quote" and index == 1 else 180) + label)
+            lines.append(self.line(row, max(limit, 1000) if ref.get("source") == "quote" and index == 1 else limit) + label)
         return "\n".join(lines) if len(lines) > 1 else ""
 
     def archived_attachment(self, row=None):

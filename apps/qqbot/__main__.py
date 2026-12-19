@@ -21,6 +21,7 @@ from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
 from packages.core.media import extract_media
 from packages.core.message_images import CHAT_SEGMENT_TYPES, extract_message_links, plain_quote_text
 from packages.core.qq_probe import probe
+from packages.core.share_cards import extract_share_cards
 
 
 def main():
@@ -112,6 +113,8 @@ def main():
                           message_id=event.message_id, attachments=extract_media(event.message, include_market=group),
                           reply_message_id=reply_id, forward_ids=forward_ids, message_time=event.time,
                           has_nonchat_segments=any(s.type not in CHAT_SEGMENT_TYPES for s in event.original_message),
+                          share_cards=extract_share_cards(event.original_message),
+                          has_quoted_share_card=bool(event.reply is not None and extract_share_cards(event.reply.message)),
                           quoted_text=plain_quote_text(event.reply.message) if event.reply is not None else "")
             if group:
                 try:

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from packages.core.llm import LLMUnavailable
 from packages.core.autoreply import AUTO_REPLY_HINT
+from packages.core.share_cards import render_share_cards
 from packages.core.chat_backend import ChatBackendStore
 from packages.core.group_profiles import GroupProfileStore
 from packages.core.chat_delivery import DeliveryLog
@@ -227,7 +228,7 @@ class ChatService:
     async def reply(self, scope, user_id, name, text, *, attachments=(), prepared_media=None,
                     attachment_context="", message_id=None, group_context=None, sticker_labels=(), inline_faces=False,
                     reply_message_id=None, authorize_tools=None, defer_commit=False, backend=None,
-                    auto_reply=False):
+                    auto_reply=False, share_cards=()):
         async with self.lock(scope):
             if group_context is not None:
                 group_context.validate(scope)
@@ -241,6 +242,9 @@ class ChatService:
             text_quote_only = bool(prepared and prepared.text_quote_only
                                    and not (attachments or images or transcript or prepared.notes))
             effective = text.strip()
+            card_context = render_share_cards(share_cards)
+            if card_context and not effective:
+                effective = "看看这条分享卡片。"
             if transcript:
                 effective = effective + "\n\n语音转写：" + transcript if effective else transcript
             group_images = scope.kind == "group" and bool(images)
@@ -388,6 +392,7 @@ class ChatService:
                     names=names,
                     media_policy=media_policy,
                     auto_reply=auto_reply,
+                    card_context=card_context,
                     prepared_turn_cls=PreparedTurn,
                 )
                 if defer_commit:
@@ -402,6 +407,8 @@ class ChatService:
             turn.explicit = bool(focus and focus.explicit)
             turn.private_fragments = tuple(fragments if group_view else fragments[-16:])
             stored_text = effective
+            if card_context:
+                stored_text += "\n\n" + card_context
             if images:
                 stored_text += ("\n" if effective else "") + f"[本轮附有 {len(images)} 张图片，原图按当前会话缓存。]"
             if attachment_context:
@@ -500,6 +507,8 @@ class ChatService:
                 for context in (records, dialogue, archived, attachment):
                     if context:
                         request_messages.append({"role": "user", "content": context})
+                if card_context:
+                    request_messages.append({"role": "user", "content": group_view.line(GroupLine(user_id, name, card_context))})
                 if group_view.image_reply and not turn.supplied:
                     request_messages.append({"role": "assistant", "content": group_view.image_reply})
                     api_content = "成员1 给你的回复（只发图，未附文字）。如果是表情包台词，是成员1在对你说。"

@@ -22,6 +22,7 @@ from packages.core.message_images import _integer, _message_id, _same_scope, _se
 from packages.core.group_view import GroupView
 from packages.core.napcat import NapCatClient, SendRejected
 from packages.core.qq_commands import split_command
+from packages.core.share_cards import parse_share_card, render_share_cards
 
 
 
@@ -51,6 +52,7 @@ def _timestamp(value):
 
 def _text(message):
     parts, mentioned = [], []
+    card_count = 0
     labels = {"image": "图片", "record": "语音", "video": "视频", "forward": "合并转发", "file": "文件"}
     reply_id = None
     for segment in _segments(message):
@@ -65,6 +67,11 @@ def _text(message):
             reply_id = _message_id(data.get("id"))
         elif kind in labels:
             parts.append("[" + labels[kind] + "]")
+        elif card_count < 3 and (card := parse_share_card(segment)) is not None:
+            remaining = 1000 - sum(len(part) + 1 for part in parts)
+            if remaining >= 150:
+                parts.append(render_share_cards((card,), max_chars=min(450, remaining)))
+                card_count += 1
     return " ".join(parts).strip()[:1000], mentioned[:20], reply_id
 
 

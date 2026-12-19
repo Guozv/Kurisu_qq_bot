@@ -1,4 +1,5 @@
 import json
+import re
 
 from apps.qqbot.registry import PluginSpec
 from packages.core.group_context import normalize_group_reply
@@ -59,6 +60,14 @@ async def reply(ctx, command):
 
 
 async def handle(ctx, command, argument):
+    cards = getattr(ctx.request, "share_cards", ())
+    if cards and not re.search(r"https?://", argument, re.I):
+        urls = tuple(dict.fromkeys(card.url for card in cards if card.url))
+        if not urls:
+            return "这张卡片没有可读取的公开网页链接，可以复制文章网址发来。"
+        if len(urls) > 1:
+            return "这次包含多个网页链接，请分别读取，或用 #gpt 提问来比较它们。"
+        argument = urls[0] + ("\n" + argument.strip() if argument.strip() else "")
     try:
         request = extract_link_request(argument, explicit=True)
     except LinkIntentError as exc:

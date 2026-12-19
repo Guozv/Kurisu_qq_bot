@@ -145,6 +145,20 @@ async def test_missing_anchor_retries_the_same_group_and_filters_by_time(tmp_pat
     assert all(call[1]["group_id"] == "100" for call in qq.calls)
 
 
+async def test_share_card_history_keeps_public_article_and_sender_without_preview_or_token(tmp_path):
+    url = "https://example.org/news?id=1001"
+    card = {"type":"json","data":{"data":json.dumps({
+        "app":"com.tencent.tuwen.lua","config":{"token":"SYNTHETIC-SECRET"},
+        "meta":{"news":{"title":"分享的新闻","desc":"摘要","jumpUrl":url,"preview":"https://example.org/cover.png"}},
+    },ensure_ascii=False)}}
+    _, _, _, client = make(tmp_path,[{"messages":[message(1,user_id=903,message=[card])]}])
+    context = await client.fetch(SCOPE)
+    record, = context.messages
+    assert record["speaker_id"] == 903 and url in record["text"] and "分享的新闻" in record["text"]
+    assert "SYNTHETIC-SECRET" not in record["text"] and "cover.png" not in record["text"]
+    assert context.recent_images == ()
+
+
 @pytest.mark.parametrize("failure", [
     httpx.ConnectError("Synthetic private error text"), SendRejected("Synthetic private error text"),
     ValueError("Synthetic private error text"), {"messages": "invalid"},

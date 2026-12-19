@@ -44,6 +44,74 @@ async def test_page_connects_to_validated_ip_and_extracts_visible_text(monkeypat
     assert result.text == "内容\n第一段\n链接\n第二段"
 
 
+@pytest.mark.parametrize("game", ["gameTypeStr=2", "game=csgo"])
+async def test_wmpvp_public_news_reads_real_article_without_app_credentials(monkeypatch, game):
+    set_dns(monkeypatch, {"appactivity.wmpvp.com": [EXAMPLE_IP]})
+    calls = []
+
+    def callback(request):
+        calls.append(request)
+        assert request.url.host == EXAMPLE_IP and request.headers["host"] == "appactivity.wmpvp.com"
+        assert request.extensions["sni_hostname"] == "appactivity.wmpvp.com"
+        assert request.headers["accept"] == "application/json"
+        assert not {"authorization", "cookie", "accesstoken", "device"} & set(request.headers)
+        assert request.url.path == "/steamcn/app/news/getAppNewsById"
+        assert dict(request.url.params) == {"gameType":"2", "newsId":"1001", "darkType":"0"}
+        return httpx.Response(200, json={"code":1,"result":{"news":{
+            "newsId":1001,"title":"公开新闻 <测试>","summary":"这只是卡片预览",
+            "content":"<p>真正的第一段。</p><p>正文中的细节。</p><script>private-script</script>",
+            "communityUserItem":{"token":"synthetic-secret"},
+        }}})
+
+    url = "https://news.wmpvp.com/news.html?id=1001&" + game + "&from=qq"
+    page = await make_reader(callback).read(url)
+    assert len(calls) == 1 and page.url == url and page.title == "公开新闻 <测试>"
+    assert page.text == "真正的第一段。\n正文中的细节。"
+    assert "这只是卡片预览" not in page.text and "synthetic-secret" not in page.text
+
+
+@pytest.mark.parametrize("data", [
+    {"code":4006,"result":{"news":{"newsId":1001,"content":"not-public"}}},
+    {"code":True,"result":{"news":{"newsId":1001,"content":"invalid"}}},
+    {"code":1,"result":{"news":{"newsId":1002,"content":"wrong article"}}},
+    {"code":1,"result":{"news":{"newsId":1001,"summary":"预览不能冒充全文"}}},
+    {"code":1,"result":[]}, [],
+])
+async def test_wmpvp_missing_or_wrong_article_fails_without_using_preview(monkeypatch, data):
+    set_dns(monkeypatch, {"appactivity.wmpvp.com": [EXAMPLE_IP]})
+    with pytest.raises(LinkReadUnavailable):
+        await make_reader(lambda _: httpx.Response(200,json=data)).read("https://news.wmpvp.com/news.html?id=1001&gameTypeStr=2")
+
+
+@pytest.mark.parametrize("query", [
+    "id=1001&gameTypeStr=2&preview=1", "id=1001&id=1002&gameTypeStr=2",
+    "id=1001&gameTypeStr=2&gameTypeStr=1", "id=-1&gameTypeStr=2", "id=1001", "id=1001&gameTypeStr=99",
+])
+async def test_wmpvp_invalid_and_private_preview_urls_never_make_requests(query):
+    def unexpected(_):
+        pytest.fail("Invalid or preview URL reached the network")
+    with pytest.raises(LinkReadUnavailable):
+        await make_reader(unexpected).read("https://news.wmpvp.com/news.html?" + query)
+
+
+async def test_wmpvp_api_dns_uses_existing_private_address_guard(monkeypatch):
+    set_dns(monkeypatch, {"appactivity.wmpvp.com": ["127.0.0.1"]})
+    def unexpected(_):
+        pytest.fail("Private API destination reached the network")
+    with pytest.raises(LinkReadUnavailable, match="安全"):
+        await make_reader(unexpected).read("https://news.wmpvp.com/news.html?id=1001&gameTypeStr=2")
+
+
+async def test_public_short_link_can_redirect_to_wmpvp_article(monkeypatch):
+    set_dns(monkeypatch, {"short.example": [EXAMPLE_IP], "appactivity.wmpvp.com": [EXAMPLE_IP]})
+    url = "https://news.wmpvp.com/news.html?id=1001&gameTypeStr=2"
+    def callback(request):
+        if request.headers["host"] == "short.example":
+            return httpx.Response(302,headers={"location":url})
+        return httpx.Response(200,json={"code":1,"result":{"news":{"newsId":1001,"title":"标题","content":"<p>正文。</p>"}}})
+    assert (await make_reader(callback).read("https://short.example/news")).url == url
+
+
 async def test_redirect_uses_new_validated_authority_and_never_sends_cookie_or_referer(monkeypatch):
     set_dns(monkeypatch, {"article.example": [EXAMPLE_IP], "next.example": [EXAMPLE_IP]})
     hosts = []

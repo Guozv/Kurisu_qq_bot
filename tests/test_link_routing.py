@@ -9,6 +9,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.link_reader import LinkReadUnavailable, Page
 from packages.core.llm import LLMUnavailable
+from packages.core.share_cards import ShareCard
 
 
 URL = "https://example.org/article"
@@ -90,3 +91,18 @@ async def test_commands_help_switch_and_failures(bot):
     bot.llm.complete.side_effect = LLMUnavailable("服务异常")
     result = await bot.handle(private(URL))
     assert PAGE.text in result and URL in result and "模型暂时无法整理" in result
+
+
+async def test_read_command_can_take_url_from_a_share_card(bot):
+    request = replace(private("#read 总结重点"), share_cards=(ShareCard(URL, "卡片标题"),))
+    assert await bot.handle(request) == f"模型回答\n\n原文：{URL}"
+    bot.link_reader.read.assert_awaited_once_with(URL)
+    material = json.loads(bot.llm.complete.await_args.args[0][-1]["content"])
+    assert material["question"] == "总结重点"
+
+
+@pytest.mark.parametrize("text", ["#read 不要打开", "别打开"])
+async def test_share_card_does_not_bypass_explicit_no_fetch_request(bot, text):
+    request = replace(private(text), share_cards=(ShareCard(URL, "卡片标题"),))
+    assert "取消读取" in await bot.handle(request)
+    bot.link_reader.read.assert_not_awaited()

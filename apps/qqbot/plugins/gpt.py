@@ -69,7 +69,7 @@ def _active_model(gpt_llm, status):
 
 async def handle(ctx, command, argument):
     req = ctx.request
-    has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
+    has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
     oneshot, oneshot_text = parse_gpt_oneshot(req.text, has_media=has_media)
     if oneshot:
         if not ctx.db.get_state("features", "gpt", ctx.settings.chatgpt_chat_enabled):

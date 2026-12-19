@@ -11,6 +11,7 @@ from nonebot.adapters.onebot.v11 import Message
 
 from packages.core.media import MediaRef, MediaUnavailable, extract_media
 from packages.core.napcat import NapCatClient, SendRejected
+from packages.core.share_cards import extract_share_cards, render_share_cards
 
 MAX_NODES = 32
 MAX_LOOKUPS = 5
@@ -127,6 +128,27 @@ class _Collection:
     lookups: int = 0
 
 
+def _shared_context(records):
+    def encode(rows):
+        return json.dumps({"shared_message_context": rows}, ensure_ascii=False)
+
+    if not any(record.get("share_cards") is True for record in records):
+        return encode(records)
+    # Stored quote context has a 3000-character window. Keep it valid JSON and
+    # retain attribution instead of cutting a long card URL halfway through.
+    bounded = []
+    for record in records:
+        skeleton = {**record, "text": "卡片资料较长，未展开，可单独引用。" if record.get("share_cards") else ""}
+        if len(encode([*bounded, skeleton])) > 3000:
+            break
+        bounded.append(skeleton)
+    for index, record in enumerate(records[:len(bounded)]):
+        expanded = [*bounded[:index], record, *bounded[index + 1:]]
+        if len(encode(expanded)) <= 3000:
+            bounded = expanded
+    return encode(bounded)
+
+
 class MessageImageResolver:
     def __init__(self, settings, napcat=None):
         self.settings = settings
@@ -192,6 +214,7 @@ class MessageImageResolver:
     async def _message(self, state, message, source, depth):
         body = message.get("message") or message.get("content") or ()
         segments = _segments(body)
+        cards = extract_share_cards(segments)
         image_numbers = []
         texts = []
         for segment in segments:
@@ -217,10 +240,15 @@ class MessageImageResolver:
         speaker_id = _integer(sender.get("user_id"))
         name = sender.get("card") or sender.get("nickname") or sender.get("name") or ""
         caption = " ".join(texts)[:240]
+        if cards:
+            caption = (caption[:200] + "\n" + render_share_cards(cards, max_chars=2500)).strip()
         if (caption or image_numbers) and len(state.records) < 8:
-            state.records.append({"source": source, "speaker_id": speaker_id,
-                                  "speaker_name": name[:60] if isinstance(name, str) else "",
-                                  "text": caption, "image_numbers": image_numbers})
+            record = {"source": source, "speaker_id": speaker_id,
+                      "speaker_name": name[:60] if isinstance(name, str) else "",
+                      "text": caption, "image_numbers": image_numbers}
+            if cards:
+                record["share_cards"] = True
+            state.records.append(record)
 
     async def resolve(self, scope, user_id, *, reply_message_id=None, forward_ids=()):
         # The router performs allow-list and trigger checks before this call.
@@ -246,5 +274,5 @@ class MessageImageResolver:
                         await self._forward(state, identifier, 0)
         except TimeoutError:
             state.notes.append("引用或转发记录读取超时，请稍后重试或重新发送原图。")
-        context = json.dumps({"shared_message_context": state.records}, ensure_ascii=False) if state.records else ""
+        context = _shared_context(state.records) if state.records else ""
         return ResolvedMessageImages(tuple(state.refs), context, tuple(dict.fromkeys(state.notes)), quoted_text)

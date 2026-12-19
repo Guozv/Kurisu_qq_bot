@@ -20,6 +20,7 @@ from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
 from packages.core.message_images import MessageImageResolver
 from packages.core.image_search import ImageSearchClient, extract_image_query
 from packages.core.link_intent import LinkIntentError, extract_link_request
+from packages.core.share_cards import ShareCard, render_share_cards
 from packages.core.link_reader import LinkReader
 from packages.core.outbound_media import StickerHint, sticker_chat_ok, sticker_quote_ok
 from packages.core.stickers import StickerService
@@ -58,6 +59,8 @@ class Request:
     message_time: int | float | None = None
     has_nonchat_segments: bool = False
     quoted_text: str = field(default="", repr=False)
+    share_cards: tuple[ShareCard, ...] = field(default=(), repr=False)
+    has_quoted_share_card: bool = False
 
 
 @dataclass
@@ -158,6 +161,8 @@ class Router:
         if len(stripped) > 2000:
             return False
         if not stripped:
+            if req.share_cards:
+                return True
             has_image = any(ref.kind == "image" for ref in req.attachments)
             vision_on = bool(
                 self.settings.vision_enabled
@@ -172,7 +177,7 @@ class Router:
         return self._permitted(req) or self._auto_reply_eligible(req)
 
     def _research_budget(self, req):
-        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
+        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
         oneshot, _ = parse_gpt_oneshot(req.text, has_media=has_media)
         backends = getattr(self.chat, "backends", None)
         resolved = backends.resolve(ConversationScope(req.bot_id, req.kind, req.target_id)) if backends else "deepseek"
@@ -298,7 +303,7 @@ class Router:
         if retired_search_command(text):
             return None
         command, _ = split_command(text)
-        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
+        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
         gpt_oneshot, _ = parse_gpt_oneshot(text, has_media=has_media)
         api_turn = (parse_help(text) is None
                     and command not in {"status", "状态", "feature", "group", "reset", "清空记忆", "memory"}
@@ -350,7 +355,7 @@ class Router:
     async def _handle_authorized(self, req, *, defer_commit=False):
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
-        if not text and not req.attachments and req.reply_message_id is None and not req.forward_ids:
+        if not text and not req.attachments and req.reply_message_id is None and not req.forward_ids and not req.share_cards:
             return "请发送文字、图片或语音。"
         if len(text) > 6000:
             return "消息过长，请控制在 6,000 字符以内。"
@@ -359,7 +364,7 @@ class Router:
         command, argument = split_command(text)
         command = {"帮助": "help", "状态": "status", "清空记忆": "reset"}.get(command, command)
         private_owner = owner and req.kind == "private"
-        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids)
+        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
         gpt_oneshot, _ = parse_gpt_oneshot(text, has_media=has_media)
         web_private = private_owner and self.web.enabled and not gpt_oneshot
         help_topic = parse_help(text)
@@ -465,10 +470,20 @@ class Router:
         private_owner = owner and req.kind == "private"
         web_private = private_owner and self.web.enabled and not forced_backend
         gpt_turn = not web_private and (forced_backend or self.chat.backends.resolve(scope)) == "gpt"
+        if req.share_cards and not text.strip():
+            text = "看看这条分享卡片。"
         forbidden = network_forbidden(text)
         literal_chat = text.startswith(("/", "#"))
         check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
         if not auto_reply:
+            if req.share_cards and not gpt_turn and not literal_chat and not forbidden:
+                urls = tuple(dict.fromkeys(card.url for card in req.share_cards if card.url))
+                if len(urls) == 1:
+                    try:
+                        webpage = extract_link_request(urls[0] + "\n" + text, explicit=True)
+                    except LinkIntentError as exc:
+                        return str(exc)
+                    return await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
             image_query = None if literal_chat else extract_image_query(text)
             if image_query is not None and not forbidden:
                 if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
@@ -503,6 +518,10 @@ class Router:
                 return str(exc)
             if prepared.transcript:
                 intent_text = (text + "\n\n语音转写：" + prepared.transcript) if text else prepared.transcript
+            if not text.strip() and attachment_context:
+                records = json.loads(attachment_context).get("shared_message_context", [])
+                if any(record.get("share_cards") is True for record in records):
+                    text = intent_text = "看看引用或转发的分享卡片。"
         personal_ddl = re.search(r"(?:我的|我们|咱们).{0,12}(?:DDL|截止日期|待办|提醒)", intent_text, re.I)
         ddl_action = re.search(r"(?:添加|创建|设置|删除|取消|查看|列出|还有|记录).{0,12}DDL|DDL.{0,8}(?:列表|提醒|截止)",intent_text,re.I)
         technical_ddl = re.search(r"文档|数据库|SQL|语法|代码|函数|库的|教程|API|是什么",intent_text,re.I)
@@ -525,7 +544,8 @@ class Router:
         if web_private and network_forbidden(intent_text):
             return '当前网页通道无法保证关闭检索。可以切到模型 API 通道后再问。'
         if web_private:
-            answer = await self.web.reply(text, bot_id=req.bot_id, message_id=req.message_id, **emotes)
+            web_text = text + "\n\n" + render_share_cards(req.share_cards) if req.share_cards else text
+            answer = await self.web.reply(web_text, bot_id=req.bot_id, message_id=req.message_id, **emotes)
             return self._decorate_chat(req, answer)
         try:
             image_attachments = tuple(ref for ref in req.attachments if ref.kind == "image") if auto_reply else req.attachments
@@ -553,6 +573,8 @@ class Router:
                 kwargs["backend"] = forced_backend
             if auto_reply:
                 kwargs["auto_reply"] = True
+            if req.share_cards:
+                kwargs["share_cards"] = req.share_cards
             answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
                                            authorize_tools=check_perm, **kwargs, **emotes)
             if isinstance(answer, PreparedTurn):
@@ -712,6 +734,19 @@ class Router:
             req.attachments or req.forward_ids or req.has_nonchat_segments)
         web_private = req.kind == "private" and self.web.enabled and not allow_api
         map_reply = req.kind == "group" and match_map_question(req.text, (req.quoted_text,))
+        if (not req.attachments and not (enabled and self.settings.vision_enabled)
+                and (req.has_quoted_share_card or req.forward_ids)):
+            resolved = await self.message_images.resolve(
+                scope, req.user_id, reply_message_id=req.reply_message_id, forward_ids=req.forward_ids,
+            )
+            data = json.loads(resolved.context) if resolved.context else {}
+            records = data.get("shared_message_context", [])
+            if resolved.notes and not resolved.refs:
+                raise MediaUnavailable("\n".join(resolved.notes))
+            if any(record.get("share_cards") is True for record in records):
+                for record in records:
+                    record["image_numbers"] = []
+                return PreparedMedia(text_quote_only=True, notes=resolved.notes), json.dumps(data, ensure_ascii=False)
         if text_quote and (map_reply or not re.search(r"图|照片|截图|那张|这张", req.text)):
             if web_private and req.quoted_text:
                 # Browser chat only receives the current user text, as before.

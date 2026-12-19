@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from packages.core.group_context import GroupLine, normalize_group_reply
 from packages.core.group_view import GroupView
 from packages.core.llm import LLMUnavailable
+from packages.core.share_cards import render_share_cards
 
 DEFAULT_COOLDOWN = 60
 MIN_COOLDOWN = 10
@@ -274,6 +275,10 @@ def format_judge_context(scope, req, group_context, timezone: str, *, profiles=N
         total_chars -= len(removed) + 1
 
     latest_text = req.text.strip()[:500]
+    cards = getattr(req, "share_cards", ())
+    card_context = render_share_cards(cards, max_chars=1400)
+    if not latest_text and cards:
+        latest_text = "[分享卡片，未附文字]"
     if not latest_text:
         image_refs = tuple(
             ref for ref in getattr(req, "attachments", ()) if getattr(ref, "kind", None) == "image"
@@ -303,6 +308,8 @@ def format_judge_context(scope, req, group_context, timezone: str, *, profiles=N
         sections.append("近期群聊片段：\n" + "\n".join(lines))
     if profile_context:
         sections.append(profile_context)
+    if card_context:
+        sections.append("最新发言所附" + card_context)
     if quote_line:
         sections.append("该消息引用的内容（保留原发言者归属）：\n" + quote_line)
     sections.append("群内最新一条消息（回复会作为普通群消息直接发出，不引用也不 @ 任何人；可结合上面整段讨论判断是否适合顺口接话或发表评论）：\n" + latest_line)

@@ -24,7 +24,7 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
     env = {**os.environ, "BOT_BIND_HOST": "127.0.0.1", "BOT_PORT": str(port),
            "BOT_QQ": "100", "OWNER_QQ": "200", "DATA_DIR": str(tmp_path),
            "ONEBOT_ACCESS_TOKEN": token, "ALLOWED_GROUPS": "300", "LLM_BASE_URL": "", "LLM_MODEL": "",
-           "NAPCAT_HTTP_URL": "http://127.0.0.1:9"}
+           "NAPCAT_HTTP_URL": "http://127.0.0.1:9", "LINKREADER_ENABLED": "false"}
     root = Path(__file__).resolve().parents[1]
     process = subprocess.Popen([sys.executable, "-m", "apps.qqbot"], cwd=root, env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -104,6 +104,17 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             assert "raw_message" not in meta and "nickname" not in meta
             await event("#ddl list")
             assert "DDL" in await reply()
+            # A card-only message must reach link handling instead of being
+            # discarded as empty text. The disabled reader prevents real HTTP.
+            card = {"type":"json","data":{"data":json.dumps({
+                "app":"com.tencent.tuwen.lua", "meta":{"news":{
+                    "jumpUrl":"https://example.org/article", "title":"合成新闻卡片",
+                }},
+            })}}
+            await event("", extra=(card,))
+            assert "网页阅读功能已关闭" in await reply()
+            await event("", group=True, at=True, extra=(card,))
+            assert "网页阅读功能已关闭" in await reply()
             group_message = await event("#ping", group=True, at=True)
             segments = await reply(return_segments=True)
             assert "pong" in "".join(s["data"].get("text", "") for s in segments)

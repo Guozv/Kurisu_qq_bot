@@ -192,3 +192,21 @@ async def test_group_plain_text_quote_can_refer_to_a_late_item_even_outside_rece
     ref, = json.loads(result.context)["shared_message_context"]
     assert ref["text"] == text and result.plain_quote == text
     assert ref["speaker_id"] == 901 and not result.refs
+
+
+async def test_forwarded_card_context_fits_history_without_cutting_urls_or_losing_authors():
+    urls = ["https://example.org/article/" + str(i) + "a" * 300 for i in range(8)]
+    nodes = [quoted(user_id=901 + i, sender={"user_id":901 + i,"nickname":f"成员{i}"}, message=[{
+        "type":"json","data":{"data":json.dumps({"app":"com.tencent.structmsg","meta":{"news":{
+            "jumpUrl":url,"title":"新闻标题" * 30,"desc":"摘要文字" * 60,
+        }}})},
+    }]) for i,url in enumerate(urls)]
+    result = await resolver(FakeNapCat({"get_forward_msg":{"messages":nodes}})).resolve(GROUP,902,forward_ids=("cards",))
+    assert len(result.context) <= 3000
+    records = json.loads(result.context)["shared_message_context"]
+    assert [record["speaker_id"] for record in records] == list(range(901,909))
+    assert any(url in result.context for url in urls)
+    assert any("未展开" in record["text"] for record in records)
+    for record in records:
+        if "https://" in record["text"]:
+            assert any(url in record["text"] for url in urls)

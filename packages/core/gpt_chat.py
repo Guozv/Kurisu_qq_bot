@@ -277,6 +277,7 @@ async def run_gpt_chat(
     names: list,
     media_policy: str = "",
     auto_reply: bool = False,
+    card_context: str = "",
     prepared_turn_cls=None,
 ):
     """Run an isolated GPT-native reply turn while sharing SQLite conversation memory."""
@@ -339,6 +340,8 @@ async def run_gpt_chat(
     single_author = False
     nicknames = ""
     stored_text = effective
+    if card_context:
+        stored_text += "\n\n" + card_context
     if images:
         stored_text += ("\n" if effective else "") + f"[本轮附有 {len(images)} 张图片，原图按当前会话缓存。]"
     if attachment_context:
@@ -398,6 +401,9 @@ async def run_gpt_chat(
         single_author = group_view.single_author(body)
         if single_author:
             request_messages.append({"role": "system", "content": AUTHOR_FORMAT})
+
+    if card_context and group_view:
+        request_messages.append({"role": "user", "content": group_view.line(GroupLine(user_id, name, card_context))})
 
     active_labels, active_faces = sticker_labels, inline_faces
     if (

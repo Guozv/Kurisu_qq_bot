@@ -16,6 +16,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.group_context import GroupLine
 from packages.core.llm import LLMClient, LLMUnavailable
+from packages.core.link_reader import LinkReadUnavailable, Page
 from packages.core.media import MediaRef, PreparedMedia
 from packages.core.websearch import SearchBundle, SearchClient, SearchResult
 
@@ -309,6 +310,120 @@ def _setup_router(tmp_path, *, ds_replies=None, gpt_sse=None, connected=True):
         gpt_requests=gpt_requests,
         gpt_state=gpt_state,
     )
+
+
+@pytest.mark.parametrize("route", ["group", "private", "oneshot", "auto"])
+async def test_gpt_can_read_links_without_legacy_reader_or_search_backend(tmp_path, route):
+    url = "https://example.org/article"
+    page = Page(url, "测试文章", "PAGE-BODY-ONLY-IN-TOOL-RESULT：正文结论。")
+    responses = [
+        _completed_sse(tool_calls=[("read_1", "read_webpage", {"url": url, "question": "主要结论"})]),
+        _completed_sse("文章的主要结论已经整理好了。"),
+    ]
+    if route == "auto":
+        responses.insert(0, _completed_sse("REPLY"))
+    env = _setup_router(tmp_path, gpt_sse=responses)
+    env.settings.websearch_enabled = env.settings.websearch_auto = env.settings.cs_enabled = False
+    env.settings.group_context_enabled = False
+    env.router.link_reader.read = AsyncMock(return_value=page)
+    if route != "oneshot":
+        env.router.chat.backends.set_default("gpt")
+    if route == "private":
+        req = Request(800, 201, "private", 201, url, message_id=12)
+    else:
+        text = ("#gpt " if route == "oneshot" else "") + "帮我总结这个链接 " + url
+        req = Request(800, 202, "group", 101, text, addressed=route != "auto", message_id=12)
+    if route == "auto":
+        env.router.autoreply.set_enabled(101, True)
+    assert env.router._research_budget(req) == (
+        env.settings.private_research_seconds if route == "private" else env.settings.group_research_seconds
+    )
+    assert await env.router.handle(req) == "文章的主要结论已经整理好了。"
+    env.router.link_reader.read.assert_awaited_once_with(url, query="主要结论")
+    assert not env.ds_requests
+    first, second = env.gpt_requests[-2:]
+    assert {tool.get("name") for tool in first["tools"]} == {"read_webpage"}
+    assert first["reasoning"] == second["reasoning"] == {"effort": "high"}
+    results = [item for item in second["input"] if item.get("type") == "function_call_output"]
+    assert len(results) == 1 and results[0]["call_id"] == "read_1"
+    assert json.loads(results[0]["output"]) == {
+        "ok": True, "url": url, "title": page.title, "text": page.text, "truncated": False,
+    }
+    assert page.text not in second["instructions"]
+    with env.db.connect() as conn:
+        saved = conn.execute("SELECT messages FROM conversations").fetchone()[0]
+    assert page.text not in saved and "文章的主要结论" in saved and url in saved
+
+
+async def test_gpt_comparison_reads_two_pages_and_keeps_long_tool_output_valid(tmp_path):
+    urls = ["https://example.org/one", "https://example.org/two"]
+    page_body = "长文正文。" * 2100
+    env = _setup_router(tmp_path, gpt_sse=[
+        _completed_sse(tool_calls=[(f"read_{i}", "read_webpage", {"url": url}) for i, url in enumerate(urls)]),
+        _completed_sse("两篇文章的差异在适用条件。"),
+    ])
+    env.router.chat.backends.set_group(101, "gpt")
+    env.settings.group_context_enabled = False
+    env.router.link_reader.read = AsyncMock(side_effect=lambda url, **kw: Page(url, "标题", page_body, True))
+    req = Request(800, 202, "group", 101, "帮我比较这两篇文章 " + " ".join(urls))
+    assert await env.router.handle(req) == "两篇文章的差异在适用条件。"
+    assert env.router.link_reader.read.await_count == 2 and not env.ds_requests
+    results = [json.loads(item["output"]) for item in env.gpt_requests[1]["input"] if item.get("type") == "function_call_output"]
+    assert [result["url"] for result in results] == urls
+    assert all(result["text"] == page_body and result["truncated"] for result in results)
+
+
+async def test_gpt_followup_can_reread_url_from_shared_chat_history(tmp_path):
+    url = "https://example.org/guide"
+    env = _setup_router(tmp_path, gpt_sse=[
+        _completed_sse(tool_calls=[("read_1", "read_webpage", {"url": url})]),
+        _completed_sse("这篇主要介绍异步任务。"),
+        _completed_sse(tool_calls=[("read_2", "read_webpage", {"url": url, "question": "取消任务"})]),
+        _completed_sse("取消任务的适用条件是这些。"),
+    ])
+    env.router.chat.backends.set_private("gpt")
+    env.router.link_reader.read = AsyncMock(return_value=Page(url, "指南", "任务和取消机制。"))
+    await env.router.handle(Request(800, 201, "private", 201, url))
+    assert await env.router.handle(Request(800, 201, "private", 201, "刚才那篇对取消任务是怎么说的？")) == "取消任务的适用条件是这些。"
+    assert url in json.dumps(env.gpt_requests[2]["input"])
+    assert "任务和取消机制。" not in json.dumps(env.gpt_requests[2]["input"], ensure_ascii=False)
+    assert env.router.link_reader.read.await_count == 2
+    env.router.link_reader.read.assert_awaited_with(url, query="取消任务")
+
+
+@pytest.mark.parametrize("gate", ["feature", "forbidden", "reader"])
+async def test_gpt_unoffered_webpage_tool_cannot_be_invoked_by_model(tmp_path, gate):
+    url = "https://example.org/page"
+    env = _setup_router(tmp_path, gpt_sse=[
+        _completed_sse(tool_calls=[("read_1", "read_webpage", {"url": url})]),
+        _completed_sse("本轮未读取网页正文。"),
+    ])
+    env.settings.websearch_enabled = env.settings.websearch_auto = env.settings.cs_enabled = False
+    env.router.link_reader.read = AsyncMock()
+    text = "看看 " + url
+    if gate == "feature":
+        env.db.set_state("features", "linkreader", False)
+    elif gate == "forbidden":
+        text = "不要联网，不要打开这个链接，只分析网址：" + url
+    else:
+        env.router.chat.link_reader = None
+    assert await env.router.chat.reply(ConversationScope(800, "private", 201), 201, "甲", text, backend="gpt") == "本轮未读取网页正文。"
+    assert "tools" not in env.gpt_requests[0]
+    env.router.link_reader.read.assert_not_awaited()
+    output = next(item["output"] for item in env.gpt_requests[1]["input"] if item.get("type") == "function_call_output")
+    assert json.loads(output)["ok"] is False
+
+
+async def test_gpt_page_failure_returns_tool_error_and_preserves_gpt_backend(tmp_path):
+    env = _setup_router(tmp_path, gpt_sse=[
+        _completed_sse(tool_calls=[("read_1", "read_webpage", {"url": "https://example.org/private-page"})]),
+        _completed_sse("没有读到正文，页面可能需要登录。"),
+    ])
+    env.router.link_reader.read = AsyncMock(side_effect=LinkReadUnavailable("页面需要登录，无法读取正文。"))
+    answer = await env.router.chat.reply(ConversationScope(800, "private", 201), 201, "甲", "读一下这个链接", backend="gpt")
+    assert answer == "没有读到正文，页面可能需要登录。" and not env.ds_requests
+    output = next(item["output"] for item in env.gpt_requests[1]["input"] if item.get("type") == "function_call_output")
+    assert json.loads(output) == {"ok": False, "error": "页面需要登录，无法读取正文。"}
 
 
 async def test_per_scope_persistence_shared_memory_and_group_removal(tmp_path):
@@ -613,7 +728,7 @@ async def test_gpt_isolated_pipeline_hltv_mcp_tools_group_vs_private(tmp_path):
     assert "13-9" in group_ans
     assert mcp_calls == [("hltv_veto", {"team": "Vitality"}, 101)]
     group_tool_names = {t.get("name") for t in env.gpt_requests[0]["tools"] if t.get("type") == "function"}
-    assert group_tool_names == set(TOOLS)
+    assert group_tool_names == set(TOOLS) | {"read_webpage"}
     assert {"type": "web_search", "external_web_access": True} in env.gpt_requests[0]["tools"]
 
     priv_ans = await env.router.chat.reply(
@@ -621,7 +736,7 @@ async def test_gpt_isolated_pipeline_hltv_mcp_tools_group_vs_private(tmp_path):
     )
     assert "CS 工具" in priv_ans
     priv_tool_names = {t.get("name") for t in env.gpt_requests[2]["tools"] if t.get("type") == "function"}
-    assert priv_tool_names == set(TOOLS) - GROUP_TOOLS
+    assert priv_tool_names == (set(TOOLS) - GROUP_TOOLS) | {"read_webpage"}
 
     no_net_ans = await env.router.chat.reply(
         ConversationScope(800, "group", 101), 202, "乙", "别联网也别查，只聊两句", backend="gpt"

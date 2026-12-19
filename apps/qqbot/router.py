@@ -179,7 +179,7 @@ class Router:
         if oneshot or resolved == "gpt":
             if req.kind == "private" and self.web.enabled and not oneshot:
                 return 0
-            if self.settings.websearch_auto or self.settings.cs_enabled:
+            if self.settings.websearch_auto or self.settings.cs_enabled or self.settings.linkreader_enabled:
                 return (
                     self.settings.group_research_seconds
                     if req.kind == "group"
@@ -464,6 +464,7 @@ class Router:
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         private_owner = owner and req.kind == "private"
         web_private = private_owner and self.web.enabled and not forced_backend
+        gpt_turn = not web_private and (forced_backend or self.chat.backends.resolve(scope)) == "gpt"
         forbidden = network_forbidden(text)
         literal_chat = text.startswith(("/", "#"))
         check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
@@ -473,7 +474,7 @@ class Router:
                 if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
                     return "搜图功能已关闭。"
                 return await self.image_search.reply(scope, image_query)
-            if not literal_chat and not forbidden and not req.attachments:
+            if not gpt_turn and not literal_chat and not forbidden and not req.attachments:
                 try:
                     webpage = extract_link_request(text)
                 except LinkIntentError as exc:

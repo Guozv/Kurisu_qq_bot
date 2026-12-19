@@ -29,6 +29,7 @@ from packages.core.personas import (
 from packages.core.qq_commands import retired_search_command
 from packages.core.refine import requested_json
 from packages.core.search_evidence import history_projection, network_forbidden
+from packages.core.webpage_tool import READ_WEBPAGE, READ_WEBPAGE_POLICY, WebpageTool
 
 
 _GROUP_CHAT_RULES = (
@@ -284,6 +285,7 @@ async def run_gpt_chat(
     _, body = split_address(effective)
     authorized = authorize_tools is None or bool(authorize_tools())
     forbidden = network_forbidden(effective) or retired_search_command(effective)
+    webpage = WebpageTool(chat, authorize=authorize_tools, forbidden=forbidden or image_only)
 
     allow_web_search = bool(
         authorized
@@ -424,6 +426,8 @@ async def run_gpt_chat(
     )
 
     guidance = ["".join(time_parts), _PLAIN_CHAT_RULE]
+    if webpage.enabled:
+        guidance.append(READ_WEBPAGE_POLICY)
     if auto_reply:
         guidance.append(AUTO_REPLY_HINT)
     if reminder:
@@ -443,7 +447,9 @@ async def run_gpt_chat(
     for _ in range(3):
         still_authorized = authorize_tools is None or bool(authorize_tools())
         turn_web = allow_web_search and still_authorized
-        turn_tools = hltv_tools if (hltv_tools and still_authorized) else None
+        turn_tools = list(hltv_tools) if still_authorized else []
+        if webpage.available:
+            turn_tools.append(READ_WEBPAGE)
         reply_msg = await chat.gpt_llm.complete_message(
             loop_messages,
             tools=turn_tools,
@@ -466,6 +472,8 @@ async def run_gpt_chat(
                 args = {}
             if not (authorize_tools is None or authorize_tools()):
                 tool_output = "工具权限已失效。"
+            elif fn_name == "read_webpage":
+                tool_output = json.dumps(await webpage.call(args), ensure_ascii=False)
             elif fn_name not in allowed_tool_names:
                 tool_output = f"不允许调用工具：{fn_name}"
             else:
@@ -533,6 +541,8 @@ async def run_gpt_chat(
         "reasoning_effort": effort,
         "web_search": allow_web_search,
         "hltv_tools": tuple(used_hltv),
+        "webpage_reads": webpage.reads,
+        "webpage_successes": webpage.successes,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
     if auto_reply:

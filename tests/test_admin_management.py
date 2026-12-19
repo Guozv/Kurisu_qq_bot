@@ -236,3 +236,91 @@ async def test_profile_error_types_are_bounded_and_large_streams_rejected(env):
             yield b'"}'
 
         assert (await c.post("/api/profiles/mutate", content=chunks(), headers=headers)).status_code == 413
+
+
+async def test_sticker_notes_search_manual_revision_and_scope_permissions(env):
+    e = env
+    output = io.BytesIO()
+    Image.new("RGB", (24, 24), "blue").save(output, format="PNG")
+    with e.db.transaction() as conn:
+        identifier = e.router.stickers._save(
+            conn, "800:global", "测试图片", "开心", True, image=output.getvalue()
+        )
+        forbidden = e.router.stickers._save(
+            conn, "800:group:999", "其他群图片", "开心", True, image=output.getvalue()
+        )
+    async with client(e) as c:
+        assert (await c.get(f"/api/management/stickers/{identifier}")).status_code == 401
+        headers = await login(c)
+        detail = (await c.get(f"/api/management/stickers/{identifier}")).json()
+        body = {
+            "manual": {"meaning": "针对测试场景的人工备注", "use_cases": ["任务成功后庆祝"]},
+            "auto_enabled": True,
+            "revision": detail["revision"],
+            "operation_id": "sticker-web-edit-1",
+        }
+        assert (
+            await c.post(
+                f"/api/management/stickers/{identifier}/annotation", json=body, headers={"Origin": ORIGIN}
+            )
+        ).status_code == 403
+        saved = await c.post(f"/api/management/stickers/{identifier}/annotation", json=body, headers=headers)
+        assert saved.status_code == 200
+        assert (
+            await c.post(f"/api/management/stickers/{identifier}/annotation", json=body, headers=headers)
+        ).json() == saved.json()
+        assert (
+            await c.post(
+                f"/api/management/stickers/{identifier}/annotation",
+                json={**body, "operation_id": "sticker-web-edit-2"},
+                headers=headers,
+            )
+        ).status_code == 409
+        assert (await c.get("/api/management/stickers?query=人工备注")).json()["total"] == 1
+        assert (await c.get(f"/api/management/stickers/{forbidden}")).status_code == 404
+        assert (
+            await c.post("/api/management/stickers/describe", json={"ids": [forbidden]}, headers=headers)
+        ).status_code == 404
+        assert (await c.post("/api/management/stickers/describe", json={}, headers=headers)).json()[
+            "images"
+        ] == 1
+        assert (
+            await c.post("/api/management/stickers/describe/pause", json={"paused": True}, headers=headers)
+        ).status_code == 200
+        assert (await c.get("/api/management/stickers")).json()["paused"] is True
+        assert (
+            await c.post(
+                "/api/management/stickers/policy",
+                json={"group_id": "101", "enabled": True, "level": "normal"},
+                headers=headers,
+            )
+        ).status_code == 200
+        assert (
+            await c.post(
+                "/api/management/stickers/policy",
+                json={"group_id": "999", "enabled": True, "level": "normal"},
+                headers=headers,
+            )
+        ).status_code == 403
+
+
+async def test_sticker_gallery_paginates_and_diagnostics_hide_other_scopes(env):
+    e = env
+    with e.db.transaction() as conn:
+        for i in range(45):
+            conn.execute(
+                "INSERT INTO sticker_assets(scope,digest,name,mood,image,size,manual,seen_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("800:global", f"synthetic-{i}", f"图{i}", "开心", b"synthetic", 9, 1, 1),
+            )
+        for i, scope in enumerate(("800:group:101", "800:group:999", "800:private:901")):
+            conn.execute(
+                "INSERT INTO sticker_auto_decisions(delivery_id,scope,at,status,reason) VALUES(?,?,1,'skipped','no_match')",
+                (str(i), scope),
+            )
+    async with client(e) as c:
+        await login(c)
+        first = (await c.get("/api/management/stickers")).json()
+        second = (await c.get("/api/management/stickers?offset=40")).json()
+        assert first["total"] == 45 and len(first["items"]) == 40 and len(second["items"]) == 5
+        assert not {item["id"] for item in first["items"]} & {item["id"] for item in second["items"]}
+        assert len((await c.get("/api/management/stickers/diagnostics")).json()["items"]) == 1

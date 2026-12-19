@@ -5,6 +5,8 @@ import hashlib
 import io
 import json
 from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -21,6 +23,7 @@ from packages.core.stickers import (
     AUTO_COOLDOWN, AUTO_TTL, REPEAT_WINDOW, VISION_INTERVAL, StickerError, StickerService, StickerVision,
 )
 from packages.core.webchat import WebChatClient
+from test_sticker_notes import description
 
 
 def picture(color, size=(140, 140), fmt="PNG"):
@@ -344,18 +347,35 @@ async def test_chat_and_web_stickers_preserve_short_reply_and_block_serious_turn
 
     calls = []
 
+    with db.transaction() as conn:
+        for row in conn.execute("SELECT digest FROM sticker_assets WHERE image IS NOT NULL").fetchall():
+            service.notes.generated(conn,row["digest"],description(),model="synthetic")
+    service.notes.set_policy(0,True,"active")
+    serious=("哈哈，请解释 Docker 报错。", "哈哈，我朋友出事故了。", "如何修复蓝屏？", "谢谢，请写代码。")
+    async def choose(messages,**kwargs):
+        supplied=json.loads(messages[-1]["content"])
+        identifier=None if supplied["message"] in serious else supplied["candidates"][0]["id"]
+        return json.dumps({"asset_id":identifier,"reason":"not_suitable" if identifier is None else "matched"})
+    service.auto.llm=SimpleNamespace(configured=True,complete=AsyncMock(side_effect=choose))
+    wire=[]
+    async def send(message,**kwargs):
+        wire.append(message)
+        return {"message_id":len(wire)}
+
     async def answer(messages, scope, generation, *, role_reminder):
         calls.append(messages)
         return "哼[[qq:偷笑]]，我知道啦。\n[[表情:开心]]"
 
     monkeypatch.setattr(router.chat, "_answer", answer)
-    for prompt in ("哈哈，请解释 Docker 报错。", "哈哈，我朋友出事故了。", "如何修复蓝屏？"):
-        assert await router.handle(owner(prompt)) == "哼，我知道啦。"
+    for prompt in serious[:3]:
+        report=await router.handle(owner(prompt),send=send)
+        assert report.text == "哼，我知道啦。" and report.optional_state=="none"
         assert all("[[表情包:前:标签]]" not in item["content"] for item in calls[-1])
-    reply = await router.handle(owner())
-    assert reply.text == "哼，我知道啦。" and reply.image and reply.inline[0].face_id == 20
-    assert "[[表情包:前:标签]]" in calls[-1][-3]["content"]
-    assert "牧濑红莉栖" in calls[-1][-2]["content"]
+    reply = await router.handle(owner(),send=send)
+    assert reply.text == "哼，我知道啦。" and reply.optional_state=="sent"
+    assert [message[0].type for message in wire[-2:]]==["text","image"]
+    assert all(segment.type!="face" for message in wire for segment in message)
+    assert any("牧濑红莉栖" in item["content"] for item in calls[-1] if item["role"]=="system")
     assert "随口聊一两句" in calls[-1][0]["content"]
     assert calls[-1][-1]["content"] == owner().text
     assert extract_sticker_hint("正文\n[[表情:开心]]\n[[表情:开心]]", ("开心",)) == ("正文", None)
@@ -370,10 +390,13 @@ async def test_chat_and_web_stickers_preserve_short_reply_and_block_serious_turn
     router.web.set_enabled(True)
     monkeypatch.setattr(router.web, "send", web_send)
     service.clock.add(AUTO_COOLDOWN)
-    web_reply = await router.handle(owner())
-    assert web_reply.image != reply.image and web_reply.position == "before" and web_reply.inline[0].face_id == 76
-    assert forwarded[0].startswith(owner().text + "\n") and "[[表情包:前:标签]]" in forwarded[0]
-    assert await router.handle(owner("谢谢，请写代码。")) == "嗯哼，干得漂亮。"
+    web_reply = await router.handle(owner(),send=send)
+    assert web_reply.optional_state=="sent" and [message[0].type for message in wire[-2:]]==["text","image"]
+    images=[message[0].data["file"] for message in wire if message[0].type=="image"]
+    assert len(images)==2 and images[0]!=images[1]
+    assert forwarded[0] == owner().text
+    report=await router.handle(owner("谢谢，请写代码。"),send=send)
+    assert report.text=="嗯哼，干得漂亮。" and report.optional_state=="none"
     assert forwarded[1] == "谢谢，请写代码。"
 
 

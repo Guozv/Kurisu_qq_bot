@@ -23,7 +23,7 @@ from packages.core.link_intent import LinkIntentError, extract_link_request
 from packages.core.share_cards import ShareCard, render_share_cards
 from packages.core.tibo import TiboService
 from packages.core.link_reader import LinkReader
-from packages.core.outbound_media import StickerHint, sticker_chat_ok, sticker_quote_ok
+from packages.core.outbound_media import StickerHint, sticker_quote_ok
 from packages.core.stickers import StickerService
 from packages.core.group_history import GroupHistoryClient
 from packages.core.profile_learning import ProfileLearner
@@ -63,6 +63,7 @@ class Request:
     quoted_text: str = field(default="", repr=False)
     share_cards: tuple[ShareCard, ...] = field(default=(), repr=False)
     has_quoted_share_card: bool = False
+    sticker_context: dict = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -291,12 +292,14 @@ class Router:
                 metrics=draft.metrics if draft else None,
                 on_confirm=partial(self.chat.confirm, draft) if draft else None,
                 quote_reply=False,
+                after_text=self._after_text_sticker(req),
             )
             if report is not None and (report.parts_sent > 0 or report.state == "sent"):
                 self.autoreply.mark_replied(req.target_id)
             return report
 
     async def handle(self, req: Request, *, send=None):
+        req.sticker_context = {}
         direct = self._permitted(req)
         is_auto = (not direct) and self._auto_reply_eligible(req)
         if not direct and not is_auto:
@@ -342,6 +345,7 @@ class Router:
                             answer = await self._handle_authorized(req, **kwargs)
                 except TimeoutError:
                     answer = "这次没能在时限内完成，请稍后再试。"
+                    req.sticker_context = {}
                 finally:
                     observe("turn", time.monotonic() - started)
             else:
@@ -356,7 +360,8 @@ class Router:
                 draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
             return await send_reply(self.chat.deliveries, scope, req, answer, send,
                                     lambda: self._permitted(req), metrics=draft.metrics if draft else None,
-                                    on_confirm=partial(self.chat.confirm, draft) if draft else None)
+                                    on_confirm=partial(self.chat.confirm, draft) if draft else None,
+                                    after_text=self._after_text_sticker(req))
         finally:
             lock.release()
 
@@ -551,11 +556,8 @@ class Router:
                 return str(exc)
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
             return None if auto_reply else "聊天功能已关闭，可以使用 #help 查看其他功能。"
-        use_emotes = (sticker_chat_ok(text) and self.stickers.enabled()
-                      and not (req.attachments or req.forward_ids or req.has_nonchat_segments)
-                      and (prepared is None or prepared.text_quote_only))
-        labels = self.stickers.labels(req) if use_emotes else ()
-        emotes = {"inline_faces": True, "sticker_labels": labels} if use_emotes else {}
+        req.sticker_context = {"has_images":bool(req.attachments or (prepared and prepared.images)),"recent":[]}
+        emotes = {}
         if web_private and network_forbidden(intent_text):
             return '当前网页通道无法保证关闭检索。可以切到模型 API 通道后再问。'
         if web_private:
@@ -574,6 +576,9 @@ class Router:
                     )
                     if not check_perm():
                         return None
+            context = kwargs.get("group_context")
+            if context is not None:
+                req.sticker_context["recent"] = [str(item.get("text", ""))[:200] for item in context.messages[-3:]]
             if prepared is not None:
                 kwargs["prepared_media"] = prepared
             if attachment_context:
@@ -597,11 +602,18 @@ class Router:
                 return answer
             return self._decorate_chat(req, answer)
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
+            req.sticker_context = {}
             if auto_reply:
                 return None
             return str(exc)
 
+    def _after_text_sticker(self, req):
+        automatic = getattr(self.stickers,"auto",None)
+        return automatic.for_turn(req) if req.sticker_context and automatic is not None else None
+
     def _decorate_chat(self, req, answer):
+        if isinstance(answer, StickerHint) and req.sticker_context:
+            return answer.text
         if isinstance(answer, StickerHint):
             if not self._can_handle(req):
                 return None

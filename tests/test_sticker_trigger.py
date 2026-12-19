@@ -3,6 +3,8 @@ import base64
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -11,9 +13,10 @@ from apps.qqbot.router import Request, Router
 from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.media import MediaRef, PreparedMedia
-from packages.core.outbound_media import MediaReply, sticker_answer_ok, sticker_chat_ok
+from packages.core.outbound_media import sticker_answer_ok, sticker_chat_ok
 from packages.core.stickers import AUTO_COOLDOWN, REPEAT_WINDOW
 from packages.core.webchat import WebChatClient
+from test_sticker_notes import description
 
 
 @pytest.mark.parametrize("text", [
@@ -62,6 +65,13 @@ def setup(tmp_path: Path, *, group=False, web=False):
     with db.transaction() as conn:
         router.stickers._save(conn, "800:global", "合成", "吐槽", False, image=b"synthetic-one")
         router.stickers._save(conn, "800:global", "合成2", "吐槽", False, image=b"synthetic-two")
+        rows=conn.execute("SELECT id,digest FROM sticker_assets").fetchall()
+        for row in rows:
+            router.stickers.notes.generated(conn,row["digest"],description(),model="synthetic")
+    async def choose(messages,**kwargs):
+        candidates=json.loads(messages[-1]["content"])["candidates"]
+        return json.dumps({"asset_id":candidates[0]["id"],"reason":"matched"})
+    router.stickers.auto.llm=SimpleNamespace(configured=True,complete=AsyncMock(side_effect=choose))
     return cfg, db, router, req
 
 
@@ -80,7 +90,7 @@ class Quoted:
 
 
 @pytest.mark.parametrize(("group","web"),[(True,False),(False,False),(False,True)])
-async def test_verified_text_quotation_keeps_both_emotes(tmp_path, monkeypatch, group, web):
+async def test_verified_text_quotation_keeps_context_and_selects_image_after_text(tmp_path, monkeypatch, group, web):
     _, db, router, req = setup(tmp_path, group=group, web=web)
     req.reply_message_id = 21
     quot = Quoted(group, [{"type":"text","data":{"text":"刚回来。"}},{"type":"face","data":{"id":"14"}}])
@@ -99,10 +109,15 @@ async def test_verified_text_quotation_keeps_both_emotes(tmp_path, monkeypatch, 
             policy.append("\n".join(m["content"] for m in messages if m["role"] == "system"))
             return synthetic
         monkeypatch.setattr(router.chat, "_answer", fake_answer)
-    answer = await router.handle(req)
+    wire=[]
+    async def send(message,**kwargs):
+        wire.append(message)
+        return {"message_id":100+len(wire)}
+    answer = await router.handle(req,send=send)
     assert quot.calls == ["get_msg"]
-    assert "[[qq:" in policy[0]
-    assert answer.text == "我就在等你这句。" and answer.inline and answer.image
+    assert "[[qq:" not in policy[0]
+    assert answer.text == "我就在等你这句。" and answer.optional_state=="sent"
+    assert [[s.type for s in message] for message in wire]==[["text"],["image"]]
     if not web:
         with sqlite3.connect(db.path) as c:
             history = json.loads(c.execute("SELECT messages FROM conversations").fetchone()[0])
@@ -141,7 +156,7 @@ async def test_nonchat_context_remains_plain(tmp_path, monkeypatch, mode):
     assert len(calls)==1 and "[[qq:" not in calls[0]
 
 
-async def test_image_cooldown_is_thirty_seconds_and_inline_is_independent(tmp_path, monkeypatch):
+async def test_image_cooldown_and_moderate_frequency_leave_plain_turns(tmp_path, monkeypatch):
     _, _, router, req = setup(tmp_path)
     assert AUTO_COOLDOWN == 30 and REPEAT_WINDOW == 600
     now = router.stickers.clock()
@@ -149,17 +164,22 @@ async def test_image_cooldown_is_thirty_seconds_and_inline_is_independent(tmp_pa
     async def fake_answer(messages,scope,generation,*,role_reminder):
         return "我还醒着[[qq:微笑]]。\n[[表情包:后:吐槽]]"
     monkeypatch.setattr(router.chat,"_answer",fake_answer)
-    first = await router.handle(req)
-    assert isinstance(first,MediaReply) and first.inline and first.image
+    wire=[]
+    async def send(message,**kwargs):
+        wire.append(message)
+        return {"message_id":100+len(wire)}
+    first = await router.handle(req,send=send)
+    assert first.optional_state=="sent" and [m[0].type for m in wire]==["text","image"]
     now += 29
-    second = await router.handle(req)
-    assert second.inline and second.image is None
+    second = await router.handle(req,send=send)
+    assert second.optional_state=="none" and wire[-1][0].type=="text"
     now += 1
-    third = await router.handle(req)
-    assert not third.inline and third.image and third.image != first.image
+    third = await router.handle(req,send=send)
+    assert third.optional_state=="sent" and wire[-1][0].type=="image"
+    assert wire[1][0].data["file"]!=wire[-1][0].data["file"]
     now += 31
-    fourth = await router.handle(req)
-    assert fourth.inline and fourth.image is None
+    fourth = await router.handle(req,send=send)
+    assert fourth.optional_state=="none" and wire[-1][0].type=="text"
 
 
 def test_available_goodnight_picture_matches_a_goodbye_without_forcing_a_marker():

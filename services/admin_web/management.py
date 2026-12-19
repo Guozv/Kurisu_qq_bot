@@ -66,16 +66,8 @@ def install(app,settings,db,authenticated):
         return [f"{settings.bot_qq}:global",f"{settings.bot_qq}:private:{settings.owner_qq}",
                 *(f"{settings.bot_qq}:group:{gid}" for gid in groups)]
 
-    @app.get('/api/management/stickers',dependencies=[Depends(authenticated)])
-    async def stickers():
-        with closing(db.connect()) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sticker_assets'").fetchone():
-                return {"items":[]}
-            allowed=scopes()
-            rows=conn.execute("SELECT id,name,mood,manual,scope FROM sticker_assets WHERE image IS NOT NULL AND scope IN ("+
-                              ",".join("?" for _ in allowed)+") ORDER BY id DESC LIMIT 60",allowed).fetchall()
-            return {"items":[{"id":r["id"],"name":r["name"],"mood":r["mood"],"shared":r["scope"].endswith(":global"),
-                              "group_id":r["scope"].split(":")[-1] if ":group:" in r["scope"] else ""} for r in rows]}
+    from .sticker_notes import install as install_notes
+    install_notes(app,settings,db,authenticated)
 
     @app.get('/api/management/stickers/{identifier}/image',dependencies=[Depends(authenticated)])
     async def sticker_image(identifier:int):

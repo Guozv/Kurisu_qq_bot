@@ -171,10 +171,46 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path):
             playwright.expect(page.locator("#management-jobs")).to_contain_text("表情已保存")
             page.locator("#management-refresh").click()
             page.locator(".sticker-tile img").wait_for()
+            page.get_by_role("button", name="查看／编辑说明", exact=True).click()
+            page.locator(".sticker-dialog [name=meaning]").fill("主人备注：用于朋友完成任务后的真心庆祝。")
+            page.get_by_role("button", name="保存说明", exact=True).click()
+            playwright.expect(page.locator(".sticker-summary")).to_contain_text("真心庆祝")
+            page.get_by_role("button", name="查看／编辑说明", exact=True).click()
+            page.locator(".sticker-dialog [name=meaning]").fill("网页里正在修改的使用含义。")
+            stored = router.stickers.notes.list()["items"][0]
+            router.stickers.notes.save(
+                stored["id"],
+                {**stored["manual"], "style": "另一处保存的克制语气"},
+                False,
+                stored["revision"],
+                "browser-concurrent-note",
+            )
+            page.get_by_role("button", name="保存说明", exact=True).click()
+            playwright.expect(page.locator(".sticker-edit-status")).to_contain_text("已更新")
+            assert (
+                page.locator(".sticker-dialog [name=meaning]").input_value() == "网页里正在修改的使用含义。"
+            )
+            page.get_by_role("button", name="加载最新版本，保留编辑", exact=True).click()
+            playwright.expect(page.locator(".sticker-edit-status")).to_contain_text("已加载最新版本")
+            page.get_by_role("button", name="保存说明", exact=True).click()
+            playwright.expect(page.locator(".sticker-summary")).to_contain_text("网页里正在修改")
+            updated = router.stickers.notes.detail(stored["id"])
+            assert updated["manual"]["style"] == "另一处保存的克制语气" and not updated["auto_enabled"]
+            page.get_by_role("button", name="补全缺失说明", exact=True).click()
+            playwright.expect(page.locator(".sticker-message")).to_contain_text("已安排")
             page.set_viewport_size({"width": 390, "height": 844})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), page.evaluate(
                 "[...document.querySelectorAll('body *')].filter(e=>e.getBoundingClientRect().right>innerWidth+1).slice(0,20).map(e=>[e.tagName,e.id,e.className,e.getBoundingClientRect().width])"
             )
+            page.get_by_role("button", name="查看／编辑说明", exact=True).click()
+            page.locator(".sticker-dialog").wait_for(state="visible")
+            assert page.evaluate(
+                "document.querySelector('.sticker-dialog').scrollWidth <= document.querySelector('.sticker-dialog').clientWidth"
+            )
+            artifacts = Path("/tmp/kurisu-management-browser")
+            artifacts.mkdir(exist_ok=True)
+            page.screenshot(path=str(artifacts / "sticker-notes-mobile.png"), full_page=True)
+            page.locator(".sticker-dialog").get_by_role("button", name="关闭", exact=True).click()
             page.locator("[data-console-tab=profiles]").click()
             page.locator(".member-button").filter(has_text="测试群友").click()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

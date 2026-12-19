@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import httpx
 from PIL import Image
 
-from packages.core.llm import LLMClient, LLMUnavailable
+from packages.core.llm import LLMClient, LLMUnavailable, LLMContentBlocked
 from packages.core.media import MediaRef, MediaService, MediaUnavailable, qq_sticker_info
 from packages.core.message_images import _segment, _segments
 from packages.core.napcat import SendRejected, SendUncertain
@@ -221,10 +221,37 @@ def _vision_preview(image):
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _description_preview(image):
+    """Keep lettering legible; use a bounded multi-frame view for animations."""
+    with Image.open(io.BytesIO(image)) as source:
+        frames=getattr(source,"n_frames",1)
+        indices=sorted({0,frames//3,(2*frames)//3,frames-1}) if frames>1 else [0]
+        edge=384 if frames>1 else 768
+        if frames==1:
+            tile=source.convert("RGBA")
+            tile.thumbnail((edge,edge),Image.Resampling.LANCZOS)
+            flat=Image.new("RGB",tile.size,"#ffffff")
+            flat.paste(tile,(0,0),tile)
+            output=io.BytesIO()
+            flat.save(output,format="PNG")
+            return "data:image/png;base64,"+base64.b64encode(output.getvalue()).decode("ascii")
+        edge=min(edge,max(source.size))
+        sheet=Image.new("RGB",(edge*len(indices),edge),"#ffffff")
+        for column,index in enumerate(indices):
+            source.seek(index)
+            tile=source.convert("RGBA")
+            tile.thumbnail((edge,edge),Image.Resampling.LANCZOS)
+            sheet.paste(tile,(column*edge+(edge-tile.width)//2,(edge-tile.height)//2),tile)
+        output=io.BytesIO()
+        sheet.save(output,format="PNG")
+        return "data:image/png;base64,"+base64.b64encode(output.getvalue()).decode("ascii")
+
+
 class StickerVision:
     def __init__(self, settings, llm=None):
         self.settings = settings
         self.llm = llm or LLMClient(settings)
+        self.description_slots=asyncio.Semaphore(2)
 
     @property
     def configured(self):
@@ -248,6 +275,20 @@ class StickerVision:
             raise ValueError("Invalid sticker classification")
         return data["usable"], data["mood"] if data["usable"] else ""
 
+    async def describe(self,image):
+        from packages.core.sticker_notes import DESCRIPTION_POLICY, validate_description
+        async with self.description_slots:
+            preview=await asyncio.to_thread(_description_preview,image)
+            async with asyncio.timeout(30):
+                answer=await self.llm.complete([
+                    {"role":"system","content":DESCRIPTION_POLICY},
+                    {"role":"user","content":[{"type":"text","text":"审核并描述这张表情，不要省略适用和不适用场景。"},
+                                               {"type":"image_url","image_url":{"url":preview}}]},
+                ],model=self.settings.vision_model,max_tokens=2200,temperature=.1,thinking="disabled")
+            if not isinstance(answer,str) or len(answer)>16000:
+                raise ValueError("Invalid image description")
+            return validate_description(json.loads(answer.strip().removeprefix("```json").removesuffix("```")))
+
 
 class StickerService:
     def __init__(self, settings, db, *, media=None, blacklist=None, vision=None, clock=time.time):
@@ -265,6 +306,11 @@ class StickerService:
         self._next_vision = 0
         self._last_cleanup = None
         self.db.execute_script(SCHEMA)
+        from packages.core.sticker_notes import StickerNotes, DescriptionWorker
+        from packages.core.sticker_choice import AutoSticker
+        self.notes=StickerNotes(settings,db,clock=clock)
+        self.description_worker=DescriptionWorker(self.notes,self.vision)
+        self.auto=AutoSticker(self,getattr(self.vision,"llm",None) or LLMClient(settings))
 
     def enabled(self):
         return bool(self.db.get_state("features", "sticker", self.settings.sticker_enabled))
@@ -451,10 +497,18 @@ class StickerService:
             return
         now = self.clock()
         self._next_vision = now + VISION_INTERVAL
+        description=None
         try:
-            async with asyncio.timeout(VISION_TIMEOUT):
-                usable, mood = await self.vision.classify(image)
+            describe=getattr(self.vision,"describe",None)
+            async with asyncio.timeout(35 if callable(describe) else VISION_TIMEOUT):
+                if callable(describe):
+                    description=await describe(image)
+                    usable,mood=description["usable"],description["mood"]
+                else:
+                    usable, mood = await self.vision.classify(image)
             ttl = VISION_REJECT_TTL
+        except LLMContentBlocked:
+            usable,mood,ttl=False,"",VISION_REJECT_TTL
         except (LLMUnavailable, TimeoutError, OSError, ValueError, TypeError):
             usable, mood, ttl = False, "", VISION_FAILURE_TTL
         try:
@@ -466,6 +520,8 @@ class StickerService:
                     mood = mood or item.mood
                     try:
                         self._save(conn, self.global_scope, mood, mood, False, image=image)
+                        if description is not None:
+                            self.notes.generated(conn,digest,description,model=self.settings.vision_model)
                     except StickerError:
                         pass  # Keep the verdict even when the asset quota is full.
                 self._cache(conn, digest, self.clock() + ttl, mood if usable else None)
@@ -519,11 +575,14 @@ class StickerService:
                              (name, mood, now, existing["id"]))
             else:
                 conn.execute("UPDATE sticker_assets SET seen_at=? WHERE id=?", (now, existing["id"]))
+            self.notes.ensure(conn,existing["id"],digest)
             return existing["id"]
         self._trim(conn, scope, size)
-        return conn.execute("INSERT INTO sticker_assets(scope,digest,name,mood,face_id,image,size,manual,seen_at) "
+        identifier=conn.execute("INSERT INTO sticker_assets(scope,digest,name,mood,face_id,image,size,manual,seen_at) "
                             "VALUES(?,?,?,?,NULL,?,?,?,?)", (scope, digest, name, mood, image, size,
                                                             int(manual), now)).lastrowid
+        self.notes.ensure(conn,identifier,digest)
+        return identifier
 
     async def add(self, req, name, mood, ref):
         scope = self._require(req, owner=True)

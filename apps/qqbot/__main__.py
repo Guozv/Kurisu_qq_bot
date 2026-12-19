@@ -39,6 +39,7 @@ def main():
     @driver.on_startup
     async def startup():
         router.chat.deliveries.recover()
+        router.stickers.auto.recover()
         db.set_state("diagnostics", "onebot_connection", {"connected": False, "at": time.time()})
         async def background():
             while True:

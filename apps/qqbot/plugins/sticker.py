@@ -58,6 +58,11 @@ async def collect(router):
     await router.stickers.tick()
 
 
+async def describe(router):
+    await router.stickers.description_worker.tick()
+
+
 PLUGIN = PluginSpec("sticker", "全群静默学习并按语境发送 QQ 表情", {"表情": "收藏、管理或发送表情", "sticker": "表情库"},
                     handle, config_keys=("STICKER_ENABLED",),
-                    background_tasks=(BackgroundTaskSpec("collect", 1, collect, run_when_disabled=True),), guide=USAGE)
+                    background_tasks=(BackgroundTaskSpec("collect", 1, collect, run_when_disabled=True),
+                                      BackgroundTaskSpec("describe",2,describe,run_when_disabled=True)), guide=USAGE)

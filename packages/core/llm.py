@@ -9,6 +9,10 @@ class LLMUnavailable(RuntimeError):
     pass
 
 
+class LLMContentBlocked(LLMUnavailable):
+    """The provider explicitly rejected the supplied material; do not auto-retry."""
+
+
 class LLMClient:
     def __init__(self, settings, transport=None):
         self.settings = settings
@@ -46,6 +50,13 @@ class LLMClient:
             async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds, transport=self.transport) as client:
                 r = await client.post(self.settings.llm_base_url.rstrip("/") + "/chat/completions",
                                       headers=headers, json=payload)
+                if r.status_code in (400,403):
+                    try:
+                        error = r.json().get("error",{})
+                    except (ValueError,AttributeError):
+                        error = {}
+                    if isinstance(error,dict) and error.get("code") == "data_inspection_failed":
+                        raise LLMContentBlocked("模型服务未通过资料审核。") from None
                 r.raise_for_status()
                 message = r.json()["choices"][0]["message"]
                 if not isinstance(message, dict):

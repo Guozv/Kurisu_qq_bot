@@ -23,6 +23,8 @@ from packages.core.outbound_media import (
     InlineFace, MediaReply, QQ_FACES, outbound_messages, parse_chat_reply,
 )
 from packages.core.stickers import AUTO_TTL, StickerService
+from packages.core.sticker_notes import StickerNotes
+from test_sticker_notes import description
 
 
 def png():
@@ -127,8 +129,12 @@ async def test_wire_payload_sticker_position_body_delivery_and_clean_history(tmp
         try:
             head = await reader.readuntil(b"\r\n\r\n")
             n = next(int(x.split(b":",1)[1]) for x in head.split(b"\r\n") if x.lower().startswith(b"content-length:"))
-            await reader.readexactly(n)
-            body = f"别急[[qq:捂脸]]，这就来。\n[[表情包:{position}:开心]]"
+            request_data=json.loads(await reader.readexactly(n))
+            if "sent_reply" in request_data["messages"][-1]["content"]:
+                supplied=json.loads(request_data["messages"][-1]["content"])
+                body=json.dumps({"asset_id":supplied["candidates"][0]["id"],"reason":"matched"})
+            else:
+                body = f"别急[[qq:捂脸]]，这就来。\n[[表情包:{position}:开心]]"
             response = json.dumps({"choices":[{"message":{"content":body}}]},ensure_ascii=False).encode()
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
                          + f"Content-Length: {len(response)}\r\n\r\n".encode() + response)
@@ -167,6 +173,10 @@ async def test_wire_payload_sticker_position_body_delivery_and_clean_history(tmp
             data = png()
             db.execute("INSERT INTO sticker_assets(scope,digest,name,mood,image,size,manual,seen_at) "
                        "VALUES('100:global','i:synthetic','fixture','开心',?,?,0,?)",(data,len(data),time.time()))
+        notes_db=Database(tmp_path/"bot.sqlite3")
+        notes=StickerNotes(Settings(_env_file=None,bot_qq=100,owner_qq=200,allowed_groups="300"),notes_db)
+        with notes_db.transaction() as conn:
+            notes.generated(conn,"i:synthetic",description(),model="synthetic")
         hdr = {"X-Self-ID":"100","Authorization":f"Bearer {token}"}
         async with connect(f"ws://127.0.0.1:{port}/onebot/v11/ws",additional_headers=hdr) as ws:
             text = "哈哈，好耶！"
@@ -197,20 +207,20 @@ async def test_wire_payload_sticker_position_body_delivery_and_clean_history(tmp
                         assert [s["type"] for s in segs[:2]] == ["reply","at"]
                         assert content.pop(0) == {"type":"text","data":{"text":" "}}
                     assert content == [
-                        {"type":"text","data":{"text":"别急"}},
-                        {"type":"face","data":{"id":"264","large":"0"}},
-                        {"type":"text","data":{"text":"，这就来。"}},
+                        {"type":"text","data":{"text":"别急，这就来。"}},
                     ]
                     order.append("body")
-            assert order == (["image","body"] if position=="前" else ["body","image"])
+            assert order == ["body","image"]
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(ws.recv(),0.25)
         with sqlite3.connect(tmp_path/"bot.sqlite3") as db:
             saved = json.loads(db.execute("SELECT messages FROM conversations").fetchone()[0])
             diag = json.loads(db.execute("SELECT value FROM state WHERE namespace='diagnostics' AND key='last_owner_message'")
                               .fetchone()[0])
+            optional=db.execute("SELECT optional_state FROM chat_deliveries WHERE incoming='1001'").fetchone()[0]
         assert saved[-1]["content"] == "别急，这就来。"
-        assert diag["stage"] == ("send_failed" if reject_image else "sent")
+        assert diag["stage"] == "sent"
+        assert optional == ("failed" if reject_image else "sent")
         assert diag["parts_sent"] == (1 if reject_image else 2)
     finally:
         process.terminate()

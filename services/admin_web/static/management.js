@@ -8,7 +8,9 @@ window.KurisuConsole = (() => {
   const stamp = value => value ? new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}) : '';
   function error(message) { showMessage('management-error',message); }
   function chooseView() {
-    const view=['overview','functions','profiles'].includes(location.hash.slice(1))?location.hash.slice(1):'overview';
+    const hash=location.hash.slice(1);
+    const view=hash==='stickers'?'functions':['overview','functions','profiles'].includes(hash)?hash:'overview';
+    if(hash==='stickers')category='表情与工具';
     for(const name of ['overview','functions','profiles'])el('console-'+name).hidden=name!==view;
     document.querySelectorAll('[data-console-tab]').forEach(a=>{if(a.dataset.consoleTab===view)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
     if(!authenticated)return;
@@ -67,11 +69,9 @@ window.KurisuConsole = (() => {
       card.append(form);target.append(card);
     }
     if(!list.length)target.append(node('p','没有匹配的操作。','empty-state'));
-    if(category==='表情与工具'&&!query){const gallery=node('section',undefined,'sticker-gallery');gallery.append(node('h3','表情图片'));target.append(gallery);loadStickers(gallery);}
+    if(category==='表情与工具'&&!query){const gallery=node('section',undefined,'sticker-workspace');target.append(gallery);window.KurisuStickers?.mount(gallery,catalog,submit);}
+    if(location.hash==='#stickers')requestAnimationFrame(()=>document.querySelector('.sticker-workspace')?.scrollIntoView({block:'start'}));
     if(category==='系统与权限'&&!query){const a=node('a','管理校园跑账户与访问授权 →','control-link');a.href='#overview';target.append(a);}
-  }
-  async function loadStickers(target){
-    try{const data=await api('stickers');if(!authenticated||!target.isConnected)return;for(const item of data.items){const card=node('article',undefined,'sticker-tile'),img=node('img');img.src='/api/management/stickers/'+item.id+'/image';img.alt=item.name||'表情';img.loading='lazy';card.append(img,node('strong',item.name||'自动收藏'),node('small','#'+item.id+' · '+(item.mood||'未标记')+' · '+(item.shared?'共享':item.group_id?'群 '+item.group_id:'主人私聊')));const del=node('button','删除','button button-quiet');del.type='button';del.onclick=()=>submit(catalog.actions.find(a=>a.id==='sticker.delete'),{job:String(item.id),group:item.group_id},del);card.append(del);target.append(card);}if(!data.items.length)target.append(node('p','还没有可用的图片表情。','empty-state'));}catch(e){if(authenticated)error(e.message);}
   }
   async function jobs() {
     const mine=generation;
@@ -98,7 +98,7 @@ window.KurisuConsole = (() => {
       let dl=el('management-group-options');if(!dl){dl=node('datalist');dl.id='management-group-options';document.body.append(dl);}dl.replaceChildren();for(const gid of data.groups){const o=node('option');o.value=gid;dl.append(o);}await jobs();
     }catch(e){if(authenticated)error(e.message);}
   }
-  function clear(){generation++;clearTimeout(poll);catalog=null;busy.clear();for(const id of ['management-features','management-categories','management-actions','management-jobs'])el(id)?.replaceChildren();el('management-group-options')?.remove();}
+  function clear(){generation++;clearTimeout(poll);window.KurisuStickers?.clear();catalog=null;busy.clear();for(const id of ['management-features','management-categories','management-actions','management-jobs'])el(id)?.replaceChildren();el('management-group-options')?.remove();}
   window.addEventListener('hashchange',chooseView);
   document.addEventListener('DOMContentLoaded',()=>{el('management-refresh').onclick=refresh;el('management-jobs-refresh').onclick=jobs;el('management-search').oninput=actions;});
   return {activate:chooseView,clear};

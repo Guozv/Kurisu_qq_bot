@@ -5,9 +5,26 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from packages.core.link_reader import LinkReader, LinkReadUnavailable
+from packages.core.link_reader import LinkReader, LinkReadUnavailable, _extract
 
 EXAMPLE_IP = "93.184.215.14"
+
+
+def test_publication_metadata_uses_published_date_not_updated_date():
+    html = b'<html><head><title>News</title><meta property="article:published_time" content="2031-01-04T10:00:00Z"><meta property="article:modified_time" content="2031-01-05T10:00:00Z"></head><article>Original article.</article></html>'
+    page = _extract(httpx.URL("https://example.org/news/one"),"text/html",html,"utf-8")
+    assert page.published_at == "2031-01-04T10:00:00Z"
+    updated_only = b'<html><head><meta property="article:modified_time" content="2031-01-05"></head><article><time itemprop="dateModified" datetime="2031-01-05">Updated</time>Old article.</article></html>'
+    assert _extract(httpx.URL("https://example.org/news/old"),"text/html",updated_only,"utf-8").published_at == ""
+
+
+def test_jsonld_publication_date_must_belong_to_the_current_article():
+    html = b'''<html><head><script type="application/ld+json">{"@graph":[
+        {"@type":"NewsArticle","url":"https://example.org/related","datePublished":"2031-01-05"},
+        {"@type":"NewsArticle","url":"https://example.org/current","datePublished":"2031-01-04"}
+    ]}</script></head><article>Current article.</article></html>'''
+    assert _extract(httpx.URL("https://example.org/current"),"text/html",html,"utf-8").published_at == "2031-01-04"
+    assert _extract(httpx.URL("https://example.org/unknown"),"text/html",html,"utf-8").published_at == ""
 
 
 def set_dns(monkeypatch, records):

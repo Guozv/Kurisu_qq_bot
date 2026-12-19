@@ -32,6 +32,8 @@ class Story:
     url: str
     paper_date: str = ""
     related: str = ""
+    published_date: str = ""
+    event_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class Edition:
     day: date
     stories: tuple[Story, ...]
     channels: tuple[str, ...]
+    attribution: str = "资讯选自 AI早报"
 
     @property
     def capacity(self):
@@ -139,7 +142,7 @@ async def _fetch(client, url):
         raise FeedUnavailable from None
 
 
-async def collect(today, excluded=(), *, latest=False, partial=False, transport=None):
+async def collect(today, excluded=(), *, latest=False, partial=False, transport=None, previous_titles=()):
     """Wait for the current issue; only an explicit first delivery may use yesterday."""
     seen = set(excluded)
     stories = []
@@ -184,4 +187,7 @@ async def collect(today, excluded=(), *, latest=False, partial=False, transport=
                 break  # A paper feed outage must not cancel an otherwise useful issue.
             if len(stories) - news_count >= 6:
                 break
-    return Edition(day, tuple(stories[:news_count + 18]), tuple(channels))
+    attribution = "资讯选自 AI早报"
+    if any(story.paper_date for story in stories):
+        attribution += " · 论文候选来自 Hugging Face Daily Papers"
+    return Edition(day, tuple(stories[:news_count + 18]), tuple(channels), attribution)

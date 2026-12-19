@@ -6,6 +6,7 @@ import json
 import re
 import socket
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from html import escape
 from urllib.parse import urljoin, urlsplit
 
@@ -51,6 +52,7 @@ class Page:
     title: str
     text: str = field(repr=False)
     truncated: bool = False
+    published_at: str = ""
 
 
 def _public_address(value: str) -> bool:
@@ -127,10 +129,85 @@ def _compact_text(value: str) -> str:
     return "\n".join(line for raw in value.splitlines() if (line := " ".join(raw.split())))
 
 
+def _publication_date(soup, url):
+    """Publication metadata only; modification/crawl dates are not news dates."""
+    def valid(value):
+        if not isinstance(value,str) or len(value) > 80:
+            return ""
+        value = value.strip()
+        if re.fullmatch(r"\d{4}/\d{2}/\d{2}",value):
+            value = value.replace("/","-")
+        try:
+            date.fromisoformat(value) if len(value) == 10 else datetime.fromisoformat(value.replace("Z","+00:00"))
+        except ValueError:
+            return ""
+        return value
+    keys = {"article:published_time","datepublished","pubdate","parsely-pub-date","citation_date","dc.date.issued"}
+    for tag in soup.find_all("meta"):
+        key = str(tag.get("property") or tag.get("name") or tag.get("itemprop") or "").casefold()
+        if key in keys and (stamp := valid(tag.get("content"))):
+            return stamp
+    def identity(value):
+        if not isinstance(value,str) or len(value) > 2048:
+            return None
+        try:
+            parsed = urlsplit(urljoin(str(url),value))
+            return parsed.netloc.casefold(), parsed.path.rstrip("/"), parsed.query
+        except ValueError:
+            return None
+    identities = {identity(str(url))}
+    canonical = soup.select_one('link[rel="canonical"][href]')
+    if canonical:
+        identities.add(identity(canonical["href"]))
+    identities.discard(None)
+    anonymous = []
+    articles = 0
+    for tag in soup.find_all("script",type="application/ld+json")[:8]:
+        raw = tag.get_text()
+        if len(raw) > 200_000:
+            continue
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        pending = data if isinstance(data,list) else [data]
+        for _ in range(3):
+            children = []
+            for item in pending[:40]:
+                if not isinstance(item,dict):
+                    continue
+                types = item.get("@type")
+                types = types if isinstance(types,list) else [types]
+                if any(kind in {"NewsArticle","BlogPosting","Article","TechArticle","ScholarlyArticle"} for kind in types if isinstance(kind,str)):
+                    if stamp := valid(item.get("datePublished")):
+                        articles += 1
+                        address = item.get("url") or item.get("mainEntityOfPage") or item.get("@id")
+                        if isinstance(address,dict):
+                            address = address.get("@id") or address.get("url")
+                        if identity(address) in identities:
+                            return stamp
+                        if not address:
+                            anonymous.append(stamp)
+                graph = item.get("@graph")
+                if isinstance(graph,list):
+                    children.extend(graph[:40])
+            pending = children
+    if articles == 1 and len(anonymous) == 1:
+        return anonymous[0]
+    area = soup.find("article") or soup.find("main")
+    times = area.find_all("time",datetime=True) if area else []
+    published = [tag for tag in times if tag.get("itemprop") == "datePublished"]
+    if len(published) == 1:
+        return valid(published[0].get("datetime"))
+    return ""
+
+
 def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query: str = "") -> Page:
     title = url.host
+    published_at = ""
     if mime in {"text/html", "application/xhtml+xml"}:
         soup = BeautifulSoup(body, "html.parser", from_encoding=charset)
+        published_at = _publication_date(soup, url)
         if soup.title:
             title = soup.title.get_text(" ", strip=True) or title
         for item in soup.find_all(OMIT_ELEMENTS):
@@ -154,7 +231,7 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query:
     if not text or not any(char.isalnum() for char in text):
         raise LinkReadUnavailable("这个页面没有可读正文，可能需要登录或由网页脚本加载。")
     title = " ".join(_compact_text(title).split())[:MAX_TITLE_CHARS] or url.host
-    return Page(str(url), title, text, truncated=truncated)
+    return Page(str(url), title, text, truncated=truncated, published_at=published_at)
 
 
 class LinkReader:

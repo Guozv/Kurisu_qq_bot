@@ -7,12 +7,13 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from packages.core.ai_daily import InvalidIssue, Issue, generate
+from packages.core.ai_daily import InvalidIssue, Issue, NoImportantNews, generate
 from packages.core.ai_daily_sources import FeedUnavailable, WEEK, collect
 from packages.core.search_evidence import canonical_url
 
 FEATURE = "aidaily"
-RETRY = 12 * 60
+RETRY = 15 * 60
+MAX_RESEARCH_ROUNDS = 2
 
 
 def _scope(settings):
@@ -74,10 +75,11 @@ def acknowledged(settings, db, conn, row, message_id):
 
 
 class DailyDigest:
-    def __init__(self, settings, db, llm, *, clock=time.time, source=collect):
+    def __init__(self, settings, db, llm, *, clock=time.time, source=collect, fallback_llm=None, llm_getter=None):
         self.settings, self.db, self.llm = settings, db, llm
         self.clock, self.source = clock, source
-        self.zone = ZoneInfo("Asia/Hong_Kong")
+        self.fallback_llm, self.llm_getter = fallback_llm, llm_getter
+        self.zone = ZoneInfo("Asia/Shanghai")
         self.key = _scope(settings)
         self.job = self.key + ":job"
 
@@ -92,8 +94,13 @@ class DailyDigest:
         enabled = self.db.get_state("features", FEATURE, self.settings.aidaily_enabled)
         job = self.db.get_state(FEATURE, self.job, {})
         lines = ["AI 日报 · " + ("已开启，上午更新后发送" if enabled else "已关闭")]
+        description = getattr(self.source,"description",None)
+        if isinstance(description,str):
+            lines.append("当前策略 · " + description)
         if issue:
             lines.append(f"最近一期 {issue['day']} · {len(issue['forward']['nodes'])} 条")
+            if issue.get("selection"):
+                lines.append("选题来源 · " + issue["selection"])
             states = {"sent": "已确认", "pending": "待发送", "sending": "发送中", "uncertain": "回执待确认",
                       "failed": "失败", "cancelled": "已取消", "expired": "已过期"}
             with closing(self.db.connect()) as conn:
@@ -106,6 +113,8 @@ class DailyDigest:
             lines.append("尚未生成日报。")
         if job.get("date") == self._now().date().isoformat() and job.get("status"):
             lines.append("本次更新 · " + job["status"])
+            if "research_rounds" in job:
+                lines.append(f"本日 GPT 检索 · {job['research_rounds']}/{MAX_RESEARCH_ROUNDS} 轮")
         return "\n".join(lines)
 
     def request_detail(self, message_id):
@@ -144,8 +153,11 @@ class DailyDigest:
                                    expires.timestamp(), conn):
                 return False
             _save(conn, self.key, {"date": stamp, "day": issue.day, "key": key, "brief": brief,
-                                   "forward": forward, "history": history, "receipts": {}})
-            _save(conn, self.job, {"date": stamp, "status": "已生成"})
+                                   "forward": forward, "history": history, "receipts": {},
+                                   "selection":issue.attribution})
+            job = _get(conn,self.job,{})
+            job = job if job.get("date") == stamp else {}
+            _save(conn, self.job, {**job,"date": stamp, "status": "已生成"})
         return True
 
     async def tick(self):
@@ -153,6 +165,7 @@ class DailyDigest:
         if not 7 <= now.hour < 12:
             return "outside"
         day, stamp = now.date(), now.date().isoformat()
+        research_ready = getattr(self.source,"research_ready",None)
         with self.db.transaction() as conn:
             if not _enabled(self.settings, conn):
                 return "disabled"
@@ -162,26 +175,51 @@ class DailyDigest:
             job = _get(conn, self.job, {})
             if job.get("date") == stamp and job.get("next", 0) > now.timestamp():
                 return "waiting"
+            used = job.get("research_rounds",0) if job.get("date") == stamp else 0
+            used = used if type(used) is int and used >= 0 else 0
+            allow_research = used < MAX_RESEARCH_ROUNDS
             # One reservation shared across restarts and concurrent workers. It expires
             # after the longest bounded collection and generation attempt.
             job = {"date": stamp, "next": now.timestamp() + RETRY, "status": "采集中"}
+            if isinstance(research_ready,bool):
+                job["research_rounds"] = used + int(research_ready and allow_research)
             _save(conn, self.job, job)
         history = [h for h in previous.get("history", []) if h["day"] >= (day - WEEK).isoformat()]
         urls = {url for h in history for url in h["urls"]}
         titles = [title for h in history for title in h["titles"]]
         try:
-            async with asyncio.timeout(90):
-                edition = await self.source(day, urls, partial=now.hour >= 10)
+            async with asyncio.timeout(300):
+                source_options = {"partial":now.hour >= 10,"previous_titles":titles}
+                if isinstance(research_ready,bool):
+                    source_options["allow_research"] = allow_research
+                edition = await self.source(day, urls, **source_options)
             if edition.day != day:
                 raise FeedUnavailable
-            if (now.hour, now.minute) < (11, 30) and edition.capacity < 12:
-                raise FeedUnavailable
+            if not edition.stories:
+                raise NoImportantNews
             with closing(self.db.connect()) as conn:
                 if not _enabled(self.settings, conn):
                     return "disabled"
-            issue = await generate(self.llm, edition, titles)
+            writer = self.llm_getter() if self.llm_getter else self.llm
+            stats = getattr(self.source,"stats",{})
+            fallback_ready = self.fallback_llm is not None and getattr(self.fallback_llm,"configured",True)
+            if isinstance(stats,dict) and stats.get("fallback") and fallback_ready:
+                writer = self.fallback_llm
+            try:
+                issue = await generate(writer, edition, titles)
+            except NoImportantNews:
+                raise
+            except InvalidIssue:
+                if not fallback_ready or writer is self.fallback_llm:
+                    raise
+                with closing(self.db.connect()) as conn:
+                    if not _enabled(self.settings,conn):
+                        return "disabled"
+                issue = await generate(self.fallback_llm,edition,titles,attempts=1)
         except (FeedUnavailable, TimeoutError):
             job["status"] = "等待当日消息源，上午自动重试"
+        except NoImportantNews:
+            job["status"] = "暂未发现足够重要的新消息，上午继续检查，不凑数"
         except InvalidIssue:
             job.update(status="生成未通过检查，今日停止重试",
                        next=now.replace(hour=12, minute=0, second=0).timestamp())

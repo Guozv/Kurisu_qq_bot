@@ -151,7 +151,7 @@ async def _completed_chat(response):
     return {}
 
 
-def _to_assistant_message(result):
+def _to_assistant_message(result, *, include_web_sources=False):
     text_parts = []
     tool_calls = []
     for item in result.get("output") or ():
@@ -183,6 +183,38 @@ def _to_assistant_message(result):
     message = {"role": "assistant", "content": "\n".join(text_parts).strip()}
     if tool_calls:
         message["tool_calls"] = tool_calls
+    if include_web_sources:
+        sources = {}
+        searched = False
+        citations, opened, retrieved = [], [], []
+        for item in result.get("output") or ():
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "web_search_call":
+                searched = True
+                action = item.get("action") or {}
+                if isinstance(action, dict):
+                    candidates = action.get("sources")
+                    if isinstance(candidates,list):
+                        retrieved = [*retrieved,*candidates[-200:]][-200:]
+                    if isinstance(action.get("url"), str):
+                        opened = [*opened,{"url":action["url"]}][-200:]
+            elif item.get("type") == "message":
+                for part in item.get("content") or ():
+                    if isinstance(part, dict):
+                        annotations = part.get("annotations")
+                        if isinstance(annotations,list):
+                            citations.extend(a for a in annotations[:200] if isinstance(a,dict) and a.get("type") == "url_citation")
+                            citations = citations[:200]
+        for entry in [*citations,*opened,*retrieved]:
+            url = entry.get("url") if isinstance(entry, dict) else None
+            if isinstance(url, str) and url.startswith(("https://", "http://")) and len(url) <= 2048:
+                title = entry.get("title")
+                sources.setdefault(url,{"url":url,"title":title[:300] if isinstance(title,str) else ""})
+                if len(sources) >= 200:
+                    break
+        message["web_search_used"] = searched
+        message["web_sources"] = list(sources.values())[:200]
     return message
 
 
@@ -234,6 +266,7 @@ class ChatGPTLLMClient:
     async def _request(
         self, messages, *, tools=None, tool_choice=None, model=None,
         web_search: bool = False, reasoning_effort=None,
+        include_web_sources: bool = False,
     ):
         if reasoning_effort is not None and reasoning_effort not in {
             "none", "minimal", "low", "medium", "high", "xhigh", "max",
@@ -256,6 +289,8 @@ class ChatGPTLLMClient:
         }
         if reasoning_effort is not None:
             body["reasoning"] = {"effort": reasoning_effort}
+        if include_web_sources:
+            body["include"] = ["web_search_call.action.sources"]
         converted_tools, converted_choice = _to_responses_tools(tools, tool_choice)
         if web_search:
             converted_tools = [*converted_tools, {"type": "web_search", "external_web_access": True}]
@@ -316,7 +351,7 @@ class ChatGPTLLMClient:
             raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")
         if not result:
             raise LLMUnavailable("ChatGPT 未返回完整响应，请稍后再试。")
-        return _to_assistant_message(result)
+        return _to_assistant_message(result, include_web_sources=include_web_sources)
 
     async def complete(
         self, messages, *, model=None, max_tokens=1024, temperature=0.7,
@@ -340,6 +375,7 @@ class ChatGPTLLMClient:
         thinking: str | None = None,
         reasoning_effort=None,
         web_search: bool = False,
+        include_web_sources: bool = False,
     ):
         return await self._request(
             messages,
@@ -348,4 +384,5 @@ class ChatGPTLLMClient:
             model=model,
             web_search=web_search,
             reasoning_effort=reasoning_effort,
+            include_web_sources=include_web_sources,
         )

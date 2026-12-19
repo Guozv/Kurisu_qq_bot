@@ -101,6 +101,7 @@ class Settings(BaseSettings):
     ddl_poll_seconds: float = Field(default=15, ge=1)
     steam_enabled: bool = True
     aidaily_enabled: bool = False
+    aidaily_research_enabled: bool = True
     cs_enabled: bool = False
     flaresolverr_url: str = ""
     flaresolverr_idle_seconds: int = Field(default=0, ge=0, le=600)

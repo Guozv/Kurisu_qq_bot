@@ -1,6 +1,7 @@
 """AI reports for the configured owner's private conversation only."""
 from apps.qqbot.registry import BackgroundTaskSpec, PluginSpec
 from packages.core.ai_daily_delivery import DailyDigest, FEATURE
+from packages.core.ai_daily_research import ResearchCollector
 
 GUIDE = """AI 日报 · 仅限主人私聊
 #AI日报 查看最近一期速览
@@ -21,7 +22,18 @@ def _daily_llm(app):
 
 
 def _digest(app):
-    return DailyDigest(app.settings, app.db, _daily_llm(app))
+    gpt = getattr(getattr(app,"chat",None),"gpt_llm",None)
+    source = ResearchCollector(
+        app.settings,gpt,
+        allowed=lambda: bool(app.db.get_state("features",FEATURE,app.settings.aidaily_enabled)),
+        research_allowed=lambda: bool(
+            app.settings.aidaily_research_enabled and app.settings.websearch_auto
+            and app.db.get_state("features","gpt",app.settings.chatgpt_chat_enabled)
+            and app.db.get_state("features","websearch",app.settings.websearch_enabled)
+        ),
+    )
+    return DailyDigest(app.settings, app.db, _daily_llm(app), source=source,
+                       fallback_llm=app.llm, llm_getter=lambda: _daily_llm(app))
 
 
 async def handle(ctx, command, argument):
@@ -48,4 +60,5 @@ async def collect(app):
 
 PLUGIN = PluginSpec(FEATURE, "AI 日报", {"AI日报": "查看速览、详细版和状态"}, handle,
                     owner_only=True, private_only=True, manage_when_disabled=True, guide=GUIDE,
+                    config_keys=("AIDAILY_ENABLED","AIDAILY_RESEARCH_ENABLED"),
                     background_tasks=(BackgroundTaskSpec("digest", 120, collect),))

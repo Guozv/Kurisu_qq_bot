@@ -10,7 +10,7 @@ import pytest
 
 from apps.qqbot.router import Request, Router
 from packages.core.chat import ConversationScope
-from packages.core.chatgpt_llm import ChatGPTLLMClient
+from packages.core.chatgpt_llm import ChatGPTLLMClient, _to_assistant_message
 from packages.core.chatgpt_login import API, Access, LoginError
 from packages.core.config import Settings
 from packages.core.db import Database
@@ -189,6 +189,42 @@ async def test_chatgpt_llm_payload_multimodal_tools_and_streaming(tmp_path):
     assert "reasoning" not in ws_body
     assert ws_body["tools"] == [{"type": "web_search", "external_web_access": True}]
     assert "tool_choice" not in ws_body
+
+
+async def test_native_web_source_metadata_is_opt_in_and_comes_from_response_records(tmp_path):
+    captured = []
+    output = [
+        {"type":"web_search_call","status":"completed","action":{"type":"search","sources":[{"url":"https://example.org/article"}]}},
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"检索完成","annotations":[
+            {"type":"url_citation","url":"https://example.org/article","title":"原文标题"},
+        ]}]},
+    ]
+    def post(req):
+        captured.append(json.loads(req.content))
+        return httpx.Response(200,content=_sse_events([
+            {"type":"response.completed","response":{"id":"sources-1","status":"completed","output":output}},
+        ]))
+    client,_ = _make_gpt_client(tmp_path,post)
+    result = await client.complete_message([{"role":"user","content":"找新闻"}],web_search=True,include_web_sources=True)
+    assert captured[0]["include"] == ["web_search_call.action.sources"]
+    assert result["web_search_used"] is True
+    assert result["web_sources"] == [{"url":"https://example.org/article","title":"原文标题"}]
+    plain = await client.complete_message([{"role":"user","content":"继续"}],web_search=True)
+    assert "include" not in captured[1] and "web_sources" not in plain
+
+
+def test_web_metadata_prioritizes_citations_and_ignores_malformed_optional_fields():
+    result = {"output":[
+        {"type":"web_search_call","action":{"sources":[{"url":f"https://example.org/{i}"} for i in range(250)]}},
+        {"type":"web_search_call","action":{"sources":42,"url":"https://example.org/opened"}},
+        {"type":"message","content":[{"annotations":42},{"annotations":[
+            {"type":"url_citation","url":"https://example.org/important","title":"重点原文"},
+        ]}]},
+    ]}
+    parsed = _to_assistant_message(result,include_web_sources=True)
+    assert len(parsed["web_sources"]) == 200
+    assert parsed["web_sources"][0]["url"] == "https://example.org/important"
+    assert parsed["web_sources"][1]["url"] == "https://example.org/opened"
 
 
 @pytest.mark.parametrize("effort", ["high", "medium", "low", "provider_default"])

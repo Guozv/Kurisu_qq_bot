@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from apps.qqbot.router import Request, Router
-from packages.core.ai_daily import InvalidIssue, NUMBERS, generate
+from packages.core.ai_daily import InvalidIssue, NoImportantNews, NUMBERS, generate
 from packages.core.ai_daily_delivery import DailyDigest, allowed
 from packages.core.ai_daily_sources import (
     CHANNELS, MAX_BYTES, ORIGIN, Edition, FeedUnavailable, Story, collect,
@@ -175,14 +175,31 @@ async def test_invalid_model_output_has_only_one_retry(invalid):
     assert m.complete.await_count == 2
 
 
-async def test_missing_slots_are_retried_and_a_short_valid_edition_is_not_padded():
+async def test_a_short_valid_edition_is_accepted_without_filling_slots_or_paper_quota():
     m = model()
     m.complete.side_effect = [json.dumps(completion(9)), json.dumps(completion())]
-    assert len((await generate(m, edition())).items) == 12 and m.complete.await_count == 2
+    assert len((await generate(m, edition())).items) == 9 and m.complete.await_count == 1
     m = model(2)
     issue = await generate(m, edition(2))
     assert "速览" in issue.render()[0] and "③" not in issue.render()[0]
     assert len(issue.items) == 2 and "2 条" in issue.render()[1]["title"]
+    m.complete.assert_awaited_once()
+
+
+async def test_duplicate_events_require_merging_even_with_different_urls():
+    current = edition(2)
+    current = replace(current,stories=tuple(replace(story,event_key="same-release") for story in current.stories))
+    m = model()
+    m.complete.side_effect = [json.dumps(completion(2)),json.dumps(completion(1))]
+    issue = await generate(m,current)
+    assert len(issue.items) == 1 and m.complete.await_count == 2
+
+
+async def test_no_important_news_stops_generation_without_padding():
+    m = model()
+    m.complete.return_value = '{"items":[],"pick":null,"comment":""}'
+    with pytest.raises(NoImportantNews):
+        await generate(m,edition())
     m.complete.assert_awaited_once()
 
 
@@ -216,17 +233,15 @@ async def test_flexible_morning_uses_hong_kong_even_when_configured_elsewhere(ap
         assert datetime.fromtimestamp(rows(app)[0]["expires_at"], ZONE).hour == 12
 
 
-async def test_waits_restarts_and_accepts_less_when_near_noon(app):
+async def test_waits_on_source_failure_but_publishes_a_short_valid_morning_edition(app):
     app.source.side_effect = [FeedUnavailable(), edition(3), edition(3)]
     app.llm.complete.return_value = json.dumps(completion(3))
     assert await app.d.tick() == "waiting"
     restarted = DailyDigest(app.s, Database(app.db.path), app.llm, clock=app.d.clock, source=app.source)
     assert await restarted.tick() == "waiting" and app.source.await_count == 1
     app.clock.now += timedelta(minutes=18)
-    assert await restarted.tick() == "waiting"
-    app.llm.complete.assert_not_awaited()
-    app.clock.now = app.clock.now.replace(hour=11, minute=39)
-    assert await restarted.tick() == "queued" and app.source.await_args.kwargs["partial"]
+    assert await restarted.tick() == "queued"
+    app.llm.complete.assert_awaited_once()
     assert "3 条" in rows(app)[0]["body"] and len(rows(app)) == 1
 
 
@@ -285,6 +300,47 @@ async def test_generation_failure_is_bounded_for_the_day(app):
     assert await app.d.tick() == "waiting"
     assert app.llm.complete.await_count == 2 and not rows(app)
     assert "未通过检查" in app.d.status()
+
+
+async def test_quiet_morning_retries_later_without_sending_filler(app):
+    app.llm.complete.return_value = '{"items":[],"pick":null,"comment":""}'
+    assert await app.d.tick() == "waiting" and not rows(app)
+    assert "不凑数" in app.d.status()
+    app.clock.now += timedelta(minutes=18)
+    app.llm.complete.return_value = json.dumps(completion(3))
+    assert await app.d.tick() == "queued"
+
+
+async def test_daily_research_budget_survives_restart_without_blocking_fallback(app):
+    app.source.research_ready = True
+    app.source.side_effect = [NoImportantNews(),NoImportantNews(),edition(3)]
+    app.llm.complete.return_value = json.dumps(completion(3))
+    assert await app.d.tick() == "waiting"
+    app.clock.now += timedelta(minutes=18)
+    restarted = DailyDigest(app.s,Database(app.db.path),app.llm,clock=app.d.clock,source=app.source)
+    assert await restarted.tick() == "waiting"
+    app.clock.now += timedelta(minutes=18)
+    assert await restarted.tick() == "queued"
+    assert [call.kwargs["allow_research"] for call in app.source.await_args_list] == [True,True,False]
+    assert "2/2" in restarted.status()
+
+
+async def test_writer_fallback_preserves_verified_material_and_receipt_pipeline(app):
+    app.llm.complete.side_effect = LLMUnavailable("gpt quota")
+    fallback = model(3)
+    app.d.fallback_llm = fallback
+    assert await app.d.tick() == "queued"
+    fallback.complete.assert_awaited_once()
+    assert len(rows(app)) == 1 and rows(app)[0]["message_format"] == "text"
+
+
+async def test_unconfigured_fallback_does_not_replace_available_primary_writer(app):
+    fallback = SimpleNamespace(configured=False,complete=AsyncMock(side_effect=AssertionError("disabled fallback")))
+    app.d.fallback_llm = fallback
+    app.source.stats = {"fallback":True}
+    assert await app.d.tick() == "queued"
+    fallback.complete.assert_not_awaited()
+    app.llm.complete.assert_awaited_once()
 
 
 def dispatcher(app, responses):

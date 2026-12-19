@@ -9,7 +9,7 @@ def test_screen_decodes_refreshes_and_reports_invalid_frames():
     buffer = io.BytesIO()
     Image.new('RGB', (1280, 900), 'navy').save(buffer, format='JPEG')
     source = Path('services/admin_web/static/gemini-login.js').read_text()
-    page_html = '''<div id="root"></div><p id="error"></p><script>
+    page_html = '''<meta charset="utf-8"><div id="root"></div><p id="error"></p><script>
     let authenticated=true;
     const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text)n.textContent=text;if(cls)n.className=cls;return n;};
     window.request=(path,options)=>fetch(path,options);
@@ -34,9 +34,13 @@ def test_screen_decodes_refreshes_and_reports_invalid_frames():
                     'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"})
         page.route('https://admin.example/**', route)
         page.goto('https://admin.example/')
-        page.wait_for_function("document.querySelector('img').naturalWidth === 1280")
+        for _ in range(40):
+            if page.locator('img').evaluate('(img)=>img.naturalWidth') == 1280: break
+            page.wait_for_timeout(100)
+        assert page.locator('img').evaluate('(img)=>img.naturalWidth') == 1280
         page.get_by_role('button', name='刷新画面').click()
-        page.wait_for_function("document.querySelector('img').complete && document.querySelector('img').naturalHeight === 900")
+        page.wait_for_timeout(200)
+        assert page.locator('img').evaluate('(img)=>img.naturalHeight') == 900
         invalid[0] = True
         page.get_by_role('button', name='刷新画面').click()
         expect(page.locator('#error')).to_contain_text('画面加载失败')

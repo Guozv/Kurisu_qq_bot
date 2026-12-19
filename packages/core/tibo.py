@@ -8,9 +8,10 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime
 
 from packages.core.tibo_announcements import (
-    TiboClassificationUnavailable, beijing_stamp, classify_posts, format_notice,
+    BEIJING, TiboClassificationUnavailable, beijing_stamp, classify_posts, format_notice,
 )
 from packages.core.tibo_feed import HANDLE, TiboFeed, TiboPost, TiboSourceUnavailable
 
@@ -30,6 +31,10 @@ CREATE INDEX IF NOT EXISTS tibo_posts_age ON tibo_posts(published_at);
 CREATE TABLE IF NOT EXISTS tibo_deliveries (
  post_id TEXT NOT NULL, group_id INTEGER NOT NULL, body TEXT NOT NULL, queued_at REAL NOT NULL,
  PRIMARY KEY(post_id,group_id)
+);
+CREATE TABLE IF NOT EXISTS tibo_backfills (
+ post_id TEXT NOT NULL, group_id INTEGER NOT NULL, requested_at REAL NOT NULL,
+ subscription_created_at REAL NOT NULL, PRIMARY KEY(post_id,group_id)
 );
 """
 _KEY = re.compile(r"tibo:([1-9][0-9]{16,19}):group:([1-9][0-9]{0,18})\Z")
@@ -58,6 +63,15 @@ def _eligible(post, subscription):
             and post.published_at >= subscription["created_at"])
 
 
+def _backfill_eligible(saved):
+    requested = saved["requested_at"]
+    return bool(requested is not None
+                and saved["subscription_created_at"] == saved["created_at"]
+                and saved["created_at"] <= requested and saved["published_at"] <= requested
+                and datetime.fromtimestamp(saved["published_at"],BEIJING).date()
+                == datetime.fromtimestamp(requested,BEIJING).date())
+
+
 def delivery_allowed(settings, db, row):
     try:
         match = _KEY.fullmatch(row["dedupe_key"])
@@ -70,12 +84,15 @@ def delivery_allowed(settings, db, row):
             if not _enabled(settings,conn) or group not in _allowed(settings,conn):
                 return False
             saved = conn.execute(
-                "SELECT d.body,p.published_at,s.created_at,s.baseline_id FROM tibo_deliveries d "
+                "SELECT d.body,p.published_at,s.created_at,s.baseline_id,b.requested_at,b.subscription_created_at "
+                "FROM tibo_deliveries d "
                 "JOIN tibo_posts p ON p.post_id=d.post_id JOIN tibo_subscriptions s ON s.group_id=d.group_id "
+                "LEFT JOIN tibo_backfills b ON b.post_id=d.post_id AND b.group_id=d.group_id "
                 "WHERE d.post_id=? AND d.group_id=?", (identifier,group),
             ).fetchone()
             return bool(saved and saved["body"] == row["body"]
-                        and _eligible(TiboPost(identifier,"",saved["published_at"]),saved))
+                        and (_eligible(TiboPost(identifier,"",saved["published_at"]),saved)
+                             or _backfill_eligible(saved)))
     except (KeyError, TypeError, ValueError, sqlite3.OperationalError):
         return False
 
@@ -110,6 +127,7 @@ class TiboService:
             with self.db.transaction() as transaction:
                 return self.unsubscribe_group(group_id,transaction)
         changed = conn.execute("DELETE FROM tibo_subscriptions WHERE group_id=?",(group_id,)).rowcount
+        conn.execute("DELETE FROM tibo_backfills WHERE group_id=?",(group_id,))
         conn.execute("UPDATE outbox SET status='cancelled' WHERE status='pending' AND target_kind='group' AND target_id=? AND dedupe_key LIKE 'tibo:%'",(group_id,))
         return bool(changed)
 
@@ -133,7 +151,8 @@ class TiboService:
         source = status.get("source")
         if source:
             lines.append("数据源："+source+("（备用归档，可能滞后）" if source == "codexreset.live" else "（公开 RSS）"))
-        for key,label in (("last_success_at","上次成功检查"),("latest_post_at","数据源最新推文"),("last_queued_at","上次排入推送")):
+        for key,label in (("last_success_at","上次成功检查"),("latest_post_at","数据源最新推文"),
+                          ("last_queued_at","上次排入推送"),("last_backfill_at","上次手动补发")):
             if status.get(key):
                 lines.append(label+"："+beijing_stamp(status[key]))
         return "\n".join(lines)
@@ -152,6 +171,73 @@ class TiboService:
             meta = _state(conn,FEATURE,"poll",{})
             meta.update(values)
             conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",(FEATURE,"poll",json.dumps(meta)))
+
+    async def backfill_today(self):
+        """Explicit owner action; authorize individual notices without changing the subscription baseline."""
+        async with self.lock:
+            now = self.clock()
+            day = datetime.fromtimestamp(now,BEIJING).date()
+            with closing(self.db.connect()) as conn:
+                if not _enabled(self.settings,conn):
+                    return {"state":"disabled"}
+                requested = {s["group_id"]:s["created_at"] for s in self._subscriptions(conn)}
+            if not requested:
+                return {"state":"idle"}
+            try:
+                timeline = await self.source.fetch()
+            except TiboSourceUnavailable:
+                return {"state":"source_error"}
+            posts = tuple(p for p in timeline.posts if 0 < p.published_at <= now
+                          and datetime.fromtimestamp(p.published_at,BEIJING).date() == day)
+            if not posts:
+                return {"state":"ok","posts":0,"announcements":0,"queued":0,"groups":len(requested)}
+            with self.db.transaction() as conn:
+                if not _enabled(self.settings,conn):
+                    return {"state":"disabled"}
+                for post in posts:
+                    conn.execute("INSERT OR IGNORE INTO tibo_posts(post_id,published_at,text,quoted_text,observed_at,truncated) VALUES(?,?,?,?,?,?)",
+                                 (post.id,post.published_at,post.text,post.quoted_text,now,int(post.truncated)))
+                rows = conn.execute("SELECT post_id,decision FROM tibo_posts WHERE decision<>'' ORDER BY published_at DESC LIMIT 120").fetchall()
+            decisions = {row["post_id"]:json.loads(row["decision"]) for row in rows}
+            unknown = [p for p in posts if p.id not in decisions]
+            try:
+                async with asyncio.timeout(150):
+                    for start in range(0,len(unknown),BATCH_SIZE):
+                        batch = unknown[start:start+BATCH_SIZE]
+                        context = tuple(p for p in timeline.posts if p.published_at < batch[0].published_at)[-4:]
+                        prior = [{"id":key,**value} for key,value in sorted(decisions.items(),key=lambda pair:int(pair[0]))
+                                 if value.get("notify") and int(key) < int(batch[0].id)][-5:]
+                        llm = self.llm_getter() if callable(self.llm_getter) else self.llm_getter
+                        decisions.update(await classify_posts(llm,batch,context=context,recent_announcements=prior))
+            except (TiboClassificationUnavailable,TimeoutError):
+                return {"state":"model_error"}
+            queued = 0
+            with self.db.transaction() as conn:
+                if not _enabled(self.settings,conn):
+                    return {"state":"disabled"}
+                subscriptions = [s for s in self._subscriptions(conn) if requested.get(s["group_id"]) == s["created_at"]]
+                if not subscriptions:
+                    return {"state":"idle"}
+                for post in posts:
+                    decision = decisions[post.id]
+                    conn.execute("UPDATE tibo_posts SET decision=?,classified_at=? WHERE post_id=? AND decision=''",
+                                 (json.dumps(decision,ensure_ascii=False),now,post.id))
+                    if not decision.get("notify"):
+                        continue
+                    body = format_notice(post,decision)
+                    for sub in subscriptions:
+                        gid = sub["group_id"]
+                        if conn.execute("SELECT 1 FROM tibo_deliveries WHERE post_id=? AND group_id=?",(post.id,gid)).fetchone():
+                            continue
+                        if not self.db.enqueue(f"tibo:{post.id}:group:{gid}","group",gid,body,now+2*3600,conn):
+                            continue
+                        conn.execute("INSERT INTO tibo_deliveries VALUES(?,?,?,?)",(post.id,gid,body,now))
+                        conn.execute("INSERT INTO tibo_backfills VALUES(?,?,?,?)",(post.id,gid,now,sub["created_at"]))
+                        queued += 1
+            self._update_meta(last_backfill_at=now,last_backfill_day=day.isoformat(),last_backfill_queued=queued)
+            return {"state":"queued" if queued else "ok","posts":len(posts),
+                    "announcements":sum(bool(decisions[p.id].get("notify")) for p in posts),
+                    "groups":len(subscriptions),"queued":queued}
 
     async def tick(self, *, force=False):
         async with self.lock:
@@ -230,6 +316,7 @@ class TiboService:
                             queued += 1
                 conn.execute("DELETE FROM tibo_posts WHERE published_at<?",(now-90*86400,))
                 conn.execute("DELETE FROM tibo_deliveries WHERE queued_at<?",(now-90*86400,))
+                conn.execute("DELETE FROM tibo_backfills WHERE requested_at<?",(now-90*86400,))
             values = {"state":"ready","failures":0,"error":None,
                       "next_poll_at":now+getattr(self.settings,"tibo_poll_seconds",300)}
             if queued:

@@ -249,3 +249,100 @@ async def test_owner_commands_allowlist_and_group_removal(tmp_path):
     await ask("#group remove 101")
     with db.connect() as conn:
         assert conn.execute("SELECT 1 FROM tibo_subscriptions").fetchone() is None
+
+
+async def test_explicit_backfill_uses_beijing_day_and_preserves_baseline_and_deduplication(tmp_path):
+    settings,db,clock,source,llm,service = make(tmp_path)
+    service.subscribe([101,102])
+    today,noise = post(NOW-60),post(NOW-30,"What would make you switch?")
+    midnight = datetime(2030,1,1,16,0,tzinfo=timezone.utc).timestamp()
+    source.fetch.return_value = Timeline((post(midnight-1),post(midnight),today,noise,post(NOW+60)),"nitter.cf")
+    await service.tick()
+    original = service.status()["groups"]
+    assert queue(db) == []
+    boundary = post(midnight)
+    llm.complete.return_value = json.dumps({"items":[decision(boundary),decision(today),decision(noise,notify=False)]})
+    result = await service.backfill_today()
+    assert result == {"state":"queued","posts":3,"announcements":2,"groups":2,"queued":4}
+    assert service.status()["groups"] == original
+    assert all(delivery_allowed(settings,db,row) for row in queue(db))
+    assert {row["target_id"] for row in queue(db)} == {101,102}
+    restarted = TiboService(settings,db,source=source,llm_getter=llm,clock=lambda:clock[0])
+    assert (await restarted.backfill_today())["queued"] == 0
+    await restarted.tick(force=True)
+    assert len(queue(db)) == 4 and llm.complete.await_count == 1
+    # The explicit grant is still limited to its source body and original subscription.
+    row = queue(db)[0]
+    assert not delivery_allowed(settings,db,{**row,"body":"forged notice"})
+    service.unsubscribe_group(row["target_id"])
+    clock[0] += 1
+    service.subscribe([row["target_id"]])
+    assert not delivery_allowed(settings,db,row)
+
+
+@pytest.mark.parametrize("revoke", ["unsubscribe","feature","allowlist","replace_subscription"])
+async def test_backfill_rechecks_request_recipients_after_classification(tmp_path,revoke):
+    _,db,clock,source,llm,service = make(tmp_path)
+    await initialize(service)
+    item = source.fetch.return_value.posts[0]
+    def complete(*args,**kwargs):
+        if revoke in {"unsubscribe","replace_subscription"}:
+            service.unsubscribe_group(101)
+            if revoke == "replace_subscription":
+                clock[0] += 1
+                service.subscribe([101])
+        elif revoke == "feature":
+            db.set_state("features","tibo",False)
+        else:
+            db.set_state("access","groups",[])
+        if revoke != "allowlist":
+            service.subscribe([102])
+        return json.dumps({"items":[decision(item)]})
+    llm.complete.side_effect = complete
+    await service.backfill_today()
+    assert queue(db) == []
+
+
+async def test_backfill_source_or_model_failure_never_queues_partial_notices(tmp_path):
+    _,db,_,source,llm,service = make(tmp_path)
+    assert (await service.backfill_today())["state"] == "idle"
+    source.fetch.assert_not_awaited()
+    service.subscribe([101])
+    db.set_state("features","tibo",False)
+    assert (await service.backfill_today())["state"] == "disabled"
+    source.fetch.assert_not_awaited()
+    db.set_state("features","tibo",True)
+    source.fetch.side_effect = TiboSourceUnavailable("unavailable")
+    assert (await service.backfill_today())["state"] == "source_error"
+    source.fetch.side_effect = None
+    llm.complete.return_value = "invalid json"
+    assert (await service.backfill_today())["state"] == "model_error"
+    assert queue(db) == []
+
+
+async def test_backfilled_notice_uses_real_dispatcher_receipts_and_never_replays_uncertain(tmp_path):
+    settings,db,_,source,llm,service = make(tmp_path)
+    await initialize(service)
+    item = source.fetch.return_value.posts[0]
+    llm.complete.return_value = json.dumps({"items":[decision(item)]})
+    await service.backfill_today()
+    client = SimpleNamespace(ready=AsyncMock(return_value=True),send=AsyncMock(side_effect=SendUncertain("missing receipt")))
+    await Dispatcher(settings,db,client).tick()
+    assert queue(db)[0]["status"] == "uncertain"
+    await service.backfill_today()
+    client.send.side_effect = None
+    client.send.return_value = {"message_id":9001}
+    await Dispatcher(settings,db,client).tick()
+    assert client.send.await_count == 1
+
+
+async def test_backfill_command_is_owner_private_only(tmp_path):
+    settings,db,_,_,_,_ = make(tmp_path)
+    router = Router(settings,db,llm=SimpleNamespace(configured=False))
+    router.tibo.backfill_today = AsyncMock(return_value={"state":"queued","posts":4,"announcements":2,"groups":2,"queued":4})
+    assert await router.handle(Request(800,901,"private",901,"#tibo 补发今天")) is None
+    await router.handle(Request(800,900,"group",101,"#tibo 补发今天"))
+    router.tibo.backfill_today.assert_not_awaited()
+    reply = await router.handle(Request(800,900,"private",900,"#tibo 补发今天"))
+    assert "北京时间今天" in reply and "新增排队 4 条" in reply
+    router.tibo.backfill_today.assert_awaited_once()

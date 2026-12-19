@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import re
 import socket
 import threading
 import time
@@ -18,13 +19,15 @@ from PIL import Image
 
 from apps.qqbot.router import Router
 from packages.core.admin_management import process
+from packages.core.admin_workspace import workspace
+from apps.qqbot.router import Request
 from packages.core.config import Settings
 from packages.core.db import Database
 from services.admin_web.auth import password_hash
 from services.admin_web.server import AdminConfig, create_app
 
 
-def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path):
+def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monkeypatch):
     playwright = pytest.importorskip("playwright.sync_api")
     origin = "https://admin.example"
     settings = Settings(
@@ -51,6 +54,59 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path):
             }
         }
     )
+    cache = workspace(router)
+    cache.cached(
+        "groups",
+        [
+            {"id": "101", "name": "测试群", "member_count": 2},
+            {"id": "102", "name": "另一个群", "member_count": 1},
+            {"id": "103", "name": "未授权的群", "member_count": 1},
+        ],
+    )
+    cache.cached(
+        "members:101",
+        [
+            {"id": "201", "name": "测试群友", "nickname": "测试群友", "card": "", "role": "member"},
+            {"id": "202", "name": "另一位成员", "role": "member"},
+        ],
+    )
+    model_state = {
+        "connected": True,
+        "plan": "plus",
+        "model": "synthetic-a",
+        "models": {"synthetic-a": "测试模型 A", "synthetic-b": "测试模型 B"},
+    }
+    router.chat.gpt_llm = SimpleNamespace(
+        model="",
+        login=SimpleNamespace(
+            status=lambda: model_state, select=lambda value: model_state.update(model=value)
+        ),
+    )
+    asyncio.run(
+        __import__("packages.core.admin_workspace", fromlist=["refresh_directory"]).refresh_directory(
+            router, "models"
+        )
+    )
+    cache.cached("web", {"enabled": False, "status": "unavailable"})
+    cache.cached(
+        "events",
+        [
+            {
+                "id": "12",
+                "name": "合成测试赛事",
+                "url": "https://www.hltv.org/events/12/synthetic",
+                "start_at": time.time() + 86400,
+            }
+        ],
+    )
+    router.image_search.reply = AsyncMock(return_value="合成的网页查询预览")
+    router.tibo.backfill_today = AsyncMock(return_value={"state": "queued", "queued": 0, "groups": 1})
+    job_id = router.bili.submit(
+        Request(800, 201, "group", 101, "", message_id="synthetic-browser-task"), "BV1xx411c7mD"
+    )
+    transport = AsyncMock(side_effect=AssertionError("Browser verification must never send real QQ messages"))
+    monkeypatch.setattr("packages.core.napcat.NapCatClient.call", transport)
+    executor = ThreadPoolExecutor(max_workers=1)
     backend = SimpleNamespace(
         db=db,
         status=AsyncMock(
@@ -92,6 +148,9 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path):
             browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
             context = browser.new_context(viewport={"width": 1360, "height": 960})
             errors = []
+            hold_group = [False]
+            delayed = []
+            dialog_choice = ["accept"]
 
             def intercept(route):
                 request = route.request
@@ -112,18 +171,49 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path):
                         data=request.post_data_buffer,
                         timeout=15,
                     )
+                if (
+                    request.method == "POST"
+                    and url.path == "/api/management/jobs"
+                    and response.status_code == 200
+                ):
+                    executor.submit(lambda: asyncio.run(process(router))).result(timeout=15)
+                if hold_group[0] and url.path == "/api/workspace/groups/101":
+                    delayed.append((route, response))
+                    return
                 route.fulfill(
                     status=response.status_code, headers=dict(response.headers), body=response.content
                 )
 
             context.route("**/*", intercept)
             page = context.new_page()
+            page.set_default_timeout(10000)
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.goto(origin + "/#profiles")
+            page.on("dialog", lambda dialog: getattr(dialog, dialog_choice[0])())
+            page.goto(origin + "/#groups")
             page.locator("#password").fill("synthetic-ui-password")
             page.locator("#login-form button").click()
-            page.locator("#console-profiles").wait_for(state="visible")
-            page.locator(".member-button").filter(has_text="测试群友").click()
+            page.locator(".group-card").filter(has_text="测试群").get_by_role(
+                "link", name="管理这个群"
+            ).click()
+            page.get_by_role("switch", name="允许本群主动接话").wait_for()
+            original = cache.group(102)["autoreply"]
+            toggle = page.get_by_role("switch", name="允许本群主动接话")
+            wanted = toggle.get_attribute("aria-checked") != "true"
+            toggle.click()
+            playwright.expect(toggle).to_have_attribute("aria-checked", str(wanted).lower())
+            assert cache.group(102)["autoreply"] == original
+            page.locator(".setting-row").filter(has_text="接话积极度").get_by_role(
+                "button", name="低", exact=True
+            ).click()
+            playwright.expect(
+                page.locator(".setting-row")
+                .filter(has_text="接话积极度")
+                .get_by_role("button", name="低", exact=True)
+            ).to_have_attribute("aria-pressed", "true")
+            page.get_by_role("link", name="成员与画像", exact=True).click()
+            page.locator(".entity-row").filter(has_text="测试群友").get_by_role(
+                "link", name="查看／编辑画像"
+            ).click()
             page.locator("#profiles-detail [name=bio]").fill("喜欢 Rust，也用 Python。")
             page.get_by_role("button", name="保存人工底稿", exact=True).click()
             playwright.expect(page.locator("#profiles-message")).to_contain_text("已保存")
@@ -138,38 +228,63 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path):
             page.get_by_role("button", name="保存人工底稿", exact=True).click()
             playwright.expect(page.locator("#profiles-error")).to_contain_text("别处更新")
             assert page.locator("#profiles-detail [name=bio]").input_value() == "正在网页里编辑的内容"
-            page.on("dialog", lambda dialog: dialog.accept())
-            page.locator("#profiles-refresh").click()
-            page.wait_for_timeout(250)
-            page.locator("[data-console-tab=functions]").click()
-            page.locator("#management-actions .action-card").first.wait_for()
-            assert page.locator(".feature-toggle").count() >= 20
-            card = page.locator(".action-card").filter(has=page.locator("summary", has_text="添加允许群"))
-            card.locator("summary").click()
-            card.locator("[name=group]").fill("103")
-            card.get_by_role("button", name="执行", exact=True).click()
-            playwright.expect(page.locator("#management-jobs")).to_contain_text("等待处理")
-            with ThreadPoolExecutor(max_workers=1) as worker:
-                worker.submit(lambda: asyncio.run(process(router))).result(timeout=10)
-            page.locator("#management-jobs-refresh").click()
-            playwright.expect(page.locator("#management-jobs")).to_contain_text("已更新群允许名单")
-            assert 103 in router.groups
-            page.get_by_role("button", name="表情与工具", exact=True).click()
-            upload = page.locator(".action-card").filter(has=page.locator("summary", has_text="上传表情图片"))
-            upload.locator("summary").click()
+            assert_readable(page, [".profile-bio", ".fact-label", ".fact-evidence", ".control-form textarea"])
+            dialog_choice[0] = "dismiss"
+            page.get_by_role("link", name="订阅与推送", exact=True).click()
+            playwright.expect(page.locator("#profiles-detail [name=bio]")).to_have_value(
+                "正在网页里编辑的内容"
+            )
+            playwright.expect(page).to_have_url(re.compile(r"#group/101/member/201$"))
+            dialog_choice[0] = "accept"
+            page.get_by_role("link", name="订阅与推送", exact=True).click()
+            page.get_by_role("switch", name="向本群推送 Tibo 公告").click()
+            playwright.expect(page.get_by_role("switch", name="向本群推送 Tibo 公告")).to_have_attribute(
+                "aria-checked", "true"
+            )
+            page.get_by_role("button", name="只给本群补发今天公告").click()
+            playwright.expect(page.locator("#workspace-notice")).to_contain_text("本群")
+            page.get_by_role("button", name="从近期赛事选择").click()
+            page.get_by_label("合成测试赛事", exact=False).check()
+            page.get_by_role("button", name="关注已选赛事").click()
+            playwright.expect(page.locator(".entity-row").filter(has_text="合成测试赛事")).to_be_visible()
+            router.tibo.backfill_today.assert_awaited_once_with(groups=[101])
+            assert cache.subscriptions(102)["cs"] == []
+            page.get_by_role("link", name="本群任务", exact=True).click()
+            page.get_by_role("button", name="取消任务", exact=True).click()
+            playwright.expect(page.locator(".status-tag")).to_contain_text("已取消")
+            assert router.bili.get(job_id)["state"] == "cancelled"
+            page.get_by_role("link", name="全局管理", exact=True).click()
+            page.get_by_role("link", name="模型与私聊", exact=True).click()
+            page.locator(".entity-row").filter(has_text="测试模型 B").get_by_role(
+                "button", name="使用这个模型"
+            ).click()
+            playwright.expect(page.locator(".entity-row").filter(has_text="测试模型 B")).to_contain_text(
+                "正在使用"
+            )
+            assert model_state["model"] == "synthetic-b"
+            page.get_by_role("link", name="私人提醒", exact=True).click()
+            page.get_by_role("button", name="新增提醒", exact=True).click()
+            page.get_by_label("提醒内容", exact=True).fill("网页创建的提醒")
+            page.get_by_label("截止时间（北京时间）", exact=True).fill("2035-01-02T09:30")
+            page.get_by_role("button", name="保存提醒", exact=True).click()
+            playwright.expect(page.locator(".entity-row")).to_contain_text("网页创建的提醒")
+            page.get_by_role("button", name="标记完成", exact=True).click()
+            playwright.expect(page.locator(".status-tag")).to_contain_text("已完成")
+            page.get_by_role("link", name="查询工具", exact=True).click()
+            page.get_by_label("要查询的内容", exact=True).select_option("image_search")
+            page.get_by_label("图片关键词", exact=True).fill("合成测试")
+            page.get_by_role("button", name="在网页查询", exact=True).click()
+            playwright.expect(page.locator(".workspace-preview")).to_contain_text("合成的网页查询预览")
+            transport.assert_not_awaited()
+            page.get_by_role("link", name="共享表情库", exact=True).click()
+            page.get_by_role("button", name="上传新图片", exact=True).click()
             image = io.BytesIO()
             Image.new("RGB", (48, 48), "green").save(image, format="PNG")
-            upload.locator("[name=image]").set_input_files(
+            page.locator(".workspace-dialog [name=image]").set_input_files(
                 {"name": "test.png", "mimeType": "image/png", "buffer": image.getvalue()}
             )
-            upload.locator("[name=name]").fill("测试图片")
-            upload.get_by_role("button", name="执行", exact=True).click()
-            page.wait_for_timeout(300)
-            with ThreadPoolExecutor(max_workers=1) as worker:
-                worker.submit(lambda: asyncio.run(process(router))).result(timeout=10)
-            page.locator("#management-jobs-refresh").click()
-            playwright.expect(page.locator("#management-jobs")).to_contain_text("表情已保存")
-            page.locator("#management-refresh").click()
+            page.get_by_label("图片名称", exact=True).fill("测试图片")
+            page.get_by_role("button", name="保存图片", exact=True).click()
             page.locator(".sticker-tile img").wait_for()
             page.get_by_role("button", name="查看／编辑说明", exact=True).click()
             page.locator(".sticker-dialog [name=meaning]").fill("主人备注：用于朋友完成任务后的真心庆祝。")
@@ -198,34 +313,84 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path):
             assert updated["manual"]["style"] == "另一处保存的克制语气" and not updated["auto_enabled"]
             page.get_by_role("button", name="补全缺失说明", exact=True).click()
             playwright.expect(page.locator(".sticker-message")).to_contain_text("已安排")
+            artifacts = Path("/tmp/kurisu-workspace-browser")
+            artifacts.mkdir(exist_ok=True)
             page.set_viewport_size({"width": 390, "height": 844})
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), page.evaluate(
-                "[...document.querySelectorAll('body *')].filter(e=>e.getBoundingClientRect().right>innerWidth+1).slice(0,20).map(e=>[e.tagName,e.id,e.className,e.getBoundingClientRect().width])"
-            )
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_role("button", name="查看／编辑说明", exact=True).click()
             page.locator(".sticker-dialog").wait_for(state="visible")
             assert page.evaluate(
                 "document.querySelector('.sticker-dialog').scrollWidth <= document.querySelector('.sticker-dialog').clientWidth"
             )
-            artifacts = Path("/tmp/kurisu-management-browser")
-            artifacts.mkdir(exist_ok=True)
+            assert_readable(page, [".sticker-dialog", ".sticker-dialog textarea", ".sticker-dialog small"])
             page.screenshot(path=str(artifacts / "sticker-notes-mobile.png"), full_page=True)
             page.locator(".sticker-dialog").get_by_role("button", name="关闭", exact=True).click()
-            page.locator("[data-console-tab=profiles]").click()
-            page.locator(".member-button").filter(has_text="测试群友").click()
+            page.get_by_label("全局管理项目", exact=True).select_option("activity")
+            page.locator(".job-result").first.wait_for()
+            for scheme in ("light", "dark"):
+                page.emulate_media(color_scheme=scheme)
+                assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
+                assert_readable(
+                    page,
+                    [".job-result", ".directory-state", ".entity-main p", ".button", ".workspace-menu a"],
+                )
+            page.screenshot(path=str(artifacts / "activity-mobile.png"), full_page=True)
+            page.get_by_role("link", name="群管理", exact=True).click()
+            page.locator(".group-card").filter(has_text="测试群").get_by_role(
+                "link", name="管理这个群"
+            ).click()
+            page.get_by_role("switch", name="允许本群主动接话").wait_for()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            artifacts = Path("/tmp/kurisu-management-browser")
-            artifacts.mkdir(exist_ok=True)
-            page.screenshot(path=str(artifacts / "profiles-mobile.png"), full_page=True)
+            page.screenshot(path=str(artifacts / "group-mobile.png"), full_page=True)
             page.set_viewport_size({"width": 1360, "height": 960})
-            page.locator("[data-console-tab=functions]").click()
-            page.get_by_role("button", name="聊天与模型", exact=True).click()
-            page.screenshot(path=str(artifacts / "functions-desktop.png"), full_page=True)
+            assert_readable(
+                page, [".setting-row p", ".scope-notice", ".switch-button", ".segmented button", ".button"]
+            )
+            page.screenshot(path=str(artifacts / "group-desktop.png"), full_page=True)
+            page.locator('.workspace-menu a[href="#group/102/settings"]').click()
+            playwright.expect(page.locator("#workspace-heading h1")).to_have_text("另一个群")
+            hold_group[0] = True
+            page.locator('.workspace-menu a[href="#group/101/settings"]').click()
+            for _ in range(40):
+                if delayed:
+                    break
+                page.wait_for_timeout(50)
+            assert delayed
+            page.locator('.workspace-menu a[href="#group/102/settings"]').click()
+            playwright.expect(page.locator("#workspace-heading h1")).to_have_text("另一个群")
+            hold_group[0] = False
+            for route, response in delayed:
+                route.fulfill(
+                    status=response.status_code, headers=dict(response.headers), body=response.content
+                )
+            page.wait_for_timeout(200)
+            playwright.expect(page.locator("#workspace-heading h1")).to_have_text("另一个群")
+            assert page.url.endswith("#group/102/settings")
             page.locator("#logout").click()
             page.locator("#login-view").wait_for(state="visible")
             assert not page.locator("#profiles-detail").inner_text()
+            assert not page.locator("#workspace-content").inner_text()
             assert not errors, errors
+            transport.assert_not_awaited()
             browser.close()
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+        executor.shutdown(wait=True)
+
+
+def assert_readable(page, selectors):
+    ratios = page.evaluate(
+        r"""selectors => {
+      const rgb = color => (color.match(/[\d.]+/g) || []).map(Number);
+      const lum = color => color.slice(0, 3).map(v => { v /= 255; return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }).reduce((sum, n, i) => sum + n * [.2126, .7152, .0722][i], 0);
+      const contrast = (a, b) => (Math.max(lum(a), lum(b)) + .05) / (Math.min(lum(a), lum(b)) + .05);
+      return selectors.flatMap(selector => [...document.querySelectorAll(selector)].filter(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden').map(e => {
+        let bg, current = e;
+        while (current) { const c = rgb(getComputedStyle(current).backgroundColor); if (c.length === 3 || c[3] === 1) { bg = c; break; } current = current.parentElement; }
+        return {selector, text: (e.innerText || e.value || '').slice(0, 35), ratio: contrast(rgb(getComputedStyle(e).color), bg || [20, 23, 28])};
+      }));
+    }""",
+        selectors,
+    )
+    assert ratios and all(r["ratio"] >= 4.5 for r in ratios), [r for r in ratios if r["ratio"] < 4.5]

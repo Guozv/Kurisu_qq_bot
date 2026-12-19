@@ -134,13 +134,18 @@ class StickerNotes:
         with closing(self.db.connect()) as conn:
             return self._detail(conn,self._asset(conn,identifier))
 
-    def list(self,query="",offset=0,limit=40):
+    def list(self,query="",offset=0,limit=40,*,group=None):
         if not isinstance(query,str) or len(query)>100 or type(offset) is not int or not 0<=offset<=100000:
             raise ProfileError("搜索条件无效。")
         with closing(self.db.connect()) as conn:
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sticker_assets'").fetchone():
                 return {"items":[],"total":0,"progress":{}}
             scopes=self.scopes(conn)
+            if group is not None:
+                gid=number(group,zero=True)
+                target=f"{self.settings.bot_qq}:group:{gid}" if gid else f"{self.settings.bot_qq}:private:{self.settings.owner_qq}"
+                if target not in scopes:raise ProfileError("此群未获准。",403)
+                scopes=[f"{self.settings.bot_qq}:global",target]
             rows=conn.execute("SELECT id,name,mood,scope,digest FROM sticker_assets WHERE image IS NOT NULL AND scope IN ("+
                               ",".join("?" for _ in scopes)+") ORDER BY id DESC",scopes).fetchall()
             items=[self._detail(conn,row) for row in rows]

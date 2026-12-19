@@ -329,9 +329,11 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     install(app, root, config, settings, getattr(backend, "db", None) or Database(settings.database_path), admin_auth=authenticated)
     from .profiles import install as install_profiles
     from .management import install as install_management
+    from .workspace import install as install_workspace
     shared_db=getattr(backend,"db",None) or Database(settings.database_path)
     install_profiles(app,settings,shared_db,authenticated)
     install_management(app,settings,shared_db,authenticated)
+    install_workspace(app,settings,shared_db,authenticated)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     app.mount("/app", StaticFiles(directory=PUBLIC_INFO, html=True), name="public_info")
     return app

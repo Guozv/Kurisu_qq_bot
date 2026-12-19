@@ -280,6 +280,21 @@ async def test_explicit_backfill_uses_beijing_day_and_preserves_baseline_and_ded
     assert not delivery_allowed(settings,db,row)
 
 
+async def test_group_backfill_does_not_send_to_other_subscribed_group(tmp_path):
+    settings,db,clock,source,llm,service = make(tmp_path)
+    service.subscribe([101,102])
+    today = post(NOW-60)
+    source.fetch.return_value = Timeline((today,),"nitter.cf")
+    llm.complete.return_value = json.dumps({"items":[decision(today)]})
+    result = await service.backfill_today(groups=[101])
+    assert result["groups"] == 1 and result["queued"] == 1
+    assert {row["target_id"] for row in queue(db)} == {101}
+    assert (await service.backfill_today(groups=[101]))["queued"] == 0
+    assert (await service.backfill_today(groups=[102]))["queued"] == 1
+    assert {row["target_id"] for row in queue(db)} == {101,102}
+    assert all(delivery_allowed(settings,db,row) for row in queue(db))
+
+
 @pytest.mark.parametrize("revoke", ["unsubscribe","feature","allowlist","replace_subscription"])
 async def test_backfill_rechecks_request_recipients_after_classification(tmp_path,revoke):
     _,db,clock,source,llm,service = make(tmp_path)

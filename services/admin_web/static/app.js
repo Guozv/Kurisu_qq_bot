@@ -85,7 +85,6 @@ function showDashboard() {
   element("logout").hidden = false;
   element("password").value = "";
   showMessage("login-error", "");
-  loadSportsAccounts();
   window.KurisuConsole?.activate();
 }
 
@@ -116,7 +115,7 @@ async function request(path, options = {}) {
       if (response.status === 429 && path !== "/api/recover-qq") throw new Error("操作较频繁，请稍后再试。");
       if (response.status === 403)
         throw new Error("操作验证已过期，请重新登录管理页。");
-      if (path.startsWith("/api/login-qr") || path.startsWith("/api/sports/") || path.startsWith("/api/profiles/") || path.startsWith("/api/management/") || path === "/api/recover-qq") {
+      if (path.startsWith("/api/login-qr") || path.startsWith("/api/sports/") || path.startsWith("/api/profiles/") || path.startsWith("/api/management/") || path.startsWith("/api/workspace/") || path === "/api/recover-qq") {
         const failure = await response.json().catch(() => ({}));
         const message =
           typeof failure.detail === "string" && failure.detail.length <= 200

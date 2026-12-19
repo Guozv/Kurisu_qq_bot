@@ -132,6 +132,10 @@ class AutoReplyStore:
 
     def config(self, group_id: int) -> dict:
         raw = self.db.get_state(_NAMESPACE, self._key(group_id))
+        return self._normalize(raw)
+
+    @staticmethod
+    def _normalize(raw):
         if not isinstance(raw, dict):
             return {
                 "enabled": False,
@@ -153,19 +157,31 @@ class AutoReplyStore:
     def enabled(self, group_id: int) -> bool:
         return bool(self.config(group_id)["enabled"])
 
+    def update(self,group_id,changes):
+        import json
+        if type(group_id) is not int or not 0<group_id<2**63 or not isinstance(changes,dict) or not changes or set(changes)-{"enabled","cooldown","check_interval","level"}:
+            raise ValueError("群接话设置无效。")
+        if "enabled" in changes and type(changes["enabled"]) is not bool:
+            raise ValueError("开关值无效。")
+        for key,low,high in (("cooldown",MIN_COOLDOWN,MAX_COOLDOWN),("check_interval",MIN_CHECK_INTERVAL,MAX_CHECK_INTERVAL)):
+            if key in changes and (type(changes[key]) is not int or not low<=changes[key]<=high):
+                raise ValueError(f"时间请设置在 {low}-{high} 秒之间。")
+        if "level" in changes and changes["level"] not in VALID_LEVELS:
+            raise ValueError("接话档位无效。")
+        with self.db.transaction() as conn:
+            row=conn.execute("SELECT value FROM state WHERE namespace=? AND key=?",(_NAMESPACE,self._key(group_id))).fetchone()
+            config=self._normalize(json.loads(row[0]) if row else None)
+            config.update(changes)
+            conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",(_NAMESPACE,self._key(group_id),json.dumps(config)))
+            return config
+
     def set_enabled(self, group_id: int, enabled: bool) -> dict:
-        cfg = self.config(group_id)
-        cfg["enabled"] = bool(enabled)
-        self.db.set_state(_NAMESPACE, self._key(group_id), cfg)
-        return cfg
+        return self.update(group_id,{"enabled":bool(enabled)})
 
     def set_cooldown(self, group_id: int, seconds: int) -> dict:
         if isinstance(seconds, bool) or not isinstance(seconds, int) or not MIN_COOLDOWN <= seconds <= MAX_COOLDOWN:
             raise ValueError(f"冷却时间请设置在 {MIN_COOLDOWN}-{MAX_COOLDOWN} 秒之间。")
-        cfg = self.config(group_id)
-        cfg["cooldown"] = seconds
-        self.db.set_state(_NAMESPACE, self._key(group_id), cfg)
-        return cfg
+        return self.update(group_id,{"cooldown":seconds})
 
     def set_check_interval(self, group_id: int, seconds: int) -> dict:
         if (
@@ -174,19 +190,13 @@ class AutoReplyStore:
             or not MIN_CHECK_INTERVAL <= seconds <= MAX_CHECK_INTERVAL
         ):
             raise ValueError(f"检测间隔请设置在 {MIN_CHECK_INTERVAL}-{MAX_CHECK_INTERVAL} 秒之间。")
-        cfg = self.config(group_id)
-        cfg["check_interval"] = seconds
-        self.db.set_state(_NAMESPACE, self._key(group_id), cfg)
-        return cfg
+        return self.update(group_id,{"check_interval":seconds})
 
     def set_level(self, group_id: int, level: str) -> dict:
         normalized = normalize_level(level)
         if not normalized:
             raise ValueError("频率档位请填写 低、标准 或 高（也可用 low / normal / high）。")
-        cfg = self.config(group_id)
-        cfg["level"] = normalized
-        self.db.set_state(_NAMESPACE, self._key(group_id), cfg)
-        return cfg
+        return self.update(group_id,{"level":normalized})
 
     def clear_group(self, group_id: int) -> None:
         gid = int(group_id)

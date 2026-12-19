@@ -1,6 +1,6 @@
 "use strict";
 window.KurisuStickers=(()=>{
-  let root=null,catalog=null,submit=null,query='',offset=0,timer=null,generation=0,openGeneration=0,dialog=null,dirty=false;
+  let root=null,catalog=null,submit=null,query='',offset=0,timer=null,generation=0,openGeneration=0,dialog=null,dirty=false,options={};
   const node=(tag,value,cls)=>{const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n;};
   const api=async(path='',body)=>(await request('/api/management/stickers'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
   const names={title:'简短名称',visual:'画面与动作',visible_text:'图中文字',meaning:'表达含义',use_cases:'适用场景（每行一条）',avoid_cases:'不适用场景（每行一条）',style:'语气与风格',keywords:'检索词（每行一条）',uncertainty:'尚不确定的内容'};
@@ -12,8 +12,8 @@ window.KurisuStickers=(()=>{
   function message(value,error=false){if(!root)return;const n=root.querySelector('.sticker-message');if(n){n.textContent=value;n.className='sticker-message '+(error?'error-message':'save-notice');}}
   async function action(fn){try{await fn();}catch(e){if(authenticated)message(e.message,true);}}
   function valid(mine){return authenticated&&root?.isConnected&&mine===generation;}
-  async function mount(target,data,submitAction){
-    clear();root=target;catalog=data;submit=submitAction;query='';offset=0;
+  async function mount(target,data,submitAction,settings={}){
+    clear();root=target;catalog=data;submit=submitAction;query='';offset=0;options=settings;
     root.append(node('h3','表情图片与详细说明'),node('p','按画面、含义和适用场景检索；人工备注优先。补全说明不会向 QQ 发送消息。','muted'));
     const toolbar=node('div',undefined,'sticker-toolbar'),search=node('input');search.type='search';search.placeholder='搜索图片内容、文字或使用场景';search.setAttribute('aria-label','搜索表情说明');
     search.oninput=()=>{clearTimeout(timer);query=search.value.trim();offset=0;timer=setTimeout(load,250);};toolbar.append(search);
@@ -21,11 +21,11 @@ window.KurisuStickers=(()=>{
     root.append(node('p','', 'sticker-message save-notice'),node('p','正在读取…','sticker-progress'),node('div',undefined,'sticker-policy'),node('div',undefined,'sticker-gallery'),node('div',undefined,'sticker-pages'));
     const diagnostics=node('details',undefined,'sticker-diagnostics');diagnostics.append(node('summary','最近配图记录与未配图原因'));
     diagnostics.ontoggle=()=>{if(diagnostics.open)loadDiagnostics(diagnostics);};root.append(diagnostics);
-    await Promise.all([load(),loadPolicy()]);
+    await Promise.all([load(),options.group==null?loadPolicy():Promise.resolve()]);
   }
   async function load(){
     const mine=++generation;
-    try{const data=await api('?query='+encodeURIComponent(query)+'&offset='+offset);if(!valid(mine))return;
+    try{const data=await api('?query='+encodeURIComponent(query)+'&offset='+offset+(options.group!=null?'&group='+encodeURIComponent(options.group):''));if(!valid(mine))return;
       const progress=root.querySelector('.sticker-progress');progress.replaceChildren(node('span',Object.entries(data.progress).map(([state,count])=>(statuses[state]||state)+' '+count).join(' · ')||'暂无图片'));
       progress.append(button(data.paused?'继续识别任务':'暂停识别任务',()=>action(async()=>{await api('/describe/pause',{paused:!data.paused});await load();})));
       const gallery=root.querySelector('.sticker-gallery');gallery.replaceChildren();
@@ -34,7 +34,9 @@ window.KurisuStickers=(()=>{
         if(meta.meaning)card.append(node('p',meta.meaning,'sticker-summary'));
         if(meta.use_cases?.length)card.append(node('p',meta.use_cases.slice(0,2).join('；'),'sticker-scene'));
         if(item.error)card.append(node('p',errorNames[item.error]||'识别失败，可重试','error-message'));
-        card.append(button('查看／编辑说明',()=>open(item.id)),button('删除',()=>submit(catalog.actions.find(a=>a.id==='sticker.delete'),{job:String(item.id),group:item.group_id},null),'button-danger'));
+        card.append(button('查看／编辑说明',()=>open(item.id)));
+        if(options.send)card.append(button(options.group?'发送到本群':'发送图片',()=>options.send(item)));
+        card.append(button('删除',()=>action(async()=>{await submit(catalog.actions.find(a=>a.id==='sticker.delete'),{job:String(item.id),group:item.group_id},null);await load();}),'button-danger'));
         gallery.append(card);
       }
       if(!data.items.length)gallery.append(node('p','没有匹配的图片。','empty-state'));
@@ -87,5 +89,6 @@ window.KurisuStickers=(()=>{
   }
   function clear(){generation++;openGeneration++;clearTimeout(timer);dialog?.remove();dialog=null;dirty=false;root=null;}
   window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
-  return {mount,clear};
+  function canLeave(){return !dirty||window.confirm('当前有未保存的表情说明，放弃这些编辑？');}
+  return {mount,clear,canLeave};
 })();

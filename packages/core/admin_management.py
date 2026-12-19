@@ -30,6 +30,9 @@ class ManagementStore:
     def __init__(self,settings,db,*,clock=time.time):
         self.settings,self.db,self.clock=settings,db,clock
         db.execute_script(SCHEMA)
+        with db.transaction() as conn:
+            if "result_data" not in {r["name"] for r in conn.execute("PRAGMA table_info(admin_jobs)")}:
+                conn.execute("ALTER TABLE admin_jobs ADD COLUMN result_data TEXT NOT NULL DEFAULT '{}' ")
 
     def catalog(self):
         flags=[]
@@ -47,7 +50,10 @@ class ManagementStore:
             raise ProfileError("操作编号无效。")
         if not self.settings.bot_qq or not self.settings.owner_qq:
             raise ProfileError("机器人管理账号尚未配置。",503)
-        if action=="feature":
+        if isinstance(action,str) and action.startswith("ui."):
+            from packages.core.admin_workspace import validate_operation
+            validate_operation(action,params,confirmed)
+        elif action=="feature":
             if not isinstance(params,dict) or set(params)!={"feature","enabled"} or not isinstance(params["feature"],str) or params["feature"] not in FEATURES or type(params["enabled"]) is not bool:
                 raise ProfileError("功能开关无效。")
         else:
@@ -70,15 +76,15 @@ class ManagementStore:
 
     def job(self,identifier):
         with closing(self.db.connect()) as conn:
-            row=conn.execute("SELECT id,action,state,created_at,started_at,finished_at,result FROM admin_jobs WHERE bot=? AND id=?",
+            row=conn.execute("SELECT id,action,state,created_at,started_at,finished_at,result,result_data FROM admin_jobs WHERE bot=? AND id=?",
                              (self.settings.bot_qq,identifier)).fetchone()
             if not row:
                 raise ProfileError("操作不存在。",404)
-            return dict(row)
+            return {**dict(row),"data":json.loads(row["result_data"])}
 
     def recent(self):
         with closing(self.db.connect()) as conn:
-            return [dict(r) for r in conn.execute("SELECT id,action,state,created_at,started_at,finished_at,result FROM admin_jobs WHERE bot=? ORDER BY created_at DESC LIMIT 30",
+            return [{**dict(r),"data":json.loads(r["result_data"])} for r in conn.execute("SELECT id,action,state,created_at,started_at,finished_at,result,result_data FROM admin_jobs WHERE bot=? ORDER BY created_at DESC LIMIT 30",
                                                    (self.settings.bot_qq,))]
 
 
@@ -100,23 +106,27 @@ async def process(app):
         if not row:
             return
         conn.execute("UPDATE admin_jobs SET state='running',started_at=? WHERE bot=? AND id=?",(now,app.settings.bot_qq,row["id"]))
-    result,status="","done"
+    result,status,structured="","done",{}
     try:
         if row["owner"]!=app.settings.owner_qq:
             raise ProfileError("管理账号已变更，本操作已停止。",403)
         params=json.loads(row["params"])
-        if row["action"]=="feature":
+        if row["action"].startswith("ui."):
+            from packages.core.admin_workspace import execute
+            async with asyncio.timeout(240):
+                response=await execute(app,row["action"],params,row["id"])
+            result=response["message"]
+            structured=response.get("data",{})
+            if response.get("outcome") in {"failed","uncertain"}:
+                status=response["outcome"]
+        elif row["action"]=="feature":
             name=params["feature"]
             if name not in FEATURES or type(params["enabled"]) is not bool:
                 raise ProfileError("功能开关无效。")
-            if name=="group_profile_learning":
-                app.db.set_state("features",name,params["enabled"])
-                app.chat.profiles.memory.invalidate_pending()
-                result="画像自动学习已"+("开启" if params["enabled"] else "关闭")+"。"
-            else:
-                command=f"#feature {name} {'on' if params['enabled'] else 'off'}"
-                req=Request(app.settings.bot_qq,app.settings.owner_qq,"private",app.settings.owner_qq,command,message_id="admin:"+row["id"])
-                result=await app.handle(req)
+            app.set_feature(name,params["enabled"])
+            assert app.db.get_state("features",name) is params["enabled"]
+            result=FEATURES[name]+"已"+("开启" if params["enabled"] else "关闭")+"。"
+            structured={"feature":name,"enabled":params["enabled"]}
         else:
             action,command,values=render(row["action"],params)
             if action["mode"]=="upload":
@@ -160,6 +170,9 @@ async def process(app):
             result="操作已提交。异步下载或推送结果请查看对应任务状态。"
     except ProfileError as exc:
         status,result="failed",str(exc)
+        structured={"status":exc.status,"error_code":"validation"}
+    except ValueError as exc:
+        status,result="failed",str(exc)[:300]
     except asyncio.CancelledError:
         status,result="uncertain","处理被中断，结果需核对，不会自动重试。"
         raise
@@ -167,5 +180,5 @@ async def process(app):
         status,result="uncertain","处理未能确认完成（"+type(exc).__name__+"），不会自动重试。"
     finally:
         with app.db.transaction() as conn:
-            conn.execute("UPDATE admin_jobs SET state=?,finished_at=?,result=? WHERE bot=? AND id=? AND state='running'",
-                         (status,store.clock(),str(result)[:16000],app.settings.bot_qq,row["id"]))
+            conn.execute("UPDATE admin_jobs SET state=?,finished_at=?,result=?,result_data=? WHERE bot=? AND id=? AND state='running'",
+                         (status,store.clock(),str(result)[:16000],packed(structured),app.settings.bot_qq,row["id"]))

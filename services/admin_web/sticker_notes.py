@@ -15,8 +15,8 @@ def install(app,settings,db,authenticated):
             raise HTTPException(exc.status,str(exc)) from None
 
     @app.get('/api/management/stickers',dependencies=[Depends(authenticated)])
-    async def listing(query:str="",offset:int=0):
-        return call(notes.list,query,offset)
+    async def listing(query:str="",offset:int=0,group:str|None=None):
+        return call(notes.list,query,offset,group=group)
 
     @app.get('/api/management/stickers/policy',dependencies=[Depends(authenticated)])
     async def policy():

@@ -172,15 +172,19 @@ class TiboService:
             meta.update(values)
             conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",(FEATURE,"poll",json.dumps(meta)))
 
-    async def backfill_today(self):
+    async def backfill_today(self,*,groups=None):
         """Explicit owner action; authorize individual notices without changing the subscription baseline."""
         async with self.lock:
+            if groups is not None and (not isinstance(groups,(list,tuple)) or not groups or any(type(g) is not int or not 0<g<2**63 for g in groups)):
+                raise ValueError("补发目标群无效。")
             now = self.clock()
             day = datetime.fromtimestamp(now,BEIJING).date()
             with closing(self.db.connect()) as conn:
                 if not _enabled(self.settings,conn):
                     return {"state":"disabled"}
                 requested = {s["group_id"]:s["created_at"] for s in self._subscriptions(conn)}
+                if groups is not None:
+                    requested={gid:created for gid,created in requested.items() if gid in groups}
             if not requested:
                 return {"state":"idle"}
             try:

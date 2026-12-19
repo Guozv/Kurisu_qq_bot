@@ -104,8 +104,14 @@ window.KurisuProfiles = (() => {
     el('profiles-search').oninput=()=>{clearTimeout(searchTimer);offset=0;searchTimer=setTimeout(members,250);};
     el('profiles-refresh').onclick=async()=>{if(cleanSwitch()){const uid=selected?.user_id;dirty=false;await activate();if(uid)await detail(uid);}};
     el('profiles-learning').onclick=async()=>{const item=groups.find(g=>g.group_id===group);if(!item)return;try{await mutate('set_group_learning',{enabled:!item.learning},'0',item.revision);await activate();}catch(e){error(e.message);}};
-    el('profiles-add').onclick=()=>{if(!group||!cleanSwitch())return;const uid=prompt('请输入要添加画像的 QQ 号：');if(!uid)return;if(!/^[1-9][0-9]{0,18}$/.test(uid)){error('QQ 号格式无效。');return;}dirty=false;detail(uid);};
+    el('profiles-add').onclick=()=>{if(group&&cleanSwitch())location.hash='#group/'+group+'/members';};
   });
   window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
-  return {activate,clear};
+  async function openMember(gid,uid,member={}){
+    clear();group=String(gid);selected=null;await detail(String(uid));
+    if(selected&&!selected.base.nickname&&!selected.base.card){
+      selected.base.nickname=member.nickname||member.name||'';selected.base.card=member.card||'';render();
+    }
+  }
+  return {activate,clear,openMember,canLeave:cleanSwitch};
 })();

@@ -1,18 +1,25 @@
 :root {
-  color-scheme: light;
-  --bg: #f6f3f0;
-  --panel: #fffdfb;
-  --text: #302a2b;
-  --muted: #827677;
-  --line: #e9e0dc;
-  --accent: #9e374c;
-  --accent-hover: #852d40;
-  --accent-soft: #f6e9eb;
-  --green: #438066;
-  --green-soft: #e8f2eb;
-  --amber: #a46c28;
-  --amber-soft: #fbf0dc;
-  --shadow: 0 5px 28px #543c3210;
+  color-scheme: dark;
+  --bg: #14171c;
+  --panel: #1c222b;
+  --text: #f2f4f8;
+  --muted: #b4bfcc;
+  --line: #728197;
+  --accent: #f0a0b7;
+  --accent-hover: #ffc2d3;
+  --accent-soft: #432e3b;
+  --green: #a5dfbc;
+  --green-soft: #203b2d;
+  --amber: #f2d297;
+  --amber-soft: #40331f;
+  --shadow: 0 5px 28px #00000030;
+  --raised: #252e3a;
+  --input: #141a23;
+  --danger: #ffb5b5;
+  --danger-soft: #46272b;
+  --primary: #9d3d5c;
+  --primary-hover: #b3486a;
+  --focus: #ffb4ca;
   font-family:
     ui-sans-serif,
     system-ui,
@@ -80,7 +87,7 @@ h2 {
   position: fixed;
   z-index: -1;
   inset: 0;
-  background: radial-gradient(ellipse at 10% 0%, #ead1d74d, transparent 45%);
+  background: radial-gradient(ellipse at 10% 0%, #4e30484d, transparent 45%);
   pointer-events: none;
 }
 .shell {
@@ -617,40 +624,6 @@ h2 {
   font-size: 10px;
   letter-spacing: 0.02em;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --bg: #191719;
-    --panel: #211e21;
-    --text: #eee7e4;
-    --muted: #a99b9e;
-    --line: #353035;
-    --accent: #d58095;
-    --accent-hover: #c56c83;
-    --accent-soft: #3c2730;
-    --green: #80b79c;
-    --green-soft: #23382e;
-    --amber: #d8b77b;
-    --amber-soft: #3d3322;
-    --shadow: 0 5px 28px #00000016;
-  }
-  .ambient {
-    background: radial-gradient(ellipse at 10% 0%, #54313e25, transparent 45%);
-  }
-  .brand-mark {
-    background: #963c55;
-    color: #fff;
-  }
-  .button-primary {
-    background: #a44760;
-  }
-  .button-primary:hover {
-    background: #b45a72;
-  }
-  .qr-placeholder {
-    border-color: #514048;
-  }
-}
 @media (max-width: 850px) {
   .shell {
     padding: 0 25px;
@@ -837,5 +810,5 @@ h2 {
   }
 }
 
-#sports-invite-form{display:grid;gap:10px;margin:20px 0;max-width:560px}#sports-invite-form input,#sports-setup-link{display:block;box-sizing:border-box;width:100%;padding:12px;border:1px solid #c9bdbc;border-radius:8px;font:inherit;background:#fff;color:#302d2d}.sports-account-row{padding:18px 0;border-bottom:1px solid #e5ddd5}.sports-account-row p{margin:6px 0}.sports-account-actions{display:flex;gap:10px;flex-wrap:wrap}#sports-link-panel{padding:16px;background:#f5ece8;border-radius:12px;margin:16px 0}#sports-admin-title{margin-bottom:12px}
+#sports-invite-form{display:grid;gap:10px;margin:20px 0;max-width:560px}#sports-invite-form input,#sports-setup-link{display:block;box-sizing:border-box;width:100%;padding:12px;border:1px solid var(--line);border-radius:8px;font:inherit;background:var(--input);color:var(--text)}.sports-account-row{padding:18px 0;border-bottom:1px solid #e5ddd5}.sports-account-row p{margin:6px 0}.sports-account-actions{display:flex;gap:10px;flex-wrap:wrap}#sports-link-panel{padding:16px;background:var(--raised);border-radius:12px;margin:16px 0}#sports-admin-title{margin-bottom:12px}
 .sports-account-row{overflow-wrap:anywhere}

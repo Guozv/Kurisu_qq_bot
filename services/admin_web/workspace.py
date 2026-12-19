@@ -1,0 +1,72 @@
+import base64
+import json
+import time
+from contextlib import closing
+
+from fastapi import Depends, HTTPException, Response
+from packages.core.admin_workspace import WorkspaceStore
+from packages.core.profile_memory import ProfileError
+
+
+def install(app, settings, db, authenticated):
+    store = WorkspaceStore(settings, db)
+
+    def call(function, *args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except ProfileError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+
+    @app.get("/api/workspace/groups", dependencies=[Depends(authenticated)])
+    async def groups():
+        return store.groups()
+
+    @app.get("/api/workspace/groups/{gid}", dependencies=[Depends(authenticated)])
+    async def group(gid: str):
+        return call(store.group, gid)
+
+    @app.get("/api/workspace/groups/{gid}/members", dependencies=[Depends(authenticated)])
+    async def members(gid: str, query: str = "", offset: int = 0):
+        return call(store.members, gid, query, offset)
+
+    @app.get("/api/workspace/global", dependencies=[Depends(authenticated)])
+    async def global_view():
+        return store.global_view()
+
+    @app.get("/api/workspace/tasks", dependencies=[Depends(authenticated)])
+    async def tasks(group: str = "0", query: str = "", provider: str = "", state: str = "", offset: int = 0):
+        return call(store.tasks, group, query, provider, state, offset)
+
+    @app.get("/api/workspace/reminders", dependencies=[Depends(authenticated)])
+    async def reminders():
+        return store.reminders()
+
+    @app.get("/api/workspace/events", dependencies=[Depends(authenticated)])
+    async def events():
+        return store.cache("events")
+
+    @app.get("/api/workspace/cs-directory", dependencies=[Depends(authenticated)])
+    async def cs_directory():
+        return store.cs_directory()
+
+    @app.get("/api/workspace/artifacts/{identifier}/image", dependencies=[Depends(authenticated)])
+    async def artifact(identifier: str):
+        with closing(db.connect()) as conn:
+            row = conn.execute(
+                "SELECT payload FROM admin_artifacts WHERE bot=? AND id=? AND created_at>?",
+                (settings.bot_qq, identifier, time.time() - 3600),
+            ).fetchone()
+        if not row:
+            raise HTTPException(404, "预览已过期，请重新查询。")
+        value = json.loads(row[0])
+        if not value.get("image"):
+            raise HTTPException(404, "结果中没有图片。")
+        image = base64.b64decode(value["image"])
+        mime = (
+            "image/gif"
+            if image.startswith(b"GIF")
+            else "image/jpeg"
+            if image.startswith(b"\xff\xd8")
+            else "image/png"
+        )
+        return Response(image, media_type=mime)

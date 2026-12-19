@@ -136,6 +136,36 @@ class Router:
     def groups(self):
         return self.db.get_state("access", "groups", self.settings.group_ids)
 
+    def set_feature(self,name,enabled):
+        features = {"chat", "gmail", "ddl", "steam", "refine", "websearch", "group_profile_learning"} | {p.name for p in self.plugins}
+        if name not in features or type(enabled) is not bool:
+            raise ValueError("功能设置无效。")
+        self.db.set_state("features",name,enabled)
+        if name in {"group_profiles","group_profile_learning"}:
+            self.chat.profiles.memory.invalidate_pending()
+        if name == "websearch" and hasattr(self.chat.search,"invalidate"):
+            self.chat.search.invalidate()
+
+    def set_group_access(self,group,enabled):
+        if type(group) is not int or not 0<group<2**63 or type(enabled) is not bool:
+            raise ValueError("群授权设置无效。")
+        groups=self.groups
+        if enabled:
+            groups=sorted(set(groups+[group]))
+        else:
+            groups=[g for g in groups if g!=group]
+            self.resets.remove_group(group)
+            self.chat.backends.clear_group(group)
+            self.autoreply.clear_group(group)
+            self.chat.profiles.clear_group(group)
+            self.steam.unsubscribe("group",group)
+            with self.db.transaction() as conn:
+                self.cs.unsubscribe_group(group,conn)
+                self.tibo.unsubscribe_group(group,conn)
+                conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? AND status='pending'",(group,))
+                conn.execute("DELETE FROM state WHERE namespace='admin_workspace' AND key=?",(f"{self.settings.bot_qq}:members:{group}",))
+        self.db.set_state("access","groups",groups)
+
     def _permitted(self, req):
         if req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id:
             return False
@@ -416,11 +446,7 @@ class Router:
                 features = {"chat", "gmail", "ddl", "steam", "refine", "websearch"} | {p.name for p in self.plugins}
                 if len(parts) != 2 or parts[0] not in features or parts[1] not in {"on", "off"}:
                     return "用法：#feature chat|gmail|ddl|steam|refine|插件名 on|off"
-                self.db.set_state("features", parts[0], parts[1] == "on")
-                if parts[0] == "group_profiles":
-                    self.chat.profiles.memory.invalidate_pending()
-                if parts[0] == 'websearch' and hasattr(self.chat.search, 'invalidate'):
-                    self.chat.search.invalidate()
+                self.set_feature(parts[0],parts[1] == "on")
                 return f"{parts[0]} 已{'开启' if parts[1] == 'on' else '关闭'}。"
             groups = self.groups
             if parts[:1] in (["grant-reset"], ["revoke-reset"]):
@@ -430,20 +456,7 @@ class Router:
             if len(parts) != 2 or parts[0] not in {"allow", "remove"} or not parts[1].isdigit() or int(parts[1]) <= 0:
                 return "用法：#group allow|remove 群号，或 #group list"
             group = int(parts[1])
-            if parts[0] == "allow":
-                groups = sorted(set(groups + [group]))
-            else:
-                groups = [g for g in groups if g != group]
-                self.resets.remove_group(group)
-                self.chat.backends.clear_group(group)
-                self.autoreply.clear_group(group)
-                self.chat.profiles.clear_group(group)
-                self.steam.unsubscribe("group", group)
-                with self.db.transaction() as conn:
-                    self.cs.unsubscribe_group(group, conn)
-                    self.tibo.unsubscribe_group(group, conn)
-                    conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? AND status='pending'", (group,))
-            self.db.set_state("access", "groups", groups)
+            self.set_group_access(group,parts[0] == "allow")
             return "已更新群允许名单。"
         forbidden = network_forbidden(text)
         if forbidden and web_private:

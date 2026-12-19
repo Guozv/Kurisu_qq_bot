@@ -3,15 +3,18 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="dark" />
     <meta name="referrer" content="no-referrer" />
     <title>Kurisu · QQ 管理</title>
     <link rel="stylesheet" href="/static/style.css" />
     <link rel="stylesheet" href="/static/management.css" />
+    <link rel="stylesheet" href="/static/workspace.css" />
     <link rel="stylesheet" href="/static/sticker-notes.css" />
     <script src="/static/sticker-notes.js" defer></script>
     <script src="/static/profiles.js" defer></script>
-    <script src="/static/management.js" defer></script>
+    <script src="/static/workspace.js" defer></script>
+    <script src="/static/workspace-groups.js" defer></script>
+    <script src="/static/workspace-global.js" defer></script>
     <script src="/static/app.js?v=management2" defer></script>
   </head>
   <body>
@@ -51,7 +54,7 @@
         <div class="panel login-panel">
           <div class="panel-kicker">管理员入口</div>
           <h2>欢迎回来</h2>
-            <p class="muted">输入管理密码，管理 Kurisu 的功能与资料。</p>
+            <p class="muted">输入管理密码，选择群后直接管理当前设置。</p>
           <form id="login-form">
             <label for="password">管理密码</label>
             <input
@@ -79,11 +82,22 @@
       </section>
 
       <section id="dashboard" hidden>
-        <nav class="console-tabs" aria-label="管理页面">
-          <a href="#overview" data-console-tab="overview">运行概览</a>
-          <a href="#functions" data-console-tab="functions">功能管理</a>
-          <a href="#profiles" data-console-tab="profiles">群友画像</a>
+        <nav class="console-tabs" aria-label="管理范围">
+          <a href="#groups" data-workspace-nav="groups">群管理</a>
+          <a href="#global/settings" data-workspace-nav="global">全局管理</a>
+          <a href="#global/status" data-workspace-nav="status">运行状态</a>
         </nav>
+        <section id="workspace" class="workspace-layout">
+          <aside id="workspace-sidebar" class="panel workspace-sidebar"></aside>
+          <div class="workspace-main">
+            <div id="workspace-heading" class="workspace-heading"></div>
+            <p id="workspace-notice" class="workspace-notice" role="status" hidden></p>
+            <p id="workspace-error" class="error-banner" role="alert" hidden></p>
+            <nav id="workspace-tabs" class="workspace-tabs" aria-label="管理项目"></nav>
+            <div id="workspace-content"></div>
+          </div>
+        </section>
+        <div id="workspace-components" hidden>
         <div id="console-overview">
         <div class="dashboard-heading">
           <div>
@@ -227,7 +241,7 @@
           </div>
         </div>
 
-        <section class="panel incidents-panel" aria-labelledby="sports-admin-title">
+        <section id="console-accounts" class="panel incidents-panel" aria-labelledby="sports-admin-title">
           <div class="panel-kicker">CAMPUS ACCOUNTS</div>
           <h2 id="sports-admin-title">校园跑账户</h2>
           <p class="muted">你和好友各自使用QQ号与独立网页密码管理本人校园跑。此处只管理网页访问授权，不查看好友的校园资料。</p>
@@ -261,19 +275,13 @@
           ></ul>
         </section>
         </div>
-        <section id="console-functions" hidden aria-labelledby="functions-title">
-          <div class="dashboard-heading"><div><span class="eyebrow">YOUR CONTROL ROOM</span><h1 id="functions-title">功能管理</h1><p class="muted">选择功能、填写表单，操作进度会保存在这里。</p></div><button id="management-refresh" class="button button-quiet" type="button">刷新状态</button></div>
-          <p id="management-error" class="error-banner" role="alert" hidden></p>
-          <section class="panel control-panel"><div class="panel-heading"><h2>功能开关</h2><span class="muted">立即生效</span></div><div id="management-features" class="feature-toggles"></div></section>
-          <div class="management-layout"><aside class="panel control-sidebar"><label for="management-search">查找操作</label><input id="management-search" type="search" placeholder="如：模型、订阅、提醒"><nav id="management-categories" aria-label="功能分类"></nav></aside><section class="panel control-panel"><h2 id="management-category-title">常用操作</h2><div id="management-actions" class="action-grid"></div></section></div>
-          <section class="panel control-panel"><div class="panel-heading"><h2>操作记录</h2><button id="management-jobs-refresh" class="button button-quiet" type="button">刷新记录</button></div><p class="muted">涉及 QQ 发送的操作会在提交前说明目标；结果不明的操作不会自动重试。</p><div id="management-jobs" aria-live="polite"></div></section>
-        </section>
         <section id="console-profiles" hidden aria-labelledby="profiles-title">
           <div class="dashboard-heading"><div><span class="eyebrow">PEOPLE &amp; MEMORY</span><h1 id="profiles-title">群友画像</h1><p class="muted">保留你写下的底稿，也看得见她慢慢记住的新事情。</p></div><button id="profiles-refresh" class="button button-quiet" type="button">刷新</button></div>
           <p id="profiles-error" class="error-banner" role="alert" hidden></p><p id="profiles-message" class="save-notice" role="status"></p>
           <section class="panel profile-toolbar"><label for="profiles-group">选择群<select id="profiles-group"></select></label><button id="profiles-learning" class="button button-quiet" type="button">读取学习状态</button><button id="profiles-add" class="button button-primary" type="button">添加成员</button></section>
           <div class="profile-layout"><aside class="panel profile-sidebar"><label for="profiles-search">搜索成员</label><input id="profiles-search" type="search" placeholder="昵称、别名或 QQ 号"><div id="profiles-members"></div><button id="profiles-more" class="button button-quiet" type="button" hidden>下一页</button></aside><section class="panel control-panel" id="profiles-detail"><p class="empty-state">选择一位成员，查看她目前记住的内容。</p></section></div>
         </section>
+        </div>
       </section>
       <footer class="site-footer">
         <span>Kurisu QQ Bot</span><span>管理页独立于 QQ 消息连接</span>

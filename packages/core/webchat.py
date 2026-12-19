@@ -130,7 +130,19 @@ class WebChatClient:
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise ValueError("请求编号格式无效。")
         async with self.lock:
-            return await self._request("chat", text=text, request_id=request_id)
+            self.remember_request(request_id, "running")
+            result = await self._request("chat", text=text, request_id=request_id)
+            self.remember_request(request_id, result["status"])
+            return result
+
+    def remember_request(self, request_id, status):
+        # Only request metadata is retained; prompts and replies stay in the conversation.
+        key = f"{self.settings.bot_qq}:web_requests:{self.settings.owner_qq}"
+        records = self.db.get_state("admin_workspace", key, [])
+        previous = next((item for item in records if item["id"] == request_id), None)
+        records = [item for item in records if item["id"] != request_id]
+        self.db.set_state("admin_workspace", key, [{"id": request_id, "status": status,
+                           "at": previous["at"] if previous else time.time()}, *records][:30])
 
     async def reply(self, text, *, bot_id, message_id=None, sticker_labels=(), inline_faces=False):
         request_id = web_request_id(bot_id, self.settings.owner_qq, message_id)

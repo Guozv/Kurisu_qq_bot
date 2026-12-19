@@ -126,7 +126,10 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
             page.locator("#login-form button").click()
             page.locator("#dashboard").wait_for(state="visible")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            page.locator("#sports-qq").fill("900")
+            page.get_by_role("link", name="全局管理", exact=True).click()
+            page.get_by_label("全局管理项目", exact=True).select_option("accounts")
+            page.get_by_role("button", name="使用主人账号", exact=True).click()
+            assert page.locator("#sports-qq").input_value() == "900"
             page.locator("#sports-invite-form button").click()
             playwright.expect(page.locator("#sports-setup-link")).to_have_value(re.compile(r"#setup="))
             link = page.locator("#sports-setup-link").input_value()

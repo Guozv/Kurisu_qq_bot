@@ -48,6 +48,28 @@ def test_parse_judge_decision():
     assert parse_judge_decision("我觉得应该 SKIP") is False
 
 
+@pytest.mark.parametrize("quoted_sender,target_label", [(202, "成员2"), (800, "机器人")])
+def test_judge_preserves_quoted_target_outside_recent_excerpt(quoted_sender, target_label):
+    scope = ConversationScope(800, "group", 101)
+    req = Request(800, 201, "group", 101, "你刚才说的还算数吗", addressed=False, message_id=30, reply_message_id=1)
+    context = GroupContext(scope.key, (
+        {"message_id": "1", "speaker_id": quoted_sender, "text": "等大家到齐再开始。"},
+        *({"message_id": str(i), "speaker_id": 201, "text": f"无关话题 {i}"} for i in range(2, 20)),
+    ))
+    rendered = format_judge_context(scope, req, context, "Asia/Shanghai")
+    assert f'{target_label} 说："等大家到齐再开始。"' in rendered
+    assert f'成员1 →{target_label} 说："你刚才说的还算数吗"' in rendered
+    assert rendered.count("等大家到齐再开始。") == 1
+    assert str(quoted_sender) not in rendered
+
+
+def test_judge_does_not_assume_unknown_quote_is_from_bot():
+    req = Request(800, 201, "group", 101, "你怎么不回我", addressed=False, reply_message_id=77, quoted_text="一会儿聊")
+    rendered = format_judge_context(ConversationScope(800, "group", 101), req, None, "Asia/Shanghai")
+    assert '未知成员 说："一会儿聊"' in rendered
+    assert "→机器人" not in rendered
+
+
 def test_autoreply_store_persistence_clamping_and_throttling(tmp_path):
     settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900, allowed_groups="101,102")
     db = Database(settings.database_path)

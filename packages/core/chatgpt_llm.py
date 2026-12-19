@@ -231,7 +231,14 @@ class ChatGPTLLMClient:
             pass
         return default_model
 
-    async def _request(self, messages, *, tools=None, tool_choice=None, model=None, web_search: bool = False):
+    async def _request(
+        self, messages, *, tools=None, tool_choice=None, model=None,
+        web_search: bool = False, reasoning_effort=None,
+    ):
+        if reasoning_effort is not None and reasoning_effort not in {
+            "none", "minimal", "low", "medium", "high", "xhigh", "max",
+        }:
+            raise ValueError("Invalid ChatGPT reasoning effort")
         try:
             access = await asyncio.to_thread(self.login.access)
         except LoginError as exc:
@@ -247,6 +254,8 @@ class ChatGPTLLMClient:
             "instructions": instructions,
             "input": items,
         }
+        if reasoning_effort is not None:
+            body["reasoning"] = {"effort": reasoning_effort}
         converted_tools, converted_choice = _to_responses_tools(tools, tool_choice)
         if web_search:
             converted_tools = [*converted_tools, {"type": "web_search", "external_web_access": True}]
@@ -310,9 +319,10 @@ class ChatGPTLLMClient:
         return _to_assistant_message(result)
 
     async def complete(
-        self, messages, *, model=None, max_tokens=1024, temperature=0.7, thinking: str | None = None
+        self, messages, *, model=None, max_tokens=1024, temperature=0.7,
+        thinking: str | None = None, reasoning_effort=None,
     ):
-        message = await self._request(messages, model=model)
+        message = await self._request(messages, model=model, reasoning_effort=reasoning_effort)
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             raise LLMUnavailable("ChatGPT 服务暂时不可用（Empty）。")
@@ -337,4 +347,5 @@ class ChatGPTLLMClient:
             tool_choice=tool_choice,
             model=model,
             web_search=web_search,
+            reasoning_effort=reasoning_effort,
         )

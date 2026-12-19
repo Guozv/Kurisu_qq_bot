@@ -80,6 +80,8 @@ cd /home/stickv/myllm
 
 ## 表情库、搜图和回复复核
 
+GPT 聊天的正式回复默认使用 `CHATGPT_CHAT_REASONING_EFFORT=high`，包括工具查询后的回答；可改为 `medium`、`low`，或用 `provider_default` 交给模型默认值。参数按 [Responses API 的 reasoning.effort](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort) 传递，较高强度通常会增加响应时间和推理额度消耗。自动接话裁判和其他后台生成任务沿用各自的默认推理设置。固定版本部署时，将自定义值加入 qqbot 的受保护环境文件并重新发布。
+
 - 主人到已允许的群里发 `#表情 收集 on` 开启实时收集，`off` 停止。只处理 QQ 明确标记的表情，不扫历史、不保存普通照片。自动收藏按内容去重并定期清理，图库与别的群和私聊隔离。
 - 主人可附图或引用本会话图片发送 `#表情 添加 名称 [标签]`，也可用 `#表情 标记 ID 标签`、`#表情 删除 ID` 管理。`#表情 列表` 和 `#表情 发 ID或名称` 只访问本会话。已标记的表情也可随聊天自动发送，同一会话至少间隔 30 秒。
 - `#搜图 小熊猫` 或 `@机器人 找一张小熊猫的图发来` 发送一张校验过的 Brave 缩略图及来源。服务器 `.env` 的 `BRAVE_IMAGE_API_KEY` 单独提供，发往搜索接口的只有本次公开关键词。没有密钥时显示提示，文字联网搜索继续使用原配置。

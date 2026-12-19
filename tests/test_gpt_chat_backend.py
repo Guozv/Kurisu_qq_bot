@@ -151,6 +151,7 @@ async def test_chatgpt_llm_payload_multimodal_tools_and_streaming(tmp_path):
     assert msg1["tool_calls"][0]["function"]["name"] == "web_search"
     body1 = captured[0]
     assert body1["model"] == "gpt-6.3-astra"
+    assert body1["reasoning"] == {"effort": "low"}
     assert body1["store"] is False and body1["stream"] is True
     assert not set(body1) & {"temperature", "max_tokens", "user", "conversation", "previous_response_id"}
     assert body1["instructions"] == "你是牧濑红莉栖。"
@@ -172,8 +173,9 @@ async def test_chatgpt_llm_payload_multimodal_tools_and_streaming(tmp_path):
         msg1,
         {"role": "tool", "tool_call_id": "call_1", "content": '{"fact":"ok"}'},
     ]
-    reply = await client.complete(follow, temperature=0.2)
+    reply = await client.complete(follow, temperature=0.2, reasoning_effort="high")
     assert "命运石之门" in reply
+    assert captured[1]["reasoning"] == {"effort": "high"}
     assert any(item.get("type") == "function_call" for item in captured[1]["input"])
     assert any(item.get("type") == "function_call_output" for item in captured[1]["input"])
 
@@ -182,8 +184,42 @@ async def test_chatgpt_llm_payload_multimodal_tools_and_streaming(tmp_path):
     ws_reply = await client.complete_message(messages, web_search=True)
     assert "已联网确认" in ws_reply["content"]
     ws_body = captured[-1]
+    assert "reasoning" not in ws_body
     assert ws_body["tools"] == [{"type": "web_search", "external_web_access": True}]
     assert "tool_choice" not in ws_body
+
+
+@pytest.mark.parametrize("effort", ["high", "medium", "low", "provider_default"])
+async def test_gpt_reply_reasoning_setting_reaches_every_tool_round_and_final_fallback(tmp_path, effort):
+    env = _setup_router(
+        tmp_path,
+        gpt_sse=[
+            *[_completed_sse(tool_calls=[(f"lookup_{i}", "hltv_veto", {})]) for i in range(3)],
+            _completed_sse("目前只能确认这些信息。"),
+        ],
+    )
+    env.settings.chatgpt_chat_reasoning_effort = effort
+    env.settings.cs_enabled = True
+    env.router.chat.hltv_mcp = SimpleNamespace(
+        enabled=True,
+        tools=AsyncMock(return_value=[{
+            "type": "function",
+            "function": {"name": "hltv_veto", "parameters": {"type": "object", "properties": {}}},
+        }]),
+        call=AsyncMock(return_value={"ok": True, "status": "pending"}),
+    )
+    result = await env.router.chat.reply(
+        ConversationScope(800, "group", 101), 202, "乙", "查一下选图结果", backend="gpt",
+    )
+    assert result == "目前只能确认这些信息。"
+    assert len(env.gpt_requests) == 4
+    for request in env.gpt_requests:
+        if effort == "provider_default":
+            assert "reasoning" not in request
+        else:
+            assert request["reasoning"] == {"effort": effort}
+    assert "tools" not in env.gpt_requests[-1]
+    assert env.router.chat.hltv_mcp.call.await_count == 3
 
 
 @pytest.mark.parametrize("problem", ["http_401", "http_429", "incomplete", "revoked", "disconnected"])

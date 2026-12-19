@@ -226,6 +226,6 @@ PLUGIN = PluginSpec(
     handle,
     owner_only=False,
     private_only=False,
-    config_keys=("CHAT_BACKEND", "CHATGPT_CHAT_ENABLED", "CHATGPT_CHAT_MODEL"),
+    config_keys=("CHAT_BACKEND", "CHATGPT_CHAT_ENABLED", "CHATGPT_CHAT_MODEL", "CHATGPT_CHAT_REASONING_EFFORT"),
     manage_when_disabled=True,
 )

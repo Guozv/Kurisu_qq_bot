@@ -407,7 +407,7 @@ async def test_group_chatter_does_not_receive_explanation_instructions_or_lose_t
     (casual, first), (science, second) = chat.llm.calls
     assert first["tools"] == second["tools"] and not chat.search.calls
     assert "先说结论" not in str(casual) and "聊天原文" in str(casual)
-    assert "先答眼前" in casual[-2]["content"] and "[[表情包:" in casual[-3]["content"]
+    assert casual[-2]["content"] == group_role_reminder(chat.settings) and "[[表情包:" in casual[-3]["content"]
     assert science[-2] == casual[-2] and "讲透" in science[-2]["content"] and "常识" in str(science)
 
 
@@ -430,7 +430,8 @@ async def test_bare_evaluation_respects_a_real_older_quote_over_the_live_tail(ch
     await send(chat, "评价一下", group_context=recent, **kwargs)
     assert '成员2 说：' in chat.llm.prompt and "充电线" in chat.llm.prompt
     assert "读书社" not in chat.llm.prompt and "预测" not in chat.llm.prompt and not chat.search.calls
-    assert "15–60字" not in chat.llm.prompt and "先答眼前" in chat.llm.calls[-1][0][-2]["content"]
+    assert "15–60字" not in chat.llm.prompt
+    assert chat.llm.calls[-1][0][-2]["content"] == group_role_reminder(chat.settings)
 
 
 @pytest.mark.parametrize("source", ["empty", "reactions", "gap", "missing_quote"])

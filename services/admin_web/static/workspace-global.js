@@ -20,6 +20,7 @@ window.KurisuGlobalWorkspace = (() => {
   async function render(data, route, token) {
     const root = U.el('workspace-content'); root.replaceChildren();
     switch (route.tab) {
+      case 'gemini': await window.KurisuGeminiLogin(root); break;
       case 'settings': settings(data, root); break;
       case 'models': models(data, root, token); break;
       case 'reminders': await reminders(root, token); break;

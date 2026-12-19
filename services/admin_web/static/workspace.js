@@ -3,7 +3,7 @@ window.KurisuUI=(()=>{
   const el=id=>document.getElementById(id);
   const node=(tag,value,cls)=>{const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n;};
   const state={generation:0,route:null,directory:null,group:null,global:null,oldHash:'',lastGroup:'',timers:new Set(),busy:new Set(),refreshing:new Set()};
-  const globalTabs=[['settings','全局功能'],['models','模型与私聊'],['reminders','私人提醒'],['tasks','主人下载任务'],['tools','查询工具'],['daily','日报与公告'],['stickers','共享表情库'],['accounts','校园跑账户'],['blacklist','全局黑名单'],['activity','操作记录'],['status','运行状态']];
+  const globalTabs=[['gemini','Gemini 登录'],['settings','全局功能'],['models','模型与私聊'],['reminders','私人提醒'],['tasks','主人下载任务'],['tools','查询工具'],['daily','日报与公告'],['stickers','共享表情库'],['accounts','校园跑账户'],['blacklist','全局黑名单'],['activity','操作记录'],['status','运行状态']];
   const groupTabs=[['settings','聊天与配图'],['members','成员与画像'],['subscriptions','订阅与推送'],['tasks','本群任务'],['stickers','本群表情']];
   const stamp=value=>value?new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'尚未读取';
   const api=async(path,body)=>(await request('/api/workspace/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();

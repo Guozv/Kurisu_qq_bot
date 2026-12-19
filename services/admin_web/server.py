@@ -251,6 +251,9 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
                 raise HTTPException(403, "页面验证已失效，请重新登录。")
         return session
 
+    from .gemini_login import install as install_gemini_login
+    install_gemini_login(app, root, authenticated)
+
     use_neronet = neronet_mode or getattr(backend, "neronet_mode", False)
 
     @app.get("/healthz")

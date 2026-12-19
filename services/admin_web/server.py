@@ -251,8 +251,6 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
                 raise HTTPException(403, "页面验证已失效，请重新登录。")
         return session
 
-    from .gemini_login import install as install_gemini_login
-    install_gemini_login(app, root, authenticated)
 
     use_neronet = neronet_mode or getattr(backend, "neronet_mode", False)
 
@@ -337,6 +335,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     install_profiles(app,settings,shared_db,authenticated)
     install_management(app,settings,shared_db,authenticated)
     install_workspace(app,settings,shared_db,authenticated)
+    from .gemini_mail import install as install_gemini_mail
+    install_gemini_mail(app,settings,shared_db,authenticated)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     app.mount("/app", StaticFiles(directory=PUBLIC_INFO, html=True), name="public_info")
     return app

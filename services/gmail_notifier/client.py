@@ -114,3 +114,7 @@ class GmailClient:
 
     async def message(self, message_id: str) -> dict:
         return await self._get(f"messages/{message_id}", {"format": "full"})
+
+    async def attachment(self, message_id: str, attachment_id: str) -> dict:
+        from urllib.parse import quote
+        return await self._get(f"messages/{quote(message_id, safe='')}/attachments/{quote(attachment_id, safe='')}")

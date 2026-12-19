@@ -86,6 +86,8 @@ class GmailNotifier:
         self.llm = llm
         self.api = api or GmailClient(settings.gmail_token_file)
         self.clock = clock
+        from packages.core.gemini_mail import GeminiMail
+        self.gemini = GeminiMail(settings, db, self.api)
         self.account: str | None = None
         self.db.execute_script(SCHEMA)
 
@@ -99,6 +101,11 @@ class GmailNotifier:
             return conn.execute("SELECT 1 FROM gmail_seen WHERE account=? AND message_id=?", (account, message_id)).fetchone() is not None
 
     async def tick(self) -> str:
+        try:
+            await self.gemini.tick()
+            self.db.set_state('health','gemini_mail',{'status':'ok','at':self.clock()})
+        except Exception as exc:
+            self.db.set_state('health','gemini_mail',{'status':'error','error':type(exc).__name__,'at':self.clock()})
         if not self.db.get_state("features", "gmail", self.settings.gmail_enabled):
             return "disabled"
         if not self.settings.owner_qq or not self.api.configured():
@@ -171,6 +178,11 @@ class GmailNotifier:
             # generates a notification, and every target is the owner private.
             if set(message.get("labelIds", [])) & {"SPAM", "TRASH"}:
                 continue
+            from packages.core.gemini_mail import config, matches
+            if matches(message, config(self.db, self.settings.owner_qq)):
+                continue
+            if not self.db.get_state("features", "gmail", self.settings.gmail_enabled):
+                continue
             notifications.append((message["id"], await self.render(message)))
         committed_at = self.clock()
         with self.db.transaction() as conn:
@@ -179,6 +191,10 @@ class GmailNotifier:
             if current["history_id"] != state["history_id"]:
                 return "checkpoint_changed"
             for message_id, body in notifications:
+                from packages.core.gemini_mail import config, matches
+                original = next(item for item in messages if item['id'] == message_id)
+                if matches(original, config(self.db, self.settings.owner_qq)):
+                    continue
                 self.db.enqueue(
                     f"gmail:{account}:{message_id}:{self.settings.owner_qq}", "private", self.settings.owner_qq,
                     body, expires_at=committed_at + 7 * 86400, conn=conn,

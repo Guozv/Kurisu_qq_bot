@@ -106,6 +106,12 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
     )
     transport = AsyncMock(side_effect=AssertionError("Browser verification must never send real QQ messages"))
     monkeypatch.setattr("packages.core.napcat.NapCatClient.call", transport)
+    from packages.core.gemini_mail import GeminiMail
+    from test_gemini_mail import mail
+
+    asyncio.run(
+        GeminiMail(settings, db, None).capture(mail("browsermail", "完整通知正文" * 1000 + "末尾验证"))
+    )
     executor = ThreadPoolExecutor(max_workers=1)
     backend = SimpleNamespace(
         db=db,
@@ -315,6 +321,20 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             playwright.expect(page.locator(".sticker-message")).to_contain_text("已安排")
             artifacts = Path("/tmp/kurisu-workspace-browser")
             artifacts.mkdir(exist_ok=True)
+            page.get_by_role("link", name="Gemini 邮件转发", exact=True).click()
+            page.get_by_role("button", name="选用此发件人", exact=True).click()
+            playwright.expect(page.get_by_label("Gemini 发件邮箱（可从样例选择）", exact=True)).to_have_value(
+                "alice@example.com"
+            )
+            page.get_by_label("Gemini 转发开关", exact=True).select_option("true")
+            page.get_by_role("button", name="保存规则", exact=True).click()
+            playwright.expect(page.locator("#workspace-notice")).to_contain_text("规则已保存")
+            page.get_by_role("button", name="全文预览", exact=True).click()
+            playwright.expect(page.locator(".workspace-dialog .preview-text")).to_contain_text("末尾验证")
+            page.locator(".workspace-dialog").get_by_role("button", name="关闭", exact=True).click()
+            page.get_by_role("button", name="补发到我的 QQ", exact=True).click()
+            playwright.expect(page.locator("#workspace-notice")).to_contain_text("已处理补发")
+            page.get_by_role("link", name="共享表情库", exact=True).click()
             page.set_viewport_size({"width": 390, "height": 844})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_role("button", name="查看／编辑说明", exact=True).click()

@@ -56,6 +56,9 @@ class Dispatcher:
 
     def permitted(self, row):
         feature = row["dedupe_key"].split(":", 1)[0]
+        if feature == "geminimail":
+            from packages.core.gemini_mail import allowed
+            return allowed(self.settings,self.db,row)
         if feature == "hustrun":
             return self.hustrun.notification_allowed(row)
         if feature == "cs":
@@ -157,7 +160,17 @@ class Dispatcher:
             feature = row["dedupe_key"].split(":", 1)[0]
             cs_delivery = feature == "cs" and row["message_format"] == "image_forward"
             pixiv_delivery = feature == "pixiv" and row["message_format"] in {"image", "image_forward", "file"}
-            if pixiv_delivery:
+            gemini_image = feature == 'geminimail' and row['message_format'] == 'image'
+            if gemini_image:
+                from contextlib import closing
+                payload = json.loads(row['body'])
+                with closing(self.db.connect()) as conn:
+                    asset = conn.execute('SELECT image FROM gemini_mail_assets WHERE owner=? AND id=?',(self.settings.owner_qq,payload['asset'])).fetchone()
+                    message = conn.execute('SELECT images FROM gemini_mail_messages WHERE owner=? AND id=?',(self.settings.owner_qq,payload['message'])).fetchone()
+                if not asset or not message or payload['asset'] not in json.loads(message['images']):
+                    raise ValueError('Invalid Gemini mail image')
+                prepared = asset['image']
+            elif pixiv_delivery:
                 try:
                     pixiv_job_id = json.loads(row["body"])["job_id"]
                 except (ValueError, TypeError, KeyError):
@@ -183,7 +196,10 @@ class Dispatcher:
                 if not self.permitted(row):
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
-            if feature == ai_daily_delivery.FEATURE:
+            if gemini_image:
+                import base64
+                await self.client._media_call('send_private_msg', {'user_id':self.settings.owner_qq,'message':[{'type':'image','data':{'file':'base64://'+base64.b64encode(prepared).decode()}}]}, timeout=60)
+            elif feature == ai_daily_delivery.FEATURE:
                 if row["message_format"] == "forward":
                     payload = json.loads(row["body"])
                     receipt = await self.client.send_forward(

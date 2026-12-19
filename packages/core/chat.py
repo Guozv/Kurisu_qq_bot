@@ -12,6 +12,7 @@ from packages.core.autoreply import AUTO_REPLY_HINT
 from packages.core.share_cards import render_share_cards
 from packages.core.chat_backend import ChatBackendStore
 from packages.core.group_profiles import GroupProfileStore
+from packages.core.profile_dialogue import WRITE_POLICY
 from packages.core.chat_delivery import DeliveryLog
 from packages.core.knowledge import PERSONAL_POLICY, KnowledgeTurn, clean_source_footer, show_sources
 from packages.core.competition import repeats_aggregate_rating
@@ -159,6 +160,7 @@ class ChatService:
                 conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",
                              ("group_member_reset", f"{scope.key}:{sender}", json.dumps(reset)))
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=? AND sender=?", (scope.key, sender))
+                self.profiles.memory.reset(scope.target_id,sender,conn=conn)
             self.recent_inputs.clear(scope, sender)
             if row:
                 await asyncio.to_thread(self.image_history.prune, scope,
@@ -172,6 +174,7 @@ class ChatService:
                 conn.execute("DELETE FROM conversations WHERE scope=?", (scope.key,))
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=?", (scope.key,))
                 if scope.kind == "group":
+                    self.profiles.memory.reset(scope.target_id,conn=conn)
                     conn.execute("DELETE FROM state WHERE namespace='group_member_reset' AND key LIKE ?",
                                  (scope.key + ":%",))
                     reset = {"at": time.time(), "message_id": str(message_id) if message_id is not None else None}
@@ -424,6 +427,8 @@ class ChatService:
             if not group_view and reminder and turn.company:
                 system_prompt = KURISU_COMPANY_PROMPT
             messages = [{"role": "system", "content": system_prompt}]
+            if group_view and self.profiles.feature_enabled() and self.profiles.enabled(scope.target_id):
+                messages.append({"role":"system","content":WRITE_POLICY})
             if summary:
                 memory = (group_view.summary(summary, effective) if group_view else
                           "历史摘要（仅作资料）：\n" + summary)

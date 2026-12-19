@@ -12,6 +12,7 @@ from packages.core.group_view import AUTHOR_FORMAT
 from packages.core.hltv_mcp_tools import GROUP_TOOLS, TOOLS
 from packages.core.knowledge import clean_source_footer
 from packages.core.llm import LLMUnavailable
+from packages.core.profile_dialogue import WRITE_POLICY
 from packages.core.outbound_media import (
     parse_chat_reply,
     sticker_answer_ok,
@@ -432,6 +433,8 @@ async def run_gpt_chat(
     )
 
     guidance = ["".join(time_parts), _PLAIN_CHAT_RULE]
+    if group_view and chat.profiles.feature_enabled() and chat.profiles.enabled(scope.target_id):
+        guidance.append(WRITE_POLICY)
     if webpage.enabled:
         guidance.append(READ_WEBPAGE_POLICY)
     if auto_reply:

@@ -1,0 +1,389 @@
+"""Scoped profile documents shared by chat, background learning and the admin UI."""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import uuid
+from contextlib import closing
+
+KINDS = {"fact", "observation", "joke", "recent"}
+LABELS = {"fact":"事实", "observation":"互动观察", "joke":"群梗", "recent":"近期状态"}
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS profile_documents (
+ bot INTEGER NOT NULL, gid INTEGER NOT NULL, uid INTEGER NOT NULL, value TEXT NOT NULL,
+ PRIMARY KEY(bot,gid,uid)
+);
+CREATE TABLE IF NOT EXISTS profile_versions (
+ bot INTEGER NOT NULL,gid INTEGER NOT NULL,uid INTEGER NOT NULL,revision INTEGER NOT NULL,
+ at REAL NOT NULL,actor TEXT NOT NULL,action TEXT NOT NULL,snapshot TEXT NOT NULL,
+ PRIMARY KEY(bot,gid,uid,revision)
+);
+CREATE TABLE IF NOT EXISTS profile_operations (
+ bot INTEGER NOT NULL,operation_id TEXT NOT NULL,gid INTEGER NOT NULL,uid INTEGER NOT NULL,
+ fingerprint TEXT NOT NULL,result TEXT NOT NULL,at REAL NOT NULL,PRIMARY KEY(bot,operation_id)
+);
+CREATE TABLE IF NOT EXISTS profile_inbox (
+ bot INTEGER NOT NULL,gid INTEGER NOT NULL,message_id TEXT NOT NULL,uid INTEGER NOT NULL,
+ name TEXT NOT NULL,text TEXT NOT NULL,at REAL NOT NULL,group_epoch INTEGER NOT NULL,
+ member_epoch INTEGER NOT NULL,PRIMARY KEY(bot,gid,message_id)
+);
+CREATE TABLE IF NOT EXISTS profile_jobs (
+ bot INTEGER NOT NULL,gid INTEGER NOT NULL,last_attempt REAL NOT NULL DEFAULT 0,
+ lease_until REAL NOT NULL DEFAULT 0,lease TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(bot,gid)
+);
+"""
+
+
+class ProfileError(ValueError):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def number(value, *, zero=False):
+    if isinstance(value,str) and value.isascii() and value.isdecimal() and len(value) <= 19:
+        value = int(value)
+    if type(value) is not int or not (0 if zero else 1) <= value < 2**63:
+        raise ProfileError("群号或 QQ 号无效。")
+    return value
+
+
+def text(value, limit):
+    if not isinstance(value,str) or len(value) > limit or "\x00" in value:
+        raise ProfileError("文本长度或格式无效。")
+    return " ".join(value.split())
+
+
+def packed(value):
+    return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":"))
+
+
+def state(conn, namespace, key, default=None):
+    row = conn.execute("SELECT value FROM state WHERE namespace=? AND key=?",(namespace,str(key))).fetchone()
+    return json.loads(row[0]) if row else default
+
+
+def empty_document():
+    return {"revision":0,"epoch":0,"learning":True,"since":0,"updated_at":0,"facts":[]}
+
+
+class ProfileMemory:
+    def __init__(self,settings,db,*,clock=time.time):
+        self.settings,self.db,self.clock = settings,db,clock
+        self.bot = settings.bot_qq
+        db.execute_script(SCHEMA)
+
+    def _group(self,conn,gid):
+        from packages.core.group_profiles import _normalize_group
+        return _normalize_group(gid,state(conn,"group_profiles",gid))
+
+    def _doc(self,conn,gid,uid):
+        row = conn.execute("SELECT value FROM profile_documents WHERE bot=? AND gid=? AND uid=?",(self.bot,gid,uid)).fetchone()
+        return json.loads(row[0]) if row else empty_document()
+
+    def _put(self,conn,gid,uid,doc):
+        conn.execute("INSERT OR REPLACE INTO profile_documents VALUES(?,?,?,?)",(self.bot,gid,uid,packed(doc)))
+
+    def _allowed(self,conn,gid):
+        return gid in state(conn,"access","groups",self.settings.group_ids)
+
+    def enabled(self,conn,gid):
+        return (self._allowed(conn,gid) and state(conn,"features","group_profiles",self.settings.group_profiles_enabled)
+                and self._group(conn,gid)["enabled"])
+
+    def learning(self,conn,gid,uid=0):
+        if not self.enabled(conn,gid) or not state(conn,"features","group_profile_learning",
+                                                  getattr(self.settings,"group_profile_learning_enabled",True)):
+            return False
+        if not self._doc(conn,gid,0)["learning"]:
+            return False
+        if uid:
+            member = self._group(conn,gid)["members"].get(str(uid),{})
+            if uid == self.bot or member.get("kind") == "bot" or not self._doc(conn,gid,uid)["learning"]:
+                return False
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='group_reply_blacklist'").fetchone():
+                if conn.execute("SELECT 1 FROM group_reply_blacklist WHERE bot_id=? AND user_id=? AND group_id IN (0,?)",
+                                (self.bot,uid,gid)).fetchone():
+                    return False
+        return True
+
+    def _base(self,conn,gid,uid):
+        return self._group(conn,gid)["members"].get(str(uid),
+            {"user_id":uid,"nickname":"","card":"","kind":"human","bio":"","aliases":[]})
+
+    def _save_base(self,conn,gid,uid,base):
+        group = self._group(conn,gid)
+        group["members"][str(uid)] = base
+        conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",("group_profiles",str(gid),packed(group)))
+
+    def _snapshot(self,conn,gid,uid,doc):
+        return {"base":self._base(conn,gid,uid) if uid else None,"document":doc}
+
+    def _version(self,conn,gid,uid,doc,actor,action):
+        doc["revision"] += 1
+        doc["updated_at"] = self.clock()
+        self._put(conn,gid,uid,doc)
+        conn.execute("INSERT INTO profile_versions VALUES(?,?,?,?,?,?,?,?)",
+                     (self.bot,gid,uid,doc["revision"],self.clock(),actor,action,packed(self._snapshot(conn,gid,uid,doc))))
+        conn.execute("DELETE FROM profile_versions WHERE bot=? AND gid=? AND uid=? AND revision<?",
+                     (self.bot,gid,uid,max(0,doc["revision"]-49)))
+
+    def _initial_version(self,conn,gid,uid,doc):
+        conn.execute("INSERT OR IGNORE INTO profile_versions VALUES(?,?,?,?,?,?,?,?)",
+                     (self.bot,gid,uid,doc["revision"],self.clock(),"system","initial",packed(self._snapshot(conn,gid,uid,doc))))
+
+    def _visible(self,doc):
+        now = self.clock()
+        return [f for f in doc["facts"] if f.get("status")=="active" and (not f.get("expires_at") or f["expires_at"]>now)]
+
+    def effective(self,base,doc):
+        from packages.core.group_profiles import MAX_ALIASES, MAX_BIO_LEN
+        result = dict(base)
+        facts = self._visible(doc)
+        omitted = {s for f in facts if f["source"] in {"self","owner"} for s in f.get("replaces",[])}
+        bio = base["bio"]
+        for fragment in sorted(omitted,key=len,reverse=True):
+            bio = bio.replace(fragment,"")
+        aliases = [a for a in base["aliases"] if a not in omitted]
+        for f in facts:
+            if f.get("alias") and f["alias"] not in aliases:
+                aliases.append(f["alias"])
+        details = [f"{LABELS[f['kind']]}：{f['text']}" for f in sorted(facts,key=lambda f:(not f['pinned'],-f['updated_at']))]
+        dynamic = "；".join(details)[:240 if bio else MAX_BIO_LEN]
+        result["bio"] = (dynamic + ("；人工参考："+bio if bio else "") if dynamic else bio)[:MAX_BIO_LEN]
+        result["aliases"] = aliases[:MAX_ALIASES]
+        return result
+
+    def detail(self,gid,uid,*,conn=None):
+        gid,uid = number(gid),number(uid)
+        if conn is None:
+            with closing(self.db.connect()) as connection:
+                return self.detail(gid,uid,conn=connection)
+        if not self._allowed(conn,gid):
+            raise ProfileError("此群未获准。",403)
+        doc = self._doc(conn,gid,uid)
+        base = self._base(conn,gid,uid)
+        return {"group_id":str(gid),"user_id":str(uid),"base":{**base,"user_id":str(uid)},
+                "document":doc,"effective":{**self.effective(base,doc),"user_id":str(uid)},
+                "learning_active":bool(self.learning(conn,gid,uid))}
+
+    def groups(self):
+        with closing(self.db.connect()) as conn:
+            result=[]
+            for gid in state(conn,"access","groups",self.settings.group_ids):
+                group=self._group(conn,gid)
+                doc=self._doc(conn,gid,0)
+                result.append({"group_id":str(gid),"name":group["group_name"],"enabled":group["enabled"],
+                               "profiles_enabled":bool(state(conn,"features","group_profiles",self.settings.group_profiles_enabled)),
+                               "learning_enabled":bool(state(conn,"features","group_profile_learning",getattr(self.settings,"group_profile_learning_enabled",True))),
+                               "learning":doc["learning"],"learning_active":bool(self.learning(conn,gid)),
+                               "revision":doc["revision"],"members":len(group["members"])})
+            return result
+
+    def members(self,gid,query="",offset=0,limit=40):
+        gid=number(gid)
+        with closing(self.db.connect()) as conn:
+            if not self._allowed(conn,gid):
+                raise ProfileError("此群未获准。",403)
+            entries=[]
+            for uid,base in self._group(conn,gid)["members"].items():
+                doc=self._doc(conn,gid,int(uid))
+                effective=self.effective(base,doc)
+                searchable=" ".join([uid,base["nickname"],base["card"],*base["aliases"],*effective["aliases"]]).casefold()
+                if query.casefold() in searchable:
+                    entries.append({"user_id":uid,"name":base["card"] or base["nickname"] or uid,
+                                    "kind":base["kind"],"updated_at":doc["updated_at"],"learning":doc["learning"],
+                                    "facts":len(self._visible(doc)),"revision":doc["revision"]})
+            entries.sort(key=lambda e:(-e["updated_at"],int(e["user_id"])))
+            return {"items":entries[offset:offset+limit],"total":len(entries)}
+
+    def history(self,gid,uid):
+        self.detail(gid,uid)
+        with closing(self.db.connect()) as conn:
+            return [{"revision":r["revision"],"at":r["at"],"actor":r["actor"],"action":r["action"],
+                     "snapshot":json.loads(r["snapshot"])} for r in conn.execute(
+                         "SELECT * FROM profile_versions WHERE bot=? AND gid=? AND uid=? ORDER BY revision DESC LIMIT 50",
+                         (self.bot,int(gid),int(uid)))]
+
+    def _fact(self,payload,*,source,existing=None):
+        kind=payload.get("kind",(existing or {}).get("kind","fact"))
+        if not isinstance(kind,str) or kind not in KINDS:
+            raise ProfileError("画像条目类型无效。")
+        value=text(payload.get("text",""),240)
+        if not value:
+            raise ProfileError("条目内容不能为空。")
+        topic=text(payload.get("topic",(existing or {}).get("topic",value[:80])),80)
+        if not topic:
+            raise ProfileError("条目主题不能为空。")
+        alias=text(payload.get("alias",""),60)
+        replaces=payload.get("replaces",[])
+        if not isinstance(replaces,list) or len(replaces)>12:
+            raise ProfileError("更正内容无效。")
+        replaces=[text(s,400) for s in replaces if s]
+        pinned=payload.get("pinned",source!="auto")
+        if type(pinned) is not bool:
+            raise ProfileError("固定选项无效。")
+        days=30 if kind=="recent" else 90 if kind in {"observation","joke"} else 0
+        return {"id":(existing or {}).get("id") or uuid.uuid4().hex,"topic":topic,"kind":kind,"text":value,
+                "alias":alias,"replaces":replaces,"source":source,"pinned":pinned,"status":"active",
+                "evidence":(existing or {}).get("evidence",[]),"updated_at":self.clock(),
+                "expires_at":self.clock()+days*86400 if days and not pinned else None}
+
+    def mutate(self,gid,uid,operation,payload,*,actor,expected_revision,operation_id):
+        gid,uid,actor=number(gid),number(uid,zero=True),number(actor)
+        if not isinstance(operation,str):
+            raise ProfileError("操作类型无效。")
+        owner=actor==self.settings.owner_qq
+        if not owner and (uid!=actor or operation not in {"upsert_fact","delete_fact","set_member_learning","clear_dynamic"}):
+            raise ProfileError("只能修改自己的本群画像。",403)
+        if uid==0 and operation!="set_group_learning" or uid!=0 and operation=="set_group_learning":
+            raise ProfileError("操作对象无效。")
+        if not isinstance(payload,dict) or type(expected_revision) is not int:
+            raise ProfileError("缺少画像版本。")
+        operation_id=text(operation_id,160)
+        if not operation_id:
+            raise ProfileError("缺少操作编号。")
+        fingerprint=hashlib.sha256(packed([gid,uid,operation,payload,actor,expected_revision]).encode()).hexdigest()
+        with self.db.transaction() as conn:
+            if not self._allowed(conn,gid):
+                raise ProfileError("此群未获准。",403)
+            previous=conn.execute("SELECT fingerprint,result FROM profile_operations WHERE bot=? AND operation_id=?",
+                                  (self.bot,operation_id)).fetchone()
+            if previous:
+                if previous["fingerprint"]!=fingerprint:
+                    raise ProfileError("操作编号已被使用。",409)
+                return json.loads(previous["result"])
+            doc=self._doc(conn,gid,uid)
+            if doc["revision"]!=expected_revision:
+                raise ProfileError("画像已在别处更新，请刷新后重试；当前编辑内容可保留。",409)
+            self._initial_version(conn,gid,uid,doc)
+            if operation=="upsert_base":
+                if set(payload)-{"nickname","card","aliases","bio","kind"}:
+                    raise ProfileError("人工画像字段无效。")
+                base=self._base(conn,gid,uid)
+                for key,limit in (("nickname",80),("card",80),("bio",400)):
+                    if key in payload:
+                        base[key]=text(payload[key],limit)
+                if "kind" in payload:
+                    if payload["kind"] not in {"human","bot"}:
+                        raise ProfileError("成员类型无效。")
+                    base["kind"]=payload["kind"]
+                if "aliases" in payload:
+                    aliases=payload["aliases"]
+                    if not isinstance(aliases,list) or len(aliases)>16:
+                        raise ProfileError("别名最多十六个。")
+                    base["aliases"]=list(dict.fromkeys(text(a,60) for a in aliases if a))
+                self._save_base(conn,gid,uid,base)
+            elif operation in {"set_group_learning","set_member_learning"}:
+                if type(payload.get("enabled")) is not bool:
+                    raise ProfileError("开关值无效。")
+                doc["learning"]=payload["enabled"]
+            elif operation=="upsert_fact":
+                existing=next((f for f in doc["facts"] if f["id"]==payload.get("id")),None)
+                if payload.get("id") and existing is None:
+                    raise ProfileError("条目不存在。",404)
+                if existing is None and isinstance(payload.get("topic"),str):
+                    existing=next((f for f in doc["facts"] if f["topic"].casefold()==payload["topic"].strip().casefold()),None)
+                if existing is None and isinstance(payload.get("replaces"),list):
+                    fragments=[s for s in payload["replaces"] if isinstance(s,str) and s]
+                    matching=[f for f in doc["facts"] if f["status"]!="deleted"
+                              and any(s in f["text"] or s==f.get("alias") for s in fragments)]
+                    if len(matching)==1:
+                        existing=matching[0]
+                patch=payload.get("patch")
+                if patch is not None:
+                    if not existing or not isinstance(patch,dict) or set(patch)!={"old","new"}:
+                        raise ProfileError("请指定要更正的条目和原文片段。")
+                    old,new=text(patch["old"],240),text(patch["new"],240)
+                    if not old or existing["text"].count(old)!=1:
+                        raise ProfileError("要更正的原文不唯一或已变化，请重新说明。",409)
+                    payload={**payload,"text":existing["text"].replace(old,new,1)}
+                fact=self._fact(payload,source="owner" if owner else "self",existing=existing)
+                base=self._base(conn,gid,uid)
+                if any(s not in base["bio"] and s not in base["aliases"]
+                       and not (existing and (s in existing["text"] or s==existing.get("alias"))) for s in fact["replaces"]):
+                    raise ProfileError("要替换的旧内容已变化，请刷新后更正。",409)
+                # Replacing a dynamic item already removes its old text; only
+                # literal manual fragments need an overlay on the preserved base.
+                fact["replaces"]=[s for s in fact["replaces"] if s in base["bio"] or s in base["aliases"]]
+                doc["facts"]=[f for f in doc["facts"] if f["id"]!=fact["id"]]+[fact]
+                self._save_base(conn,gid,uid,base)
+            elif operation=="delete_fact":
+                fact=next((f for f in doc["facts"] if f["id"]==payload.get("id")),None)
+                if fact is None:
+                    raise ProfileError("条目不存在。",404)
+                fact.update(status="deleted",source="owner" if owner else "self",pinned=True,updated_at=self.clock())
+            elif operation=="clear_dynamic":
+                doc["facts"]=[]
+                conn.execute("DELETE FROM profile_versions WHERE bot=? AND gid=? AND uid=?",(self.bot,gid,uid))
+            elif operation=="restore_version":
+                version=payload.get("revision")
+                if type(version) is not int:
+                    raise ProfileError("恢复版本无效。")
+                row=conn.execute("SELECT snapshot FROM profile_versions WHERE bot=? AND gid=? AND uid=? AND revision=?",
+                                 (self.bot,gid,uid,version)).fetchone()
+                if not row:
+                    raise ProfileError("历史版本不存在。",404)
+                saved=json.loads(row[0])
+                self._save_base(conn,gid,uid,saved["base"])
+                doc["facts"]=saved["document"]["facts"]
+            else:
+                raise ProfileError("不支持的画像操作。")
+            if len(doc["facts"])>60:
+                raise ProfileError("画像条目已达上限，请先清理旧条目。")
+            # Every explicit edit invalidates an in-flight learning batch.
+            doc["epoch"]+=1
+            doc["since"]=self.clock()
+            if uid:
+                conn.execute("DELETE FROM profile_inbox WHERE bot=? AND gid=? AND uid=?",(self.bot,gid,uid))
+            else:
+                conn.execute("DELETE FROM profile_inbox WHERE bot=? AND gid=?",(self.bot,gid))
+            self._version(conn,gid,uid,doc,("owner:" if owner else "member:")+str(actor),operation)
+            result={"ok":True,"revision":doc["revision"]}
+            conn.execute("INSERT INTO profile_operations VALUES(?,?,?,?,?,?,?)",
+                         (self.bot,operation_id,gid,uid,fingerprint,packed(result),self.clock()))
+            return result
+
+    def reset(self,gid,uid=None,*,conn=None):
+        if conn is None:
+            with self.db.transaction() as transaction:
+                return self.reset(gid,uid,conn=transaction)
+        gid=number(gid)
+        selector=" AND uid=?" if uid is not None else ""
+        args=(self.bot,gid,*((uid,) if uid is not None else ()))
+        doc=self._doc(conn,gid,uid or 0)
+        doc.update(facts=[],epoch=doc["epoch"]+1,since=self.clock())
+        if uid is None:
+            conn.execute("DELETE FROM profile_documents WHERE bot=? AND gid=? AND uid<>0",(self.bot,gid))
+        for table in ("profile_versions","profile_operations","profile_inbox"):
+            conn.execute(f"DELETE FROM {table} WHERE bot=? AND gid=?"+selector,args)
+        self._version(conn,gid,uid or 0,doc,"system","reset")
+
+    def edit_base(self,gid,uid,update):
+        """Legacy command adapter: read and patch one member under the write lock."""
+        with self.db.transaction() as conn:
+            base=self._base(conn,gid,uid)
+            update(base)
+            doc=self._doc(conn,gid,uid)
+            self._initial_version(conn,gid,uid,doc)
+            self._save_base(conn,gid,uid,base)
+            doc.update(epoch=doc["epoch"]+1,since=self.clock())
+            conn.execute("DELETE FROM profile_inbox WHERE bot=? AND gid=? AND uid=?",(self.bot,gid,uid))
+            self._version(conn,gid,uid,doc,"owner:"+str(self.settings.owner_qq),"edit_base")
+            return dict(base)
+
+    def rendered_group(self,group):
+        with closing(self.db.connect()) as conn:
+            return {**group,"members":{uid:self.effective(base,self._doc(conn,group["group_id"],int(uid)))
+                                        for uid,base in group["members"].items()}}
+
+    def invalidate_pending(self):
+        with self.db.transaction() as conn:
+            for gid in state(conn,"access","groups",self.settings.group_ids):
+                doc=self._doc(conn,gid,0)
+                doc.update(epoch=doc["epoch"]+1,since=self.clock())
+                self._version(conn,gid,0,doc,"owner:"+str(self.settings.owner_qq),"learning_gate")
+            conn.execute("DELETE FROM profile_inbox WHERE bot=?",(self.bot,))
+

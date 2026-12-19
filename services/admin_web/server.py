@@ -225,7 +225,10 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
             length = int(request.headers.get("content-length", "0"))
         except ValueError:
             return JSONResponse({"detail": "请求格式错误。"}, 400)
-        if length < 0 or length > 4096:
+        body_limit = 16384 if request.url.path.startswith(("/api/profiles/","/api/management/")) else 4096
+        if request.url.path=="/api/management/uploads":
+            body_limit=4*1024*1024
+        if length < 0 or length > body_limit:
             return JSONResponse({"detail": "请求内容过长。"}, 413)
         response = await call_next(request)
         response.headers.update({
@@ -324,6 +327,11 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
 
     from .sports import install
     install(app, root, config, settings, getattr(backend, "db", None) or Database(settings.database_path), admin_auth=authenticated)
+    from .profiles import install as install_profiles
+    from .management import install as install_management
+    shared_db=getattr(backend,"db",None) or Database(settings.database_path)
+    install_profiles(app,settings,shared_db,authenticated)
+    install_management(app,settings,shared_db,authenticated)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     app.mount("/app", StaticFiles(directory=PUBLIC_INFO, html=True), name="public_info")
     return app

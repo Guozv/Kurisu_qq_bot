@@ -230,7 +230,8 @@ async def test_chat_gpt_and_autoreply_inject_profiles_and_skip_bots(tmp_path):
     # DeepSeek addressed turn injects group profile context
     reply = await router.handle(Request(800, 201, "group", 101, "帮我喊下星辰", addressed=True, nickname="AlphaLeader", message_id=2))
     assert reply == "我这就喊他。"
-    ds_prompt = "\n".join(m["content"] for m in ds_calls[0][0] if isinstance(m.get("content"), str))
+    chat_calls = [call for call in ds_calls if call[1].get("thinking") != "disabled"]
+    ds_prompt = "\n".join(m["content"] for m in chat_calls[0][0] if isinstance(m.get("content"), str))
     assert "AlphaLeader / Northwind" in ds_prompt
     assert "Stardust / Starfield" in ds_prompt
 

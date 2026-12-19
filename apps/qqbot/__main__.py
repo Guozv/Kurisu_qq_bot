@@ -118,6 +118,10 @@ def main():
                           quoted_text=plain_quote_text(event.reply.message) if event.reply is not None else "")
             if group:
                 try:
+                    router.profile_learner.offer(req)
+                except Exception as exc:
+                    logger.warning("Profile observation failed: {}", type(exc).__name__)
+                try:
                     router.stickers.offer(req, event.original_message)
                 except Exception as exc:
                     logger.warning("Sticker observation failed: {}", type(exc).__name__)

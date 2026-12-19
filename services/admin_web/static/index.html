@@ -7,7 +7,10 @@
     <meta name="referrer" content="no-referrer" />
     <title>Kurisu · QQ 管理</title>
     <link rel="stylesheet" href="/static/style.css" />
-    <script src="/static/app.js?v=onebot-backend1" defer></script>
+    <link rel="stylesheet" href="/static/management.css" />
+    <script src="/static/profiles.js" defer></script>
+    <script src="/static/management.js" defer></script>
+    <script src="/static/app.js?v=management2" defer></script>
   </head>
   <body>
     <div class="ambient" aria-hidden="true"></div>
@@ -35,8 +38,8 @@
           <span class="eyebrow">KURISU / CONTROL ROOM</span>
           <h1>让对话<br />重新连接。</h1>
           <p>
-            查看机器人在线状态，获取新的 QQ
-            登录二维码。手机确认后，聊天与提醒继续运行。
+            聊天、订阅、任务与群友画像，都在同一个管理空间。
+            不用记住命令，选择功能就能开始。
           </p>
           <div class="intro-footnote">
             <span class="small-dot" aria-hidden="true"></span>独立管理入口 ·
@@ -46,7 +49,7 @@
         <div class="panel login-panel">
           <div class="panel-kicker">管理员入口</div>
           <h2>欢迎回来</h2>
-          <p class="muted">输入管理密码，查看 Kurisu 的运行状态。</p>
+            <p class="muted">输入管理密码，管理 Kurisu 的功能与资料。</p>
           <form id="login-form">
             <label for="password">管理密码</label>
             <input
@@ -74,6 +77,12 @@
       </section>
 
       <section id="dashboard" hidden>
+        <nav class="console-tabs" aria-label="管理页面">
+          <a href="#overview" data-console-tab="overview">运行概览</a>
+          <a href="#functions" data-console-tab="functions">功能管理</a>
+          <a href="#profiles" data-console-tab="profiles">群友画像</a>
+        </nav>
+        <div id="console-overview">
         <div class="dashboard-heading">
           <div>
             <span class="eyebrow">OVERVIEW</span>
@@ -248,6 +257,20 @@
             class="incidents-list"
             aria-label="最近连接记录"
           ></ul>
+        </section>
+        </div>
+        <section id="console-functions" hidden aria-labelledby="functions-title">
+          <div class="dashboard-heading"><div><span class="eyebrow">YOUR CONTROL ROOM</span><h1 id="functions-title">功能管理</h1><p class="muted">选择功能、填写表单，操作进度会保存在这里。</p></div><button id="management-refresh" class="button button-quiet" type="button">刷新状态</button></div>
+          <p id="management-error" class="error-banner" role="alert" hidden></p>
+          <section class="panel control-panel"><div class="panel-heading"><h2>功能开关</h2><span class="muted">立即生效</span></div><div id="management-features" class="feature-toggles"></div></section>
+          <div class="management-layout"><aside class="panel control-sidebar"><label for="management-search">查找操作</label><input id="management-search" type="search" placeholder="如：模型、订阅、提醒"><nav id="management-categories" aria-label="功能分类"></nav></aside><section class="panel control-panel"><h2 id="management-category-title">常用操作</h2><div id="management-actions" class="action-grid"></div></section></div>
+          <section class="panel control-panel"><div class="panel-heading"><h2>操作记录</h2><button id="management-jobs-refresh" class="button button-quiet" type="button">刷新记录</button></div><p class="muted">涉及 QQ 发送的操作会在提交前说明目标；结果不明的操作不会自动重试。</p><div id="management-jobs" aria-live="polite"></div></section>
+        </section>
+        <section id="console-profiles" hidden aria-labelledby="profiles-title">
+          <div class="dashboard-heading"><div><span class="eyebrow">PEOPLE &amp; MEMORY</span><h1 id="profiles-title">群友画像</h1><p class="muted">保留你写下的底稿，也看得见她慢慢记住的新事情。</p></div><button id="profiles-refresh" class="button button-quiet" type="button">刷新</button></div>
+          <p id="profiles-error" class="error-banner" role="alert" hidden></p><p id="profiles-message" class="save-notice" role="status"></p>
+          <section class="panel profile-toolbar"><label for="profiles-group">选择群<select id="profiles-group"></select></label><button id="profiles-learning" class="button button-quiet" type="button">读取学习状态</button><button id="profiles-add" class="button button-primary" type="button">添加成员</button></section>
+          <div class="profile-layout"><aside class="panel profile-sidebar"><label for="profiles-search">搜索成员</label><input id="profiles-search" type="search" placeholder="昵称、别名或 QQ 号"><div id="profiles-members"></div><button id="profiles-more" class="button button-quiet" type="button" hidden>下一页</button></aside><section class="panel control-panel" id="profiles-detail"><p class="empty-state">选择一位成员，查看她目前记住的内容。</p></section></div>
         </section>
       </section>
       <footer class="site-footer">

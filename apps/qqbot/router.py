@@ -26,6 +26,7 @@ from packages.core.link_reader import LinkReader
 from packages.core.outbound_media import StickerHint, sticker_chat_ok, sticker_quote_ok
 from packages.core.stickers import StickerService
 from packages.core.group_history import GroupHistoryClient
+from packages.core.profile_learning import ProfileLearner
 from packages.core.bilibili import BiliJobs
 from packages.core.pixiv import PixivJobs
 from packages.core.reply_blacklist import GroupReplyBlacklist
@@ -127,6 +128,7 @@ class Router:
         self.link_reader = LinkReader(settings)
         self.chat.link_reader = self.link_reader
         self.group_history = GroupHistoryClient(settings, db)
+        self.profile_learner = ProfileLearner(self.chat.profiles.memory,self.llm)
         self.resets = GroupResets(self)
 
     @property
@@ -410,6 +412,8 @@ class Router:
                 if len(parts) != 2 or parts[0] not in features or parts[1] not in {"on", "off"}:
                     return "用法：#feature chat|gmail|ddl|steam|refine|插件名 on|off"
                 self.db.set_state("features", parts[0], parts[1] == "on")
+                if parts[0] == "group_profiles":
+                    self.chat.profiles.memory.invalidate_pending()
                 if parts[0] == 'websearch' and hasattr(self.chat.search, 'invalidate'):
                     self.chat.search.invalidate()
                 return f"{parts[0]} 已{'开启' if parts[1] == 'on' else '关闭'}。"
@@ -483,6 +487,10 @@ class Router:
         literal_chat = text.startswith(("/", "#"))
         check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
         if not auto_reply:
+            from packages.core.profile_dialogue import handle_profile_request
+            profile_reply = await handle_profile_request(self,req)
+            if profile_reply is not None:
+                return profile_reply
             if req.share_cards and not gpt_turn and not literal_chat and not forbidden:
                 urls = tuple(dict.fromkeys(card.url for card in req.share_cards if card.url))
                 if len(urls) == 1:

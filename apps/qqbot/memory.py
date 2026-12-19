@@ -44,7 +44,7 @@ class GroupResets:
         actor = req.user_id
         if args == ["me"]:
             await self.router.chat.clear_member(scope, actor, message_id=req.message_id)
-            return "已清空你在本群的个人摘要和名下问答。其他人的记录、他人的引用和 QQ 原消息仍保留。"
+            return "已清空你在本群的个人摘要、名下问答和动态画像。人工底稿、其他人的记录、他人的引用和 QQ 原消息仍保留。"
 
         def permitted():
             return self.router._permitted(req) and (
@@ -59,7 +59,7 @@ class GroupResets:
         if not args or args == ["group"]:
             code = secrets.token_hex(5)
             self.pending[key] = (now + 90, code)
-            return (hint + f"整群重置将清空群 {scope.target_id} 所有成员的问答、摘要和聊天图片缓存。"
+            return (hint + f"整群重置将清空群 {scope.target_id} 所有成员的问答、摘要、动态画像和聊天图片缓存，人工底稿保留。"
                     f"确认请本人在本群 90 秒内发送 #memory reset group {code}")
         if len(args) != 2 or args[0] != "group":
             return hint + "整群重置请发 #memory reset group 获取确认码。"

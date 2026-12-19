@@ -536,6 +536,17 @@ class StickerService:
             self._require(req, owner=True)
             return self._save(conn, scope, name, mood, True, image=image)
 
+    async def add_bytes(self,req,name,mood,data,*,shared=False):
+        scope=self._require(req,owner=True)
+        if not NAME.fullmatch(name) or mood and mood not in MOODS:
+            raise StickerError("表情名称或标签无效。")
+        if type(data) is not bytes or not 0<len(data)<=MAX_IMAGE_BYTES:
+            raise StickerError("图片不能超过 4 MiB。")
+        image=await asyncio.to_thread(normalize_image,data,animated=True)
+        with self.db.transaction() as conn:
+            self._require(req,owner=True)
+            return self._save(conn,self.global_scope if shared else scope,name,mood,True,image=image)
+
     def list(self, req, *, legacy_faces=False):
         scope = self._require(req)
         condition = "face_id IS NOT NULL" if legacy_faces else "image IS NOT NULL AND (manual=1 OR seen_at>?)"

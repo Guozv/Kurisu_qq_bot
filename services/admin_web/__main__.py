@@ -8,7 +8,7 @@ from .server import create_app, load_config
 
 
 def main():
-    root = Path(__file__).resolve().parents[2]
+    root = Path(os.environ.get("KURISU_ADMIN_ROOT") or Path(__file__).resolve().parents[2]).resolve()
     os.chdir(root)
     os.umask(0o077)
     config = load_config(root / "secrets/qq-admin.env")

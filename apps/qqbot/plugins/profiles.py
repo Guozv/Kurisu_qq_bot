@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from apps.qqbot.registry import PluginSpec
+from apps.qqbot.registry import BackgroundTaskSpec, PluginSpec
 
 USAGE = (
     "群友人物画像管理（仅限主人在私聊使用）\n"
@@ -237,6 +237,10 @@ async def handle(ctx, command, argument):
     return USAGE
 
 
+async def learn(app):
+    await app.profile_learner.tick()
+
+
 PLUGIN = PluginSpec(
     "group_profiles",
     "群成员人物画像",
@@ -247,7 +251,8 @@ PLUGIN = PluginSpec(
     handle,
     owner_only=True,
     private_only=True,
-    config_keys=("GROUP_PROFILES_ENABLED",),
+    config_keys=("GROUP_PROFILES_ENABLED","GROUP_PROFILE_LEARNING_ENABLED"),
     guide=USAGE,
     manage_when_disabled=True,
+    background_tasks=(BackgroundTaskSpec("learn",60,learn,run_when_disabled=True),),
 )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from typing import Any
+from packages.core.profile_memory import ProfileMemory, packed
 
 NAMESPACE = "group_profiles"
 MAX_NAME_LEN = 80
@@ -182,6 +183,7 @@ class GroupProfileStore:
     def __init__(self, settings, db):
         self.settings = settings
         self.db = db
+        self.memory = ProfileMemory(settings,db)
 
     def feature_enabled(self) -> bool:
         return bool(
@@ -255,12 +257,21 @@ class GroupProfileStore:
         }
 
     def set_enabled(self, group_id: int, enabled: bool) -> dict[str, Any]:
-        group = self.get_group(group_id)
-        group["enabled"] = bool(enabled)
-        return self.save_group(group_id, group)
+        with self.db.transaction() as conn:
+            group = self.memory._group(conn,group_id)
+            group["enabled"] = bool(enabled)
+            conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",(NAMESPACE,str(group_id),packed(group)))
+            if not enabled:
+                control=self.memory._doc(conn,group_id,0)
+                control["epoch"]+=1
+                control["since"]=self.memory.clock()
+                self.memory._put(conn,group_id,0,control)
+                conn.execute("DELETE FROM profile_inbox WHERE bot=? AND gid=?",(self.settings.bot_qq,group_id))
+            return group
 
     def clear_group(self, group_id: int) -> None:
         with self.db.transaction() as conn:
+            self.memory.reset(group_id,conn=conn)
             conn.execute("DELETE FROM state WHERE namespace=? AND key=?", (NAMESPACE, str(int(group_id))))
 
     def member(self, group_id: int, user_id: int) -> dict[str, Any] | None:
@@ -294,11 +305,8 @@ class GroupProfileStore:
         cleaned = _clean_text(alias, MAX_ALIAS_LEN)
         if not cleaned:
             raise ValueError("Alias cannot be empty")
-        group = self.get_group(group_id)
-        entry = self._ensure_member(group, user_id)
-        entry["aliases"] = _dedup_aliases([*entry["aliases"], cleaned])
-        self.save_group(group_id, group)
-        return dict(entry)
+        return self.memory.edit_base(group_id,user_id,
+                                     lambda entry:entry.update(aliases=_dedup_aliases([*entry["aliases"],cleaned])))
 
     def remove_alias(self, group_id: int, user_id: int, alias: str) -> tuple[bool, dict[str, Any] | None]:
         cleaned = _clean_text(alias, MAX_ALIAS_LEN)
@@ -310,32 +318,24 @@ class GroupProfileStore:
         kept = [a for a in entry["aliases"] if a.casefold() != target]
         removed = len(kept) != len(entry["aliases"])
         if removed:
-            entry["aliases"] = kept
-            self.save_group(group_id, group)
+            entry=self.memory.edit_base(group_id,user_id,
+                                        lambda value:value.update(aliases=[a for a in value["aliases"] if a.casefold()!=target]))
         return removed, dict(entry)
 
     def set_bio(self, group_id: int, user_id: int, bio: str) -> dict[str, Any]:
-        group = self.get_group(group_id)
-        entry = self._ensure_member(group, user_id)
-        entry["bio"] = _clean_text(bio, MAX_BIO_LEN)
-        self.save_group(group_id, group)
-        return dict(entry)
+        return self.memory.edit_base(group_id,user_id,lambda entry:entry.update(bio=_clean_text(bio,MAX_BIO_LEN)))
 
     def set_kind(self, group_id: int, user_id: int, kind: str) -> dict[str, Any]:
         normalized = str(kind or "").strip().casefold()
         if normalized not in {"human", "bot"}:
             raise ValueError("kind must be 'human' or 'bot'")
-        group = self.get_group(group_id)
-        entry = self._ensure_member(group, user_id)
-        entry["kind"] = normalized
-        self.save_group(group_id, group)
-        return dict(entry)
+        return self.memory.edit_base(group_id,user_id,lambda entry:entry.update(kind=normalized))
 
     def find_by_alias(self, group_id: int, query: str) -> list[dict[str, Any]]:
         needle = _clean_text(query, MAX_ALIAS_LEN)
         if not needle:
             return []
-        group = self.get_group(group_id)
+        group = self.memory.rendered_group(self.get_group(group_id))
         key = needle.casefold()
         exact: list[dict[str, Any]] = []
         partial: list[dict[str, Any]] = []
@@ -360,7 +360,7 @@ class GroupProfileStore:
         """Render active, alias-mentioned, and compact background group member profiles."""
         if not self.feature_enabled():
             return ""
-        group = self.get_group(group_id)
+        group = self.memory.rendered_group(self.get_group(group_id))
         if not group["enabled"] or not group["members"]:
             return ""
 

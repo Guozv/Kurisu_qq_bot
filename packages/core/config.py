@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     chat_enabled: bool = True
     autoreply_enabled: bool = True
     group_profiles_enabled: bool = True
+    group_profile_learning_enabled: bool = True
     tibo_enabled: bool = True
     tibo_poll_seconds: float = Field(default=300, ge=60, le=3600)
     refine_enabled: bool = True

@@ -11,6 +11,7 @@ from packages.core.pixiv import ERRORS as PIXIV_ERRORS
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs, status_payload
 from packages.core.reply_blacklist import GroupReplyBlacklist
 from packages.core.hustrun import HustStore
+from packages.core.tibo import delivery_allowed as tibo_delivery_allowed
 
 MEDIA_FORMATS = {"video", "file", "image", "image_forward"}
 
@@ -61,6 +62,8 @@ class Dispatcher:
             return self.cs_results is not None and self.cs_results.delivery_allowed(row)
         if feature == ai_daily_delivery.FEATURE:
             return ai_daily_delivery.allowed(self.settings, self.db, row)
+        if feature == "tibo":
+            return tibo_delivery_allowed(self.settings, self.db, row)
         allowed = self.db.get_state("access", "groups", self.settings.group_ids)
         permitted = ((row["target_kind"] == "private" and row["target_id"] == self.settings.owner_qq)
                      or (row["target_kind"] == "group" and row["target_id"] in allowed and feature in {"steam", "bili", "pixiv"}))

@@ -21,6 +21,7 @@ from packages.core.message_images import MessageImageResolver
 from packages.core.image_search import ImageSearchClient, extract_image_query
 from packages.core.link_intent import LinkIntentError, extract_link_request
 from packages.core.share_cards import ShareCard, render_share_cards
+from packages.core.tibo import TiboService
 from packages.core.link_reader import LinkReader
 from packages.core.outbound_media import StickerHint, sticker_chat_ok, sticker_quote_ok
 from packages.core.stickers import StickerService
@@ -99,6 +100,11 @@ class Router:
         self.autoreply = AutoReplyStore(settings, db)
         self.chat = ChatService(settings, db, self.llm, cs=self.cs,
                                 hltv_mcp=hltv_tools(settings, self.cs))
+        self.tibo = TiboService(settings, db, llm_getter=lambda: (
+            self.llm if getattr(self.llm, "configured", False) else self.chat.gpt_llm
+            if self.chat.gpt_llm is not None and self.chat.gpt_llm.configured
+            and self.db.get_state("features", "gpt", self.settings.chatgpt_chat_enabled) else None
+        ))
         self.cs.top20.llm_getter = lambda: (
             self.chat.gpt_llm
             if self.chat.gpt_llm is not None
@@ -426,6 +432,7 @@ class Router:
                 self.steam.unsubscribe("group", group)
                 with self.db.transaction() as conn:
                     self.cs.unsubscribe_group(group, conn)
+                    self.tibo.unsubscribe_group(group, conn)
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? AND status='pending'", (group,))
             self.db.set_state("access", "groups", groups)
             return "已更新群允许名单。"

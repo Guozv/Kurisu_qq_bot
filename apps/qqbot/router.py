@@ -239,7 +239,15 @@ class Router:
             return self.settings.private_research_seconds
         return 0
 
-    def _turn_timeout(self, req):
+    def _direct_gpt(self, req):
+        oneshot, _ = parse_gpt_oneshot(req.text, has_media=bool(req.attachments or req.reply_message_id or req.forward_ids))
+        selected = self.chat.backends.resolve(ConversationScope(req.bot_id, req.kind, req.target_id))
+        return (oneshot or selected == "gpt") and not (req.kind == "private" and self.web.enabled and not oneshot)
+
+    def _turn_timeout(self, req, *, automatic=False):
+        if not automatic and self._direct_gpt(req):
+            from packages.core.reasoning_policy import policy
+            return policy(self.settings, self.db)['seconds']
         # Public research can follow an independent speaker check. Reserve time
         # for evidence verification and writing even when a second lookup is slow.
         research = self._research_budget(req)
@@ -287,7 +295,7 @@ class Router:
             ):
                 return None
             started = time.monotonic()
-            seconds = self._turn_timeout(req)
+            seconds = self._turn_timeout(req, automatic=True)
             try:
                 with turn_deadline(seconds):
                     async with asyncio.timeout(seconds):
@@ -354,7 +362,8 @@ class Router:
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
         started = time.monotonic()
-        research = timed and bool(self._research_budget(req))
+        direct_gpt = timed and self._direct_gpt(req)
+        research = timed and not direct_gpt and bool(self._research_budget(req))
         try:
             async with asyncio.timeout(seconds * 2 if research else seconds):
                 await lock.acquire()

@@ -55,6 +55,12 @@ window.KurisuGlobalWorkspace = (() => {
     root.append(grid);
   }
   function models(data, root, token) {
+    const reasoning=U.card('推理强度与等待时间','仅影响 GPT 对话。输出不设置本地 token 上限；模型本身仍有服务限制。'),form=U.node('form',undefined,'workspace-form');
+    const levels=[['provider_default','模型默认'],['low','低'],['medium','中'],['high','高'],['xhigh','很高'],['max','最高（max）']];
+    const direct=U.select(form,'私聊与明确提问','direct',levels,data.reasoning.direct),automatic=U.select(form,'主动接话','automatic',levels,data.reasoning.automatic);
+    const seconds=U.field(form,'直接对话最长处理时间（秒，含排队）','seconds',data.reasoning.seconds,'number');seconds.min=60;seconds.max=600;
+    submitForm(form,'保存推理设置',()=>U.job('ui.model.reasoning',{direct:direct.value,automatic:automatic.value,seconds:Number(seconds.value)},{label:'保存推理设置'}));reasoning.append(form);root.append(reasoning);
+
     const c = U.card('默认聊天后端');
     c.append(U.segments('全局默认', backendOptions, data.backend.default, backend => U.job('ui.model.backend', {scope: 'global', backend}, {label: '更新全局后端'})));
     c.append(U.segments('主人私聊', [['default', '跟随全局'], ...backendOptions], data.backend.private, backend => U.job('ui.model.backend', {scope: 'private', backend}, {label: '更新私聊后端'})));

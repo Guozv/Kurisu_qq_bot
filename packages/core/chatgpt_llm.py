@@ -266,8 +266,11 @@ class ChatGPTLLMClient:
     async def _request(
         self, messages, *, tools=None, tool_choice=None, model=None,
         web_search: bool = False, reasoning_effort=None,
-        include_web_sources: bool = False,
+        include_web_sources: bool = False, timeout_seconds=90,
     ):
+        from packages.core.search_evidence import remaining
+        if timeout_seconds <= 0:
+            raise TimeoutError("GPT turn deadline exhausted")
         if reasoning_effort is not None and reasoning_effort not in {
             "none", "minimal", "low", "medium", "high", "xhigh", "max",
         }:
@@ -302,7 +305,7 @@ class ChatGPTLLMClient:
             for attempt in range(len(_CONNECT_BACKOFF) + 1):
                 try:
                     async with httpx.AsyncClient(
-                        timeout=httpx.Timeout(90, connect=8),
+                        timeout=httpx.Timeout(max(.001, remaining(timeout_seconds)), connect=min(8, max(.001, remaining(timeout_seconds)))),
                         trust_env=False,
                         follow_redirects=False,
                         transport=self.transport or httpx.AsyncHTTPTransport(retries=2, trust_env=False),
@@ -375,7 +378,7 @@ class ChatGPTLLMClient:
         thinking: str | None = None,
         reasoning_effort=None,
         web_search: bool = False,
-        include_web_sources: bool = False,
+        include_web_sources: bool = False, timeout_seconds=90,
     ):
         return await self._request(
             messages,
@@ -384,5 +387,5 @@ class ChatGPTLLMClient:
             model=model,
             web_search=web_search,
             reasoning_effort=reasoning_effort,
-            include_web_sources=include_web_sources,
+            include_web_sources=include_web_sources, timeout_seconds=timeout_seconds,
         )

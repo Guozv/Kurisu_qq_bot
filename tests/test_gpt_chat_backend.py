@@ -227,12 +227,12 @@ def test_web_metadata_prioritizes_citations_and_ignores_malformed_optional_field
     assert parsed["web_sources"][1]["url"] == "https://example.org/opened"
 
 
-@pytest.mark.parametrize("effort", ["high", "medium", "low", "provider_default"])
+@pytest.mark.parametrize("effort", ["max", "xhigh", "high", "medium", "low", "provider_default"])
 async def test_gpt_reply_reasoning_setting_reaches_every_tool_round_and_final_fallback(tmp_path, effort):
     env = _setup_router(
         tmp_path,
         gpt_sse=[
-            *[_completed_sse(tool_calls=[(f"lookup_{i}", "hltv_veto", {})]) for i in range(3)],
+            *[_completed_sse(tool_calls=[(f"lookup_{i}", "hltv_veto", {})]) for i in range(6)],
             _completed_sse("目前只能确认这些信息。"),
         ],
     )
@@ -250,14 +250,14 @@ async def test_gpt_reply_reasoning_setting_reaches_every_tool_round_and_final_fa
         ConversationScope(800, "group", 101), 202, "乙", "查一下选图结果", backend="gpt",
     )
     assert result == "目前只能确认这些信息。"
-    assert len(env.gpt_requests) == 4
+    assert len(env.gpt_requests) == 7
     for request in env.gpt_requests:
         if effort == "provider_default":
             assert "reasoning" not in request
         else:
             assert request["reasoning"] == {"effort": effort}
     assert "tools" not in env.gpt_requests[-1]
-    assert env.router.chat.hltv_mcp.call.await_count == 3
+    assert env.router.chat.hltv_mcp.call.await_count == 6
 
 
 @pytest.mark.parametrize("problem", ["http_401", "http_429", "incomplete", "revoked", "disconnected"])

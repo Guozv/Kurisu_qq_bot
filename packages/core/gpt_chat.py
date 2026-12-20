@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -319,6 +320,8 @@ async def run_gpt_chat(
         if scope.kind == "private"
         else group_system_prompt(chat.settings, image_turn=group_images)
     )
+    if not auto_reply:
+        system_prompt += "\n认真提问先给明确结论，再按问题需要说明依据、条件和限制；复杂问题不要为了凑短句而省略关键步骤。不确定时核实或明确说明，不用段子代替答案。"
     request_messages = [{"role": "system", "content": system_prompt}]
     request_messages.extend(
         _build_memory_messages(scope, group_view, summary, effective, rendered_history)
@@ -451,20 +454,28 @@ async def run_gpt_chat(
     loop_messages = list(request_messages)
     answer = ""
     used_hltv = []
-    effort = chat.settings.chatgpt_chat_reasoning_effort
+    from packages.core.reasoning_policy import policy
+    from packages.core.search_evidence import remaining
+    limits = policy(chat.settings, chat.db)
+    effort = limits['automatic' if auto_reply else 'direct']
+    request_seconds = 90 if auto_reply else limits['seconds']
     reasoning_effort = None if effort == "provider_default" else effort
-    for _ in range(3):
+    for _ in range(3 if auto_reply else 6):
+        final_only = not auto_reply and remaining(request_seconds) <= 45
         still_authorized = authorize_tools is None or bool(authorize_tools())
-        turn_web = allow_web_search and still_authorized
+        turn_web = allow_web_search and still_authorized and not final_only
         turn_tools = list(hltv_tools) if still_authorized else []
         if webpage.available:
             turn_tools.append(READ_WEBPAGE)
+        if final_only:
+            turn_tools = []
         reply_msg = await chat.gpt_llm.complete_message(
             loop_messages,
             tools=turn_tools,
             tool_choice="auto" if turn_tools else None,
             web_search=turn_web,
             reasoning_effort=reasoning_effort,
+            timeout_seconds=remaining(request_seconds),
         )
         tool_calls = reply_msg.get("tool_calls") or []
         if not tool_calls:
@@ -481,14 +492,21 @@ async def run_gpt_chat(
                 args = {}
             if not (authorize_tools is None or authorize_tools()):
                 tool_output = "工具权限已失效。"
+            elif not auto_reply and remaining(request_seconds,45) <= 0:
+                tool_output = "本轮研究时间已用完，请依据已有结果完成回答，不要猜测缺失事实。"
             elif fn_name == "read_webpage":
-                tool_output = json.dumps(await webpage.call(args), ensure_ascii=False)
+                try:
+                    async with asyncio.timeout(None if auto_reply else remaining(request_seconds,45)):
+                        tool_output = json.dumps(await webpage.call(args), ensure_ascii=False)
+                except TimeoutError:
+                    tool_output = "链接读取超时，请依据已有结果完成回答。"
             elif fn_name not in allowed_tool_names:
                 tool_output = f"不允许调用工具：{fn_name}"
             else:
                 gid = scope.target_id if (scope.kind == "group" and fn_name in GROUP_TOOLS) else None
                 try:
-                    raw_res = await chat.hltv_mcp.call(fn_name, args, group_id=gid)
+                    async with asyncio.timeout(None if auto_reply else remaining(request_seconds,45)):
+                        raw_res = await chat.hltv_mcp.call(fn_name, args, group_id=gid)
                     used_hltv.append(fn_name)
                     tool_output = _format_tool_result(raw_res)
                 except Exception as exc:
@@ -503,6 +521,7 @@ async def run_gpt_chat(
     else:
         final_msg = await chat.gpt_llm.complete_message(
             loop_messages, web_search=False, reasoning_effort=reasoning_effort,
+            timeout_seconds=remaining(request_seconds),
         )
         answer = (final_msg.get("content") or "").strip()
 

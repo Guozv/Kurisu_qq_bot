@@ -50,6 +50,7 @@ OPERATIONS = {
     "ui.reminder.complete": ({"reminder"}, set(), False),
     "ui.reminder.delete": ({"reminder"}, set(), True),
     "ui.model.backend": ({"scope", "backend"}, set(), False),
+    "ui.model.reasoning": ({"direct", "automatic", "seconds"}, set(), False),
     "ui.model.select": ({"model"}, set(), False),
     "ui.web.enabled": ({"enabled"}, set(), False),
     "ui.web.new": (set(), set(), True),
@@ -540,6 +541,7 @@ class WorkspaceStore:
 
     def global_view(self):
         from packages.core.admin_management import FEATURES
+        from packages.core.reasoning_policy import policy
 
         flags = self.flags()
         with closing(self.db.connect()) as conn:
@@ -580,6 +582,7 @@ class WorkspaceStore:
         for item in blocks:
             item["name"] = member_names.get(item["user_id"], "")
         return {
+            "reasoning": policy(self.settings, self.db),
             "owner_id": str(self.settings.owner_qq),
             "sticker_collection": bool(self.db.get_state("sticker_collect_global", str(self.bot), "default")),
             "web_requests": self.db.get_state(
@@ -998,6 +1001,10 @@ async def execute(app, action, params, operation_id):
         else:
             app.chat.backends.set_private(None if backend == "default" else backend)
         return {"message": "聊天后端已更新。", "data": store.global_view()["backend"]}
+    elif action == "ui.model.reasoning":
+        from packages.core.reasoning_policy import save
+
+        return {"message": "GPT 推理设置已保存。", "data": save(app.settings, app.db, params)}
     elif action == "ui.model.select":
         selected = checked_text(params["model"], 120)
         client = app.chat.gpt_llm

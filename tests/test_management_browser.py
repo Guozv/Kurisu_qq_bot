@@ -261,6 +261,12 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             assert router.bili.get(job_id)["state"] == "cancelled"
             page.get_by_role("link", name="全局管理", exact=True).click()
             page.get_by_role("link", name="模型与私聊", exact=True).click()
+            page.get_by_label('私聊与明确提问',exact=True).select_option('max')
+            page.get_by_role('button',name='保存推理设置',exact=True).click()
+            playwright.expect(page.get_by_label('私聊与明确提问',exact=True)).to_have_value('max')
+            playwright.expect(page.get_by_label('主动接话',exact=True)).to_have_value('high')
+            assert db.get_state('gpt_reasoning',str(settings.bot_qq))['seconds']==300
+
             page.locator(".entity-row").filter(has_text="测试模型 B").get_by_role(
                 "button", name="使用这个模型"
             ).click()

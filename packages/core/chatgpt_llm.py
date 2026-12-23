@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 
 import httpx
 
@@ -13,8 +14,22 @@ from packages.core.chatgpt_login import API, ChatGPTLogin, LoginError
 from packages.core.llm import LLMUnavailable
 
 logger = logging.getLogger(__name__)
-_CONNECT_BACKOFF = (0.25, 0.5, 1.0)
+_CONNECT_BACKOFF = (1.0, 2.0, 4.0, 8.0, 12.0)
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+
+def _connection_diagnostic(exc):
+    """Report safe cause types/errno without request URLs, headers or bodies."""
+    parts, seen = [], set()
+    while exc is not None and id(exc) not in seen and len(parts) < 6:
+        seen.add(id(exc))
+        detail = type(exc).__name__
+        errno = getattr(exc, "errno", None)
+        if isinstance(errno, int):
+            detail += f"(errno={errno})"
+        parts.append(detail)
+        exc = exc.__cause__ or exc.__context__
+    return " <- ".join(parts)
 
 
 def _to_responses_input(messages):
@@ -263,12 +278,32 @@ class ChatGPTLLMClient:
             pass
         return default_model
 
-    async def _request(
+    async def _request(self, messages, *, timeout_seconds=90, **kwargs):
+        from packages.core.search_evidence import remaining
+        # One wall-clock budget covers authorization, all attempts and backoff,
+        # including callers outside Router's turn_deadline context.
+        budget = remaining(timeout_seconds)
+        if budget <= 0:
+            raise TimeoutError("GPT turn deadline exhausted")
+        try:
+            async with asyncio.timeout(budget):
+                return await self._request_with_budget(
+                    messages, timeout_seconds=budget, **kwargs
+                )
+        except TimeoutError:
+            raise LLMUnavailable("ChatGPT 连接或响应超时，请稍后再试。") from None
+
+    async def _request_with_budget(
         self, messages, *, tools=None, tool_choice=None, model=None,
         web_search: bool = False, reasoning_effort=None,
         include_web_sources: bool = False, timeout_seconds=90,
     ):
         from packages.core.search_evidence import remaining
+        deadline = time.monotonic() + timeout_seconds
+
+        def budget():
+            return max(.001, min(remaining(timeout_seconds), deadline - time.monotonic()))
+
         if timeout_seconds <= 0:
             raise TimeoutError("GPT turn deadline exhausted")
         if reasoning_effort is not None and reasoning_effort not in {
@@ -301,14 +336,15 @@ class ChatGPTLLMClient:
             body["tools"] = converted_tools
             if tools and converted_choice:
                 body["tool_choice"] = converted_choice
+        stream_failures = 0
         try:
             for attempt in range(len(_CONNECT_BACKOFF) + 1):
                 try:
                     async with httpx.AsyncClient(
-                        timeout=httpx.Timeout(max(.001, remaining(timeout_seconds)), connect=min(8, max(.001, remaining(timeout_seconds)))),
+                        timeout=httpx.Timeout(budget(), connect=min(8, budget())),
                         trust_env=False,
                         follow_redirects=False,
-                        transport=self.transport or httpx.AsyncHTTPTransport(retries=2, trust_env=False),
+                        transport=self.transport or httpx.AsyncHTTPTransport(retries=0, trust_env=False),
                     ) as client:
                         async with client.stream(
                             "POST",
@@ -333,14 +369,18 @@ class ChatGPTLLMClient:
                             result = await _completed_chat(response)
                     break
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError) as exc:
-                    if attempt >= len(_CONNECT_BACKOFF):
+                    if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
+                        stream_failures += 1
+                    # Keep the existing stream-recovery cap: extending the connect
+                    # window must not multiply already-started model generations.
+                    if attempt >= len(_CONNECT_BACKOFF) or stream_failures > 3:
                         raise
                     logger.warning(
                         "ChatGPT responses transient %s (attempt %d/%d): %s",
                         type(exc).__name__,
                         attempt + 1,
                         len(_CONNECT_BACKOFF) + 1,
-                        str(exc)[:160],
+                        _connection_diagnostic(exc),
                     )
                     if not self.login.current(access.revision):
                         raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。") from None
@@ -348,7 +388,7 @@ class ChatGPTLLMClient:
         except LLMUnavailable:
             raise
         except (httpx.HTTPError, TimeoutError, OSError, ValueError, TypeError, KeyError) as exc:
-            logger.warning("ChatGPT responses request failed: %s: %s", type(exc).__name__, str(exc)[:160])
+            logger.warning("ChatGPT responses request failed: %s: %s", type(exc).__name__, _connection_diagnostic(exc))
             raise LLMUnavailable(f"ChatGPT 服务暂时不可用（{type(exc).__name__}）。") from None
         if not self.login.current(access.revision):
             raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")

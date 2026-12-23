@@ -1054,3 +1054,54 @@ async def test_chatgpt_llm_stream_drop_retries_and_exhaustion(tmp_path, monkeypa
         await client_rt.complete([{"role": "user", "content": "hi"}])
     assert "ReadTimeout" in str(rt_exc.value)
     assert rt_attempts["count"] == 1
+
+
+async def test_chatgpt_connection_recovery_has_longer_window(tmp_path, monkeypatch):
+    import packages.core.chatgpt_llm as module
+    delays = []
+    async def sleep(delay):
+        delays.append(delay)
+    monkeypatch.setattr(module.asyncio, 'sleep', sleep)
+    attempts = 0
+    def handler(req):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 5:
+            raise httpx.ConnectError('temporary TLS failure', request=req)
+        return _completed_sse('恢复成功')
+    client, _ = _make_gpt_client(tmp_path, handler)
+    assert await client.complete([{'role': 'user', 'content': 'hi'}]) == '恢复成功'
+    assert attempts == 6
+    assert delays == [1, 2, 4, 8, 12]
+
+
+async def test_chatgpt_retry_backoff_cannot_outlive_total_budget(tmp_path):
+    attempts = 0
+    def handler(req):
+        nonlocal attempts
+        attempts += 1
+        raise httpx.ConnectError('temporary failure', request=req)
+    client, _ = _make_gpt_client(tmp_path, handler)
+    with pytest.raises(LLMUnavailable, match='超时'):
+        await client.complete_message([{'role': 'user', 'content': 'hi'}], timeout_seconds=.05)
+    assert attempts == 1
+
+
+async def test_chatgpt_slow_stream_has_wall_clock_deadline(tmp_path):
+    import asyncio
+    class SlowStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                yield b': heartbeat\n\n'
+                await asyncio.sleep(.01)
+    client, _ = _make_gpt_client(tmp_path, lambda req: httpx.Response(200, stream=SlowStream()))
+    with pytest.raises(LLMUnavailable, match='超时'):
+        await client.complete_message([{'role': 'user', 'content': 'hi'}], timeout_seconds=.05)
+
+
+def test_chatgpt_connection_diagnostic_does_not_expose_exception_text():
+    from packages.core.chatgpt_llm import _connection_diagnostic
+    inner = OSError(101, 'secret URL and bearer token')
+    outer = httpx.ConnectError('private request body')
+    outer.__cause__ = inner
+    assert _connection_diagnostic(outer) == 'ConnectError <- OSError(errno=101)'

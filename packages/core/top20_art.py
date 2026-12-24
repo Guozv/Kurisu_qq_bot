@@ -37,7 +37,7 @@ def decode(raw):
     w, h = photo.size
     if min(w, h) < 450 or w * h > 16000000 or photo.format not in ("PNG", "JPEG", "WEBP", "AVIF"):
         raise ValueError("invalid image")
-    return photo.convert("RGB")
+    return ImageOps.exif_transpose(photo).convert("RGB")
 
 
 async def inspect_card(gpt, raw, entry):

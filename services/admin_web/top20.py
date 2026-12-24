@@ -1,11 +1,15 @@
 """Authenticated Top 20 poster archive."""
 
+import asyncio
 import json
 from contextlib import closing
-from fastapi import Depends, HTTPException, Response
+from pathlib import Path
+from fastapi import Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from packages.core.cs_top20 import CsTop20Service
 from packages.core import top20_posters as cards
+
+MAX_BACKGROUND_BYTES = 12 * 1024 * 1024
 
 
 class Action(BaseModel):
@@ -18,6 +22,12 @@ class Action(BaseModel):
     alias: str = Field("", max_length=10)
     comment: str = Field("", max_length=40)
     kind: str = ""
+
+
+def _broadcast_groups(service, c) -> list[int]:
+    allowed = service._allowed_groups(c)
+    rows = c.execute("SELECT group_id FROM cs_top20_subscriptions ORDER BY group_id").fetchall()
+    return [r[0] for r in rows if r[0] in allowed and cards.enabled(c, r[0])]
 
 
 def install(app, settings, db, auth):
@@ -37,11 +47,15 @@ def install(app, settings, db, auth):
             return dict(
                 auto=cards.enabled(c, "auto"),
                 group=cards.enabled(c, group),
+                broadcast_groups=_broadcast_groups(service, c),
+                prompt=cards.art.PROMPT,
+                prompt_version=cards.art.VERSION,
+                has_api_key=(Path(settings.chatgpt_search_dir) / "top20-image.key").is_file(),
                 entries=[{**dict(r), "info": json.loads(r["info"] or "{}")} for r in rows],
             )
 
     @app.get(path + "/{year}/{rank}/{kind}", dependencies=deps)
-    def picture(year: int, rank: int, kind: str):
+    def picture(year: int, rank: int, kind: str, download: bool = False):
         if kind not in ("original", "fan"):
             raise HTTPException(404)
         with closing(db.connect()) as c:
@@ -53,11 +67,13 @@ def install(app, settings, db, auth):
         from PIL import Image
         from io import BytesIO
 
-        return Response(
-            row[0],
-            media_type=Image.open(BytesIO(row[0])).get_format_mimetype(),
-            headers={"Cache-Control": "private, no-store"},
-        )
+        im = Image.open(BytesIO(row[0]))
+        mime = im.get_format_mimetype()
+        headers = {"Cache-Control": "private, no-store"}
+        if download:
+            ext = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "AVIF": "avif"}.get(im.format, "bin")
+            headers["Content-Disposition"] = f'attachment; filename="hltv-top20-{year}-{rank}-{kind}.{ext}"'
+        return Response(row[0], media_type=mime, headers=headers)
 
     @app.post(path, dependencies=deps)
     def update(op: Action):
@@ -86,6 +102,18 @@ def install(app, settings, db, auth):
             if op.action == "send":
                 if not cards.queue(service, c, *pair, op.group, op.kind, manual=True):
                     raise HTTPException(409, "请检查海报和本群订阅开关")
+            elif op.action == "broadcast":
+                if op.kind not in ("", "fan") or not row or not row["fan"]:
+                    raise HTTPException(400, "请先生成偷谱榜海报")
+                if not service._enabled(c):
+                    raise HTTPException(409, "CS 赛事功能总开关已关闭")
+                targets = _broadcast_groups(service, c)
+                if not targets:
+                    raise HTTPException(409, "当前没有已订阅且开启海报的群")
+                queued = [gid for gid in targets if cards.queue(service, c, *pair, gid, "fan", manual=True)]
+                if not queued:
+                    raise HTTPException(409, "请检查海报和订阅群开关")
+                return {"ok": True, "queued": len(queued), "groups": queued}
             elif op.action == "retry":
                 if row and row["state"] in ("fetch", "manual"):
                     raise HTTPException(409, "任务正在进行")
@@ -109,4 +137,66 @@ def install(app, settings, db, auth):
                     (json.dumps(info, ensure_ascii=False), image, *pair, op.version),
                 ).rowcount:
                     raise HTTPException(409, "海报已更新，请刷新")
+                c.execute(
+                    """UPDATE top20_sends SET version=?
+                    WHERE year=? AND rank=? AND kind='fan' AND manual=0 AND version=?
+                      AND key IN (SELECT dedupe_key FROM outbox WHERE status='pending')""",
+                    (op.version + 1, *pair, op.version),
+                )
         return {"ok": True}
+
+    @app.post(path + "/{year}/{rank}/background", dependencies=deps)
+    async def upload_background(year: int, rank: int, group: int, request: Request, version: int = 0):
+        if not (2000 <= year <= 2100 and 1 <= rank <= 20):
+            raise HTTPException(422, "年份或名次无效")
+        pair = (year, rank)
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > MAX_BACKGROUND_BYTES:
+                raise HTTPException(413, "图片不能超过 12 MiB。")
+        if not raw:
+            raise HTTPException(400, "请选择要上传的底图文件。")
+        with closing(db.connect()) as c:
+            if group not in service._allowed_groups(c):
+                raise HTTPException(403, "群未授权")
+            if not c.execute("SELECT 1 FROM cs_top20_entries WHERE year=? AND rank=?", pair).fetchone():
+                raise HTTPException(404, "无此排名")
+            row = c.execute("SELECT * FROM top20_cards WHERE year=? AND rank=?", pair).fetchone()
+            if not row or not row["original"]:
+                raise HTTPException(409, "请先抓取 HLTV 官方原图")
+            if version != row["version"]:
+                raise HTTPException(409, "海报已更新，请刷新")
+            if row["state"] in ("generate", "manual") and row["due"] > service.clock():
+                raise HTTPException(409, "正在生图，请稍后上传")
+            info = json.loads(row["info"] or "{}")
+            if (
+                info.get("layout") != "left65"
+                or not isinstance(info.get("alias"), str)
+                or not info["alias"].strip()
+                or not isinstance(info.get("comment"), str)
+                or not info["comment"].strip()
+            ):
+                raise HTTPException(422, "该官方图版式暂不支持自动合成，或缺少外号与点评")
+            original = row["original"]
+        from PIL import Image
+
+        try:
+            background = await asyncio.to_thread(lambda: cards.art.jpeg(cards.art.decode(bytes(raw))))
+        except (OSError, ValueError, Image.DecompressionBombError):
+            raise HTTPException(
+                422, "请选择有效的 PNG、JPEG、WebP 或 AVIF 图片（边长不少于 450px，不超过 1600 万像素）。"
+            ) from None
+        try:
+            fan = await asyncio.to_thread(cards.art.compose, background, info, original)
+        except ValueError:
+            raise HTTPException(422, "该官方图版式暂不支持自动合成") from None
+        with db.transaction() as c:
+            if not c.execute(
+                """UPDATE top20_cards SET art=?,fan=?,model='manual-upload',prompt_version=?,
+                version=version+1,state='preview',error='',attempts=0,due=0
+                WHERE year=? AND rank=? AND version=?""",
+                (background, fan, cards.art.VERSION, *pair, version),
+            ).rowcount:
+                raise HTTPException(409, "海报已更新，请刷新")
+        return {"ok": True, "version": version + 1, "state": "preview"}

@@ -384,3 +384,247 @@ def test_official_pixels_preserved_and_unknown_layout_rejected():
     assert result.getpixel((950,230))==(0,128,0)
     with pytest.raises(ValueError):
         compose(bg.getvalue(),dict(info,layout='other'),p.getvalue())
+
+
+async def test_manual_gemini_background_upload_preview_edit_and_explicit_send(tmp_path):
+    from services.admin_web.server import create_app, AdminConfig
+    from services.admin_web.auth import password_hash
+    from packages.core import top20_art as art, top20_posters as cards
+    from PIL import Image
+    import io, time
+
+    now = time.time()
+    env = _make_env(
+        tmp_path,
+        clock_now=now,
+        rss_items=[('Top 20 players of 2026: bar (19)', 'https://www.hltv.org/news/47001/top-20-players-of-2026-bar-19', now)],
+    )
+    env.settings.chatgpt_search_dir = tmp_path
+    svc = env.router.cs.top20
+    svc.subscribe(101)
+    svc.subscribe(102)
+    assert await svc.tick() == 'delivered'
+
+    orig_buf = io.BytesIO()
+    Image.new('RGB', (1200, 1350), 'gold').save(orig_buf, 'PNG')
+    orig_raw = orig_buf.getvalue()
+
+    # Create an EXIF-oriented JPEG (Orientation=6: 90 deg CW display) to verify exif_transpose
+    exif_src = Image.new('RGB', (1024, 1024), (20, 20, 20))
+    # Paint the stored top band green so 90 deg CW transpose moves it to the right half (x > 512)
+    exif_src.paste((0, 128, 0), (0, 0, 1024, 512))
+    exif = Image.Exif()
+    exif[274] = 6  # Orientation = Rotate 90 CW
+    bg_buf = io.BytesIO()
+    exif_src.save(bg_buf, 'JPEG', quality=95, exif=exif.tobytes())
+    bg_raw = bg_buf.getvalue()
+
+    small_buf = io.BytesIO()
+    Image.new('RGB', (100, 100), 'green').save(small_buf, 'PNG')
+
+    info = {'year': 2026, 'rank': 19, 'player': 'bar', 'layout': 'left65', 'alias': '偷分王', 'comment': '测试短评'}
+    env.db.set_state('top20_cards', 'auto', True)
+    with env.db.transaction() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO top20_cards(year,rank,original,info,state,version) VALUES(2026,19,?,?,'config',1)",
+            (orig_raw, json.dumps(info, ensure_ascii=False)),
+        )
+        # Mark announcements & originals as sent and create active 24h targets for BOTH groups.
+        for gid in (101, 102):
+            c.execute("UPDATE outbox SET status='sent' WHERE dedupe_key=?", (f'cs:top20:2026:19:group:{gid}',))
+            env.db.enqueue(f'cs:top20:2026:19:group:{gid}:original', 'group', gid, f'cs:top20:2026:19:group:{gid}:original', now + 3600, c, message_format='image')
+            c.execute("UPDATE outbox SET status='sent' WHERE dedupe_key=?", (f'cs:top20:2026:19:group:{gid}:original',))
+            c.execute("INSERT OR IGNORE INTO top20_targets SELECT 2026,19,group_id,created_at,? FROM cs_top20_subscriptions WHERE group_id=?", (now + 3600, gid))
+
+    origin = 'https://admin.example'
+    app = create_app(tmp_path, AdminConfig(origin, password_hash('synthetic-admin-password')), settings=env.settings)
+    base = '/api/workspace/top20-posters'
+    upload_url = base + '/2026/19/background?group=101&version=1'
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+        assert (await client.post(upload_url, content=bg_raw, headers={'Origin': origin, 'Content-Type': 'image/jpeg'})).status_code == 401
+        login = await client.post('/api/login', json={'password': 'synthetic-admin-password'}, headers={'Origin': origin})
+        auth = {'Origin': origin, 'X-CSRF-Token': login.json()['csrf_token']}
+
+        meta = (await client.get(base + '?group=101')).json()
+        assert meta['prompt'] == art.PROMPT
+        assert meta['prompt_version'] == art.VERSION
+        assert meta['has_api_key'] is False
+        assert meta['broadcast_groups'] == [101, 102]
+
+        # Download endpoint returns matching extension via Content-Disposition
+        dl = await client.get(base + '/2026/19/original?download=1')
+        assert dl.status_code == 200
+        assert 'filename="hltv-top20-2026-19-original.png"' in dl.headers.get('content-disposition', '')
+        assert dl.content == orig_raw
+
+        (tmp_path / 'top20-image.key').write_text('dummy-key')
+        assert (await client.get(base + '?group=101')).json()['has_api_key'] is True
+        (tmp_path / 'top20-image.key').unlink()
+
+        assert (await client.post(upload_url, content=bg_raw, headers={'Origin': origin, 'Content-Type': 'image/jpeg'})).status_code == 403
+        assert (await client.post(upload_url, content=bg_raw, headers={'Origin': 'https://evil.example', 'X-CSRF-Token': auth['X-CSRF-Token'], 'Content-Type': 'image/jpeg'})).status_code == 403
+        assert (await client.post(base + '/2026/19/background?group=999&version=1', content=bg_raw, headers={**auth, 'Content-Type': 'image/jpeg'})).status_code == 403
+        assert (await client.post(upload_url, content=b'not-an-image', headers={**auth, 'Content-Type': 'image/png'})).status_code == 422
+        assert (await client.post(upload_url, content=small_buf.getvalue(), headers={**auth, 'Content-Type': 'image/png'})).status_code == 422
+        assert (await client.post(base + '/2026/19/background?group=101&version=99', content=bg_raw, headers={**auth, 'Content-Type': 'image/jpeg'})).status_code == 409
+
+        # Missing official card rejected
+        with env.db.transaction() as c:
+            c.execute("INSERT INTO cs_top20_entries VALUES(2026,18,2,'baz','','',0,'',0)")
+        assert (await client.post(base + '/2026/18/background?group=101&version=0', content=bg_raw, headers={**auth, 'Content-Type': 'image/jpeg'})).status_code == 409
+
+        # Unknown layout rejected
+        with env.db.transaction() as c:
+            c.execute("INSERT INTO top20_cards(year,rank,original,info,state,version) VALUES(2026,18,?,?,'config',0)",
+                      (orig_raw, json.dumps({**info, 'rank': 18, 'player': 'baz', 'layout': 'other'})))
+        assert (await client.post(base + '/2026/18/background?group=101&version=0', content=bg_raw, headers={**auth, 'Content-Type': 'image/jpeg'})).status_code == 422
+
+        # Valid upload saves as preview and does NOT auto-dispatch even with auto=True and active targets
+        ok = await client.post(upload_url, content=bg_raw, headers={**auth, 'Content-Type': 'image/jpeg'})
+        assert ok.status_code == 200 and ok.json() == {'ok': True, 'version': 2, 'state': 'preview'}
+
+        with env.db.connect() as c:
+            card = c.execute("SELECT state,model,prompt_version,version,fan FROM top20_cards WHERE year=2026 AND rank=19").fetchone()
+            assert (card['state'], card['model'], card['prompt_version'], card['version']) == ('preview', 'manual-upload', art.VERSION, 2)
+            assert c.execute("SELECT count(*) FROM outbox WHERE dedupe_key LIKE '%:fan%'").fetchone()[0] == 0
+            assert c.execute("SELECT count(*) FROM top20_sends WHERE kind='fan'").fetchone()[0] == 0
+
+        # Background tick must NEVER auto-dispatch a preview card (with or without API key)
+        await cards.tick(svc, None)
+        (tmp_path / 'top20-image.key').write_text('dummy-key')
+        await cards.tick(svc, None)
+        (tmp_path / 'top20-image.key').unlink()
+        with env.db.connect() as c:
+            assert c.execute("SELECT state FROM top20_cards WHERE year=2026 AND rank=19").fetchone()[0] == 'preview'
+            assert c.execute("SELECT count(*) FROM outbox WHERE dedupe_key LIKE '%:fan%'").fetchone()[0] == 0
+            assert c.execute("SELECT count(*) FROM top20_sends WHERE kind='fan'").fetchone()[0] == 0
+
+        # Verify EXIF orientation was applied (right side is green, left panel/rank preserve original pixels)
+        composed = art.decode((await client.get(base + '/2026/19/fan')).content)
+        original = art.decode(orig_raw)
+        assert composed.crop((50, 85, 767, 1260)).tobytes() == original.crop((50, 85, 767, 1260)).tobytes()
+        assert composed.crop((858, 1020, 1275, 1165)).tobytes() == original.crop((783, 1020, 1200, 1165)).tobytes()
+        r, g, b = composed.getpixel((1050, 230))
+        assert abs(r - 0) <= 10 and abs(g - 128) <= 10 and abs(b - 0) <= 10
+
+        # Subsequent caption edit re-composes without re-uploading, stays preview, does not auto-broadcast
+        edit = await client.post(base, json={'group': 101, 'year': 2026, 'rank': 19, 'version': 2, 'action': 'edit', 'alias': '新外号', 'comment': '新点评'}, headers=auth)
+        assert edit.status_code == 200
+        await cards.tick(svc, None)
+        with env.db.connect() as c:
+            assert c.execute("SELECT state,version FROM top20_cards WHERE year=2026 AND rank=19").fetchone()[:] == ('preview', 3)
+            assert c.execute("SELECT count(*) FROM outbox WHERE dedupe_key LIKE '%:fan%'").fetchone()[0] == 0
+
+        # Manual single-group send delivers ONLY to group 101 even when auto=False and state='preview'
+        env.db.set_state('top20_cards', 'auto', False)
+        send = await client.post(base, json={'group': 101, 'year': 2026, 'rank': 19, 'version': 3, 'action': 'send', 'kind': 'fan'}, headers=auth)
+        assert send.status_code == 200
+        with env.db.connect() as c:
+            fan_rows = c.execute("SELECT target_id FROM outbox WHERE dedupe_key LIKE '%:fan%'").fetchall()
+            assert [r[0] for r in fan_rows] == [101]
+        await env.dispatcher.tick()
+        if env.dispatcher.media_task:
+            await env.dispatcher.media_task
+        assert len(env.sent) == 1 and env.sent[0][1]['group_id'] == 101
+
+        # Explicit broadcast queues both enabled subscribed groups
+        bc = await client.post(base, json={'group': 101, 'year': 2026, 'rank': 19, 'version': 3, 'action': 'broadcast', 'kind': 'fan'}, headers=auth)
+        assert bc.status_code == 200 and bc.json() == {'ok': True, 'queued': 2, 'groups': [101, 102]}
+        for _ in range(2):
+            await env.dispatcher.tick()
+            if env.dispatcher.media_task:
+                await env.dispatcher.media_task
+        assert sorted(s[1]['group_id'] for s in env.sent) == [101, 101, 102]
+
+        # Disabling group 102 posters restricts broadcast_groups and broadcast target list
+        env.db.set_state('top20_cards', '102', False)
+        assert (await client.get(base + '?group=101')).json()['broadcast_groups'] == [101]
+        bc2 = await client.post(base, json={'group': 101, 'year': 2026, 'rank': 19, 'version': 3, 'action': 'broadcast', 'kind': 'fan'}, headers=auth)
+        assert bc2.status_code == 200 and bc2.json() == {'ok': True, 'queued': 1, 'groups': [101]}
+
+
+async def test_missing_key_race_guard_and_pending_auto_send_edit_sync(tmp_path):
+    from services.admin_web.server import create_app, AdminConfig
+    from services.admin_web.auth import password_hash
+    from packages.core import top20_posters as cards
+    from PIL import Image
+    import io, time
+
+    now = time.time()
+    env = _make_env(
+        tmp_path,
+        clock_now=now,
+        rss_items=[('Top 20 players of 2026: baz (17)', 'https://www.hltv.org/news/47002/top-20-players-of-2026-baz-17', now)],
+    )
+    env.settings.chatgpt_search_dir = tmp_path
+    svc = env.router.cs.top20
+    svc.subscribe(101)
+    assert await svc.tick() == 'delivered'
+
+    orig_buf = io.BytesIO()
+    Image.new('RGB', (1200, 1350), 'gold').save(orig_buf, 'PNG')
+    orig_raw = orig_buf.getvalue()
+    bg_buf = io.BytesIO()
+    Image.new('RGB', (1024, 1024), 'green').save(bg_buf, 'PNG')
+    bg_raw = bg_buf.getvalue()
+    info = {'year': 2026, 'rank': 17, 'player': 'baz', 'layout': 'left65', 'alias': '初版', 'comment': '初版点评'}
+
+    # 1. Missing-key tick must NOT overwrite a card whose version advanced concurrently.
+    env.db.set_state('top20_cards', 'auto', True)
+    with env.db.transaction() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO top20_cards(year,rank,original,info,state,version,due) VALUES(2026,17,?,?,'generate',1,0)",
+            (orig_raw, json.dumps(info, ensure_ascii=False)),
+        )
+        c.execute("UPDATE outbox SET status='sent' WHERE dedupe_key='cs:top20:2026:17:group:101'")
+        env.db.enqueue('cs:top20:2026:17:group:101:original', 'group', 101, 'cs:top20:2026:17:group:101:original', now + 3600, c, message_format='image')
+        c.execute("UPDATE outbox SET status='sent' WHERE dedupe_key='cs:top20:2026:17:group:101:original'")
+        c.execute("INSERT OR IGNORE INTO top20_targets SELECT 2026,17,101,created_at,? FROM cs_top20_subscriptions WHERE group_id=101", (now + 3600,))
+
+    # Wrap _allowed_groups inside tick? Easier: simulate concurrent upload via db.enqueue hook or state bump inside dispatch.
+    orig_dispatch = cards.dispatch
+
+    def racing_dispatch(service, c, ts):
+        orig_dispatch(service, c, ts)
+        # Simulate a manual upload committing before tick's missing-key UPDATE runs
+        c.execute("UPDATE top20_cards SET state='preview',version=2,error='' WHERE year=2026 AND rank=17 AND version=1")
+
+    cards.dispatch = racing_dispatch
+    try:
+        await cards.tick(svc, None)
+    finally:
+        cards.dispatch = orig_dispatch
+
+    with env.db.connect() as c:
+        row = c.execute("SELECT state,version FROM top20_cards WHERE year=2026 AND rank=17").fetchone()
+        assert (row['state'], row['version']) == ('preview', 2)
+        assert c.execute("SELECT count(*) FROM outbox WHERE dedupe_key='top20notice:missing-image-key'").fetchone()[0] == 0
+
+    # 2. Quick edit on a ready card with a pending non-manual :fan outbox row updates top20_sends.version.
+    with env.db.transaction() as c:
+        c.execute(
+            "UPDATE top20_cards SET art=?,fan=?,state='ready',version=3,due=0 WHERE year=2026 AND rank=17",
+            (bg_raw, b'old-fan'),
+        )
+        assert cards.queue(svc, c, 2026, 17, 101, 'fan', manual=False) is True
+
+    origin = 'https://admin.example'
+    app = create_app(tmp_path, AdminConfig(origin, password_hash('synthetic-admin-password')), settings=env.settings)
+    base = '/api/workspace/top20-posters'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+        login = await client.post('/api/login', json={'password': 'synthetic-admin-password'}, headers={'Origin': origin})
+        auth = {'Origin': origin, 'X-CSRF-Token': login.json()['csrf_token']}
+        edit = await client.post(base, json={'group': 101, 'year': 2026, 'rank': 17, 'version': 3, 'action': 'edit', 'alias': '改版', 'comment': '新版点评'}, headers=auth)
+        assert edit.status_code == 200
+
+    with env.db.connect() as c:
+        send_row = c.execute("SELECT version FROM top20_sends WHERE year=2026 AND rank=17 AND kind='fan' AND manual=0").fetchone()
+        assert send_row['version'] == 4
+
+    await env.dispatcher.tick()
+    if env.dispatcher.media_task:
+        await env.dispatcher.media_task
+    assert len(env.sent) == 1
+    assert env.sent[0][1]['group_id'] == 101
+    assert env.sent[0][1]['message'][1]['data']['text'].endswith('新版点评')

@@ -815,4 +815,5 @@ h2 {
 
 #sports-route-dialog{width:min(96vw,1250px);max-height:94vh;overflow:auto;background:#17212d;color:#f1f5fc;border:1px solid #8394ad;border-radius:14px;padding:20px}#sports-route-dialog::backdrop{background:#000b}#sports-route-dialog img{display:block;width:100%;max-width:1200px;height:auto}#sports-route-dialog img[hidden]{display:none}.sports-route-list{display:flex;gap:10px;flex-wrap:wrap;margin-top:15px}
 
-.top20-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:16px}.top20-grid img{display:block;width:100%;margin-bottom:12px;border-radius:8px}
+.top20-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:16px}.top20-grid img{display:block;width:100%;height:auto;margin-bottom:12px;border-radius:8px}.top20-grid .control-actions{display:flex;gap:8px;flex-wrap:wrap}
+.top20-manual{margin:16px 0;padding:14px;border:1px solid rgba(255,255,255,.12);border-radius:10px;display:flex;flex-direction:column;gap:10px}.top20-manual h3{margin:0}.top20-manual input[type=file]{max-width:100%;box-sizing:border-box}.top20-prompt{font-size:12px;line-height:1.45;resize:vertical}.top20-dialog-notice{margin:12px 0 0}

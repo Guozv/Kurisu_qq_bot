@@ -90,15 +90,17 @@ function showDashboard() {
 }
 
 async function request(path, options = {}) {
-  const headers = new Headers(options.headers || {});
-  if (options.method && options.method !== "GET" && path !== "/api/login") {
+  const { timeoutMs: customTimeout, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
+  if (fetchOptions.method && fetchOptions.method !== "GET" && path !== "/api/login") {
     headers.set("X-CSRF-Token", csrfToken);
   }
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), path === "/api/login-qr" ? 30000 : 20000);
+  const timeoutMs = customTimeout || (path.includes("/background") ? 60000 : path === "/api/login-qr" ? 30000 : 20000);
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(path, {
-      ...options,
+      ...fetchOptions,
       headers,
       credentials: "same-origin",
       cache: "no-store",
@@ -118,10 +120,16 @@ async function request(path, options = {}) {
         throw new Error("操作验证已过期，请重新登录管理页。");
       if (path.startsWith("/api/login-qr") || path.startsWith("/api/sports/") || path.startsWith("/api/profiles/") || path.startsWith("/api/management/") || path.startsWith("/api/workspace/") || path === "/api/recover-qq") {
         const failure = await response.json().catch(() => ({}));
+        const qrPath = path.startsWith("/api/login-qr") || path === "/api/recover-qq";
+        const fallback = response.status === 413
+          ? "上传内容过大（可能超出服务或反向代理限制）。"
+          : qrPath
+            ? "暂时无法获取二维码，请稍后刷新并查看连接状态。"
+            : "请求处理失败（HTTP " + response.status + "），请稍后重试。";
         const message =
           typeof failure.detail === "string" && failure.detail.length <= 200
             ? failure.detail
-            : "暂时无法获取二维码，请稍后刷新并查看连接状态。";
+            : fallback;
         throw Object.assign(new Error(message), {status: response.status});
       }
       throw new Error("管理服务暂时不可用，请稍后重试。");

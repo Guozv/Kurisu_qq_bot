@@ -43,8 +43,9 @@ def queue(service, c, year, rank, gid, kind, manual=False):
     sub = c.execute("SELECT created_at FROM cs_top20_subscriptions WHERE group_id=?", (gid,)).fetchone()
     if not sub or not enabled(c, gid) or (kind == "fan" and not manual and not enabled(c, "auto")):
         return False
+    where = f"{kind} IS NOT NULL" + (" AND state='ready'" if kind == "fan" and not manual else "")
     card = c.execute(
-        f"SELECT version FROM top20_cards WHERE year=? AND rank=? AND {kind} IS NOT NULL", (year, rank)
+        f"SELECT version FROM top20_cards WHERE year=? AND rank=? AND {where}", (year, rank)
     ).fetchone()
     if not card:
         return False
@@ -68,7 +69,7 @@ def asset(service, row):
         if not service._enabled(c) or gid not in service._allowed_groups(c) or not enabled(c, gid):
             return None
         result = c.execute(
-            """SELECT s.kind,s.manual,CASE WHEN s.kind='original' THEN a.original
+            """SELECT s.kind,s.manual,a.state,CASE WHEN s.kind='original' THEN a.original
             WHEN s.version=a.version THEN a.fan END AS image,a.info
             FROM top20_sends s JOIN top20_cards a USING(year,rank)
             JOIN cs_top20_subscriptions t ON t.group_id=s.gid AND t.created_at=s.subscribed
@@ -78,7 +79,7 @@ def asset(service, row):
         if not result or not result["image"]:
             return None
         if result["kind"] == "fan":
-            if not result["manual"] and not enabled(c, "auto"):
+            if not result["manual"] and (not enabled(c, "auto") or result["state"] != "ready"):
                 return None
             return result["image"], "偷谱榜 · 娱乐二创｜" + json.loads(result["info"])["comment"]
         return result["image"], ""
@@ -147,16 +148,17 @@ async def tick(service, gpt):
             return
         if not keyfile.is_file():
             with service.db.transaction() as c:
-                c.execute(
-                    "UPDATE top20_cards SET state='config',due=0,error='需要配置图片 API' WHERE year=? AND rank=?",
-                    pair,
-                )
-                if service.settings.owner_qq:
+                updated = c.execute(
+                    "UPDATE top20_cards SET state='config',due=0,error='待上传二创底图（或配置图片 API）' "
+                    "WHERE year=? AND rank=? AND version=? AND state IN ('generate','manual')",
+                    (*pair, row["version"]),
+                ).rowcount
+                if updated and service.settings.owner_qq:
                     service.db.enqueue(
                         "top20notice:missing-image-key",
                         "private",
                         service.settings.owner_qq,
-                        "偷谱榜需要独立图片 API 授权。请配置 top20-image.key，官方海报照常推送。",
+                        "偷谱榜未配置独立图片 API：可直接在管理页下载 HLTV 原图并复制提示词，用 Gemini 生成二创底图后上传自动排版；官方海报照常推送。",
                         now + 86400,
                         c,
                     )

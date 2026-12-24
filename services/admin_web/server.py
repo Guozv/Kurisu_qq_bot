@@ -228,6 +228,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
         body_limit = 16384 if request.url.path.startswith(("/api/profiles/","/api/management/")) else 4096
         if request.url.path=="/api/management/uploads":
             body_limit=4*1024*1024
+        if request.url.path.startswith("/api/workspace/top20-posters/") and request.url.path.endswith("/background"):
+            body_limit=12*1024*1024
         if length < 0 or length > body_limit:
             return JSONResponse({"detail": "请求内容过长。"}, 413)
         response = await call_next(request)

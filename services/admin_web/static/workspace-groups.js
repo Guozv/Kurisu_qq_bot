@@ -60,23 +60,32 @@ window.KurisuGroupWorkspace=(()=>{
   }
   async function posters(gid,groupName){
     const d=U.dialog('Top 20 海报 · '+groupName),path='top20-posters';
+    const msg=U.node('p','','workspace-notice top20-dialog-notice');msg.hidden=true;msg.setAttribute('role','status');d.error.before(msg);
+    const say=(text,isError=false)=>{
+      if(isError){d.error.textContent=text||'';msg.textContent='';msg.hidden=true;}
+      else{d.error.textContent='';msg.textContent=text||'';msg.hidden=!text;}
+    };
+    const safeButton=(label,cb,opts)=>U.button(label,async()=>{try{await cb();}catch(e){if(d.element.isConnected)say(e.message,true);else if(authenticated)U.notice(e.message,true);}},opts);
     let selected='';
     async function load(){
       const data=await U.api(path+'?group='+gid);
       if(!d.element.isConnected)return;
       d.body.replaceChildren();
-      const save=async op=>{await U.api(path,{group:Number(gid),...op});await load();};
-      d.body.append(U.toggle('本群接收海报',data.group,value=>save({action:'group',value})),
-        U.toggle('全局 · 认可样张并自动生成偷谱榜',data.auto,value=>save({action:'auto',value})),
-        U.node('p','官方图随文字播报。自动生成需独立图片 API 授权。手动补发仅发往本群。','muted'));
+      const save=async op=>{const res=await U.api(path,{group:Number(gid),...op});await load();return res;};
+      d.body.append(U.toggle('本群接收海报',data.group,async value=>{try{await save({action:'group',value});say('本群海报接收开关已更新。');}catch(e){say(e.message,true);}}),
+        U.toggle('全局 · API 自动生成偷谱榜',data.auto,async value=>{try{await save({action:'auto',value});say('全局 API 自动生图开关已更新。');}catch(e){say(e.message,true);}}),
+        U.node('p','官方图随文字播报。全局自动生图开关仅用于配置独立图片 API 后的全自动生成与广播；手工上传 Gemini 底图只保存预览，不会自动群发。预览并调整文案后，可选择「仅补发本群」或「推送给已订阅群」。','muted'));
       if(!data.entries.length){U.empty(d.body,'尚无排名');return;}
       const select=U.select(d.body,'年度与选手','entry',data.entries.map(r=>[r.year+'-'+r.rank,r.year+'  #'+r.rank+'  '+r.player]),selected||data.entries[0].year+'-'+data.entries[0].rank);
       const panel=U.node('div');d.body.append(panel);
+      const broadcastIds=Array.isArray(data.broadcast_groups)?data.broadcast_groups:[];
+      const groupMap=new Map((U.state.directory?.items||[]).map(item=>[String(item.id),item.name]));
+      const broadcastLabels=broadcastIds.map(id=>{const name=groupMap.get(String(id));return name?name+'（'+id+'）':'群 '+id;});
       const show=()=>{
         selected=select.value;panel.replaceChildren();
         const r=data.entries.find(x=>x.year+'-'+x.rank===selected);if(!r)return;
         const act=op=>save({year:r.year,rank:r.rank,version:r.version||0,...op});
-        const states={ready:'已生成',fetch:'抓取中',manual:'生成中',generate:data.auto?'等待生成':'等待开启自动生成',failed:'处理失败',config:'待配置图片 API'};
+        const states={ready:'已生成',preview:'已合成（仅预览，未自动广播）',archived:'已归档',fetch:'抓取中',manual:'生成中',generate:data.auto?'等待生成':'等待开启自动生成',failed:'处理失败',config:data.has_api_key?'等待生成':'待上传底图（可用 Gemini 生成）'};
         panel.append(U.node('p',[states[r.state]||'尚未抓取',r.error,r.model,r.prompt_version].filter(Boolean).join(' · ')));
         const grid=U.node('div',undefined,'top20-grid');panel.append(grid);
         for(const [kind,title] of [['original','HLTV 官方图'],['fan','偷谱榜 · 娱乐二创']]){
@@ -84,19 +93,72 @@ window.KurisuGroupWorkspace=(()=>{
           if(!r[kind]){U.empty(box,'暂无图片');continue;}
           const img=U.node('img');img.alt=title;img.src='/api/workspace/'+path+'/'+r.year+'/'+r.rank+'/'+kind+'?v='+r.version;
           const link=U.node('a');link.href=img.src;link.target='_blank';link.rel='noopener';link.append(img);
-          box.append(link,U.button('补发'+title,async()=>{if(confirm('将 '+r.player+' 的'+title+'发到 '+groupName+'？')){await act({action:'send',kind});U.notice('已排队');}}));
+          const cardActions=U.node('div',undefined,'control-actions');
+          if(kind==='original'){
+            const dl=U.node('a','下载原图','button button-quiet');dl.href=img.src+'&download=1';dl.setAttribute('download','');
+            cardActions.append(
+              safeButton('补发 HLTV 官方图',async()=>{if(confirm('将 '+r.player+' 的 HLTV 官方图发到 '+groupName+'？')){await act({action:'send',kind});say('已排队补发到本群：'+groupName+'。');}}),
+              dl
+            );
+          }else{
+            cardActions.append(
+              safeButton('仅补发本群',async()=>{if(confirm('将 '+r.player+' 的偷谱榜仅发到 '+groupName+'？')){await act({action:'send',kind});say('已排队仅补发到本群：'+groupName+'。');}}),
+              safeButton('推送给已订阅群（'+broadcastIds.length+' 群）',async()=>{
+                if(!broadcastIds.length)throw new Error('当前没有已订阅且开启海报的群。');
+                if(confirm('将 '+r.player+' 的偷谱榜推送到以下 '+broadcastIds.length+' 个群？\n'+broadcastLabels.join('\n'))){
+                  const res=await act({action:'broadcast',kind});
+                  say('已为 '+res.queued+' 个订阅群排队发送偷谱榜。');
+                }
+              },{disabled:!broadcastIds.length})
+            );
+          }
+          box.append(link,cardActions);
+        }
+        if(r.original){
+          const canCompose=r.info?.layout==='left65'&&Boolean(r.info?.alias?.trim())&&Boolean(r.info?.comment?.trim());
+          const manualBox=U.node('div',undefined,'top20-manual');
+          manualBox.append(U.node('h3','用 Gemini 订阅手动生成底图'));
+          if(!canCompose){
+            manualBox.append(U.node('p','当前官方图版式或文案信息暂不支持自动合成，已保留官方原图。','muted'));
+          }else{
+            manualBox.append(U.node('p','1. 下载上方 HLTV 官方原图；2. 复制下方提示词连同原图发给 Gemini 生成 1:1 无字底图；3. 上传生成的底图，系统将合成预览（不会自动群发）。','muted'));
+            const promptBox=U.node('textarea',undefined,'workspace-input top20-prompt');
+            promptBox.readOnly=true;promptBox.rows=4;promptBox.value=data.prompt||'';
+            const copyBtn=safeButton('复制提示词',async()=>{
+              try{await navigator.clipboard.writeText(promptBox.value);}
+              catch{promptBox.focus();promptBox.select();document.execCommand?.('copy');}
+              say('已复制提示词。');
+            });
+            const fileInput=U.node('input',undefined,'workspace-input');
+            fileInput.type='file';fileInput.accept='image/png,image/jpeg,image/webp,image/avif';
+            const uploadBtn=safeButton('上传底图并生成预览',async()=>{
+              const file=fileInput.files?.[0];
+              if(!file)throw new Error('请先选择要上传的底图图片。');
+              if(file.size>12*1024*1024)throw new Error('图片不能超过 12 MiB。');
+              await request('/api/workspace/'+path+'/'+r.year+'/'+r.rank+'/background?group='+Number(gid)+'&version='+(r.version||0),
+                {method:'POST',headers:{'Content-Type':file.type||'application/octet-stream'},body:file,timeoutMs:60000});
+              say('底图已合成预览（未自动广播）。请核对效果，满意后再编辑文案或选择发送范围。');
+              await load();
+            },{primary:true});
+            manualBox.append(promptBox,copyBtn,fileInput,uploadBtn);
+          }
+          panel.append(manualBox);
         }
         if(r.fan){
           const alias=U.field(panel,'外号','alias',r.info.alias),comment=U.field(panel,'点评','comment',r.info.comment);
           alias.maxLength=10;comment.maxLength=40;
-          panel.append(U.button('保存并重新排版',()=>act({action:'edit',alias:alias.value,comment:comment.value})));
+          panel.append(safeButton('保存并重新排版',async()=>{await act({action:'edit',alias:alias.value,comment:comment.value});say('文案已保存并重新排版。');}));
         }
-        panel.append(U.button(r.original?'重新生图':'抓取官方图',async()=>{if(!r.original||confirm('重新生成将调用图片 API，继续？'))await act({action:'retry'});}),
-                     U.button('刷新状态',load));
+        const actions=U.node('div',undefined,'control-actions');
+        if(!r.original||data.has_api_key){
+          actions.append(safeButton(r.original?'重新生图':'抓取官方图',async()=>{if(!r.original||confirm('重新生成将调用图片 API，继续？')){await act({action:'retry'});say(r.original?'已排队重新生图。':'已排队抓取官方图。');}}));
+        }
+        actions.append(safeButton('刷新状态',async()=>{await load();say('状态已刷新。');}));
+        panel.append(actions);
       };
       select.onchange=show;show();
     }
-    await load();
+    try{await load();}catch(e){say(e.message,true);}
   }
   async function subscriptions(data,gid,root,token){
     const s=data.subscriptions;

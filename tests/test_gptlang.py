@@ -67,6 +67,29 @@ def test_parse_args_modes_backends_quotes_and_management():
     assert parse_args("回复") == ParsedGptLang("help")
 
     assert "[CQ:" not in sanitize_output("hello [CQ:at,qq=all] [cq:face,id=1]")
+    assert "**" not in REPLY_PROMPT
+    cleaned = sanitize_output(
+        "### 总结\n\n"
+        "> 引用一句\n\n"
+        "不过，**这次难吃并不一定意味着每次都难吃。** 😂\n\n"
+        "- **个人口味**：因人而异。\n"
+        "* **厨师发挥**：`可能失手`。\n"
+        "参考 [点评](https://example.com) 🎉\n\n\n"
+        "```text\n额外说明\n```\n"
+        "残留**星号 [CQ:at,qq=all]"
+    )
+    assert "**" not in cleaned
+    assert "###" not in cleaned
+    assert "```" not in cleaned
+    assert "`" not in cleaned
+    assert "https://example.com" not in cleaned
+    assert "[CQ:" not in cleaned
+    assert "\n\n\n" not in cleaned
+    assert "• 个人口味：因人而异。" in cleaned
+    assert "• 厨师发挥：可能失手。" in cleaned
+    assert "点评 🎉" in cleaned
+    assert "😂" in cleaned
+    assert "不过，这次难吃并不一定意味着每次都难吃。 😂" in cleaned
 
 
 async def test_gptlang_reply_translate_backend_selection_and_isolation(tmp_path):

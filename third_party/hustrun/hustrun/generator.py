@@ -38,6 +38,68 @@ _CHINA_TZ = timezone(timedelta(hours=8))
 DEFAULT_SPORT_TYPE = "3"
 DEFAULT_ROUTE_ID = "7"
 DEFAULT_ROUTE_NAME = "跑步-男生"
+# 与西操离线扰动预览默认强度（scale=9 px ≈ 2.65 px/m → ±1.7 m）对齐，
+# 同时远小于内圈 2.99 m、外圈 6.20 m 的最小安全余量。
+DEFAULT_PERTURBATION_M = 1.7
+PERTURBATION_MODE = "fractal-lateral-v1"
+
+
+class _FractalLateralPerturber:
+    """基于连续里程的多八度 1D 平滑分形噪声横向扰动器。"""
+
+    def __init__(
+        self,
+        rng: random.Random,
+        max_lateral_m: float = DEFAULT_PERTURBATION_M,
+        max_slope: float = 0.18,
+    ) -> None:
+        self.max_lateral_m = max_lateral_m
+        self.max_slope = max_slope
+        self.octaves = [
+            (rng.uniform(95.0, 145.0), 0.45, rng.uniform(0.0, 1000.0), rng.getrandbits(64)),
+            (rng.uniform(24.0, 36.0), 0.33, rng.uniform(0.0, 1000.0), rng.getrandbits(64)),
+            (rng.uniform(8.5, 13.5), 0.22, rng.uniform(0.0, 1000.0), rng.getrandbits(64)),
+        ]
+        self.bias = rng.uniform(-0.25, 0.25) * max_lateral_m
+        self.prev_s: Optional[float] = None
+        self.prev_val: Optional[float] = None
+
+    @staticmethod
+    def _hash(i: int, seed_val: int) -> float:
+        x = (i * 0x9E3779B97F4A7C15 ^ seed_val) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        x ^= x >> 31
+        return (x / 0xFFFFFFFFFFFFFFFF) * 2.0 - 1.0
+
+    def _raw(self, pos: float) -> float:
+        if self.max_lateral_m <= 0.0:
+            return 0.0
+        total = 0.0
+        for wl, w, phase, seed_val in self.octaves:
+            u = pos / wl + phase
+            i0 = math.floor(u)
+            f = u - i0
+            t = f * f * (3.0 - 2.0 * f)
+            v0 = self._hash(i0, seed_val)
+            v1 = self._hash(i0 + 1, seed_val)
+            total += w * (v0 + (v1 - v0) * t)
+        val = self.bias + total * (1.85 * self.max_lateral_m)
+        return self.max_lateral_m * math.tanh(val / self.max_lateral_m)
+
+    def sample(self, pos: float) -> float:
+        target = self._raw(pos)
+        if self.prev_val is None or self.prev_s is None:
+            self.prev_s = pos
+            self.prev_val = target
+            return target
+        ds = max(0.5, abs(pos - self.prev_s))
+        limit = self.max_slope * ds
+        delta = max(-limit, min(limit, target - self.prev_val))
+        val = max(-self.max_lateral_m, min(self.max_lateral_m, self.prev_val + delta))
+        self.prev_s = pos
+        self.prev_val = val
+        return val
 
 
 @dataclass(frozen=True)
@@ -198,6 +260,139 @@ def _build_minute_speed(points: Sequence[TrackPoint], start_ms: int) -> list[Min
     return entries
 
 
+def validate_generation_options(
+    *,
+    target_distance_m: float,
+    perturbation_m: float = DEFAULT_PERTURBATION_M,
+    min_speed_mps: float = 4.0,
+    max_speed_mps: float = 5.0,
+    min_accuracy_m: float = 4.0,
+    max_accuracy_m: float = 12.0,
+) -> None:
+    """在发起外部请求或生成轨迹前统一校验生成参数。"""
+    def _finite_number(value: object, label: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{label}无效")
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError(f"{label}无效")
+        return num
+
+    distance = _finite_number(target_distance_m, "目标距离")
+    perturbation = _finite_number(perturbation_m, "扰动幅度")
+    min_speed = _finite_number(min_speed_mps, "最小速度")
+    max_speed = _finite_number(max_speed_mps, "最大速度")
+    min_acc = _finite_number(min_accuracy_m, "最小精度")
+    max_acc = _finite_number(max_accuracy_m, "最大精度")
+
+    if distance < 100.0:
+        raise ValueError("目标距离过短")
+    if not (1.0 <= min_speed < max_speed <= 12.0):
+        raise ValueError("速度范围无效")
+    if not (0.0 <= min_acc < max_acc <= 50.0):
+        raise ValueError("精度范围无效")
+    if not (0.0 <= perturbation <= 5.0):
+        raise ValueError("扰动幅度无效")
+
+
+def _sample_track_steps(
+    route: RouteGeometry,
+    *,
+    target_distance_m: float,
+    rng: random.Random,
+    min_speed_mps: float = 4.0,
+    max_speed_mps: float = 5.0,
+    first_fix_delay_s: float = 2.0,
+    perturbation_m: float = DEFAULT_PERTURBATION_M,
+) -> list[tuple[float, float, int, float, float, float]]:
+    """采样轨迹点序列：``(lat, lon, elapsed_ms, measured_mps, cumulative_m, segment_m)``。"""
+    base_speed = rng.uniform(min_speed_mps + 0.15, max_speed_mps - 0.15)
+    speed_amplitude = rng.uniform(0.18, 0.35)
+    speed_period = rng.uniform(55.0, 95.0)
+    speed_phase = rng.uniform(0.0, 2.0 * math.pi)
+    perturber = _FractalLateralPerturber(rng, max_lateral_m=perturbation_m)
+
+    # 官方样本的第一个点是一个占位点：t=0、速度/精度/里程全为 0。
+    start_lat, start_lon, start_bearing = route.point_at(0.0)
+    start_lateral = perturber.sample(0.0)
+    start_radial = math.radians(start_bearing)
+    start_lat, start_lon = _offset_meters(
+        start_lat,
+        start_lon,
+        -math.sin(start_radial) * start_lateral,
+        math.cos(start_radial) * start_lateral,
+    )
+    steps: list[tuple[float, float, int, float, float, float]] = [
+        (_round_coord(start_lat), _round_coord(start_lon), 0, 0.0, 0.0, 0.0)
+    ]
+
+    elapsed_s = first_fix_delay_s
+    travelled = 0.0
+    cumulative = 0.0
+    previous_lat: Optional[float] = None
+    previous_lon: Optional[float] = None
+    previous_elapsed_ms = 0
+
+    while cumulative < target_distance_m:
+        speed = (
+            base_speed
+            + speed_amplitude * math.sin(2.0 * math.pi * elapsed_s / speed_period + speed_phase)
+            + rng.gauss(0.0, 0.05)
+        )
+        speed = min(max(speed, min_speed_mps), max_speed_mps)
+        interval = 1.0 + rng.uniform(-0.05, 0.05)
+        travelled += speed * interval
+
+        lat, lon, bearing = route.point_at(travelled)
+        # 多八度分形横向扰动：与西操离线预览一致，自然分离各圈并避免规整贴线。
+        lateral = perturber.sample(travelled)
+        radial = math.radians(bearing)
+        north = -math.sin(radial) * lateral
+        east = math.cos(radial) * lateral
+        lat, lon = _offset_meters(lat, lon, north, east)
+        lat, lon = _round_coord(lat), _round_coord(lon)
+
+        elapsed_ms = int(round(elapsed_s * 1000.0))
+        if previous_lat is None:
+            segment = 0.0
+            measured = speed
+        else:
+            segment = haversine_distance_m(previous_lat, previous_lon, lat, lon)
+            measured = segment / max(0.2, (elapsed_ms - previous_elapsed_ms) / 1000.0)
+        cumulative += segment
+        steps.append((lat, lon, elapsed_ms, measured, cumulative, segment))
+        previous_lat, previous_lon = lat, lon
+        previous_elapsed_ms = elapsed_ms
+        elapsed_s += interval
+
+    return steps
+
+
+def preview_route_points(
+    route: RouteGeometry | Sequence[tuple[float, float]],
+    *,
+    target_distance_m: float = 2_100.0,
+    seed: Optional[int] = None,
+    perturbation_m: float = DEFAULT_PERTURBATION_M,
+) -> tuple[tuple[float, float], ...]:
+    """仅生成与上传同源的预览轨迹坐标，不构造 SportRecord 或访问网络。"""
+    validate_generation_options(
+        target_distance_m=target_distance_m,
+        perturbation_m=perturbation_m,
+    )
+    if not isinstance(route, RouteGeometry):
+        route = build_geometry(route)
+    rng = random.Random(seed)
+    track_rng = random.Random(rng.getrandbits(64))
+    steps = _sample_track_steps(
+        route,
+        target_distance_m=target_distance_m,
+        rng=track_rng,
+        perturbation_m=perturbation_m,
+    )
+    return tuple((lat, lon) for lat, lon, *_ in steps)
+
+
 def generate_route_record(
     route: RouteGeometry | Sequence[tuple[float, float]],
     *,
@@ -215,36 +410,44 @@ def generate_route_record(
     min_accuracy_m: float = 4.0,
     max_accuracy_m: float = 12.0,
     first_fix_delay_s: float = 2.0,
+    perturbation_m: float = DEFAULT_PERTURBATION_M,
 ) -> SportRecord:
     """沿路径生成一条内部一致的跑步记录。
 
     ``start_ms`` 必须是服务端时间；记录会从该时刻起按真实时间前进，调用方
     应等到 ``end_date_long`` 之后再做实际上传。
     """
+    validate_generation_options(
+        target_distance_m=target_distance_m,
+        perturbation_m=perturbation_m,
+        min_speed_mps=min_speed_mps,
+        max_speed_mps=max_speed_mps,
+        min_accuracy_m=min_accuracy_m,
+        max_accuracy_m=max_accuracy_m,
+    )
     if not isinstance(route, RouteGeometry):
         route = build_geometry(route)
-    if target_distance_m < 100.0:
-        raise ValueError("目标距离过短")
-    if not (1.0 <= min_speed_mps < max_speed_mps <= 12.0):
-        raise ValueError("速度范围无效")
-    if not (0.0 <= min_accuracy_m < max_accuracy_m <= 50.0):
-        raise ValueError("精度范围无效")
 
     rng = random.Random(seed)
-    base_speed = rng.uniform(min_speed_mps + 0.15, max_speed_mps - 0.15)
-    speed_amplitude = rng.uniform(0.18, 0.35)
-    speed_period = rng.uniform(55.0, 95.0)
-    speed_phase = rng.uniform(0.0, 2.0 * math.pi)
-    drift_period = rng.uniform(30.0, 70.0)
-    drift_phase = rng.uniform(0.0, 2.0 * math.pi)
+    track_rng = random.Random(rng.getrandbits(64))
+    telemetry_rng = random.Random(rng.getrandbits(64))
+
+    steps = _sample_track_steps(
+        route,
+        target_distance_m=target_distance_m,
+        rng=track_rng,
+        min_speed_mps=min_speed_mps,
+        max_speed_mps=max_speed_mps,
+        first_fix_delay_s=first_fix_delay_s,
+        perturbation_m=perturbation_m,
+    )
 
     points: list[TrackPoint] = []
-    # 官方样本的第一个点是一个占位点：t=0、速度/精度/里程全为 0。
-    start_lat, start_lon, _ = route.point_at(0.0)
+    lat0, lon0, *_ = steps[0]
     points.append(
         TrackPoint(
-            a=_round_coord(start_lat),
-            o=_round_coord(start_lon),
+            a=lat0,
+            o=lon0,
             v=1,
             s=0.0,
             t=0,
@@ -254,45 +457,14 @@ def generate_route_record(
         )
     )
 
-    elapsed_s = first_fix_delay_s
-    travelled = 0.0
-    cumulative = 0.0
-    previous_lat: Optional[float] = None
-    previous_lon: Optional[float] = None
     previous_ms = start_ms
-
-    while cumulative < target_distance_m:
-        speed = (
-            base_speed
-            + speed_amplitude * math.sin(2.0 * math.pi * elapsed_s / speed_period + speed_phase)
-            + rng.gauss(0.0, 0.05)
-        )
-        speed = min(max(speed, min_speed_mps), max_speed_mps)
-        interval = 1.0 + rng.uniform(-0.05, 0.05)
-        step = speed * interval
-        travelled += step
-
-        lat, lon, bearing = route.point_at(travelled)
-        # 横向缓慢漂移：真人不会严格贴着一条数学折线跑。
-        lateral = 0.7 * math.sin(2.0 * math.pi * elapsed_s / drift_period + drift_phase)
-        radial = math.radians(bearing)
-        north = -math.sin(radial) * lateral
-        east = math.cos(radial) * lateral
-        lat, lon = _offset_meters(lat, lon, north, east)
-        lat, lon = _round_coord(lat), _round_coord(lon)
-
-        point_ms = start_ms + int(round(elapsed_s * 1000.0))
-        if previous_lat is None:
-            segment = 0.0
-            reported = speed
-        else:
-            segment = haversine_distance_m(previous_lat, previous_lon, lat, lon)
-            # 定位速度以真实坐标位移为准，只叠加 1–2 % 定位噪声。这样
-            # ``avgSpeed == Σd / activeTime`` 与逐点 ``s`` 天然一致。
-            measured = segment / max(0.2, (point_ms - previous_ms) / 1000.0)
-            reported = measured * rng.uniform(0.985, 1.015)
-        cumulative += segment
-        accuracy = round(rng.uniform(min_accuracy_m, max_accuracy_m), 1)
+    cumulative = 0.0
+    for lat, lon, elapsed_ms, measured, cum_m, seg_m in steps[1:]:
+        point_ms = start_ms + elapsed_ms
+        # 定位速度以真实坐标位移为准，只叠加 1–2 % 定位噪声。这样
+        # ``avgSpeed == Σd / activeTime`` 与逐点 ``s`` 天然一致。
+        reported = measured * telemetry_rng.uniform(0.985, 1.015)
+        accuracy = round(telemetry_rng.uniform(min_accuracy_m, max_accuracy_m), 1)
         points.append(
             TrackPoint(
                 a=lat,
@@ -301,13 +473,12 @@ def generate_route_record(
                 s=round(reported * 3.6, 2),
                 t=point_ms,
                 ac=accuracy,
-                da=round(cumulative, 6),
-                d=round(segment, 6),
+                da=round(cum_m, 6),
+                d=round(seg_m, 6),
             )
         )
-        previous_lat, previous_lon = lat, lon
         previous_ms = point_ms
-        elapsed_s += interval
+        cumulative = cum_m
 
     # 结束时间向上取整到秒，和官方样本一致（enddatelong 是整秒）。
     end_ms = int(math.ceil(previous_ms / 1000.0) * 1000)
@@ -316,7 +487,7 @@ def generate_route_record(
 
     average_speed = distance_km / (active_seconds / 3600.0)
     average_pace_seconds = active_seconds / distance_km
-    cadence = rng.uniform(155.0, 172.0)
+    cadence = telemetry_rng.uniform(155.0, 172.0)
     total_step = max(1, int(round(cadence * active_seconds / 60.0)))
     step_minute = total_step / (active_seconds / 60.0)
 
@@ -355,7 +526,7 @@ def generate_route_record(
         total_step=total_step,
         avg_speed=_format_number(average_speed, 2),
         avg_pace=format_pace(average_pace_seconds),
-        cal=round(distance_km * rng.uniform(53.0, 60.0), 1),
+        cal=round(distance_km * telemetry_rng.uniform(53.0, 60.0), 1),
         step_minute=_format_number(step_minute, 1),
         max_speed_per_hour=_format_number(maximum_speed, 2),
         min_speed_per_hour=minimum_speed_text,

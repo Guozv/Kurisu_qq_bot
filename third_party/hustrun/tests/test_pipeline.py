@@ -18,7 +18,13 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 
 import hustrun.pipeline as pipeline
-from hustrun.generator import generate_route_record, load_route
+from hustrun.consistency import validate_record_consistency
+from hustrun.generator import (
+    DEFAULT_PERTURBATION_M,
+    PERTURBATION_MODE,
+    generate_route_record,
+    load_route,
+)
 from hustrun.models import AuthConfig, UploadResult
 from hustrun.http_client import InSportTimeResult, ServerProbe, SportsIdResult
 
@@ -382,6 +388,99 @@ class PipelineTest(unittest.TestCase):
         self.assertFalse(report.result.success)
         self.assertIn("晚于服务端当前时间", report.result.raw_response)
         upload.assert_not_called()
+
+    def test_session_persists_and_restores_perturbation_metadata(self):
+        now_ms = int(time.time() * 1000)
+        for perturbation_m, expected_mode in (
+            (DEFAULT_PERTURBATION_M, PERTURBATION_MODE),
+            (0.0, "none"),
+        ):
+            with self.subTest(perturbation_m=perturbation_m):
+                options = pipeline.UploadOptions(
+                    route_path=str(ROOT / "config" / "routes" / "route_hand.json"),
+                    target_distance_m=2150,
+                    seed=17,
+                    perturbation_m=perturbation_m,
+                )
+                with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                    pipeline, "SESSION_DIR", Path(tmp)
+                ), mock.patch.object(
+                    pipeline, "_require_auth", return_value=AUTH
+                ), mock.patch.object(
+                    pipeline, "open_signer", return_value=FakeSignerContext()
+                ), mock.patch.object(
+                    pipeline,
+                    "probe_server_time",
+                    side_effect=lambda *_: ServerProbe(server_time=now_ms),
+                ), mock.patch.object(
+                    pipeline,
+                    "request_in_sport_time",
+                    return_value=InSportTimeResult(allowed=True),
+                ), mock.patch.object(
+                    pipeline,
+                    "request_sports_id",
+                    return_value=SportsIdResult(
+                        sport_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+                    ),
+                ), mock.patch.object(
+                    pipeline, "upload_savesports", side_effect=AssertionError("prepare 不应提交")
+                ):
+                    prep = pipeline.prepare_route("config.yaml", options, lambda _m: None)
+                    self.assertTrue(prep.session_path)
+                    loaded, data = pipeline.load_session(Path(prep.session_path))
+                    self.assertEqual(data["perturbation_m"], perturbation_m)
+                    self.assertEqual(data["perturbation_mode"], expected_mode)
+                    self.assertEqual(data["generator_version"], expected_mode)
+                    self.assertEqual(validate_record_consistency(loaded), [])
+
+                    seen_options = []
+                    orig_submit = pipeline._submit_record
+
+                    def spy_submit(auth, record, opts, *args, **kwargs):
+                        seen_options.append(opts)
+                        return pipeline.FlowReport(
+                            UploadResult(success=True, sport_id=record.sport_id, is_valid="1"),
+                            record=record,
+                            server_sport_id=record.sport_id,
+                        )
+
+                    with mock.patch.object(pipeline, "_submit_record", side_effect=spy_submit):
+                        sub = pipeline.submit_session(
+                            "config.yaml", prep.session_path, progress=lambda _m: None
+                        )
+                        self.assertIsNot(orig_submit, pipeline._submit_record)
+                    self.assertTrue(sub.result.success)
+                    self.assertEqual(seen_options[0].perturbation_m, perturbation_m)
+
+    def test_invalid_options_rejected_before_any_external_call(self):
+        cases = (
+            ("perturbation_m=-1.0", dict(target_distance_m=2150, perturbation_m=-1.0)),
+            ("perturbation_m=6.0", dict(target_distance_m=2150, perturbation_m=6.0)),
+            ("perturbation_m=nan", dict(target_distance_m=2150, perturbation_m=float("nan"))),
+            ("perturbation_m=True", dict(target_distance_m=2150, perturbation_m=True)),
+            ("target_distance_m=50", dict(target_distance_m=50.0, perturbation_m=DEFAULT_PERTURBATION_M)),
+        )
+        route = str(ROOT / "config" / "routes" / "route_hand.json")
+        for label, kwargs in cases:
+            with self.subTest(case=label):
+                options = pipeline.UploadOptions(route_path=route, **kwargs)
+                with mock.patch.object(
+                    pipeline, "_require_auth", side_effect=AssertionError("不应校验登录")
+                ), mock.patch.object(
+                    pipeline, "open_signer", side_effect=AssertionError("不应启动签名器")
+                ), mock.patch.object(
+                    pipeline, "probe_server_time", side_effect=AssertionError("不应请求服务器时间")
+                ), mock.patch.object(
+                    pipeline, "request_in_sport_time", side_effect=AssertionError("不应请求时段")
+                ), mock.patch.object(
+                    pipeline, "request_sports_id", side_effect=AssertionError("不应领取 sportId")
+                ):
+                    r_upload = pipeline.upload_route("config.yaml", options, lambda _m: None)
+                    r_prepare = pipeline.prepare_route("config.yaml", options, lambda _m: None)
+                    r_flow = pipeline._run_network_flow(AUTH, None, options, DummySigner(), lambda _m: None)
+                for report in (r_upload, r_prepare, r_flow):
+                    self.assertFalse(report.result.success)
+                    self.assertIn("参数无效", report.result.raw_response)
 
 
 if __name__ == "__main__":

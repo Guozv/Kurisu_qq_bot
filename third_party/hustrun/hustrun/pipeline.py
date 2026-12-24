@@ -42,10 +42,13 @@ from .consistency import (
 )
 from .crypto import encrypt_for_upload
 from .generator import (
+    DEFAULT_PERTURBATION_M,
+    PERTURBATION_MODE,
     generate_route_record,
     load_route,
     make_sensor_trace,
     route_summary,
+    validate_generation_options,
 )
 from .http_client import (
     probe_server_time,
@@ -94,6 +97,7 @@ class UploadOptions:
     sport_type: str = "3"
     route_id: str = "7"
     route_name: str = "跑步-男生"
+    perturbation_m: float = DEFAULT_PERTURBATION_M
 
 
 @dataclass
@@ -220,6 +224,13 @@ def _check_window(record: SportRecord, progress: Progress) -> bool:
     return False
 
 
+def _validate_options(options: UploadOptions) -> None:
+    validate_generation_options(
+        target_distance_m=options.target_distance_m,
+        perturbation_m=options.perturbation_m,
+    )
+
+
 def upload_route(
     config_path: str = "config.yaml",
     options: UploadOptions | None = None,
@@ -228,6 +239,10 @@ def upload_route(
     """生成并上传一条路径记录。"""
     if options is None:
         raise ValueError("缺少上传参数")
+    try:
+        _validate_options(options)
+    except ValueError as exc:
+        return FlowReport(UploadResult(success=False, raw_response=f"参数无效: {exc}"))
     progress = progress or _noop
 
     if options.dry_run:
@@ -263,6 +278,7 @@ def upload_route(
             sport_type=options.sport_type,
             route_id=options.route_id,
             route_name=options.route_name,
+            perturbation_m=options.perturbation_m,
         )
         progress(f"[生成] {route_summary(record)}")
         _dump_payload(record, auth, options, progress)
@@ -312,6 +328,12 @@ def _claim_and_generate(
     Returns:
         (sportId, 领取时刻 ms, 记录, 服务端时间 ms, 服务端减本机的时差 ms)
     """
+    try:
+        _validate_options(options)
+    except ValueError as exc:
+        raise PrepareAbort(
+            FlowReport(UploadResult(success=False, raw_response=f"参数无效: {exc}"))
+        )
     probe = probe_server_time(auth, signer)
     if not probe.ok or not probe.server_time:
         raise PrepareAbort(
@@ -416,6 +438,7 @@ def _claim_and_generate(
         sport_type=options.sport_type,
         route_id=options.route_id,
         route_name=options.route_name,
+        perturbation_m=options.perturbation_m,
     )
     _shift_record(record, target_end_ms - record.end_date_long)
     progress(
@@ -577,6 +600,9 @@ def save_session(
         "sport_type": options.sport_type,
         "route_id": options.route_id,
         "route_name": options.route_name,
+        "perturbation_m": options.perturbation_m,
+        "perturbation_mode": PERTURBATION_MODE if options.perturbation_m > 0 else "none",
+        "generator_version": PERTURBATION_MODE if options.perturbation_m > 0 else "none",
         "record": asdict(record),
     }
     path = Path(session_path)
@@ -640,6 +666,10 @@ def prepare_route(
     """
     if options is None:
         raise ValueError("缺少上传参数")
+    try:
+        _validate_options(options)
+    except ValueError as exc:
+        return FlowReport(UploadResult(success=False, raw_response=f"参数无效: {exc}"))
     progress = progress or _noop
 
     try:
@@ -736,6 +766,11 @@ def submit_session(
         sport_type=data.get("sport_type") or "3",
         route_id=data.get("route_id") or "7",
         route_name=data.get("route_name") or "跑步-男生",
+        perturbation_m=(
+            float(data["perturbation_m"])
+            if data.get("perturbation_m") is not None
+            else DEFAULT_PERTURBATION_M
+        ),
     )
 
     notes: list[str] = []

@@ -12,6 +12,7 @@ from pathlib import Path
 import click
 
 from .config import get_data_paths, load_auth_config
+from .generator import DEFAULT_PERTURBATION_M, validate_generation_options
 from .pipeline import (
     UploadOptions,
     check_session,
@@ -210,21 +211,36 @@ def check(config: str) -> None:
 @click.option("--route", "-r", "route_path", required=True, help="路径 JSON")
 @click.option("--distance", "-d", type=float, default=2150.0, help="目标距离（米）")
 @click.option("--seed", type=int, default=None)
+@click.option(
+    "--perturbation",
+    type=float,
+    default=DEFAULT_PERTURBATION_M,
+    help="轨迹横向随机扰动幅度（米，0 为关闭）",
+)
 @click.option("--out", "output", default=None, help="把明文 payload 写到文件")
 def generate(
     config: str,
     route_path: str,
     distance: float,
     seed: int | None,
+    perturbation: float,
     output: str | None,
 ) -> None:
     """只生成 payload（不联网、不签名）。"""
+    try:
+        validate_generation_options(
+            target_distance_m=distance,
+            perturbation_m=perturbation,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     options = UploadOptions(
         route_path=route_path,
         target_distance_m=distance,
         seed=seed,
         dry_run=True,
         output_payload=output,
+        perturbation_m=perturbation,
     )
     report = upload_route(config, options, progress=click.echo)
     if report.record is None:
@@ -239,6 +255,12 @@ def generate(
 @click.option("--distance", "-d", type=float, default=2150.0, help="目标距离（米）")
 @click.option("--seed", type=int, default=None)
 @click.option(
+    "--perturbation",
+    type=float,
+    default=DEFAULT_PERTURBATION_M,
+    help="轨迹横向随机扰动幅度（米，0 为关闭）",
+)
+@click.option(
     "--end-time",
     default=None,
     help='记录结束时刻（北京时间 HH:MM 或 "YYYY-MM-DD HH:MM:SS"，默认现在）',
@@ -250,12 +272,17 @@ def upload(
     route_path: str,
     distance: float,
     seed: int | None,
+    perturbation: float,
     end_time: str | None,
     skip_sensor: bool,
     output: str | None,
 ) -> None:
     """申请 sportId → 生成记录 → 立即提交（可用 --end-time 补传历史记录）。"""
     try:
+        validate_generation_options(
+            target_distance_m=distance,
+            perturbation_m=perturbation,
+        )
         end_ms = parse_end_time(end_time) if end_time else None
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -266,6 +293,7 @@ def upload(
         end_ms=end_ms,
         skip_sensor=skip_sensor,
         output_payload=output,
+        perturbation_m=perturbation,
     )
     report = upload_route(config, options, progress=click.echo)
     result = report.result
@@ -283,6 +311,12 @@ def upload(
 @click.option("--distance", "-d", type=float, default=2150.0, help="目标距离（米）")
 @click.option("--seed", type=int, default=None)
 @click.option(
+    "--perturbation",
+    type=float,
+    default=DEFAULT_PERTURBATION_M,
+    help="轨迹横向随机扰动幅度（米，0 为关闭）",
+)
+@click.option(
     "--end-time",
     default=None,
     help='记录结束时刻（北京时间 HH:MM 或 "YYYY-MM-DD HH:MM:SS"，默认现在）',
@@ -293,6 +327,7 @@ def prepare(
     route_path: str,
     distance: float,
     seed: int | None,
+    perturbation: float,
     end_time: str | None,
     output: str | None,
 ) -> None:
@@ -300,6 +335,10 @@ def prepare(
     from .pipeline import prepare_route
 
     try:
+        validate_generation_options(
+            target_distance_m=distance,
+            perturbation_m=perturbation,
+        )
         end_ms = parse_end_time(end_time) if end_time else None
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
@@ -309,6 +348,7 @@ def prepare(
         seed=seed,
         end_ms=end_ms,
         output_payload=output,
+        perturbation_m=perturbation,
     )
     report = prepare_route(config, options, progress=click.echo)
     if not report.session_path:

@@ -26,6 +26,29 @@ def main():
         store.invalidate_login(user)
         store.finish(job, "failed", "校园登录已失效，请重新登录。")
         return
+    from hustrun.generator import (
+        DEFAULT_PERTURBATION_M,
+        PERTURBATION_MODE,
+        validate_generation_options,
+    )
+    from hustrun.pipeline import UploadOptions, prepare_route, submit_session
+    import hustrun.pipeline as pipeline
+
+    options = json.loads(job["payload"])
+    opts = UploadOptions(
+        route_path=str(UPSTREAM / "config/routes" / f"route_{options['route']}.json"),
+        target_distance_m=options["distance"],
+        end_ms=options.get("end_ms"),
+        perturbation_m=DEFAULT_PERTURBATION_M,
+    )
+    try:
+        validate_generation_options(
+            target_distance_m=opts.target_distance_m,
+            perturbation_m=opts.perturbation_m,
+        )
+    except ValueError as exc:
+        store.finish(job, "failed", f"上传参数无效：{exc}")
+        return
     from .availability import check_day
     from .records import RecordsService, RecordsError
     import asyncio
@@ -42,11 +65,8 @@ def main():
         return True
     if not available():
         return
-    from hustrun.pipeline import UploadOptions, prepare_route, submit_session
-    import hustrun.pipeline as pipeline
 
     directory = prepare_job(settings, job)
-    options = json.loads(job["payload"])
     auth_home = home(settings, job["qq"], job["revision"])
     # This process has exactly one job; no shared latest-session lookup is used.
     pipeline.SESSION_DIR = directory
@@ -67,11 +87,6 @@ def main():
                 raise RuntimeError("Authorization or campus account changed")
             c.execute("UPDATE hust_jobs SET stage=? WHERE id=?", (stage, job["id"]))
 
-    opts = UploadOptions(
-        route_path=str(UPSTREAM / "config/routes" / f"route_{options['route']}.json"),
-        target_distance_m=options["distance"],
-        end_ms=options.get("end_ms"),
-    )
     import xml.etree.ElementTree as ET
 
     info = ET.parse(auth_home / "USERINFO.xml")
@@ -89,6 +104,9 @@ def main():
     session_data = json.loads(session_file.read_text())
     session_data["coordinate_system"] = "GCJ-02"
     session_data["route_version"] = WEST_ROUTE_VERSION if options["route"] == "hand" else "legacy-" + options["route"]
+    session_data["generator_version"] = PERTURBATION_MODE if opts.perturbation_m > 0 else "none"
+    session_data.setdefault("perturbation_mode", PERTURBATION_MODE if opts.perturbation_m > 0 else "none")
+    session_data.setdefault("perturbation_m", opts.perturbation_m)
     session_file.write_text(json.dumps(session_data, ensure_ascii=False))
     Path(report.session_path).chmod(0o600)
     # Called by the vendored pipeline immediately before the mutating main POST.

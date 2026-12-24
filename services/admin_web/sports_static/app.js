@@ -284,7 +284,8 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&latestMe)
 
 
 function routeSummary(r) {
-  return r.title+' · '+r.distance_m+' 米'+(r.historical?'':' · 基础路径 '+r.lap_m+' 米')+' · '+r.version+'。'+r.description+
+  const ver='模板 '+(r.route_version||r.version)+(r.generator_version?' · 生成 '+r.generator_version:'');
+  return r.title+' · '+r.distance_m+' 米'+(r.historical?'':' · 基础路径 '+r.lap_m+' 米')+' · '+ver+'。'+r.description+
     (r.timestamp?' 记录时间：'+r.timestamp+'（北京时间）':'')+(r.status?' 状态：'+r.status:'');
 }
 async function routeImage(url) {

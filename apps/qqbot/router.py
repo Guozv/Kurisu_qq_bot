@@ -176,7 +176,7 @@ class Router:
             return owner or command in {"hustrun", "校园跑"} or help_requested
         explicit_command = help_requested or command in {
             "steam", "bili", "pixiv", "pid", "sticker", "表情", "imagesearch", "搜图",
-            "read", "读链接", "cs", "hltv", "gpt",
+            "read", "读链接", "cs", "hltv", "gpt", "龙语", "gptlang",
         }
         return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
                 and not self.blacklist.blocked(req.target_id, req.user_id))

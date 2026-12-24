@@ -40,7 +40,7 @@ window.KurisuGlobalWorkspace = (() => {
       ['聊天与理解', ['chat', 'gpt', 'web', 'autoreply', 'refine', 'websearch', 'linkreader', 'imagesearch', 'multimodal']],
       ['画像与表情', ['group_profiles', 'group_profile_learning', 'sticker', 'blacklist']],
       ['订阅与个人助手', ['aidaily', 'tibo', 'steam', 'cs', 'hltv', 'gmail', 'ddl']],
-      ['下载与其他服务', ['bili', 'pixiv', 'hustrun', 'example']],
+      ['下载与其他服务', ['bili', 'pixiv', 'hustrun', 'gptlang', 'example']],
     ];
     const grid = U.node('div', undefined, 'workspace-grid');
     for (const [title, ids] of sections) {

@@ -37,6 +37,9 @@ ALIASES = {
     "网页": "web",
     "gpt": "gpt",
     "模型": "gpt",
+    "龙语": "gptlang",
+    "龙语生成器": "gptlang",
+    "gptlang": "gptlang",
     "ping": "example",
     "聊天": "chat",
     "记忆": "chat",
@@ -105,7 +108,7 @@ def guide(router, req, argument):
             lines.extend(
                 [
                     "聊天：私聊主人直接发消息；群聊请 @机器人或回复它的消息。",
-                    "已允许群内，#help、-help、#gpt、#steam、#bili、#pixiv、#pid、#表情、#sticker、#搜图、#imagesearch、#读链接、#read、#cs、#hltv 可直接发送；其他命令请 @机器人。",
+                    "已允许群内，#help、-help、#gpt、#龙语、#gptlang、#steam、#bili、#pixiv、#pid、#表情、#sticker、#搜图、#imagesearch、#读链接、#read、#cs、#hltv 可直接发送；其他命令请 @机器人。",
                 ]
             )
         lines.append("可用功能（按当前会话权限显示）：")

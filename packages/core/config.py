@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     llm_temperature_enabled: bool = True
     llm_max_tokens: int = Field(default=2048, ge=128, le=16384)
     chat_enabled: bool = True
+    gptlang_enabled: bool = True
     autoreply_enabled: bool = True
     group_profiles_enabled: bool = True
     group_profile_learning_enabled: bool = True

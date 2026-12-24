@@ -20,6 +20,7 @@ from bs4 import BeautifulSoup
 from packages.core.cs_hltv import HLTV_ORIGIN, HltvError, _clean
 from packages.core.hltv_news import HLTV_RSS_URL
 from packages.core.llm import LLMUnavailable
+from packages.core import top20_posters
 
 _LOG = logging.getLogger(__name__)
 
@@ -275,7 +276,7 @@ class CsTop20Service:
         self.rss_transport = rss_transport
         self.clock = clock
         self.lock = asyncio.Lock()
-        self.db.execute_script(SCHEMA)
+        self.db.execute_script(SCHEMA + top20_posters.SCHEMA)
 
     def _enabled(self, conn) -> bool:
         return _read_state(conn, "features", "cs", getattr(self.settings, "cs_enabled", False)) is True
@@ -397,6 +398,8 @@ class CsTop20Service:
 
     def delivery_allowed(self, row) -> bool:
         try:
+            if row["message_format"]=="image":
+                return top20_posters.asset(self,row) is not None
             if row["target_kind"] != "group" or row["message_format"] != "text":
                 return False
             match = _DEDUPE_RE.fullmatch(row["dedupe_key"])
@@ -589,6 +592,7 @@ class CsTop20Service:
                                 now + DELIVERY_SECONDS,
                                 conn,
                             )
+                            top20_posters.schedule(conn,entry.year,entry.rank,gid,now)
                             delivered += 1
 
             with self.db.transaction() as conn:

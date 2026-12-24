@@ -268,3 +268,119 @@ async def test_cs_plugin_top20_commands_permissions_and_board(tmp_path):
     # Unsubscribe works cleanly
     assert "已取消 Top 20 追踪" in await env.router.handle(Request(800, 201, "private", 201, "#cs 取消 101 top20"))
     assert "没有开启" in await env.router.handle(Request(800, 201, "private", 201, "#cs 取消 101 top20"))
+
+
+async def test_poster_order_shared_cache_and_revocation(tmp_path,monkeypatch):
+    from packages.core import top20_posters as cards
+    import time
+    now=time.time()
+    env=_make_env(tmp_path,clock_now=now,rss_items=[('Top 20 players of 2026: foo (19)','https://www.hltv.org/news/47000/top-20-players-of-2026-foo-19',now)])
+    svc=env.router.cs.top20
+    svc.subscribe(101)
+    svc.subscribe(102)
+    assert await svc.tick()=='delivered'
+    fetch=AsyncMock(return_value=(b'official','url',{'comment':'test'}))
+    monkeypatch.setattr(cards.art,'official',fetch)
+    await cards.tick(svc,None)
+    with env.db.connect() as c:
+        assert c.execute('SELECT count(*) FROM top20_sends').fetchone()[0]==0
+    for _ in range(2):await env.dispatcher.tick()
+    await cards.tick(svc,None)
+    await cards.tick(svc,None)
+    with env.db.connect() as c:
+        assert c.execute('SELECT count(*) FROM top20_sends').fetchone()[0]==2
+    svc.unsubscribe(102)
+    await env.dispatcher.tick()
+    await env.dispatcher.media_task
+    assert len(env.sent)==3
+    assert env.sent[-1][1]['group_id']==101
+    assert env.sent[-1][1]['message'][0]['type']=='image'
+    env.db.set_state('top20_cards','auto',True)
+    with env.db.transaction() as c:
+        c.execute("UPDATE top20_cards SET fan=?,state='ready'",(b'parody',))
+    await cards.tick(svc,None)
+    await env.dispatcher.tick()
+    await env.dispatcher.media_task
+    assert env.sent[-1][1]['message'][1]['data']['text'].endswith('test')
+    assert fetch.await_count==1
+    with env.db.connect() as c:
+        assert c.execute("SELECT count(*) FROM outbox WHERE status='sent'").fetchone()[0]==4
+        assert c.execute('SELECT count(*) FROM outbox').fetchone()[0]==5
+
+
+async def test_poster_archive_and_sample(tmp_path):
+    from services.admin_web.server import create_app,AdminConfig
+    from services.admin_web.auth import password_hash
+    from packages.core import top20_posters as cards
+    from PIL import Image
+    import time,io
+    env=_make_env(tmp_path,clock_now=time.time())
+    env.router.cs.top20.subscribe(101)
+    buf=io.BytesIO()
+    Image.new('RGB',(1200,1350)).save(buf,'PNG')
+    raw=buf.getvalue()
+    with env.db.transaction() as c:
+        cards.schedule(c,2026,20,101,time.time())
+        assert not c.execute('SELECT * FROM top20_targets').fetchall()
+        c.execute("INSERT INTO cs_top20_entries VALUES(2026,20,1,'foo','','',0,'',0)")
+        c.execute("INSERT INTO top20_cards(year,rank,state,original,art,fan,info) VALUES(2026,20,'ready',?,?,?,?)",
+            (raw,raw,raw,json.dumps(dict(year=2026,rank=20,player='foo',team='test',layout='left65'))))
+    origin='https://admin.example'
+    app=create_app(tmp_path,AdminConfig(origin,password_hash('synthetic-admin-password')),settings=env.settings)
+    path='/api/workspace/top20-posters'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url=origin) as client:
+        assert (await client.get(path+'/2026/20/fan')).status_code==401
+        session=await client.post('/api/login',json={'password':'synthetic-admin-password'},headers={'Origin':origin})
+        auth={'Origin':origin,'X-CSRF-Token':session.json()['csrf_token']}
+        edit=dict(group=101,action='edit',alias='测试',comment='测试短评')
+        assert (await client.post(path,json=edit)).status_code==403
+        assert (await client.post(path,json=edit,headers=auth)).status_code==200
+        assert (await client.post(path,json=edit,headers=auth)).status_code==409
+        assert (await client.get(path+'/2026/20/fan')).content.startswith(b'\x89PNG')
+        assert (await client.get(path+'?group=101')).json()['entries'][0]['info']['alias']=='测试'
+        assert (await client.post(path,json=dict(action='send',group=102,kind='fan',version=1),headers=auth)).status_code==409
+
+
+async def test_card_filter_and_missing_key(tmp_path,monkeypatch):
+    from packages.core import top20_art as art,top20_posters as cards
+    import time
+    first='https://img-cdn.hltv.org/gallerypicture/first.png'
+    html=f'<div class="newstext-con"><img class="image" src="https://evil.example/a"><img class="image" data-image-overlay="{first}" src="{first}"></div>'
+    assert art.candidates(html)==[first]
+    now=time.time()
+    env=_make_env(tmp_path,clock_now=now,rss_items=[('Top 20 players of 2026: foo (19)','https://www.hltv.org/news/47000/top-20-players-of-2026-foo-19',now)])
+    svc=env.router.cs.top20
+    svc.subscribe(101)
+    svc.settings.chatgpt_search_dir=tmp_path
+    await svc.tick()
+    monkeypatch.setattr(art,'official',AsyncMock(return_value=(b'original',first,{'layout':'left65'})))
+    env.db.set_state('top20_cards','auto',True)
+    for _ in range(3):
+        await cards.tick(svc,None)
+    with env.db.connect() as c:
+        assert c.execute('SELECT state FROM top20_cards').fetchone()[0]=='config'
+        assert c.execute("SELECT count(*) FROM outbox WHERE target_kind='private'").fetchone()[0]==1
+    (tmp_path/'top20-image.key').write_text('test')
+    monkeypatch.setattr(art,'generate',AsyncMock(return_value=b'background'))
+    monkeypatch.setattr(art,'compose',lambda *a:b'poster')
+    await cards.tick(svc,None)
+    with env.db.connect() as c:
+        assert c.execute('SELECT fan FROM top20_cards').fetchone()[0]==b'poster'
+
+
+def test_official_pixels_preserved_and_unknown_layout_rejected():
+    from packages.core.top20_art import compose,decode
+    from PIL import Image
+    import io
+    p=io.BytesIO()
+    Image.new('RGB',(1200,1350),'gold').save(p,'PNG')
+    bg=io.BytesIO()
+    Image.new('RGB',(1024,1024),'green').save(bg,'PNG')
+    info={'alias':'独吞魔','comment':'测试','layout':'left65','year':2026}
+    result=decode(compose(bg.getvalue(),info,p.getvalue()))
+    original=decode(p.getvalue())
+    assert result.crop((50,85,767,1260)).tobytes()==original.crop((50,85,767,1260)).tobytes()
+    assert result.crop((858,1020,1275,1165)).tobytes()==original.crop((783,1020,1200,1165)).tobytes()
+    assert result.getpixel((950,230))==(0,128,0)
+    with pytest.raises(ValueError):
+        compose(bg.getvalue(),dict(info,layout='other'),p.getvalue())

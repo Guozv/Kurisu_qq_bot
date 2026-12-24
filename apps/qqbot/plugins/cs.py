@@ -512,6 +512,11 @@ async def refresh_stages(router):
     await router.cs.refresh_chat_stage()
 
 
+async def collect_posters(router):
+    from packages.core.top20_posters import tick
+    await tick(router.cs.top20,router.chat.gpt_llm)
+
+
 async def collect_top20(router):
     await router.cs.top20.tick()
 
@@ -520,6 +525,7 @@ PLUGIN = PluginSpec(
     "cs", "CS2 赛果订阅、Top 20 追踪与今日赛程", {"cs": "查看今日赛程、Top 20 榜单，或管理 HLTV 订阅"}, handle,
     owner_only=False, private_only=False, config_keys=("CS_ENABLED",),
     background_tasks=(BackgroundTaskSpec("hltv", 5, collect, run_when_disabled=True),
+                      BackgroundTaskSpec("posters", 10, collect_posters),
                       BackgroundTaskSpec("stages", 60, refresh_stages),
                       BackgroundTaskSpec("top20", 120, collect_top20, run_when_disabled=True)),
     guide=USAGE, manage_when_disabled=True,

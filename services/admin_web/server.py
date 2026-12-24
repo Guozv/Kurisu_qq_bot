@@ -335,6 +335,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     install_profiles(app,settings,shared_db,authenticated)
     install_management(app,settings,shared_db,authenticated)
     install_workspace(app,settings,shared_db,authenticated)
+    from .top20 import install as install_top20
+    install_top20(app,settings,shared_db,authenticated)
     from .gemini_mail import install as install_gemini_mail
     install_gemini_mail(app,settings,shared_db,authenticated)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")

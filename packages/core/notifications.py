@@ -161,7 +161,13 @@ class Dispatcher:
             cs_delivery = feature == "cs" and row["message_format"] == "image_forward"
             pixiv_delivery = feature == "pixiv" and row["message_format"] in {"image", "image_forward", "file"}
             gemini_image = feature == 'geminimail' and row['message_format'] == 'image'
-            if gemini_image:
+            poster = row['dedupe_key'].startswith('cs:top20:') and row['message_format']=='image'
+            if poster:
+                from packages.core.top20_posters import asset
+                prepared = asset(self.cs_results.top20,row)
+                if not prepared:
+                    raise ValueError('Unavailable poster')
+            elif gemini_image:
                 from contextlib import closing
                 payload = json.loads(row['body'])
                 with closing(self.db.connect()) as conn:
@@ -196,7 +202,14 @@ class Dispatcher:
                 if not self.permitted(row):
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
-            if gemini_image:
+            if poster:
+                import base64
+                raw,poster_text = prepared
+                segments = [{'type':'image','data':{'file':'base64://'+base64.b64encode(raw).decode()}}]
+                if poster_text:
+                    segments.append({'type':'text','data':{'text':'\n'+poster_text}})
+                await self.client._media_call('send_group_msg',{'group_id':row['target_id'],'message':segments},timeout=60)
+            elif gemini_image:
                 import base64
                 await self.client._media_call('send_private_msg', {'user_id':self.settings.owner_qq,'message':[{'type':'image','data':{'file':'base64://'+base64.b64encode(prepared).decode()}}]}, timeout=60)
             elif feature == ai_daily_delivery.FEATURE:

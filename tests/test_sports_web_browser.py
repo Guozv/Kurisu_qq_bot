@@ -143,8 +143,15 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
             assert "QQ 900" in page.locator("#summary").inner_text()
             page.locator("#profile [name=name]").fill("测试用户")
             page.locator("#profile [name=distance]").fill("2050")
+            page.locator("#profile [name=route]").select_option("hand")
             page.locator("#profile button").click()
             playwright.expect(page.locator("#status")).to_contain_text("个人参数已保存")
+            playwright.expect(page.locator('#route-info')).to_contain_text('西操手绘路线')
+            page.locator('#route-enlarge').click()
+            page.locator('#route-large').wait_for(state='visible')
+            assert page.locator('#route-large').evaluate('(img)=>img.naturalWidth') == 1200
+            assert page.locator('#route-large').bounding_box()['width'] <= 390
+            page.locator('#route-close').click()
             page.locator("#login [name=username]").fill("USYNTHETIC")
             page.locator("#login [name=password]").fill("synthetic-school-password")
             page.locator("#login button").click()
@@ -171,8 +178,20 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
             with db.transaction() as c:
                 job = store.enqueue(900, c=c)
                 c.execute("UPDATE hust_jobs SET state='accepted',stage='main_accepted' WHERE id=?", (job,))
+            from pathlib import Path
+            from packages.core.hustrun_routes import ROUTE_DIR
+            history = settings.data_dir / 'hustrun' / '800' / '900' / str(job)
+            history.mkdir(parents=True)
+            points=json.loads((ROUTE_DIR/'route_hand.json').read_text())
+            (history/'session.json').write_text(json.dumps({'record':{'points':[{'a':a,'o':o} for a,o in points],
+                'dllc':'2.05','start_date':'2026-11-10 19:00:00'}}))
             page.reload()
             playwright.expect(page.locator('#jobs')).to_contain_text('学校审核：有效')
+            page.locator('#jobs button',has_text='查看轨迹').first.click()
+            page.locator('#route-large').wait_for(state='visible')
+            playwright.expect(page.locator('#route-detail')).to_contain_text('历史轨迹')
+            assert page.locator('#route-large').evaluate('(img)=>img.naturalWidth') == 1200
+            page.locator('#route-close').click()
             playwright.expect(page.locator('#upload-preview-button')).to_be_enabled()
             playwright.expect(page.locator('#upload-preview-button')).to_contain_text('核对上传信息')
             assert campus_calls.count('/reviews') == 1
@@ -204,6 +223,15 @@ def test_offline_qq_mobile_portal_and_admin_grants(tmp_path, monkeypatch):
             assert "QQ 901" in friend.locator("#summary").inner_text()
             assert friend.evaluate("fetch('/api/sports/users').then(r=>r.status)") == 401
             assert friend.evaluate("fetch('/sports/api/jobs/1').then(r=>r.status)") == 404
+            assert friend.evaluate("fetch('/sports/api/jobs/"+str(job)+"/route/image').then(r=>r.status)") == 400
+            page.goto(origin + '/#global/accounts')
+            page.locator('#sports-users button',has_text='路线与历史轨迹').first.click()
+            page.locator('#sports-route-dialog img').wait_for(state='visible')
+            assert page.locator('#sports-route-dialog img').evaluate('(img)=>img.naturalWidth') == 1200
+            page.locator('#sports-route-dialog button',has_text='#'+str(job)+' ·').click()
+            playwright.expect(page.locator('#sports-route-dialog p')).to_contain_text('任务 #'+str(job))
+            page.locator('#sports-route-dialog img').wait_for(state='visible')
+            page.locator('#sports-route-dialog button',has_text='关闭路线图').click()
             assert not errors, errors
             assert all(path in {"/login", "/login/state", "/check", "/records", "/reviews", "/availability"} for path in campus_calls)
             friend_context.close()

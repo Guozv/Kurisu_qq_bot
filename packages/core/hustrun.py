@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS hust_web_credentials(bot INTEGER,qq INTEGER,revision 
 CREATE TABLE IF NOT EXISTS hust_web_failures(bot INTEGER,qq INTEGER,failures INTEGER NOT NULL DEFAULT 0,locked_until REAL NOT NULL DEFAULT 0,updated REAL NOT NULL,PRIMARY KEY(bot,qq));
 CREATE TABLE IF NOT EXISTS hust_job_reviews(job_id INTEGER PRIMARY KEY,bot INTEGER NOT NULL,qq INTEGER NOT NULL,revision INTEGER NOT NULL,account TEXT NOT NULL,status TEXT NOT NULL,label TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',checked_at REAL NOT NULL);
 """
-ROUTES = {"track": "操场", "stadium": "体育场", "hand": "手绘路线"}
+ROUTES = {"track": "操场", "stadium": "体育场", "hand": "西操手绘路线"}
 PENDING_SCHOOL_REVIEW = "提交成功，待学校审核"
 TERMINAL = {
     "accepted": PENDING_SCHOOL_REVIEW,
@@ -34,7 +34,7 @@ TERMINAL = {
 }
 HELP = (
     "校园跑命令（仅私聊）：\n#hustrun 登录\n#hustrun 上传 [HH:MM或日期 时间] → #hustrun 确认 确认码\n"
-    "#hustrun 状态\n#hustrun 日志 [任务号]\n#hustrun 取消 任务号\n#hustrun 自动 on 10:00 或 on 18:00-20:00；off 关闭\n"
+    "#hustrun 路线\n#hustrun 轨迹 任务号\n#hustrun 状态\n#hustrun 日志 [任务号]\n#hustrun 取消 任务号\n#hustrun 自动 on 10:00 或 on 18:00-20:00；off 关闭\n"
     "#hustrun 绑定 邀请码\n#hustrun 解绑\n主人：#hustrun 邀请 [备注]、用户、撤销 QQ号"
 )
 
@@ -574,7 +574,7 @@ class HustStore:
         if cmd in ("状态", "日志"):
             rows = self.jobs(qq, int(tail) if tail.isdigit() else None)
             text = f"账号：{user['masked'] or '未登录'}；登录态：{'有效' if user['token_exp'] > self.clock() else '需登录'}；定时：{scheduling.describe(self.schedule_info(qq))}\n"
-            return text + (
+            return text + "路线图：#校园跑 路线；历史轨迹：#校园跑 轨迹 任务号\n" + (
                 "\n".join(f"#{r['id']} {TERMINAL[r['state']]} {r['result']}" for r in rows) or "暂无任务。"
             )
         return HELP

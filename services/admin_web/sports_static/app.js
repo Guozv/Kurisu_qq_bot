@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 const field = (form, name) => $(form).elements.namedItem(name);
 const states = {accepted:'提交成功', invalid:'记录无效', uncertain:'结果待确认，请核对学校记录',
   sensor_failed:'提交成功', failed:'明确未提交', queued:'排队中', running:'处理中', cancelled:'已取消'};
+let routeEpoch=0, routeKey='';
 let csrf='', latestMe=null, setupToken='', draft=null, confirming=false, loginId='';
 let stateTimer=null, loginTimer=null, refreshBusy=false, loginBusy=false;
 let jobsPage=1, jobsPages=1, recordsPage=1, recordsPages=1, recordsBusy=false;
@@ -17,6 +18,7 @@ function jobLabel(job) {
 }
 function clearDraft() { draft=null; $('upload-preview').hidden=true; }
 function showLogin() {
+  routeEpoch++; routeKey=""; $("route-dialog").close(); $("route-large").removeAttribute("src"); $("route-image").removeAttribute("src"); $("route-enlarge").hidden=true;
   clearInterval(stateTimer); clearInterval(loginTimer); latestMe=null; csrf=''; loginId=''; setupToken='';
   $('panel').hidden=true; $('web-logout').hidden=true; $('setup-panel').hidden=true; $('web-login-panel').hidden=false;
   clearDraft(); for(const id of ['profile','login','challenge','password-form']) $(id).reset();
@@ -110,6 +112,8 @@ async function loadJobs(page=jobsPage,data=null) {
       $('job-detail').hidden=false; $('job-detail').textContent='任务 #'+j.id+'\n状态：'+jobLabel(j)+'\n阶段：'+j.stage+'\n创建：'+when(j.created)+'\n更新：'+when(j.updated)+'\n结果：'+(j.result||'暂无额外说明')+(j.review?'\n学校查询时间：'+when(j.review.checked_at)+'\n学校说明：'+(j.review.reason||'无'):'');
     } catch(e){say(e.message);} };
     actions.append(detail);
+    const route=node('button','查看轨迹'); route.type='button'; route.className='quiet';
+    route.onclick=()=>showRoute(job.id); actions.append(route);
     if(latestMe.enabled&&(job.state==='queued'||job.state==='running'&&!['submitting','main_accepted','main_invalid'].includes(job.stage))) {
       const cancel=node('button','取消任务'); cancel.type='button'; cancel.className='quiet'; cancel.disabled=cancelling.has(job.id);
       cancel.onclick=async()=>{cancelling.add(job.id);cancel.disabled=true;try {
@@ -128,6 +132,8 @@ async function refresh(fill=false) {
   refreshBusy=true;
   try {
     const me=await api('me'); render(me,fill);
+    const key=me.profile.route+':'+me.profile.distance;
+    if(key!==routeKey){routeKey=key;loadRoute().catch(e=>{$('route-info').textContent=e.message;});}
     if(jobsPage===1) await loadJobs(1,{jobs:me.jobs,page:1,pages:me.jobs_pages,total:me.jobs_total});
     else await loadJobs(jobsPage);
   } finally { refreshBusy=false; }
@@ -275,3 +281,37 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&latestMe)
     await refresh(true);startStatePoll();say('个人管理页已就绪。');
   }catch(error){showLogin();say(error.message);}
 })();
+
+
+function routeSummary(r) {
+  return r.title+' · '+r.distance_m+' 米'+(r.historical?'':' · 基础路径 '+r.lap_m+' 米')+' · '+r.version+'。'+r.description+
+    (r.timestamp?' 记录时间：'+r.timestamp+'（北京时间）':'')+(r.status?' 状态：'+r.status:'');
+}
+async function routeImage(url) {
+  const response=await fetch(url,{credentials:'same-origin',cache:'no-store'});
+  if(!response.ok){if(response.status===401)showLogin();throw Error('路线图片暂不可用，请刷新重试。');}
+  const blob=await response.blob();
+  if(!blob.type.startsWith('image/'))throw Error('路线图片格式异常。');
+  return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(Error('图片读取失败'));reader.readAsDataURL(blob);});
+}
+async function loadRoute() {
+  const epoch=++routeEpoch;
+  $('route-info').textContent='正在读取当前路线…';$('route-enlarge').hidden=true;
+  const info=await api('route');const src=await routeImage('/sports/api/route/image');
+  if(epoch!==routeEpoch||!latestMe)return;
+  $('route-info').textContent=routeSummary(info);$('route-image').src=src;$('route-enlarge').hidden=false;
+}
+let historyEpoch=0;
+async function showRoute(jobId=null) {
+  const epoch=++historyEpoch;
+  $('route-large').hidden=true;$('route-large').removeAttribute('src');$('route-detail').textContent='正在读取路线…';$('route-dialog').showModal();
+  try {
+    const path=jobId===null?'route':'jobs/'+jobId+'/route';
+    const info=await api(path);const src=await routeImage('/sports/api/'+path+'/image');
+    if(epoch!==historyEpoch||!latestMe||!$('route-dialog').open)return;
+    $('route-detail').textContent=routeSummary(info);$('route-large').src=src;$('route-large').hidden=false;
+  }catch(e){if(epoch===historyEpoch)$('route-detail').textContent=e.message;}
+}
+$('route-refresh').onclick=()=>loadRoute().catch(e=>{$('route-info').textContent=e.message;});
+$('route-enlarge').onclick=()=>showRoute();
+$('route-close').onclick=()=>{historyEpoch++;$('route-dialog').close();$('route-large').removeAttribute('src');};

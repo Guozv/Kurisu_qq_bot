@@ -812,3 +812,5 @@ h2 {
 
 #sports-invite-form{display:grid;gap:10px;margin:20px 0;max-width:560px}#sports-invite-form input,#sports-setup-link{display:block;box-sizing:border-box;width:100%;padding:12px;border:1px solid var(--line);border-radius:8px;font:inherit;background:var(--input);color:var(--text)}.sports-account-row{padding:18px 0;border-bottom:1px solid #e5ddd5}.sports-account-row p{margin:6px 0}.sports-account-actions{display:flex;gap:10px;flex-wrap:wrap}#sports-link-panel{padding:16px;background:var(--raised);border-radius:12px;margin:16px 0}#sports-admin-title{margin-bottom:12px}
 .sports-account-row{overflow-wrap:anywhere}
+
+#sports-route-dialog{width:min(96vw,1250px);max-height:94vh;overflow:auto;background:#17212d;color:#f1f5fc;border:1px solid #8394ad;border-radius:14px;padding:20px}#sports-route-dialog::backdrop{background:#000b}#sports-route-dialog img{display:block;width:100%;max-width:1200px;height:auto}#sports-route-dialog img[hidden]{display:none}.sports-route-list{display:flex;gap:10px;flex-wrap:wrap;margin-top:15px}

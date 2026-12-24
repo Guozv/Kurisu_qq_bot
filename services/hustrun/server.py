@@ -212,7 +212,7 @@ class Worker:
                     if self.store.enabled():
                         self.store.schedule()
                         self.store.expire_scheduled_jobs()
-                    else:
+                    elif not self.store.maintenance():
                         with self.db.transaction() as c:
                             c.execute(
                                 "UPDATE hust_jobs SET state='cancelled' WHERE bot=? AND state='queued'",

@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import Depends, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from packages.core.hustrun import HustStore, HustError
@@ -142,6 +142,43 @@ def install(app, root, config, settings, db, *, admin_auth=None):
                 "today": {"day": day, "occupied": bool(occupied), "job": dict(occupied) if occupied else None},
                 "backend": {"status": health.get("status", "unknown"), "fresh": store.clock() - health.get("at", 0) < 60}}
 
+    async def route_response(qq, job_id=None, *, image=False):
+        from packages.core.hustrun_routes import route_view, render_route
+        view = await asyncio.to_thread(route_view, store, qq, job_id)
+        if image:
+            png = await asyncio.to_thread(render_route, view)
+            await asyncio.to_thread(route_view, store, qq, job_id)
+            return Response(png, media_type="image/png", headers={"Cache-Control":"private, no-store"})
+        return JSONResponse(view.metadata(), headers={"Cache-Control":"private, no-store"})
+
+    @app.get("/sports/api/route")
+    async def current_route(request: Request):
+        entry = auth(request)
+        result = await route_response(entry["qq"])
+        auth(request)
+        return result
+
+    @app.get("/sports/api/route/image")
+    async def current_route_image(request: Request):
+        entry = auth(request)
+        result = await route_response(entry["qq"], image=True)
+        auth(request)
+        return result
+
+    @app.get("/sports/api/jobs/{job_id}/route")
+    async def job_route(job_id: int, request: Request):
+        entry = auth(request)
+        result = await route_response(entry["qq"], job_id)
+        auth(request)
+        return result
+
+    @app.get("/sports/api/jobs/{job_id}/route/image")
+    async def job_route_image(job_id: int, request: Request):
+        entry = auth(request)
+        result = await route_response(entry["qq"], job_id, image=True)
+        auth(request)
+        return result
+
     @app.post("/sports/api/profile")
     async def profile(request: Request):
         entry = auth(request, write=True, enabled=True)
@@ -258,6 +295,29 @@ def install(app, root, config, settings, db, *, admin_auth=None):
         @app.get("/api/sports/users", dependencies=[Depends(admin_auth)])
         async def admin_users():
             return {"users": web.users(), "enabled": store.enabled(), "maintenance": store.maintenance(), "portal": settings.hustrun_public_url.rstrip("/") + "/sports/"}
+
+        @app.get("/api/sports/users/{qq}/route", dependencies=[Depends(admin_auth)])
+        async def admin_route(qq: int, request: Request):
+            return await route_response(qq)
+
+        @app.get("/api/sports/users/{qq}/route/image", dependencies=[Depends(admin_auth)])
+        async def admin_route_image(qq: int, request: Request):
+            result = await route_response(qq, image=True)
+            admin_auth(request)
+            return result
+
+        @app.get("/api/sports/users/{qq}/routes", dependencies=[Depends(admin_auth)])
+        async def admin_routes(qq: int, page: int = 1):
+            store.require(qq)
+            rows = store.jobs_page(qq, page)
+            return {"jobs":[{"id":j["id"],"day":j.get("record_day") or j["day"],"state":j["state"]} for j in rows["jobs"]],
+                    "pages":rows["pages"],"page":rows["page"]}
+
+        @app.get("/api/sports/users/{qq}/jobs/{job_id}/route/image", dependencies=[Depends(admin_auth)])
+        async def admin_history_image(qq: int, job_id: int, request: Request):
+            result = await route_response(qq, job_id, image=True)
+            admin_auth(request)
+            return result
 
         @app.post("/api/sports/users/setup", dependencies=[Depends(admin_auth)])
         async def admin_setup(request: Request):

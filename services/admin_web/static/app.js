@@ -61,6 +61,7 @@ function clearQr() {
 }
 
 function showLogin() {
+  const sportsDialog=element("sports-route-dialog");if(sportsDialog){sportsDialog.close();sportsDialog.replaceChildren();}
   authenticated = false;
   window.KurisuConsole?.clear();
   window.KurisuProfiles?.clear();
@@ -500,6 +501,10 @@ async function loadSportsAccounts() {
       const state=document.createElement('p');state.className='muted';state.textContent=!user.active?'已撤销授权':user.has_password?'已设置网页密码':'等待设置网页密码';row.append(state);
       const actions=document.createElement('div');actions.className='sports-account-actions';
       const add=(text,action)=>{const b=document.createElement('button');b.type='button';b.className='button button-quiet';b.textContent=text;b.disabled=Boolean(data.maintenance);b.onclick=async()=>{b.disabled=true;try{await action();await loadSportsAccounts();}catch(error){if(authenticated)showMessage('sports-admin-error',error.message);}finally{b.disabled=false;}};actions.append(b);};
+      if(user.active) {
+        const routeButton=document.createElement('button');routeButton.type='button';routeButton.className='button button-quiet';routeButton.textContent='路线与历史轨迹';
+        routeButton.onclick=()=>showSportsRoutes(user.qq);actions.append(routeButton);
+      }
       if(!user.has_password) add(user.active?'生成首次设置链接':'重新邀请',async()=>showSportsLink(await sportsPost('users/setup',{qq:user.qq,label:user.label})));
       if(user.active&&user.has_password) add('重置网页密码',async()=>{
         if(!window.confirm('重置 QQ '+user.qq+' 的网页密码？旧网页会话立即失效，但校园登录和定时设置保持不变。'))return;
@@ -541,3 +546,36 @@ element('recover-qq').addEventListener('click', async () => {
   } catch(error) { if(authenticated) showMessage('recover-message',error.message); }
   finally { recoverPending=false; await refreshStatus(); }
 });
+
+let sportsRouteEpoch=0;
+async function showSportsRoutes(qq,page=1) {
+  let dialog=element('sports-route-dialog');
+  if(!dialog){dialog=document.createElement('dialog');dialog.id='sports-route-dialog';document.body.append(dialog);}
+  const epoch=++sportsRouteEpoch;dialog.replaceChildren();
+  const close=document.createElement('button');close.textContent='关闭路线图';close.onclick=()=>{sportsRouteEpoch++;dialog.close();dialog.replaceChildren();};dialog.append(close);
+  const message=document.createElement('p');message.textContent='正在读取路线…';dialog.append(message);
+  const picture=document.createElement('img');picture.alt='校园跑路线地图';picture.hidden=true;dialog.append(picture);
+  const list=document.createElement('div');list.className='sports-route-list';dialog.append(list);
+  if(!dialog.open)dialog.showModal();
+  let imageEpoch=0;
+  const loadImage=async(path,title)=>{
+    const imageId=++imageEpoch;picture.hidden=true;message.textContent='正在读取 '+title+'…';
+    try {
+      const response=await request(path);const blob=await response.blob();
+      if(!blob.type.startsWith('image/'))throw Error('路线图片格式异常');
+      const src=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(blob);});
+      if(!authenticated||epoch!==sportsRouteEpoch||imageId!==imageEpoch||!dialog.open)return;
+      picture.src=src;picture.hidden=false;message.textContent=title+'；历史图使用原始留存坐标，不代表学校已审核有效。';
+    }catch(e){if(epoch===sportsRouteEpoch&&imageId===imageEpoch)message.textContent=e.message;}
+  };
+  const button=(title,action)=>{const b=document.createElement('button');b.textContent=title;b.onclick=action;list.append(b);};
+  button('当前配置路线',()=>loadImage('/api/sports/users/'+qq+'/route/image','当前配置路线（非已完成运动）'));
+  try{
+    const response=await request('/api/sports/users/'+qq+'/routes?page='+page);const data=await response.json();
+    if(!authenticated||epoch!==sportsRouteEpoch||!dialog.open)return;
+    for(const job of data.jobs)button('#'+job.id+' · '+job.day+' · 查看轨迹',()=>loadImage('/api/sports/users/'+qq+'/jobs/'+job.id+'/route/image','任务 #'+job.id));
+    if(data.page>1)button('上一页',()=>showSportsRoutes(qq,data.page-1));
+    if(data.page<data.pages)button('下一页',()=>showSportsRoutes(qq,data.page+1));
+    await loadImage('/api/sports/users/'+qq+'/route/image','当前配置路线（非已完成运动）');
+  }catch(e){if(epoch===sportsRouteEpoch)message.textContent=e.message;}
+}

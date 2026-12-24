@@ -1105,3 +1105,120 @@ def test_chatgpt_connection_diagnostic_does_not_expose_exception_text():
     outer = httpx.ConnectError('private request body')
     outer.__cause__ = inner
     assert _connection_diagnostic(outer) == 'ConnectError <- OSError(errno=101)'
+
+
+async def test_chatgpt_decoupled_connect_and_stream_retry_budgets(tmp_path, monkeypatch):
+    import packages.core.chatgpt_llm as module
+
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    calls = 0
+
+    def handler(req):
+        nonlocal calls
+        calls += 1
+        if calls <= 5:
+            raise httpx.ConnectError("TLS EOF", request=req)
+        if calls <= 7:
+            raise httpx.RemoteProtocolError("server disconnected", request=req)
+        return _completed_sse("解耦恢复成功")
+
+    client, _ = _make_gpt_client(tmp_path, handler)
+    assert await client.complete([{"role": "user", "content": "hi"}]) == "解耦恢复成功"
+    assert calls == 8
+    assert delays == [1.0, 2.0, 4.0, 8.0, 12.0, 1.0, 2.0]
+
+
+async def test_chatgpt_write_error_retry_and_cap(tmp_path, monkeypatch):
+    import packages.core.chatgpt_llm as module
+
+    monkeypatch.setattr(module, "_CONNECT_BACKOFF", (0, 0, 0, 0, 0))
+    ok_calls = 0
+
+    def flaky_write(req):
+        nonlocal ok_calls
+        ok_calls += 1
+        if ok_calls <= 3:
+            raise httpx.WriteError("broken pipe", request=req)
+        return _completed_sse("写入重连成功")
+
+    client, _ = _make_gpt_client(tmp_path, flaky_write)
+    assert await client.complete([{"role": "user", "content": "hi"}]) == "写入重连成功"
+    assert ok_calls == 4
+
+    fail_calls = 0
+
+    def always_write_error(req):
+        nonlocal fail_calls
+        fail_calls += 1
+        raise httpx.WriteError("broken pipe", request=req)
+
+    client_fail, _ = _make_gpt_client(tmp_path, always_write_error)
+    with pytest.raises(LLMUnavailable) as exc:
+        await client_fail.complete([{"role": "user", "content": "hi"}])
+    assert "WriteError" in str(exc.value)
+    assert fail_calls == 4
+
+
+async def test_chatgpt_pool_reuse_stale_socket_free_retry_and_close(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    import packages.core.chatgpt_llm as module
+
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(module, "AsyncHTTPTransport", None, raising=False)
+
+    created = []
+    outcomes = ["ok1", "ok2", "stale_drop", "drop1", "drop2", "drop3", "ok3"]
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.is_closed = False
+            self.requests = 0
+            created.append(self)
+
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
+            self.requests += 1
+            assert kwargs.get("timeout") is not None
+            outcome = outcomes.pop(0)
+            if outcome in ("stale_drop", "drop1", "drop2", "drop3"):
+                raise httpx.RemoteProtocolError("server disconnected without response")
+            yield _completed_sse(outcome)
+
+        async def aclose(self):
+            self.is_closed = True
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(module.httpx, "AsyncHTTPTransport", lambda **kw: object())
+
+    client, _ = _make_gpt_client(tmp_path, lambda req: _completed_sse("unused"))
+    client.transport = None
+
+    # 1) Two consecutive requests reuse the exact same pooled client.
+    assert await client.complete([{"role": "user", "content": "1"}]) == "ok1"
+    assert await client.complete([{"role": "user", "content": "2"}]) == "ok2"
+    assert len(created) == 1
+    assert created[0].requests == 2
+
+    # 2) On reused pool, 1st pre-header RemoteProtocolError is a free stale-socket retry
+    #    (zero sleep, closes old pool, does not consume the 3 stream_failures budget).
+    #    Next 3 drops consume stream_failures 1..3 and sleep [1, 2, 4]; 5th attempt succeeds.
+    assert await client.complete([{"role": "user", "content": "3"}]) == "ok3"
+    assert delays == [1.0, 2.0, 4.0]
+    assert len(created) == 5
+    assert all(c.is_closed for c in created[:-1])
+    assert not created[-1].is_closed
+
+    # 3) close() closes the active pool cleanly.
+    await client.close()
+    assert created[-1].is_closed

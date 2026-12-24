@@ -255,6 +255,41 @@ class ChatGPTLLMClient:
         self.login = ChatGPTLogin(root, transport=transport)
         self.model = (model or "").strip()
         self.transport = transport
+        self._pool = None
+        self._pool_loop = None
+
+    def _acquire_client(self, timeout):
+        if self.transport is not None:
+            client = httpx.AsyncClient(
+                timeout=timeout,
+                trust_env=False,
+                follow_redirects=False,
+                transport=self.transport,
+            )
+            return client, False, True
+        loop = asyncio.get_running_loop()
+        if self._pool is None or self._pool.is_closed or self._pool_loop is not loop:
+            self._pool = httpx.AsyncClient(
+                timeout=httpx.Timeout(90.0, connect=8.0),
+                trust_env=False,
+                follow_redirects=False,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=4, keepalive_expiry=20.0),
+                transport=httpx.AsyncHTTPTransport(retries=0, trust_env=False),
+            )
+            self._pool_loop = loop
+            return self._pool, False, False
+        return self._pool, True, False
+
+    async def _reset_pool(self):
+        old, self._pool, self._pool_loop = self._pool, None, None
+        if old is not None and not old.is_closed:
+            try:
+                await old.aclose()
+            except RuntimeError:
+                pass
+
+    async def close(self):
+        await self._reset_pool()
 
     @property
     def configured(self):
@@ -336,21 +371,25 @@ class ChatGPTLLMClient:
             body["tools"] = converted_tools
             if tools and converted_choice:
                 body["tool_choice"] = converted_choice
+        connect_failures = 0
         stream_failures = 0
+        stale_pool_retries = 0
+        stage = "connect"
+        last_elapsed = 0.0
         try:
-            for attempt in range(len(_CONNECT_BACKOFF) + 1):
+            while True:
+                t0 = time.monotonic()
+                stage = "headers"
+                req_timeout = httpx.Timeout(budget(), connect=min(8, budget()))
+                client, reused, ephemeral = self._acquire_client(req_timeout)
                 try:
-                    async with httpx.AsyncClient(
-                        timeout=httpx.Timeout(budget(), connect=min(8, budget())),
-                        trust_env=False,
-                        follow_redirects=False,
-                        transport=self.transport or httpx.AsyncHTTPTransport(retries=0, trust_env=False),
-                    ) as client:
+                    try:
                         async with client.stream(
                             "POST",
                             API + "/responses",
                             headers={"Authorization": "Bearer " + access.token, "Accept": "text/event-stream"},
                             json=body,
+                            timeout=req_timeout,
                         ) as response:
                             if response.status_code != 200:
                                 messages_by_code = {
@@ -366,29 +405,60 @@ class ChatGPTLLMClient:
                                         f"ChatGPT 服务暂时不可用（HTTP {response.status_code}）。",
                                     )
                                 )
+                            stage = "stream"
                             result = await _completed_chat(response)
-                    break
-                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError) as exc:
-                    if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
+                        break
+                    finally:
+                        if ephemeral:
+                            await client.aclose()
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as exc:
+                    last_elapsed = time.monotonic() - t0
+                    if not ephemeral:
+                        await self._reset_pool()
+                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                        connect_failures += 1
+                        if connect_failures > len(_CONNECT_BACKOFF):
+                            raise
+                        delay = _CONNECT_BACKOFF[connect_failures - 1]
+                        err_stage = "connect"
+                    elif reused and stage == "headers" and stale_pool_retries == 0:
+                        stale_pool_retries += 1
+                        delay = 0.0
+                        err_stage = "stale_pool"
+                    else:
                         stream_failures += 1
-                    # Keep the existing stream-recovery cap: extending the connect
-                    # window must not multiply already-started model generations.
-                    if attempt >= len(_CONNECT_BACKOFF) or stream_failures > 3:
-                        raise
+                        # Keep the stream-recovery cap: extending the connect
+                        # window must not multiply already-started model generations.
+                        if stream_failures > 3:
+                            raise
+                        delay = _CONNECT_BACKOFF[min(stream_failures - 1, len(_CONNECT_BACKOFF) - 1)]
+                        err_stage = stage
                     logger.warning(
-                        "ChatGPT responses transient %s (attempt %d/%d): %s",
+                        "ChatGPT responses transient %s (stage=%s connect=%d/%d stream=%d/3 elapsed=%.1fs): %s",
                         type(exc).__name__,
-                        attempt + 1,
-                        len(_CONNECT_BACKOFF) + 1,
+                        err_stage,
+                        connect_failures,
+                        len(_CONNECT_BACKOFF),
+                        stream_failures,
+                        last_elapsed,
                         _connection_diagnostic(exc),
                     )
                     if not self.login.current(access.revision):
                         raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。") from None
-                    await asyncio.sleep(_CONNECT_BACKOFF[attempt])
+                    if delay > 0:
+                        await asyncio.sleep(delay)
         except LLMUnavailable:
             raise
         except (httpx.HTTPError, TimeoutError, OSError, ValueError, TypeError, KeyError) as exc:
-            logger.warning("ChatGPT responses request failed: %s: %s", type(exc).__name__, _connection_diagnostic(exc))
+            logger.warning(
+                "ChatGPT responses request failed: %s (stage=%s connect=%d stream=%d elapsed=%.1fs): %s",
+                type(exc).__name__,
+                stage,
+                connect_failures,
+                stream_failures,
+                last_elapsed,
+                _connection_diagnostic(exc),
+            )
             raise LLMUnavailable(f"ChatGPT 服务暂时不可用（{type(exc).__name__}）。") from None
         if not self.login.current(access.revision):
             raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")

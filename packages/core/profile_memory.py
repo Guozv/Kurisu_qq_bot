@@ -236,8 +236,8 @@ class ProfileMemory:
         if not isinstance(operation,str):
             raise ProfileError("操作类型无效。")
         owner=actor==self.settings.owner_qq
-        if not owner and (uid!=actor or operation not in {"upsert_fact","delete_fact","set_member_learning","clear_dynamic"}):
-            raise ProfileError("只能修改自己的本群画像。",403)
+        if not owner:
+            raise ProfileError("群友画像仅限主人修改，你没有改动画像的权限。",403)
         if uid==0 and operation!="set_group_learning" or uid!=0 and operation=="set_group_learning":
             raise ProfileError("操作对象无效。")
         if not isinstance(payload,dict) or type(expected_revision) is not int:

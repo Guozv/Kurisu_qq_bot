@@ -145,7 +145,7 @@ class ChatService:
     def lock(self, scope):
         return self.locks.setdefault(scope.key, asyncio.Lock())
 
-    async def clear_member(self, scope, sender, *, message_id=None):
+    async def clear_member(self, scope, sender, *, message_id=None, clear_profiles=True):
         if scope.kind != "group" or type(sender) is not int or sender <= 0:
             raise ValueError("A group and a verified member are required")
         async with self.lock(scope):
@@ -160,13 +160,14 @@ class ChatService:
                 conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",
                              ("group_member_reset", f"{scope.key}:{sender}", json.dumps(reset)))
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=? AND sender=?", (scope.key, sender))
-                self.profiles.memory.reset(scope.target_id,sender,conn=conn)
+                if clear_profiles:
+                    self.profiles.memory.reset(scope.target_id,sender,conn=conn)
             self.recent_inputs.clear(scope, sender)
             if row:
                 await asyncio.to_thread(self.image_history.prune, scope,
                                         [image for turn in keep for image in turn.get("image_ids", [])])
 
-    async def clear(self, scope, *, message_id=None, guard=None):
+    async def clear(self, scope, *, message_id=None, guard=None, clear_profiles=True):
         async with self.lock(scope):
             if guard is not None and not guard():
                 return False
@@ -174,7 +175,8 @@ class ChatService:
                 conn.execute("DELETE FROM conversations WHERE scope=?", (scope.key,))
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=?", (scope.key,))
                 if scope.kind == "group":
-                    self.profiles.memory.reset(scope.target_id,conn=conn)
+                    if clear_profiles:
+                        self.profiles.memory.reset(scope.target_id,conn=conn)
                     conn.execute("DELETE FROM state WHERE namespace='group_member_reset' AND key LIKE ?",
                                  (scope.key + ":%",))
                     reset = {"at": time.time(), "message_id": str(message_id) if message_id is not None else None}

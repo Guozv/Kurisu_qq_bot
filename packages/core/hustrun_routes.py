@@ -10,13 +10,12 @@ import json
 import math
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
-from .hustrun import HustError, ROUTES, TERMINAL
+from .hustrun import HustError, ROUTES, TERMINAL, WEST_ROUTE_VERSION as VERSION
 from .hustrun_geo import gcj_to_wgs, xy, length
 
 ROOT=Path(__file__).resolve().parents[2]
 MAP_FILE=ROOT/'packages/core/assets/hustrun/west_map.json'
 ROUTE_DIR=ROOT/'third_party/hustrun/config/routes'
-VERSION='west-hand-v1'
 MAX_FILE_BYTES=8*1024*1024
 
 @dataclass(frozen=True)

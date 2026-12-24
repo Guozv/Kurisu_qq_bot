@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS hust_web_credentials(bot INTEGER,qq INTEGER,revision 
 CREATE TABLE IF NOT EXISTS hust_web_failures(bot INTEGER,qq INTEGER,failures INTEGER NOT NULL DEFAULT 0,locked_until REAL NOT NULL DEFAULT 0,updated REAL NOT NULL,PRIMARY KEY(bot,qq));
 CREATE TABLE IF NOT EXISTS hust_job_reviews(job_id INTEGER PRIMARY KEY,bot INTEGER NOT NULL,qq INTEGER NOT NULL,revision INTEGER NOT NULL,account TEXT NOT NULL,status TEXT NOT NULL,label TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',checked_at REAL NOT NULL);
 """
+WEST_ROUTE_VERSION = "west-hand-v1"
 ROUTES = {"track": "操场", "stadium": "体育场", "hand": "西操手绘路线"}
 PENDING_SCHOOL_REVIEW = "提交成功，待学校审核"
 TERMINAL = {

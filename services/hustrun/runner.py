@@ -7,7 +7,7 @@ from pathlib import Path
 
 from packages.core.config import Settings
 from packages.core.db import Database
-from packages.core.hustrun import HustStore
+from packages.core.hustrun import HustStore, WEST_ROUTE_VERSION
 from .runtime import UPSTREAM, home, prepare_job
 
 
@@ -85,11 +85,10 @@ def main():
         store.finish(job, "failed", "请查看登录状态或运动时段后重试。")
         return
     # Only annotate the container envelope, never rewrite the sport record.
-    from packages.core.hustrun_routes import VERSION
     session_file = Path(report.session_path)
     session_data = json.loads(session_file.read_text())
     session_data["coordinate_system"] = "GCJ-02"
-    session_data["route_version"] = VERSION if options["route"] == "hand" else "legacy-" + options["route"]
+    session_data["route_version"] = WEST_ROUTE_VERSION if options["route"] == "hand" else "legacy-" + options["route"]
     session_file.write_text(json.dumps(session_data, ensure_ascii=False))
     Path(report.session_path).chmod(0o600)
     # Called by the vendored pipeline immediately before the mutating main POST.

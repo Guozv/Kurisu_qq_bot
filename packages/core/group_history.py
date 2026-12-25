@@ -20,6 +20,7 @@ from packages.core.group_focus import has_image
 from packages.core.media import extract_media
 from packages.core.message_images import _integer, _message_id, _same_scope, _segment, _segments
 from packages.core.group_view import GroupView
+from packages.core.memory_privacy import redact_private_links
 from packages.core.napcat import NapCatClient, SendRejected
 from packages.core.qq_commands import split_command
 from packages.core.share_cards import parse_share_card, render_share_cards
@@ -73,7 +74,7 @@ def _text(message):
             if remaining >= 150:
                 parts.append(render_share_cards((card,), max_chars=min(450, remaining)))
                 card_count += 1
-    return " ".join(parts).strip()[:1000], mentioned[:20], reply_id
+    return redact_private_links(" ".join(parts).strip())[:1000], mentioned[:20], reply_id
 
 
 class GroupHistoryClient:

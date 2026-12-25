@@ -240,8 +240,10 @@ class LinkReader:
         self.transport = transport
         self.slots = asyncio.Semaphore(2)
 
-    async def read(self, url: str, *, query: str = "") -> Page:
+    async def read(self, url: str, *, query: str = "", url_policy=None) -> Page:
         current = _validate_url(url)
+        if url_policy is not None:
+            url_policy(str(current))
         try:
             async with asyncio.timeout(TOTAL_TIMEOUT):
                 async with self.slots:
@@ -251,16 +253,20 @@ class LinkReader:
                         headers={"User-Agent": "Kurisu Link Reader/1.0", "Accept-Encoding": "identity",
                                  "Connection": "close"},
                     ) as client:
-                        return await self._read_redirects(client, current, query)
+                        return await self._read_redirects(client, current, query, url_policy=url_policy)
         except (TimeoutError, httpx.TimeoutException):
             raise LinkReadUnavailable("读取网页超时，请稍后再试。") from None
         except (httpx.HTTPError, OSError, ValueError, RecursionError):
             raise LinkReadUnavailable(UNREACHABLE) from None
 
-    async def _read_redirects(self, client, current, query=""):
+    async def _read_redirects(self, client, current, query="", url_policy=None):
         for hop in range(MAX_REDIRECTS + 1):
+            if url_policy is not None:
+                url_policy(str(current))
             article_api = _wmpvp_api(current)
             if article_api is not None:
+                if url_policy is not None:
+                    url_policy(str(article_api))
                 return await self._read_wmpvp(client, current, article_api, query)
             response = await self._fetch(client, current)
             try:
@@ -276,6 +282,8 @@ class LinkReader:
                     if _is_wechat_verification(current, target):
                         raise LinkReadUnavailable(WECHAT_VERIFICATION)
                     current = _validate_url(target)
+                    if url_policy is not None:
+                        url_policy(str(current))
                     continue
                 if not response.is_success:
                     raise LinkReadUnavailable(UNREACHABLE)

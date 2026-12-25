@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     brave_image_api_key: SecretStr = SecretStr("")
     imagesearch_timeout_seconds: float = Field(default=12, gt=0, le=20)
     linkreader_enabled: bool = True
+    url_auto_summary_enabled: bool = True
     chat_keep_turns: int = Field(default=20, ge=1, le=100)
     chat_system_prompt: str = "你是用户的QQ助手，使用中文清晰简洁地回答。你只能聊天，不能访问邮件、提醒、其他会话或执行命令。"
     private_chat_persona: Literal["default", "kurisu"] = "default"

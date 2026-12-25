@@ -22,7 +22,20 @@ from packages.core.image_search import ImageSearchClient, extract_image_query
 from packages.core.link_intent import LinkIntentError, extract_link_request
 from packages.core.share_cards import ShareCard, render_share_cards
 from packages.core.tibo import TiboService
-from packages.core.link_reader import LinkReader
+from packages.core.link_reader import LinkReader, LinkReadUnavailable
+from packages.core.url_auto_summary import (
+    BlockedDomainError,
+    UrlAutoSummaryStore,
+    canonical_dedupe_key,
+    check_page_quality,
+    domain_blocked,
+    extract_auto_url_source,
+    format_url_summary,
+    has_private_link,
+    is_pure_link_message,
+    is_video_url,
+    summarize_url_with_deepseek,
+)
 from packages.core.outbound_media import StickerHint, sticker_quote_ok
 from packages.core.stickers import StickerService
 from packages.core.group_history import GroupHistoryClient
@@ -100,6 +113,9 @@ class Router:
         self.llm = llm or LLMClient(settings)
         self.cs = CsResults(settings, db)
         self.autoreply = AutoReplyStore(settings, db)
+        self.url_auto_summary = UrlAutoSummaryStore(settings, db)
+        self.url_summary_locks = {}
+        self.url_summary_semaphore = asyncio.Semaphore(1)
         self.chat = ChatService(settings, db, self.llm, cs=self.cs,
                                 hltv_mcp=hltv_tools(settings, self.cs))
         self.tibo = TiboService(settings, db, llm_getter=lambda: (
@@ -138,7 +154,7 @@ class Router:
         return self.db.get_state("access", "groups", self.settings.group_ids)
 
     def set_feature(self,name,enabled):
-        features = {"chat", "gmail", "ddl", "steam", "refine", "websearch", "group_profile_learning"} | {p.name for p in self.plugins}
+        features = {"chat", "gmail", "ddl", "steam", "refine", "websearch", "group_profile_learning", "url_auto_summary"} | {p.name for p in self.plugins}
         if name not in features or type(enabled) is not bool:
             raise ValueError("功能设置无效。")
         self.db.set_state("features",name,enabled)
@@ -158,6 +174,7 @@ class Router:
             self.resets.remove_group(group)
             self.chat.backends.clear_group(group)
             self.autoreply.clear_group(group)
+            self.url_auto_summary.clear_group(group)
             self.chat.profiles.clear_group(group)
             self.group_context_archive.clear_group(group)
             self.steam.unsubscribe("group",group)
@@ -192,6 +209,8 @@ class Router:
             return False
         if self.chat.profiles.is_bot(req.target_id, req.user_id):
             return False
+        if has_private_link(req):
+            return False
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
             return False
         if not self.db.get_state("features", "autoreply", getattr(self.settings, "autoreply_enabled", True)):
@@ -214,8 +233,47 @@ class Router:
             return False
         return True
 
+    def _url_auto_permitted(
+        self,
+        req: Request,
+        *,
+        url: str | None = None,
+        urls: tuple[str, ...] | list[str] = (),
+        from_share_card: bool = False,
+    ) -> bool:
+        if req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id:
+            return False
+        if req.kind != "group" or req.addressed or req.target_id not in self.groups:
+            return False
+        if self.blacklist.blocked(req.target_id, req.user_id):
+            return False
+        if self.chat.profiles.is_bot(req.target_id, req.user_id):
+            return False
+        if not self.db.get_state("features", "linkreader", self.settings.linkreader_enabled):
+            return False
+        if not self.db.get_state("features", "url_auto_summary", getattr(self.settings, "url_auto_summary_enabled", True)):
+            return False
+        cfg = self.url_auto_summary.config(req.target_id)
+        if not cfg["enabled"]:
+            return False
+        if from_share_card and not cfg["include_share_cards"]:
+            return False
+        candidates = (url, *urls)
+        for target in candidates:
+            if target and domain_blocked(target, cfg["blocked_domains"]):
+                return False
+        return True
+
+    def _url_auto_eligible(self, req: Request) -> bool:
+        if not self._url_auto_permitted(req):
+            return False
+        if not getattr(self.llm, "configured", False):
+            return False
+        cfg = self.url_auto_summary.config(req.target_id)
+        return extract_auto_url_source(req, include_share_cards=cfg["include_share_cards"]) is not None
+
     def _can_handle(self, req: Request) -> bool:
-        return self._permitted(req) or self._auto_reply_eligible(req)
+        return self._permitted(req) or self._url_auto_eligible(req) or self._auto_reply_eligible(req)
 
     def _research_budget(self, req):
         has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
@@ -338,14 +396,129 @@ class Router:
                 self.autoreply.mark_replied(req.target_id)
             return report
 
+    async def _handle_url_auto_summary(self, req: Request, scope: ConversationScope, *, send=None):
+        gid = int(req.target_id)
+        cfg = self.url_auto_summary.config(gid)
+        found = extract_auto_url_source(req, include_share_cards=cfg["include_share_cards"])
+        if not found:
+            return None
+        url, from_share_card = found
+        if domain_blocked(url, cfg["blocked_domains"]):
+            self.url_auto_summary.record_stat(gid, "skipped_blocked_domain")
+            return None
+        lock = self.url_summary_locks.setdefault(gid, asyncio.Lock())
+        if lock.locked() or self.url_summary_semaphore.locked():
+            self.url_auto_summary.record_stat(gid, "skipped_busy")
+            return None
+        async with self.url_summary_semaphore:
+            async with lock:
+                if not self._url_auto_permitted(req, url=url, from_share_card=from_share_card):
+                    self.url_auto_summary.record_stat(gid, "skipped_revoked")
+                    return None
+                if send and self.chat.deliveries.seen(scope, req):
+                    return None
+                dedupe_key = canonical_dedupe_key(url)
+                if self.url_auto_summary.is_duplicate(gid, dedupe_key):
+                    self.url_auto_summary.record_stat(gid, "skipped_duplicate")
+                    return None
+                if self.url_auto_summary.in_cooldown(gid):
+                    self.url_auto_summary.record_stat(gid, "skipped_cooldown")
+                    return None
+
+                seen_urls: list[str] = [url]
+
+                def _record_url(target_url: str | None) -> None:
+                    if target_url and target_url not in seen_urls:
+                        seen_urls.append(target_url)
+
+                def _check_hop(target_url: str) -> None:
+                    _record_url(target_url)
+                    latest_cfg = self.url_auto_summary.config(gid)
+                    if domain_blocked(target_url, latest_cfg["blocked_domains"]):
+                        raise BlockedDomainError("domain_blocked")
+
+                try:
+                    page = await self.link_reader.read(url, url_policy=_check_hop)
+                except BlockedDomainError:
+                    self.url_auto_summary.record_stat(gid, "skipped_blocked_domain")
+                    return None
+                except LinkReadUnavailable:
+                    self.url_auto_summary.record_stat(gid, "skipped_unreadable")
+                    return None
+                _record_url(page.url)
+                latest_cfg = self.url_auto_summary.config(gid)
+                if any(domain_blocked(u, latest_cfg["blocked_domains"]) for u in seen_urls):
+                    self.url_auto_summary.record_stat(gid, "skipped_blocked_domain")
+                    return None
+                if not self._url_auto_permitted(req, urls=seen_urls, from_share_card=from_share_card):
+                    self.url_auto_summary.record_stat(gid, "skipped_revoked")
+                    return None
+                final_dedupe = canonical_dedupe_key(page.url)
+                if self.url_auto_summary.is_duplicate(gid, final_dedupe):
+                    self.url_auto_summary.record_stat(gid, "skipped_duplicate")
+                    return None
+                self.url_auto_summary.record_stat(gid, "parsed")
+                if not check_page_quality(page):
+                    self.url_auto_summary.record_stat(gid, "skipped_low_quality")
+                    return None
+                self.url_auto_summary.record_stat(gid, "llm_calls")
+                known_ids = (gid, self.settings.bot_qq, self.settings.owner_qq, req.user_id)
+                item = await summarize_url_with_deepseek(self.llm, self.settings, page, known_ids=known_ids)
+                if item is None:
+                    self.url_auto_summary.record_stat(gid, "skipped_llm_error")
+                    return None
+                if not self._url_auto_permitted(req, urls=seen_urls, from_share_card=from_share_card):
+                    self.url_auto_summary.record_stat(gid, "skipped_revoked")
+                    return None
+                video = is_video_url(url) or is_video_url(page.url)
+                answer = format_url_summary(item, url=page.url, include_url=False, is_video=video)
+                extra_keys = (final_dedupe,) if final_dedupe != dedupe_key else ()
+                if not send:
+                    self.url_auto_summary.mark_delivered(gid, dedupe_key, extra_keys=extra_keys, uncertain=False)
+                    return answer
+                report = await send_reply(
+                    self.chat.deliveries,
+                    scope,
+                    req,
+                    answer,
+                    send,
+                    lambda: self._url_auto_permitted(req, urls=seen_urls, from_share_card=from_share_card),
+                    quote_reply=True,
+                )
+                if report is None:
+                    return None
+                if report.state == "sent" or report.parts_sent > 0:
+                    self.url_auto_summary.mark_delivered(gid, dedupe_key, extra_keys=extra_keys, uncertain=False)
+                    if report.receipts:
+                        self.group_context_archive.offer_bot_reply(scope, report.receipts[0], answer)
+                elif report.state == "uncertain":
+                    # Keep cooldown and 10-minute dedupe on uncertain delivery so we never replay blindly.
+                    self.url_auto_summary.mark_delivered(gid, dedupe_key, extra_keys=extra_keys, uncertain=True)
+                elif report.error == "AccessRevoked":
+                    self.url_auto_summary.record_stat(gid, "skipped_revoked")
+                else:
+                    self.url_auto_summary.record_stat(gid, "send_failed")
+                return report
+
     async def handle(self, req: Request, *, send=None):
         req.sticker_context = {}
         direct = self._permitted(req)
+        url_group_active = (not direct) and self._url_auto_permitted(req)
+        url_eligible = (not direct) and self._url_auto_eligible(req)
         is_auto = (not direct) and self._auto_reply_eligible(req)
-        if not direct and not is_auto:
+        if not direct and not url_group_active and not is_auto:
             return None
-        if is_auto:
+        if not direct:
             scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+            if url_eligible:
+                url_res = await self._handle_url_auto_summary(req, scope, send=send)
+                if url_res is not None:
+                    return url_res
+            if url_group_active and (is_pure_link_message(req) or has_private_link(req)):
+                # Never fall through to ordinary auto-reply / GPT for pure links or private links.
+                return None
+            if not is_auto:
+                return None
             lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
             if lock.locked() or not self.autoreply.can_check(req.target_id):
                 return None
@@ -454,7 +627,7 @@ class Router:
                 return self.status(await self.optional_health())
             parts = argument.split()
             if command == "feature":
-                features = {"chat", "gmail", "ddl", "steam", "refine", "websearch"} | {p.name for p in self.plugins}
+                features = {"chat", "gmail", "ddl", "steam", "refine", "websearch", "url_auto_summary"} | {p.name for p in self.plugins}
                 if len(parts) != 2 or parts[0] not in features or parts[1] not in {"on", "off"}:
                     return "用法：#feature chat|gmail|ddl|steam|refine|插件名 on|off"
                 self.set_feature(parts[0],parts[1] == "on")

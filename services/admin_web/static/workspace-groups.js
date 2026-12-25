@@ -25,6 +25,27 @@ window.KurisuGroupWorkspace=(()=>{
     auto.append(U.segments('接话积极度',[['low','低'],['normal','标准'],['high','高']],data.autoreply.level,value=>U.job('ui.group.autoreply',{group:gid,changes:{level:value}},{label:'更新接话档位'})));
     auto.append(U.stepper('两次自动回复之间至少间隔',data.autoreply.cooldown,data.limits.cooldown,value=>U.job('ui.group.autoreply',{group:gid,changes:{cooldown:value}},{label:'更新回复冷却'})));
     auto.append(U.stepper('接话判断间隔',data.autoreply.check_interval,data.limits.check_interval,value=>U.job('ui.group.autoreply',{group:gid,changes:{check_interval:value}},{label:'更新判断间隔'})));root.append(auto);
+    const urlCfg=data.url_auto_summary||{enabled:false,cooldown:30,include_share_cards:true,blocked_domains:[]};
+    const urlStats=data.url_auto_summary_stats||{};
+    const urlCard=U.card('群内链接自动概括（DeepSeek）','独立于自动接话开关，仅使用 DeepSeek 解析公开网页并引用回复标题、概括与标签；失败/重复/冷却均静默跳过。');
+    urlCard.append(U.toggle('开启本群链接自动概括',urlCfg.enabled,value=>U.job('ui.group.url_auto_summary',{group:gid,changes:{enabled:value}},{label:'更新链接自动概括'}),
+      !data.flags.linkreader?'全局链接阅读已关闭，当前不会解析。':!data.flags.url_auto_summary?'全局链接自动概括已关闭，本群设置暂不生效。':'纯链接解析失败、重复或冷却时静默结束，不会转交 GPT。'));
+    urlCard.append(U.toggle('同时解析 QQ 分享卡片链接',urlCfg.include_share_cards,value=>U.job('ui.group.url_auto_summary',{group:gid,changes:{include_share_cards:value}},{label:'更新卡片解析开关'})));
+    urlCard.append(U.stepper('两次自动概括至少间隔',urlCfg.cooldown,(data.limits&&data.limits.url_cooldown)||[5,3600],value=>U.job('ui.group.url_auto_summary',{group:gid,changes:{cooldown:value}},{label:'更新链接冷却'})));
+    const domLabel=U.node('label','域名黑名单（每行或逗号分隔，自动匹配子域名）','muted');
+    const domInput=U.node('textarea',undefined,'workspace-input');domInput.rows=3;domInput.value=(urlCfg.blocked_domains||[]).join('\n');domInput.placeholder='example.com\nm.example.org';domInput.setAttribute('aria-label','域名黑名单');
+    const domBtn=U.button('保存域名黑名单',()=>{
+      const domains=domInput.value.split(/[\s,，;；]+/).map(s=>s.trim()).filter(Boolean);
+      U.job('ui.group.url_auto_summary',{group:gid,changes:{blocked_domains:domains}},{label:'保存域名黑名单'});
+    });
+    const domRow=U.node('div',undefined,'control-actions');domRow.append(domBtn);
+    urlCard.append(domLabel,domInput,domRow);
+    const statLine='累计：已发送 '+(urlStats.sent||0)+' · 不确定 '+(urlStats.uncertain||0)+' · 解析 '+(urlStats.parsed||0)+' · 模型调用 '+(urlStats.llm_calls||0)+' · 冷却跳过 '+(urlStats.skipped_cooldown||0)+' · 重复跳过 '+(urlStats.skipped_duplicate||0)+' · 黑名单跳过 '+(urlStats.skipped_blocked_domain||0)+' · 并发跳过 '+(urlStats.skipped_busy||0)+' · 不可读 '+(urlStats.skipped_unreadable||0)+' · 低质量 '+(urlStats.skipped_low_quality||0)+' · 模型异常 '+(urlStats.skipped_llm_error||0)+' · 权限撤销 '+(urlStats.skipped_revoked||0)+' · 发送失败 '+(urlStats.send_failed||0);
+    if(urlStats.today_date)urlCard.append(U.node('p','今日（'+urlStats.today_date+' 北京时间）：解析 '+(urlStats.today_parsed||0)+' · 模型调用 '+(urlStats.today_llm_calls||0)+' · 已发送 '+(urlStats.today_sent||0),'muted'));
+    urlCard.append(U.node('p',statLine,'muted'));
+    if(urlStats.last_sent_at)urlCard.append(U.node('p','最近发送：'+U.stamp(urlStats.last_sent_at),'muted'));
+    if(urlStats.last_skip_reason)urlCard.append(U.node('p','最近跳过：'+urlStats.last_skip_reason+'（'+U.stamp(urlStats.last_skip_at||0)+'）','muted'));
+    root.append(urlCard);
     const stickers=U.card('聊天配图','只给已经发出的闲聊回复配图，不增加接话次数。'),override=data.stickers.override;
     stickers.append(U.toggle('本群允许自动配图',override.enabled??true,value=>U.job('ui.group.stickers',{group:gid,enabled:value,level:override.level||'default'},{label:'更新本群配图'}),
       '当前生效：'+(data.stickers.effective.enabled&&data.flags.sticker?'开启':'关闭（请同时留意全局开关）')));

@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from packages.core.group_context import normalize_group_reply, suspect_summary
 from packages.core.group_memory_store import CATEGORY_SET, GroupMemoryStore
-from packages.core.memory_privacy import redact_list, redact_privacy, safe_display_name
+from packages.core.memory_privacy import redact_list, redact_private_links, redact_privacy, safe_display_name
 from packages.core.qq_commands import split_command
 
 logger = logging.getLogger(__name__)
@@ -268,7 +268,7 @@ class GroupContextArchive:
     def offer(self, req) -> None:
         if req.kind != "group" or req.bot_id != self.bot or req.user_id == self.bot or req.message_id is None:
             return
-        raw_text = (req.text or "").strip()
+        raw_text = redact_private_links((req.text or "").strip())
         if raw_text and (split_command(raw_text)[0] or raw_text.startswith("/")):
             return
         parts = []
@@ -324,7 +324,7 @@ class GroupContextArchive:
     def offer_bot_reply(self, scope, message_id, text: str, *, at: float | None = None) -> None:
         if scope.kind != "group" or scope.bot_id != self.bot or not message_id:
             return
-        clean = _clean_line(normalize_group_reply(text or "", scope.bot_id, None), 500)
+        clean = _clean_line(redact_private_links(normalize_group_reply(text or "", scope.bot_id, None)), 500)
         if not clean:
             return
         gid = int(scope.target_id)

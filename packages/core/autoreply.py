@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from packages.core.group_context import GroupLine, normalize_group_reply
 from packages.core.group_view import GroupView
 from packages.core.llm import LLMUnavailable
+from packages.core.memory_privacy import redact_private_links
 from packages.core.share_cards import render_share_cards
 
 DEFAULT_COOLDOWN = 60
@@ -268,13 +269,13 @@ def format_judge_context(scope, req, group_context, timezone: str, *, profiles=N
         is_bot = item.get("role") == "assistant" or uid == scope.bot_id
         target = item.get("reply_to_speaker_id")
         if is_bot:
-            clean = normalize_group_reply(text, scope.bot_id, target).strip()
+            clean = redact_private_links(normalize_group_reply(text, scope.bot_id, target).strip())
             if not clean:
                 continue
             row = GroupLine(scope.bot_id, "", clean, target, mid, True)
         else:
             mentions = tuple(item.get("mentioned_speaker_ids") or ())
-            row = GroupLine(uid, str(item.get("speaker_name") or ""), text.strip(), target, mid, False, mentions)
+            row = GroupLine(uid, str(item.get("speaker_name") or ""), redact_private_links(text.strip()), target, mid, False, mentions)
             group_view.remember(row)
         lines.append(_format_stamp(item.get("time"), zone) + group_view.line(row, 260))
 
@@ -284,7 +285,7 @@ def format_judge_context(scope, req, group_context, timezone: str, *, profiles=N
         removed = lines.pop(0)
         total_chars -= len(removed) + 1
 
-    latest_text = req.text.strip()[:500]
+    latest_text = redact_private_links(req.text.strip())[:500]
     cards = getattr(req, "share_cards", ())
     card_context = render_share_cards(cards, max_chars=1400)
     if not latest_text and cards:
@@ -300,7 +301,7 @@ def format_judge_context(scope, req, group_context, timezone: str, *, profiles=N
         target=quoted.get("speaker_id") if quoted else None,
     )
     latest_line = group_view.line(latest, 500)
-    quote_text = str(req.quoted_text or (quoted.get("text") if quoted else "") or "").strip()[:300]
+    quote_text = redact_private_links(str(req.quoted_text or (quoted.get("text") if quoted else "") or "").strip())[:300]
     quote_line = group_view.line(GroupLine(
         quoted.get("speaker_id") if quoted else None, "", quote_text,
     )) if quote_text else ""

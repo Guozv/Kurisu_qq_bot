@@ -19,6 +19,11 @@ from packages.core.chat_backend import ChatBackendStore
 from packages.core.group_profiles import GroupProfileStore
 from packages.core.profile_memory import ProfileError, number, packed, state
 from packages.core.sticker_notes import StickerNotes
+from packages.core.url_auto_summary import (
+    UrlAutoSummaryStore,
+    MIN_COOLDOWN as MIN_URL_COOLDOWN,
+    MAX_COOLDOWN as MAX_URL_COOLDOWN,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS admin_artifacts (
@@ -33,6 +38,7 @@ OPERATIONS = {
     "ui.group.access": ({"group", "enabled"}, set(), True),
     "ui.group.backend": ({"group", "backend"}, set(), False),
     "ui.group.autoreply": ({"group", "changes"}, set(), False),
+    "ui.group.url_auto_summary": ({"group", "changes"}, set(), False),
     "ui.group.stickers": ({"group", "enabled", "level"}, set(), False),
     "ui.group.profiles": ({"group", "enabled"}, set(), False),
     "ui.group.learning": ({"group", "enabled"}, set(), False),
@@ -133,6 +139,7 @@ class WorkspaceStore:
         self.bot = settings.bot_qq
         self.profiles = GroupProfileStore(settings, db)
         self.auto = AutoReplyStore(settings, db)
+        self.url_auto = UrlAutoSummaryStore(settings, db)
         self.backends = ChatBackendStore(settings, db)
         self.stickers = StickerNotes(settings, db)
         db.execute_script(SCHEMA)
@@ -230,6 +237,8 @@ class WorkspaceStore:
                 "global": self.backends.default(),
             },
             "autoreply": self.auto.config(gid),
+            "url_auto_summary": self.url_auto.config(gid),
+            "url_auto_summary_stats": self.url_auto.stats(gid),
             "profiles": {
                 "enabled": profile["enabled"],
                 "learning": learning["learning"],
@@ -239,6 +248,7 @@ class WorkspaceStore:
             "limits": {
                 "cooldown": [MIN_COOLDOWN, MAX_COOLDOWN],
                 "check_interval": [MIN_CHECK_INTERVAL, MAX_CHECK_INTERVAL],
+                "url_cooldown": [MIN_URL_COOLDOWN, MAX_URL_COOLDOWN],
             },
             "subscriptions": self.subscriptions(gid)
             if info["allowed"]
@@ -787,6 +797,11 @@ async def execute(app, action, params, operation_id):
     elif action == "ui.group.autoreply":
         changes = params["changes"]
         app.autoreply.update(gid, changes)
+    elif action == "ui.group.url_auto_summary":
+        try:
+            app.url_auto_summary.update(gid, params["changes"])
+        except ValueError as exc:
+            raise ProfileError(str(exc)) from None
     elif action == "ui.group.stickers":
         app.stickers.notes.set_policy(gid, params["enabled"], params["level"])
     elif action == "ui.group.profiles":

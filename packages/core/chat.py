@@ -38,6 +38,7 @@ from packages.core.group_focus import group_focus, shared_records
 from packages.core.group_threads import RecentInputs, same_day_context
 from packages.core.group_evidence import metrics as group_metrics
 from packages.core.group_view import AUTHOR_FORMAT, GroupView, RULES, discussion_request, live_window
+from packages.core.memory_privacy import redact_private_links
 from packages.core.personas import (
     code_review_hint,
     KURISU_COMPANY_REMINDER,
@@ -211,7 +212,13 @@ class ChatService:
                 group_view.remember(row)
                 rendered.append({"role": "user", "content": group_view.line(row, 240)})
         else:
-            rendered = [{"role": m["role"], "content": m["content"]} for m in usable]
+            rendered = [
+                {
+                    "role": m["role"],
+                    "content": redact_private_links(m["content"]) if isinstance(m.get("content"), str) else m["content"],
+                }
+                for m in usable
+            ]
         restored, missing = [], False
         for index in range(len(usable) - 1, -1, -1):
             item = usable[index]
@@ -347,7 +354,7 @@ class ChatService:
             fragments = []
             if group_context:
                 names.extend(row.get("speaker_name") for row in group_context.messages)
-                fragments.extend(m["text"] for m in group_context.messages if m.get("role") == "user" and m.get("text"))
+                fragments.extend(redact_private_links(m["text"]) for m in group_context.messages if m.get("role") == "user" and m.get("text"))
             for prior in history:
                 if prior.get("role") != "user":
                     continue
@@ -358,7 +365,7 @@ class ChatService:
                     names.extend(ref.get("speaker_name") for ref in line.references)
                     previous = line.text
                 if isinstance(previous, str):
-                    fragments.append(previous[:1000])
+                    fragments.append(redact_private_links(previous[:1000]))
             if active_backend == "gpt":
                 from packages.core.gpt_chat import run_gpt_chat
 

@@ -3,7 +3,23 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from urllib.parse import urlsplit
 
+from packages.core.link_intent import (
+    LinkIntentError,
+    _PRIVATE_DATA,
+    _PRIVATE_LINK,
+    _strip_link_end,
+    _validate_parameters,
+    normalize_link_url,
+)
+
+PRIVATE_LINK_PLACEHOLDER = "[已隐藏私密链接]"
+# Broad privacy URL scanner decoupled from strict business link extraction.
+_PRIVACY_URL_RE = re.compile(
+    r"https?://[^\s<>\"'`「」『』〈〉《》【】（）“”‘’，。！？、；：]+",
+    re.I,
+)
 _QQ_PREFIX_RE = re.compile(r"(?:QQ|qq|扣扣|企鹅号?)[\s:：#]*\d{5,13}")
 _AT_QQ_RE = re.compile(r"@\d{5,13}(?!\d)")
 _BARE_QQ_RE = re.compile(r"(?<!\d)\d{7,13}(?!\d)")
@@ -35,13 +51,71 @@ def _normalize_ids(known_ids: Iterable[int | str] | None) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+def is_private_link_url(value: object) -> bool:
+    """True if a URL carries credentials, private paths/params, fragment secrets, or token data."""
+    if not isinstance(value, str):
+        return False
+    candidate = _strip_link_end(value.strip())
+    if not candidate:
+        return False
+    try:
+        normalize_link_url(candidate)
+    except LinkIntentError as exc:
+        if str(exc) == _PRIVATE_LINK:
+            return True
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return False
+    if parsed.scheme.casefold() not in {"http", "https"} or not parsed.netloc:
+        return False
+    if "@" in parsed.netloc or _PRIVATE_DATA.search(candidate):
+        return True
+    try:
+        _validate_parameters(parsed.path, parsed.query)
+        if parsed.fragment:
+            _validate_parameters(parsed.path, parsed.fragment)
+    except LinkIntentError:
+        return True
+    return False
+
+
+def contains_private_link(value: object) -> bool:
+    """True if text contains any private/credentialed URL, regardless of preceding character."""
+    if not isinstance(value, str) or "http" not in value.casefold():
+        return False
+    for match in _PRIVACY_URL_RE.finditer(value):
+        if is_private_link_url(match.group(0)):
+            return True
+    return False
+
+
+def redact_private_links(value: object, *, placeholder: str = PRIVATE_LINK_PLACEHOLDER) -> str:
+    """Replace private/credentialed URLs while keeping normal public URLs and prose intact."""
+    if not isinstance(value, str):
+        return ""
+    if "http" not in value.casefold():
+        return value
+
+    def _replace(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        stripped = _strip_link_end(raw)
+        suffix = raw[len(stripped):]
+        if is_private_link_url(stripped):
+            return placeholder + suffix
+        return raw
+
+    return _PRIVACY_URL_RE.sub(_replace, value)
+
+
 def redact_privacy(value: object, *, known_ids: Iterable[int | str] = (), limit: int = 0) -> str:
-    """Normalize whitespace and strip explicit QQ/group/bot IDs and QQ-like patterns."""
+    """Normalize whitespace and strip private links, explicit QQ/group/bot IDs, and QQ-like patterns."""
     if not isinstance(value, str):
         return ""
     text = " ".join(value.replace("\x00", "").split()).strip()
     if not text:
         return ""
+    text = redact_private_links(text)
     for token in _normalize_ids(known_ids):
         text = re.sub(rf"(?<!\d){re.escape(token)}(?!\d)", "", text)
     text = _QQ_PREFIX_RE.sub("", text)

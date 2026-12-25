@@ -7,7 +7,7 @@ import uuid
 from contextlib import closing
 
 from packages.core.group_context import suspect_summary
-from packages.core.memory_privacy import redact_list, redact_privacy, safe_display_name
+from packages.core.memory_privacy import redact_list, redact_private_links, redact_privacy, safe_display_name
 from packages.core.profile_memory import MAX_HISTORY_SUMMARY_LEN, _normalize_history, packed
 from packages.core.qq_commands import split_command
 
@@ -52,7 +52,7 @@ class ProfileLearner:
     def offer(self,req):
         if req.kind!="group" or req.bot_id!=self.memory.bot or req.user_id==req.bot_id or req.message_id is None:
             return
-        body=req.text.strip()
+        body=redact_private_links(req.text.strip())
         if (not body or len(body)>2000 or split_command(body)[0] or body.startswith("/")
                 or req.forward_ids or req.share_cards or req.has_nonchat_segments):
             return

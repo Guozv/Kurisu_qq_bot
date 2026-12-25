@@ -69,9 +69,18 @@ def main():
                     logger.warning("Group context archive error: {}", type(exc).__name__)
                 await asyncio.sleep(60)
 
+        async def flush_url_auto_summary_stats():
+            while True:
+                await asyncio.sleep(15)
+                try:
+                    router.url_auto_summary.flush_stats()
+                except Exception as exc:
+                    logger.warning("URL auto-summary stats flush error: {}", type(exc).__name__)
+
         tasks.append(asyncio.create_task(background()))
         tasks.append(asyncio.create_task(heartbeat()))
         tasks.append(asyncio.create_task(compact_group_context()))
+        tasks.append(asyncio.create_task(flush_url_auto_summary_stats()))
         for plugin in router.plugins:
             for task in plugin.background_tasks:
                 tasks.append(asyncio.create_task(run_plugin_task(router, plugin, task)))
@@ -114,6 +123,10 @@ def main():
                     except Exception as exc:
                         logger.warning("NapCat client close error: {}", type(exc).__name__)
         finally:
+            try:
+                router.url_auto_summary.flush_stats()
+            except Exception as exc:
+                logger.warning("URL auto-summary stats flush error: {}", type(exc).__name__)
             try:
                 flush_diagnostics(db)
             except Exception as exc:

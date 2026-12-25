@@ -5,6 +5,7 @@ import unicodedata
 
 from packages.core.group_context import GroupLine, _read_summary, normalize_group_reply, suspect_summary
 from packages.core.group_focus import has_image
+from packages.core.memory_privacy import redact_private_links
 from packages.core.personas import split_address
 
 RULES = ("本轮只回最后发言的人。同一成员编号才是同一个人，旧回复的箭头指向答复对象。"
@@ -165,12 +166,13 @@ class GroupView:
             who += " " + " ".join("@" + self.member(uid) for uid in row.mentions[:3])
         if row.target or row.reply:
             who += " →" + self.member(row.target)
-        text = row.text if limit is None else row.text[:limit]
+        safe_text = redact_private_links(row.text)
+        text = safe_text if limit is None else safe_text[:limit]
         return who + " 说：" + quoted(text)
 
     def remember(self, row):
         if type(row.speaker) is int and row.speaker > 0:
-            self.authors.setdefault(self.member(row.speaker), []).append(row.text)
+            self.authors.setdefault(self.member(row.speaker), []).append(redact_private_links(row.text))
         if type(row.speaker) is int and row.speaker > 0 and row.speaker not in (self.bot, self.current):
             if row.name and row.name != str(row.speaker):
                 self.names[self.member(row.speaker)] = row.name

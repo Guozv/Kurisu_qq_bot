@@ -11,6 +11,8 @@ from packages.core.llm import LLMUnavailable
 from packages.core.autoreply import AUTO_REPLY_HINT
 from packages.core.share_cards import render_share_cards
 from packages.core.chat_backend import ChatBackendStore
+from packages.core.group_context_history import GroupContextArchive
+from packages.core.group_memory_store import GroupMemoryStore
 from packages.core.group_profiles import GroupProfileStore
 from packages.core.profile_dialogue import WRITE_POLICY
 from packages.core.chat_delivery import DeliveryLog
@@ -119,7 +121,8 @@ def _group_image_policy(attachments, prepared, has_context, reply_to_bot):
 
 
 class ChatService:
-    def __init__(self, settings, db, llm, *, media=None, search=None, cs=None, hltv_mcp=None, gpt_llm=None, profiles=None):
+    def __init__(self, settings, db, llm, *, media=None, search=None, cs=None, hltv_mcp=None, gpt_llm=None, profiles=None,
+                 group_memory=None, group_archive=None):
         self.settings, self.db, self.llm = settings, db, llm
         self.cs = cs
         self.link_reader = None
@@ -129,6 +132,11 @@ class ChatService:
         self.search = search or SearchClient(settings.model_copy(update={"websearch_enabled": True}))
         self.backends = ChatBackendStore(settings, db)
         self.profiles = profiles if profiles is not None else GroupProfileStore(settings, db)
+        self.group_memory = group_memory if group_memory is not None else GroupMemoryStore(settings, db)
+        self.group_archive = (
+            group_archive if group_archive is not None
+            else GroupContextArchive(settings, db, llm, memory_store=self.group_memory)
+        )
         self.backup_search = None
         if settings.chatgpt_search_enabled:
             from packages.core.chatgpt_search import ChatGPTSearch
@@ -162,6 +170,8 @@ class ChatService:
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=? AND sender=?", (scope.key, sender))
                 if clear_profiles:
                     self.profiles.memory.reset(scope.target_id,sender,conn=conn)
+                if getattr(self, "group_archive", None) is not None:
+                    self.group_archive.reset_member(scope.target_id, sender, conn=conn)
             self.recent_inputs.clear(scope, sender)
             if row:
                 await asyncio.to_thread(self.image_history.prune, scope,
@@ -177,6 +187,8 @@ class ChatService:
                 if scope.kind == "group":
                     if clear_profiles:
                         self.profiles.memory.reset(scope.target_id,conn=conn)
+                    if getattr(self, "group_archive", None) is not None:
+                        self.group_archive.reset_group(scope.target_id, conn=conn, clear_long_term=True)
                     conn.execute("DELETE FROM state WHERE namespace='group_member_reset' AND key LIKE ?",
                                  (scope.key + ":%",))
                     reset = {"at": time.time(), "message_id": str(message_id) if message_id is not None else None}
@@ -511,6 +523,15 @@ class ChatService:
                 if turn.supplied:
                     records = group_view.line(GroupLine(user_id, name, turn.supplied))
                     dialogue = archived = attachment = ""
+                elif not image_only and group_context and getattr(group_context, "earlier_summary", ""):
+                    request_messages.append({
+                        "role": "user",
+                        "content": (
+                            "更早的群聊讨论摘要（40 条近期记录之前的群聊背景，仅供理解前情，"
+                            "若与近期记录冲突以近期记录和本轮发言为准）\n"
+                            + group_context.earlier_summary
+                        ),
+                    })
                 for context in (records, dialogue, archived, attachment):
                     if context:
                         request_messages.append({"role": "user", "content": context})
@@ -692,6 +713,14 @@ class ChatService:
                          "summary=excluded.summary,messages=excluded.messages,updated_at=excluded.updated_at",
                          (scope.key, summary, json.dumps(history, ensure_ascii=False), updated))
         self.recent_inputs.remember(scope, user_id, user_message.get("message_id"), draft.inputs)
+        if (scope.kind == "group" and getattr(self, "group_archive", None) is not None
+                and assistant_message.get("message_id") and assistant_message.get("content")):
+            try:
+                self.group_archive.offer_bot_reply(
+                    scope, assistant_message["message_id"], assistant_message["content"],
+                )
+            except Exception:
+                logger.warning("Group archive bot reply capture failed")
         keep = self.settings.chat_keep_turns * 2
         if len(history) > keep:
             older = history_projection(history[:-keep])

@@ -32,7 +32,72 @@ window.KurisuGroupWorkspace=(()=>{
     const profiles=U.card('群友画像');profiles.append(U.toggle('在回复中使用本群画像',data.profiles.enabled,value=>U.job('ui.group.profiles',{group:gid,enabled:value},{label:'更新画像开关'})));
     profiles.append(U.toggle('自动学习本群新消息',data.profiles.learning,value=>U.job('ui.group.learning',{group:gid,enabled:value},{label:'更新画像学习'}),data.flags.group_profile_learning?'人工底稿保留，动态信息单独记录。':'全局画像学习已暂停。'));
     profiles.append(U.link('查看群成员与画像','#group/'+gid+'/members'));root.append(profiles);
-    const danger=U.card('记忆与授权','清空记忆与移除授权会影响群资料，请核对目标。');danger.append(U.button('清空本群聊天与动态画像',()=>U.job('ui.group.reset',{group:gid},{label:'清空本群记忆',confirm:'清空「'+data.group.name+'」的聊天记忆、动态画像和图片缓存？人工底稿保留。'}),{danger:true}),U.node('p','移除授权会清理本群配置、画像、订阅和待发通知；暂停主动接话请使用上面的开关。','muted'),U.button('移除此群授权',()=>U.job('ui.group.access',{group:gid,enabled:false},{label:'移除群授权',confirm:'从允许名单移除「'+data.group.name+'」？该群配置、人工与动态画像、订阅和待发通知将被清理。'}),{danger:true}));danger.append(U.button('清空本群全部画像',()=>U.job('ui.group.clear_profiles',{group:gid},{label:'清空本群画像',confirm:'删除「'+data.group.name+'」所有人工底稿与动态画像，并关闭本群画像？聊天记忆仍保留。'}),{danger:true}));root.append(danger);
+    const danger=U.card('记忆与授权','清空记忆与移除授权会影响群资料，请核对目标。');
+    danger.append(U.button('查看群聊短期摘要与长期记忆',()=>memories(gid,data.group.name)));
+    danger.append(U.button('清空本群聊天与动态画像',()=>U.job('ui.group.reset',{group:gid},{label:'清空本群记忆',confirm:'清空「'+data.group.name+'」的聊天记忆、动态画像和图片缓存？人工底稿保留。'}),{danger:true}),U.node('p','移除授权会清理本群配置、画像、订阅和待发通知；暂停主动接话请使用上面的开关。','muted'),U.button('移除此群授权',()=>U.job('ui.group.access',{group:gid,enabled:false},{label:'移除群授权',confirm:'从允许名单移除「'+data.group.name+'」？该群配置、人工与动态画像、订阅和待发通知将被清理。'}),{danger:true}));danger.append(U.button('清空本群全部画像',()=>U.job('ui.group.clear_profiles',{group:gid},{label:'清空本群画像',confirm:'删除「'+data.group.name+'」所有人工底稿与动态画像，并关闭本群画像？聊天记忆仍保留。'}),{danger:true}));root.append(danger);
+  }
+  async function memories(gid,groupName){
+    const d=U.dialog('群聊记忆 · '+groupName);
+    const msg=U.node('p','','workspace-notice');msg.hidden=true;msg.setAttribute('role','status');d.error.before(msg);
+    const say=(text,isError=false)=>{
+      if(isError){d.error.textContent=text||'';msg.textContent='';msg.hidden=true;}
+      else{d.error.textContent='';msg.textContent=text||'';msg.hidden=!text;}
+    };
+    const catLabels={event:'事件',decision:'约定决定',meme:'群内老梗',discussion:'专题讨论',knowledge:'群内共识'};
+    let query='',category='',offset=0;
+    const shortBox=U.node('section',undefined,'workspace-card');
+    const longBox=U.node('section',undefined,'workspace-card');
+    const toolbar=U.node('div',undefined,'workspace-toolbar');
+    const search=U.node('input',undefined,'workspace-input');search.type='search';search.placeholder='搜索长期记忆主题、摘要或参与者';search.setAttribute('aria-label','搜索长期记忆');
+    const catSelect=U.node('select',undefined,'workspace-select');catSelect.setAttribute('aria-label','筛选记忆类别');
+    for(const [val,label] of [['','全部类别'],['event','事件'],['decision','约定决定'],['meme','群内老梗'],['discussion','专题讨论'],['knowledge','群内共识']]){
+      const o=U.node('option',label);o.value=val;catSelect.append(o);
+    }
+    const listWrap=U.node('div');
+    const pager=U.node('div',undefined,'control-actions');
+    const longMeta=U.node('p','','muted');
+    const clearLongBtn=U.button('清空长期记忆库',async()=>{
+      if(!confirm('清空「'+groupName+'」全部长期记忆条目？此操作不可恢复。'))return;
+      try{await U.api('groups/'+gid+'/memories/clear-long',{});offset=0;say('已清空本群长期记忆库。');await load();}
+      catch(e){say(e.message,true);}
+    },{danger:true});
+    toolbar.append(search,catSelect,U.button('搜索',()=>{query=search.value.trim();category=catSelect.value;offset=0;load().catch(e=>say(e.message,true));}));
+    longBox.append(U.node('h3','长期记忆库（按需 Tool 检索，不自动注入）'),longMeta,toolbar,listWrap,pager,clearLongBtn);
+    d.body.append(shortBox,longBox);
+    let timer=null;
+    search.oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{query=search.value.trim();offset=0;load().catch(e=>say(e.message,true));},250);};
+    catSelect.onchange=()=>{category=catSelect.value;offset=0;load().catch(e=>say(e.message,true));};
+    async function load(){
+      const data=await U.api('groups/'+gid+'/memories?query='+encodeURIComponent(query)+'&category='+encodeURIComponent(category)+'&offset='+offset);
+      if(!d.element.isConnected)return;
+      shortBox.replaceChildren();
+      shortBox.append(U.node('h3','40 条外短期滚动摘要（24 小时内自动注入）'));
+      const s=data.short||{summary:'',segments:[],buffered_count:0,updated_at:0};
+      shortBox.append(U.node('p','当前缓冲 '+s.buffered_count+' 条 · 有效分段 '+(s.segments?.length||0)+' 段 · 更新时间 '+U.stamp(s.updated_at),'muted'));
+      shortBox.append(U.node('div',s.summary||'暂无 40 条外短期摘要（群消息超过 40 条后会在后台自动压缩）。','profile-history-summary'));
+      shortBox.append(U.button('清空短期摘要',async()=>{
+        if(!confirm('清空「'+groupName+'」的 40 条外短期摘要与缓冲？长期记忆库仍保留。'))return;
+        try{await U.api('groups/'+gid+'/memories/clear-short',{});say('已清空本群短期摘要。');await load();}
+        catch(e){say(e.message,true);}
+      },{danger:true}));
+      const l=data.long||{items:[],total:0,max_items:500};
+      longMeta.textContent='共 '+l.total+' / '+(l.max_items||500)+' 条记忆（平时 0 常驻 token，仅在需要回溯往事时由工具调用）。';
+      listWrap.replaceChildren();pager.replaceChildren();
+      for(const item of l.items||[]){
+        const row=U.row(item.topic,(catLabels[item.category]||item.category)+' · '+item.time_range+(item.participants?.length?' · '+item.participants.join('、'):''));
+        row.main.append(U.node('p',item.summary));
+        row.actions.append(U.button('删除',async()=>{
+          if(!confirm('删除长期记忆「'+item.topic+'」？'))return;
+          try{await request('/api/workspace/groups/'+gid+'/memories/'+item.id,{method:'DELETE'});say('已删除该条长期记忆。');await load();}
+          catch(e){say(e.message,true);}
+        },{danger:true}));
+        listWrap.append(row.element);
+      }
+      if(!(l.items||[]).length)U.empty(listWrap,'暂无匹配的长期记忆。');
+      if(offset>0)pager.append(U.button('上一页',()=>{offset=Math.max(0,offset-30);return load();}));
+      if(offset+30<l.total)pager.append(U.button('下一页',()=>{offset+=30;return load();}));
+    }
+    await load();
   }
   async function members(data,gid,root,token){
     const c=U.card('群成员','直接选择成员查看画像或设置权限，无需输入 QQ 号。'),toolbar=U.node('div',undefined,'workspace-toolbar'),search=U.node('input',undefined,'workspace-input');search.type='search';search.placeholder='搜索昵称、名片或别名';search.setAttribute('aria-label','搜索群成员');toolbar.append(search,U.button('刷新成员目录',async()=>{await U.job('ui.refresh',{kind:'members',group:gid},{label:'读取成员目录',refresh:false});await load();}));c.append(toolbar);const state=U.node('p','','directory-state'),list=U.node('div'),pages=U.node('div',undefined,'control-actions');c.append(state,list,pages);root.append(c);let offset=0,seq=0,timer=null,refreshed=false;

@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from typing import Any
+from packages.core.group_context import suspect_summary
+from packages.core.memory_privacy import redact_privacy
 from packages.core.profile_memory import ProfileMemory, packed
 
 NAMESPACE = "group_profiles"
@@ -410,6 +412,12 @@ class GroupProfileStore:
             if bio:
                 parts.append(bio)
             detail = "；".join(parts)
+            if not compact and entry.get("history_summary"):
+                known_ids = tuple({int(group_id), int(uid), int(bot_uid or 0), int(getattr(self.settings, "owner_qq", 0) or 0)} - {0})
+                safe_hist = redact_privacy(entry["history_summary"], known_ids=known_ids, limit=200)
+                if safe_hist and not suspect_summary(safe_hist):
+                    hist_note = f"历史画像(过往背景，以近期为准)：{safe_hist}"
+                    detail = f"{detail}；{hist_note}" if detail else hist_note
             prefix = " ".join([head, *tags])
             lines.append(f"- {prefix}：{detail}" if detail else f"- {prefix}")
 

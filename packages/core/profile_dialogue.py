@@ -5,6 +5,8 @@ import json
 import re
 from contextlib import closing
 
+from packages.core.group_context import suspect_summary
+from packages.core.memory_privacy import redact_privacy
 from packages.core.profile_memory import ProfileError, packed
 
 _WRITE_ACTIONS = {"upsert_fact", "delete_fact", "set_member_learning", "clear_dynamic"}
@@ -83,9 +85,12 @@ async def handle_profile_request(router,req):
         if action=="show":
             member=members[uid]
             effective=member["effective"]
+            known_ids=tuple({int(gid),int(uid),int(memory.bot),int(getattr(router.settings,"owner_qq",0) or 0)}-{0})
+            safe_hist=redact_privacy(effective.get("history_summary",""),known_ids=known_ids,limit=200)
+            hist_line=f"\n历史画像：{safe_hist}" if safe_hist and not suspect_summary(safe_hist) else ""
             return (f"当前本群画像：{effective['card'] or effective['nickname'] or uid}\n"
                     f"称呼：{'、'.join(effective['aliases']) or '暂无'}\n"
-                    f"{effective['bio'] or '暂时没有记录。'}\n"
+                    f"{effective['bio'] or '暂时没有记录。'}{hist_line}\n"
                     f"自动学习：{'开启' if member['learning_active'] else '暂停'}")
         if action not in _WRITE_ACTIONS or req.message_id is None:
             return None

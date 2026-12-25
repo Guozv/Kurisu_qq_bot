@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     group_context_enabled: bool = True
     group_context_messages: int = Field(default=40, ge=1, le=100)
     group_context_max_chars: int = Field(default=12000, ge=1000, le=30000)
+    group_context_archive_enabled: bool = True
+    group_context_short_ttl_hours: int = Field(default=24, ge=1, le=168)
+    group_context_short_max_chars: int = Field(default=700, ge=200, le=2000)
+    group_long_term_memory_enabled: bool = True
+    group_long_term_memory_max_items: int = Field(default=500, ge=50, le=2000)
     multimodal_enabled: bool = True
     vision_enabled: bool = True
     vision_model: str = ""

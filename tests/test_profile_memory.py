@@ -80,8 +80,8 @@ def offer(e,mid,body,uid=201):
     e.learner.offer(Request(800,uid,"group",101,body,addressed=False,message_id=mid,nickname="测试成员",message_time=e.now[0]))
 
 
-def learned(mid,quote,*,kind="fact",topic="editor",value="偏好 Vim。"):
-    return {"user_id":"201","topic":topic,"kind":kind,"text":value,"evidence":[{"message_id":str(mid),"quote":quote}]}
+def learned(mid,quote,*,kind="fact",topic="editor",value="偏好 Vim。",member_id="member_1"):
+    return {"user_id":member_id,"topic":topic,"kind":kind,"text":value,"evidence":[{"message_id":str(mid),"quote":quote}]}
 
 
 async def test_unaddressed_learning_is_deduplicated_evidenced_and_rate_limited(env):
@@ -250,4 +250,462 @@ async def test_memory_reset_preserves_dynamic_profiles_for_non_owners(env):
     assert "动态画像" in r_owner
     assert e.m.detail(101,900)["document"]["facts"]==[]
     assert len(e.m.detail(101,201)["document"]["facts"])==1
+
+
+def _seed_doc_facts(env, facts, *, gid=101, uid=201, history=None):
+    from packages.core.profile_memory import empty_history, packed
+    with env.db.transaction() as conn:
+        doc=env.m._doc(conn,gid,uid)
+        doc["facts"]=facts
+        doc["history"]=history if history is not None else empty_history()
+        env.m._put(conn,gid,uid,doc)
+
+
+def test_overflow_evicts_by_priority_and_protects_pinned_and_owner(env):
+    e=env
+    now=e.now[0]
+    facts=[]
+    # 57 auto facts + 1 auto candidate + 1 auto recent + 1 auto joke + 1 pinned auto + 1 owner = 62
+    for i in range(57):
+        facts.append({
+            "id":f"f{i}","topic":f"topic-{i}","kind":"fact","text":f"稳定事实 {i}",
+            "alias":"","replaces":[],"source":"auto","pinned":False,"status":"active",
+            "evidence":[],"updated_at":now-1000+i,"expires_at":None,
+        })
+    facts.append({
+        "id":"cand1","topic":"cand-old","kind":"observation","text":"未确认候选项",
+        "alias":"","replaces":[],"source":"auto","pinned":False,"status":"candidate",
+        "evidence":[],"updated_at":now-500,"expires_at":None,
+    })
+    facts.append({
+        "id":"rec1","topic":"recent-old","kind":"recent","text":"上周熬夜打比赛",
+        "alias":"","replaces":[],"source":"auto","pinned":False,"status":"active",
+        "evidence":[],"updated_at":now-200,"expires_at":now+86400,
+    })
+    facts.append({
+        "id":"joke1","topic":"joke-old","kind":"joke","text":"群里著名反转梗",
+        "alias":"","replaces":[],"source":"auto","pinned":False,"status":"active",
+        "evidence":[],"updated_at":now-100,"expires_at":now+86400,
+    })
+    facts.append({
+        "id":"pin1","topic":"pinned-auto","kind":"recent","text":"置顶保护条目",
+        "alias":"","replaces":[],"source":"auto","pinned":True,"status":"active",
+        "evidence":[],"updated_at":now-50000,"expires_at":None,
+    })
+    facts.append({
+        "id":"own1","topic":"owner-fact","kind":"recent","text":"主人亲手录入条目",
+        "alias":"","replaces":[],"source":"owner","pinned":False,"status":"active",
+        "evidence":[],"updated_at":now-50000,"expires_at":None,
+    })
+    _seed_doc_facts(e,facts)
+    # Adding 1 more owner fact triggers archive_overflow (total 63 -> evict 3: cand1 dropped, rec1 archived, joke1 archived)
+    mutate(e,"upsert_fact",{"topic":"new-extra","kind":"fact","text":"新增主人条目。","pinned":True},actor=900)
+    detail=e.m.detail(101,201)
+    assert len(detail["document"]["facts"])==60
+    remaining_ids={f["id"] for f in detail["document"]["facts"]}
+    assert "cand1" not in remaining_ids
+    assert "rec1" not in remaining_ids
+    assert "joke1" not in remaining_ids
+    assert "pin1" in remaining_ids
+    assert "own1" in remaining_ids
+    archived_ids={i["id"] for i in detail["document"]["history"]["items"]}
+    assert "cand1" not in archived_ids  # candidate dropped silently
+    assert {"rec1","joke1"}<=archived_ids
+    assert detail["document"]["history"]["needs_compact"] is True
+    assert detail["active_facts_count"]==60
+    assert detail["max_facts"]==60
+
+
+def test_expired_auto_archived_and_stale_candidate_dropped(env):
+    e=env
+    now=e.now[0]
+    _seed_doc_facts(e,[
+        {"id":"exp1","topic":"expired-recent","kind":"recent","text":"上个月考完试了","alias":"","replaces":[],
+         "source":"auto","pinned":False,"status":"active","evidence":[],"updated_at":now-40*86400,"expires_at":now-10},
+        {"id":"st1","topic":"stale-cand","kind":"observation","text":"很久以前的候选","alias":"","replaces":[],
+         "source":"auto","pinned":False,"status":"candidate","evidence":[],"updated_at":now-31*86400,"expires_at":None},
+        {"id":"keep1","topic":"pinned-old","kind":"recent","text":"置顶不过期","alias":"","replaces":[],
+         "source":"auto","pinned":True,"status":"active","evidence":[],"updated_at":now-40*86400,"expires_at":now-10},
+    ])
+    mutate(e,"upsert_fact",{"topic":"trigger","kind":"fact","text":"触发归档检查。"},actor=900)
+    detail=e.m.detail(101,201)
+    ids={f["id"] for f in detail["document"]["facts"]}
+    assert "exp1" not in ids and "st1" not in ids and "keep1" in ids
+    hist_items=detail["document"]["history"]["items"]
+    assert len(hist_items)==1 and hist_items[0]["id"]=="exp1" and hist_items[0]["reason"]=="expired"
+
+
+async def test_history_compaction_and_concurrency_guard(env):
+    e=env
+    now=e.now[0]
+    _seed_doc_facts(e,[
+        {"id":"exp1","topic":"expired-topic","kind":"recent","text":"曾经备战省赛","alias":"","replaces":[],
+         "source":"auto","pinned":False,"status":"active","evidence":[],"updated_at":now-40*86400,"expires_at":now-5},
+    ])
+    mutate(e,"upsert_fact",{"topic":"cur","kind":"fact","text":"现在在写 Go。"},actor=900)
+    assert e.m.detail(101,201)["document"]["history"]["needs_compact"] is True
+
+    # First verify concurrency conflict skips writeback
+    async def race_complete(*args,**kwargs):
+        e.profiles.set_bio(101,201,"中途人工修改")
+        return json.dumps({"summary":"不应该写入的摘要"})
+    e.llm.complete.side_effect=race_complete
+    await e.learner.tick()
+    assert e.m.detail(101,201)["document"]["history"]["summary"]==""
+
+    # Next tick succeeds cleanly
+    e.llm.complete.side_effect=None
+    e.llm.complete.return_value=json.dumps({"summary":"过去曾备战省赛。"})
+    await e.learner.tick()
+    detail=e.m.detail(101,201)
+    assert detail["document"]["history"]["summary"]=="过去曾备战省赛。"
+    assert detail["document"]["history"]["needs_compact"] is False
+    assert detail["effective"]["history_summary"]=="过去曾备战省赛。"
+
+    # render_context injects history in normal mode but skips in compact mode
+    from packages.core.group_view import GroupView
+    gv=GroupView(800,201)
+    normal_ctx=e.profiles.render_context(101,gv,"hello",active_uids=(201,),compact=False)
+    compact_ctx=e.profiles.render_context(101,gv,"hello",active_uids=(201,),compact=True)
+    assert "历史画像(过往背景，以近期为准)：过去曾备战省赛。" in normal_ctx
+    assert "历史画像" not in compact_ctx
+
+
+def test_history_restore_clear_and_version_rollback(env):
+    e=env
+    now=e.now[0]
+    _seed_doc_facts(e,[
+        {"id":"exp1","topic":"old-hobby","kind":"recent","text":"以前喜欢摄影","alias":"","replaces":[],
+         "source":"auto","pinned":False,"status":"active","evidence":[],"updated_at":now-40*86400,"expires_at":now-5},
+    ])
+    mutate(e,"upsert_fact",{"topic":"keep","kind":"fact","text":"保留活跃条目。"},actor=900)
+    rev_with_hist=e.m.detail(101,201)["document"]["revision"]
+
+    # Non-owner forbidden
+    with pytest.raises(ProfileError) as exc:
+        mutate(e,"clear_history",{},actor=201)
+    assert exc.value.status==403
+    with pytest.raises(ProfileError) as exc2:
+        mutate(e,"restore_history_item",{"id":"exp1"},actor=201)
+    assert exc2.value.status==403
+
+    # Restore archived item back into active facts
+    mutate(e,"restore_history_item",{"id":"exp1"},actor=900)
+    after_restore=e.m.detail(101,201)
+    assert any(f["topic"]=="old-hobby" and f["text"]=="以前喜欢摄影" for f in after_restore["document"]["facts"])
+    assert after_restore["document"]["history"]["items"]==[]
+
+    # Rollback restores history
+    mutate(e,"restore_version",{"revision":rev_with_hist},actor=900)
+    assert len(e.m.detail(101,201)["document"]["history"]["items"])==1
+
+    # clear_history only clears history, keeps active facts
+    mutate(e,"clear_history",{},actor=900)
+    after_clear_hist=e.m.detail(101,201)
+    assert after_clear_hist["document"]["history"]["items"]==[]
+    assert any(f["topic"]=="keep" for f in after_clear_hist["document"]["facts"])
+
+    # clear_dynamic clears both facts and history
+    mutate(e,"restore_version",{"revision":rev_with_hist},actor=900)
+    mutate(e,"clear_dynamic",{},actor=900)
+    after_clear_all=e.m.detail(101,201)
+    assert after_clear_all["document"]["facts"]==[]
+    assert after_clear_all["document"]["history"]["items"]==[]
+
+
+def test_owner_only_overflow_over_60_rejected(env):
+    e=env
+    now=e.now[0]
+    facts=[
+        {"id":f"o{i}","topic":f"owner-{i}","kind":"fact","text":f"主人条目 {i}",
+         "alias":"","replaces":[],"source":"owner","pinned":True,"status":"active",
+         "evidence":[],"updated_at":now-1000+i,"expires_at":None}
+        for i in range(60)
+    ]
+    _seed_doc_facts(e,facts)
+    with pytest.raises(ProfileError,match="60 条上限"):
+        mutate(e,"upsert_fact",{"topic":"owner-61","kind":"fact","text":"第61条。","pinned":True},actor=900)
+
+
+async def test_history_compaction_respects_learning_switches_and_redacts_qq(env):
+    e=env
+    now=e.now[0]
+    _seed_doc_facts(e,[],history={
+        "summary":"过去曾联系 QQ 123456789",
+        "items":[{"id":"h1","topic":"qq-topic","kind":"recent","text":"常用账号 201 联系 987654321","alias":"","source":"auto",
+                  "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+        "pending":[{"id":"h1","topic":"qq-topic","kind":"recent","text":"常用账号 201 联系 987654321","alias":"","source":"auto",
+                    "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+        "needs_compact":True,"compacted_at":0,"archived_total":1,
+    })
+
+    # Member learning paused -> must NOT send data to LLM
+    mutate(e,"set_member_learning",{"enabled":False},actor=900)
+    await e.learner.tick()
+    assert e.llm.complete.await_count==0
+
+    # Re-enable member learning, disable global learning -> still must NOT send data
+    mutate(e,"set_member_learning",{"enabled":True},actor=900)
+    e.db.set_state("features","group_profile_learning",False)
+    await e.learner.tick()
+    assert e.llm.complete.await_count==0
+
+    # Re-enable global learning -> compaction runs and strips QQ numbers from input & output
+    e.db.set_state("features","group_profile_learning",True)
+    captured=[]
+    async def capture(messages,**kwargs):
+        captured.append(messages)
+        return json.dumps({"summary":"过去常讨论技术话题，QQ 123456789 与 987654321"})
+    e.llm.complete.side_effect=capture
+    await e.learner.tick()
+    assert len(captured)==1
+    payload_text="\n".join(m["content"] for m in captured[0] if isinstance(m.get("content"),str))
+    assert "123456789" not in payload_text
+    assert "987654321" not in payload_text
+    saved_summary=e.m.detail(101,201)["document"]["history"]["summary"]
+    assert "123456789" not in saved_summary
+    assert "987654321" not in saved_summary
+
+
+@pytest.mark.parametrize("existing_flags",[
+    {"source":"owner","pinned":False,"status":"active"},
+    {"source":"auto","pinned":True,"status":"active"},
+    {"source":"auto","pinned":False,"status":"deleted"},
+])
+def test_restore_history_item_refuses_to_overwrite_pinned_owner_or_deleted_topic(env,existing_flags):
+    e=env
+    now=e.now[0]
+    _seed_doc_facts(e,[
+        {"id":"keep-topic","topic":"editor","kind":"fact","text":"当前保护条目","alias":"","replaces":[],
+         "evidence":[],"updated_at":now-100,"expires_at":None,**existing_flags},
+    ],history={
+        "summary":"",
+        "items":[{"id":"h-old","topic":"editor","kind":"fact","text":"旧历史编辑器","alias":"","source":"auto",
+                  "first_at":now-5000,"last_at":now-4000,"archived_at":now-50,"reason":"overflow","evidence":[]}],
+        "pending":[],"needs_compact":False,"compacted_at":0,"archived_total":1,
+    })
+    with pytest.raises(ProfileError) as exc:
+        mutate(e,"restore_history_item",{"id":"h-old"},actor=900)
+    assert exc.value.status==409
+    detail=e.m.detail(101,201)
+    assert detail["document"]["facts"][0]["text"]=="当前保护条目"
+    assert len(detail["document"]["history"]["items"])==1
+
+
+async def test_periodic_tick_sweeps_and_compacts_expired_facts_without_new_messages(env):
+    e=env
+    now=e.now[0]
+    _seed_doc_facts(e,[
+        {"id":"exp-auto","topic":"old-trip","kind":"recent","text":"上个月去了成都旅游","alias":"","replaces":[],
+         "source":"auto","pinned":False,"status":"active","evidence":[],"updated_at":now-40*86400,"expires_at":now-60},
+    ])
+    e.llm.complete.return_value=json.dumps({"summary":"过去曾去成都旅游。"})
+    # No new messages offered in profile_inbox; tick() alone must sweep expired fact and compact it!
+    await e.learner.tick()
+    detail=e.m.detail(101,201)
+    assert detail["document"]["facts"]==[]
+    assert detail["document"]["history"]["summary"]=="过去曾去成都旅游。"
+    assert detail["document"]["history"]["needs_compact"] is False
+
+
+async def test_profile_learning_group_uses_temp_aliases_and_redacts_messages(env):
+    e=env
+    uid=123456789
+    e.profiles.import_bundle({"groups":{"101":{"enabled":True,"members":[
+        {"user_id":uid,"nickname":"123456789","aliases":[],"bio":"旧账号 123456789，喜欢Python。"},
+    ]}}})
+    e.learner.offer(Request(800,uid,"group",101,"我改用 Rust 了，加我QQ 123456789",addressed=False,message_id=50,nickname="123456789",message_time=e.now[0]))
+    captured=[]
+    async def capture(messages,**kwargs):
+        captured.append(messages)
+        user_payload=json.loads(messages[-1]["content"])
+        alias=user_payload["messages"][0]["user_id"]
+        quote="我改用 Rust 了"
+        return json.dumps({"items":[{"user_id":alias,"topic":"lang","kind":"fact","text":"改用 Rust。","evidence":[{"message_id":"50","quote":quote}]}]})
+    e.llm.complete.side_effect=capture
+    await e.learner.tick()
+    assert len(captured)==1
+    sent="\n".join(m["content"] for m in captured[0] if isinstance(m.get("content"),str))
+    assert "123456789" not in sent
+    detail=e.m.detail(101,uid)
+    fact=next(f for f in detail["document"]["facts"] if f["topic"]=="lang")
+    assert "Rust" in fact["text"]
+    assert "123456789" not in fact["topic"]
+    assert "123456789" not in fact["text"]
+    assert "123456789" not in fact["alias"]
+    assert all("123456789" not in ev["quote"] for ev in fact["evidence"])
+    # Internal evidence attribution keeps the real local author ID for auditability.
+    assert fact["evidence"][0]["user_id"]==str(uid)
+
+
+async def test_compact_histories_rechecks_permissions_before_each_candidate(env):
+    e=env
+    now=e.now[0]
+    for uid in (201,202):
+        _seed_doc_facts(e,[],uid=uid,history={
+            "summary":"","items":[{"id":f"h-{uid}","topic":"old","kind":"recent","text":"旧状态","alias":"","source":"auto",
+                                   "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+            "pending":[{"id":f"h-{uid}","topic":"old","kind":"recent","text":"旧状态","alias":"","source":"auto",
+                        "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+            "needs_compact":True,"compacted_at":0,"archived_total":1,
+        })
+    calls=0
+    async def disable_after_first(*args,**kwargs):
+        nonlocal calls
+        calls+=1
+        e.db.set_state("features","group_profile_learning",False)
+        return json.dumps({"summary":"压缩结果。"})
+    e.llm.complete.side_effect=disable_after_first
+    await e.learner.tick()
+    assert calls==1
+    assert e.llm.complete.await_count==1
+
+
+async def test_history_compaction_failure_backoff_fair_scheduling_and_read_only_sweep(env):
+    e=env
+    now=e.now[0]
+    uids=[201,202,203,204,205,206]
+    labels={201:"甲",202:"乙",203:"丙",204:"丁",205:"戊",206:"己"}
+    for uid in uids:
+        _seed_doc_facts(e,[],uid=uid,history={
+            "summary":"","items":[{"id":f"h-{uid}","topic":"old","kind":"recent","text":f"旧状态-{labels[uid]}","alias":"","source":"auto",
+                                   "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+            "pending":[{"id":f"h-{uid}","topic":"old","kind":"recent","text":f"旧状态-{labels[uid]}","alias":"","source":"auto",
+                        "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+            "needs_compact":True,"compacted_at":0,"archived_total":1,
+        })
+    attempted=[]
+    async def fail_first(messages,**kwargs):
+        payload=json.loads(messages[-1]["content"])
+        txt=payload["pending_items"][0]["text"]
+        attempted.append(txt)
+        if len(attempted)==1:
+            raise RuntimeError("transient_llm_error")
+        return json.dumps({"summary":"已压缩。"})
+    e.llm.complete.side_effect=fail_first
+    await e.learner.tick()
+    assert len(attempted)==5
+    assert attempted[0]=="旧状态-甲"
+
+    # Advance only 10s (still inside failure backoff for uid 201/甲): MUST pick uid 206/己, NOT retry 201!
+    e.now[0]+=10
+    attempted.clear()
+    await e.learner.tick()
+    assert len(attempted)==1
+    assert attempted[0]=="旧状态-己"
+
+    # Read-only sweep: when no expired facts exist, _sweep_expired_profiles opens 0 write transactions!
+    tx_count=0
+    orig_tx=e.db.transaction
+    from contextlib import contextmanager
+    @contextmanager
+    def counted_tx():
+        nonlocal tx_count
+        tx_count+=1
+        with orig_tx() as conn:
+            yield conn
+    e.db.transaction=counted_tx
+    e.learner._sweep_expired_profiles()
+    assert tx_count==0
+
+
+async def test_history_output_redaction_when_uncompacted_legacy_or_llm_unavailable(env):
+    e=env
+    now=e.now[0]
+    uid=123456789
+    e.profiles.import_bundle({"groups":{"101":{"enabled":True,"members":[
+        {"user_id":uid,"nickname":"阿明","aliases":[],"bio":"普通简介。"},
+    ]}}})
+    # Scenario A: uncompacted history items with QQ numbers while LLM is unconfigured or failing
+    _seed_doc_facts(e,[],uid=uid,history={
+        "summary":"",
+        "items":[{"id":"h1","topic":"qq","kind":"recent","text":"旧联系 QQ 123456789 和 @987654321","alias":"","source":"auto",
+                  "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+        "pending":[{"id":"h1","topic":"qq","kind":"recent","text":"旧联系 QQ 123456789 和 @987654321","alias":"","source":"auto",
+                    "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+        "needs_compact":True,"compacted_at":0,"archived_total":1,
+    })
+    e.llm.configured=False
+    await e.learner.tick()
+    detail=e.m.detail(101,uid)
+    assert "123456789" not in detail["effective"]["history_summary"]
+    assert "987654321" not in detail["effective"]["history_summary"]
+
+    from packages.core.group_view import GroupView
+    gv=GroupView(800,uid)
+    ctx_uncompacted=e.profiles.render_context(101,gv,"hello",active_uids=(uid,),compact=False)
+    assert "123456789" not in ctx_uncompacted
+    assert "987654321" not in ctx_uncompacted
+
+    # Scenario B: legacy DB already has QQ numbers inside history.summary + real router chat prompt check
+    _seed_doc_facts(e,[],uid=uid,history={
+        "summary":"旧摘要提到联系 123456789 以及 QQ 987654321",
+        "items":[],"pending":[],"needs_compact":False,"compacted_at":now-100,"archived_total":1,
+    })
+    detail_legacy=e.m.detail(101,uid)
+    assert "123456789" not in detail_legacy["effective"]["history_summary"]
+    assert "987654321" not in detail_legacy["effective"]["history_summary"]
+
+    # Check handle_profile_request show output
+    captured_chat=[]
+    async def capture_chat(messages,**kwargs):
+        captured_chat.append(list(messages))
+        return "收到。"
+    chat_llm=SimpleNamespace(
+        configured=True,
+        complete=AsyncMock(side_effect=capture_chat),
+        complete_message=AsyncMock(return_value={"role":"assistant","content":"收到。"}),
+    )
+    router=Router(e.s,e.db,llm=chat_llm)
+    router.chat.profiles=e.profiles
+    # First check show via dialogue
+    req_show=Request(800,uid,"group",101,"看看我的画像",message_id=70)
+    chat_llm.complete.side_effect=None
+    chat_llm.complete.return_value=json.dumps({"action":"show","user_id":str(uid),"evidence":req_show.text,"payload":{}})
+    shown=await handle_profile_request(router,req_show)
+    assert "123456789" not in shown
+    assert "987654321" not in shown
+
+    # Now check actual prompt sent to chat model in router.handle()
+    chat_llm.complete.side_effect=capture_chat
+    await router.handle(Request(800,uid,"group",101,"今天心情不错",addressed=True,nickname="阿明",message_id=71))
+    all_prompt="\n".join(m["content"] for call in captured_chat for m in call if isinstance(m.get("content"),str))
+    assert "987654321" not in all_prompt
+    chat_prompt="\n".join(m["content"] for m in captured_chat[-1] if isinstance(m.get("content"),str))
+    assert "旧摘要提到联系 以及" in chat_prompt
+    assert "123456789" not in chat_prompt
+    assert "987654321" not in chat_prompt
+
+
+@pytest.mark.parametrize("bad_raw",[
+    "{}",
+    '{"summary": ""}',
+    '{"summary": "   "}',
+    '{"summary": 123}',
+    "[]",
+    "非 JSON 异常文本",
+])
+async def test_profile_history_compaction_rejects_malformed_llm_responses(env,bad_raw):
+    e=env
+    now=e.now[0]
+    _seed_doc_facts(e,[],uid=201,history={
+        "summary":"旧的有效历史摘要。",
+        "items":[{"id":"h1","topic":"old","kind":"recent","text":"旧条目","alias":"","source":"auto",
+                  "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+        "pending":[{"id":"h1","topic":"old","kind":"recent","text":"旧条目","alias":"","source":"auto",
+                    "first_at":now-1000,"last_at":now-500,"archived_at":now-100,"reason":"expired","evidence":[]}],
+        "needs_compact":True,"compacted_at":0,"archived_total":1,
+    })
+    e.llm.complete.return_value=bad_raw
+    await e.learner.tick()
+    detail=e.m.detail(101,201)
+    assert detail["document"]["history"]["summary"]=="旧的有效历史摘要。"
+    assert len(detail["document"]["history"]["pending"])==1
+    assert detail["document"]["history"]["needs_compact"] is True
+    conn=e.db.connect()
+    try:
+        job=conn.execute("SELECT failures,next_attempt FROM profile_history_jobs WHERE bot=800 AND gid=101 AND uid=201").fetchone()
+    finally:
+        conn.close()
+    assert job is not None and int(job[0])>=1 and float(job[1])>now
 

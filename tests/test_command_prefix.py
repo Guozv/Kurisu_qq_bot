@@ -17,7 +17,7 @@ from packages.core.notifications import _notice_text
 from packages.core.pixiv import ERRORS
 
 
-DIRECT = {"steam", "bili", "pixiv", "pid", "表情", "sticker", "搜图", "imagesearch", "读链接", "read", "cs", "hltv", "gpt"}
+DIRECT = {"steam", "bili", "pixiv", "pid", "表情", "sticker", "搜图", "imagesearch", "读链接", "read", "cs", "hltv", "gpt", "gptlang", "龙语"}
 
 
 def incoming(text, *, group=False, addressed=False, user=9, target=None):

@@ -105,6 +105,8 @@ add("sticker.delete","表情与工具","删除表情","#表情 删除 {job}",[JO
 add("sticker.send","表情与工具","向主人发送表情","#表情 发 {query}",[field("query","表情编号或名称")],danger=True,effect="向主人 QQ 发送表情")
 add("link.read","表情与工具","读取公开网页","#读链接 {url} {question}",[field("url","网页链接","url"),field("question","阅读问题",required=False)],effect="联网与模型调用")
 add("image.search","表情与工具","搜索图片","#搜图 {query}",[field("query","搜索词")],danger=True,effect="联网查询并向主人 QQ 发送图片")
+add("gptlang.status","表情与工具","龙语生成器状态","#龙语 状态",effect="仅查询")
+add("gptlang.backend","表情与工具","龙语默认后端","#龙语 后端 {backend}",[field("backend","后端","select",["ds","gpt"])])
 add("ping","系统与权限","检查命令入口","#ping",effect="仅查询")
 add("hustrun.users","校园跑管理","查看已授权用户","#hustrun 用户",effect="仅查询")
 add("hustrun.invite","校园跑管理","邀请好友使用校园跑","#hustrun 邀请 {label}",[field("label","好友备注")])

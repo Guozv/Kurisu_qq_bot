@@ -31,6 +31,7 @@ from .recovery import ManualRecovery
 from .neronet_qr import NeroNetQR
 
 COOKIE_NAME = "__Host-kurisu_admin"
+_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 STATIC = Path(__file__).with_name("static")
 PUBLIC_INFO = Path(__file__).with_name("public_info")
 NERONET_RECOVERY_NOTE = "NeroNet 不支持从管理页重启 QQ。"
@@ -219,7 +220,7 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
             if request.url.query:
                 target += "?" + request.url.query
             return RedirectResponse(target, status_code=308, headers={"Cache-Control": "no-store"})
-        if request.method == "POST" and request.headers.get("origin") != origin:
+        if request.method in _UNSAFE_METHODS and request.headers.get("origin") != origin:
             return JSONResponse({"detail": "请求来源校验失败，请从管理页重新操作。"}, 403)
         try:
             length = int(request.headers.get("content-length", "0"))
@@ -247,7 +248,7 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
         session = sessions.get(request.cookies.get(COOKIE_NAME))
         if session is None:
             raise HTTPException(401, "请先登录管理页。")
-        if request.method == "POST":
+        if request.method in _UNSAFE_METHODS:
             csrf = request.headers.get("x-csrf-token", "")
             if not csrf.isascii() or not hmac.compare_digest(csrf, session.csrf_token):
                 raise HTTPException(403, "页面验证已失效，请重新登录。")

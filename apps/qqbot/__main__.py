@@ -55,8 +55,17 @@ def main():
                 db.set_state("health", "qqbot", {"at": time.time(), "status": "running"})
                 await asyncio.sleep(5)
 
+        async def compact_group_context():
+            while True:
+                try:
+                    await router.group_context_archive.tick()
+                except Exception as exc:
+                    logger.warning("Group context archive error: {}", type(exc).__name__)
+                await asyncio.sleep(60)
+
         tasks.append(asyncio.create_task(background()))
         tasks.append(asyncio.create_task(heartbeat()))
+        tasks.append(asyncio.create_task(compact_group_context()))
         for plugin in router.plugins:
             for task in plugin.background_tasks:
                 tasks.append(asyncio.create_task(run_plugin_task(router, plugin, task)))
@@ -118,6 +127,10 @@ def main():
                           has_quoted_share_card=bool(event.reply is not None and extract_share_cards(event.reply.message)),
                           quoted_text=plain_quote_text(event.reply.message) if event.reply is not None else "")
             if group:
+                try:
+                    router.group_context_archive.offer(req)
+                except Exception as exc:
+                    logger.warning("Group context observation failed: {}", type(exc).__name__)
                 try:
                     router.profile_learner.offer(req)
                 except Exception as exc:

@@ -189,6 +189,7 @@ def test_catalog_covers_existing_plugins_and_rejects_command_injection(env):
         "blacklist": "blacklist",
         "linkreader": "link",
         "imagesearch": "image",
+        "gptlang": "gptlang",
         "example": "ping",
     }
     ids = [a["id"] for a in ACTIONS]
@@ -202,6 +203,7 @@ def test_catalog_covers_existing_plugins_and_rejects_command_injection(env):
     for action, fields in [
         ("group.add", {"group": "101\n#feature chat off"}),
         ("gpt.private", {"backend": "anything"}),
+        ("gptlang.backend", {"backend": "ds\n#reset"}),
         ("group.add", {"group": "101", "command": "#reset"}),
     ]:
         with pytest.raises(ProfileError):

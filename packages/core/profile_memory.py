@@ -7,8 +7,17 @@ import time
 import uuid
 from contextlib import closing
 
+from packages.core.group_context import suspect_summary
+from packages.core.memory_privacy import redact_privacy
+
 KINDS = {"fact", "observation", "joke", "recent"}
 LABELS = {"fact":"事实", "observation":"互动观察", "joke":"群梗", "recent":"近期状态"}
+MAX_DYNAMIC_FACTS = 60
+MAX_HISTORY_ITEMS = 40
+MAX_HISTORY_PENDING = 60
+MAX_HISTORY_SUMMARY_LEN = 500
+CANDIDATE_STALE_DAYS = 30
+_EVICT_PRIORITY = {"recent": 0, "observation": 1, "joke": 1, "fact": 2}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS profile_documents (
  bot INTEGER NOT NULL, gid INTEGER NOT NULL, uid INTEGER NOT NULL, value TEXT NOT NULL,
@@ -65,8 +74,35 @@ def state(conn, namespace, key, default=None):
     return json.loads(row[0]) if row else default
 
 
+def empty_history():
+    return {"summary":"","items":[],"pending":[],"needs_compact":False,"compacted_at":0,"archived_total":0}
+
+
+def _normalize_history(raw):
+    if not isinstance(raw,dict):
+        return empty_history()
+    items=[item for item in raw.get("items",[]) if isinstance(item,dict) and item.get("id") and item.get("text")]
+    pending=[item for item in raw.get("pending",[]) if isinstance(item,dict) and item.get("id") and item.get("text")]
+    summary=raw.get("summary","")
+    summary=summary[:MAX_HISTORY_SUMMARY_LEN] if isinstance(summary,str) else ""
+    archived_total=raw.get("archived_total",0)
+    if isinstance(archived_total,bool) or not isinstance(archived_total,int) or archived_total<0:
+        archived_total=0
+    compacted_at=raw.get("compacted_at",0)
+    if isinstance(compacted_at,bool) or not isinstance(compacted_at,(int,float)):
+        compacted_at=0
+    return {
+        "summary":summary,
+        "items":items[-MAX_HISTORY_ITEMS:],
+        "pending":pending[-MAX_HISTORY_PENDING:],
+        "needs_compact":bool(raw.get("needs_compact",False) and pending),
+        "compacted_at":compacted_at,
+        "archived_total":archived_total,
+    }
+
+
 def empty_document():
-    return {"revision":0,"epoch":0,"learning":True,"since":0,"updated_at":0,"facts":[]}
+    return {"revision":0,"epoch":0,"learning":True,"since":0,"updated_at":0,"facts":[],"history":empty_history()}
 
 
 class ProfileMemory:
@@ -81,7 +117,102 @@ class ProfileMemory:
 
     def _doc(self,conn,gid,uid):
         row = conn.execute("SELECT value FROM profile_documents WHERE bot=? AND gid=? AND uid=?",(self.bot,gid,uid)).fetchone()
-        return json.loads(row[0]) if row else empty_document()
+        if not row:
+            return empty_document()
+        doc = json.loads(row[0])
+        doc["history"] = _normalize_history(doc.get("history"))
+        doc.setdefault("facts",[])
+        return doc
+
+    def _history_known_ids(self, gid=0, uid=0):
+        owner_qq = int(getattr(self.settings, "owner_qq", 0) or 0)
+        return tuple({int(gid or 0), int(uid or 0), int(self.bot or 0), owner_qq} - {0})
+
+    @staticmethod
+    def _append_history(doc,fact,reason,now,*,known_ids=()):
+        history = _normalize_history(doc.get("history"))
+        entry = {
+            "id":fact["id"],
+            "topic":redact_privacy(fact["topic"],known_ids=known_ids,limit=80),
+            "kind":fact["kind"],
+            "text":redact_privacy(fact["text"],known_ids=known_ids,limit=240),
+            "alias":redact_privacy(fact.get("alias",""),known_ids=known_ids,limit=60),
+            "source":fact.get("source","auto"),
+            "first_at":fact.get("first_at") or fact.get("updated_at",now),
+            "last_at":fact.get("updated_at",now),
+            "archived_at":now,
+            "reason":reason,
+            "evidence":[
+                {**e,"quote":redact_privacy(e.get("quote",""),known_ids=known_ids,limit=180)}
+                for e in list(fact.get("evidence",[]))[-2:]
+                if isinstance(e,dict)
+            ],
+        }
+        topic_key = str(entry["topic"]).casefold()
+        history["items"] = [i for i in history["items"] if str(i.get("topic","")).casefold()!=topic_key]+[entry]
+        history["items"] = history["items"][-MAX_HISTORY_ITEMS:]
+        history["pending"] = [i for i in history["pending"] if str(i.get("topic","")).casefold()!=topic_key]+[entry]
+        history["pending"] = history["pending"][-MAX_HISTORY_PENDING:]
+        history["needs_compact"] = True
+        history["archived_total"] = int(history.get("archived_total",0))+1
+        doc["history"] = history
+
+    def archive_overflow(self,doc,*,now=None):
+        """Deterministically expire and evict low-priority auto facts over MAX_DYNAMIC_FACTS.
+
+        Pinned facts and active owner-authored facts are never auto-evicted.
+        Returns True if doc["facts"] or doc["history"] changed.
+        """
+        at = self.clock() if now is None else now
+        doc["history"] = _normalize_history(doc.get("history"))
+        facts = list(doc.get("facts",[]))
+        changed = False
+        kept = []
+        stale_cutoff = at - CANDIDATE_STALE_DAYS * 86400
+        for fact in facts:
+            protected = bool(fact.get("pinned")) or (fact.get("source") == "owner" and fact.get("status") != "deleted")
+            if not protected and fact.get("source") == "auto":
+                if fact.get("status") == "candidate" and (fact.get("updated_at") or 0) <= stale_cutoff:
+                    changed = True
+                    continue
+                expires_at = fact.get("expires_at")
+                if fact.get("status") == "active" and expires_at and expires_at <= at:
+                    self._append_history(doc, fact, "expired", at)
+                    changed = True
+                    continue
+            kept.append(fact)
+
+        while len(kept) > MAX_DYNAMIC_FACTS:
+            # Priority 1: unpinned auto candidates (drop without polluting history)
+            candidates = [(i,f) for i,f in enumerate(kept)
+                          if not f.get("pinned") and f.get("source")=="auto" and f.get("status")=="candidate"]
+            if candidates:
+                idx,_ = min(candidates, key=lambda pair:(pair[1].get("updated_at") or 0, pair[0]))
+                kept.pop(idx)
+                changed = True
+                continue
+            # Priority 2: unpinned auto active facts (recent -> observation/joke -> fact), oldest first
+            evictable = [(i,f) for i,f in enumerate(kept)
+                         if not f.get("pinned") and f.get("source")=="auto" and f.get("status")=="active"]
+            if evictable:
+                idx,victim = min(evictable, key=lambda pair:(_EVICT_PRIORITY.get(pair[1].get("kind"),2), pair[1].get("updated_at") or 0, pair[0]))
+                kept.pop(idx)
+                self._append_history(doc, victim, "overflow", at)
+                changed = True
+                continue
+            # Priority 3: oldest deleted tombstones
+            tombstones = [(i,f) for i,f in enumerate(kept) if f.get("status")=="deleted"]
+            if tombstones:
+                idx,_ = min(tombstones, key=lambda pair:(pair[1].get("updated_at") or 0, pair[0]))
+                kept.pop(idx)
+                changed = True
+                continue
+            # All remaining items are pinned or active owner-authored facts
+            break
+
+        if changed:
+            doc["facts"] = kept
+        return changed
 
     def _put(self,conn,gid,uid,doc):
         conn.execute("INSERT OR REPLACE INTO profile_documents VALUES(?,?,?,?)",(self.bot,gid,uid,packed(doc)))
@@ -138,7 +269,7 @@ class ProfileMemory:
         now = self.clock()
         return [f for f in doc["facts"] if f.get("status")=="active" and (not f.get("expires_at") or f["expires_at"]>now)]
 
-    def effective(self,base,doc):
+    def effective(self,base,doc,*,gid=0):
         from packages.core.group_profiles import MAX_ALIASES, MAX_BIO_LEN
         result = dict(base)
         facts = self._visible(doc)
@@ -154,6 +285,24 @@ class ProfileMemory:
         dynamic = "；".join(details)[:240 if bio else MAX_BIO_LEN]
         result["bio"] = (dynamic + ("；人工参考："+bio if bio else "") if dynamic else bio)[:MAX_BIO_LEN]
         result["aliases"] = aliases[:MAX_ALIASES]
+        history = _normalize_history(doc.get("history"))
+        known_ids = self._history_known_ids(gid, base.get("user_id", 0))
+        hist_out = ""
+        if history["summary"]:
+            cleaned = redact_privacy(history["summary"], known_ids=known_ids, limit=200)
+            if cleaned and not suspect_summary(cleaned):
+                hist_out = cleaned
+        elif history["items"]:
+            parts = []
+            for item in history["items"][-2:]:
+                item_text = redact_privacy(item.get("text", ""), known_ids=known_ids, limit=120)
+                if item_text and not suspect_summary(item_text):
+                    parts.append(f"{LABELS.get(item.get('kind'),'信息')}：{item_text}")
+            if parts:
+                joined = redact_privacy("；".join(parts), known_ids=known_ids, limit=200)
+                if joined and not suspect_summary(joined):
+                    hist_out = joined
+        result["history_summary"] = hist_out
         return result
 
     def detail(self,gid,uid,*,conn=None):
@@ -165,8 +314,10 @@ class ProfileMemory:
             raise ProfileError("此群未获准。",403)
         doc = self._doc(conn,gid,uid)
         base = self._base(conn,gid,uid)
+        active_facts_count = sum(1 for f in doc["facts"] if f.get("status") != "deleted")
         return {"group_id":str(gid),"user_id":str(uid),"base":{**base,"user_id":str(uid)},
-                "document":doc,"effective":{**self.effective(base,doc),"user_id":str(uid)},
+                "document":doc,"effective":{**self.effective(base,doc,gid=gid),"user_id":str(uid)},
+                "active_facts_count":active_facts_count,"max_facts":MAX_DYNAMIC_FACTS,
                 "learning_active":bool(self.learning(conn,gid,uid))}
 
     def groups(self):
@@ -193,9 +344,12 @@ class ProfileMemory:
                 effective=self.effective(base,doc)
                 searchable=" ".join([uid,base["nickname"],base["card"],*base["aliases"],*effective["aliases"]]).casefold()
                 if query.casefold() in searchable:
+                    hist = _normalize_history(doc.get("history"))
                     entries.append({"user_id":uid,"name":base["card"] or base["nickname"] or uid,
                                     "kind":base["kind"],"updated_at":doc["updated_at"],"learning":doc["learning"],
-                                    "facts":len(self._visible(doc)),"revision":doc["revision"]})
+                                    "facts":len(self._visible(doc)),"revision":doc["revision"],
+                                    "history_count":len(hist["items"]),
+                                    "has_history":bool(hist["summary"] or hist["items"])})
             entries.sort(key=lambda e:(-e["updated_at"],int(e["user_id"])))
             return {"items":entries[offset:offset+limit],"total":len(entries)}
 
@@ -317,7 +471,39 @@ class ProfileMemory:
                 fact.update(status="deleted",source="owner" if owner else "self",pinned=True,updated_at=self.clock())
             elif operation=="clear_dynamic":
                 doc["facts"]=[]
+                doc["history"]=empty_history()
                 conn.execute("DELETE FROM profile_versions WHERE bot=? AND gid=? AND uid=?",(self.bot,gid,uid))
+            elif operation=="clear_history":
+                doc["history"]=empty_history()
+            elif operation=="restore_history_item":
+                item_id=payload.get("id")
+                if not isinstance(item_id,str) or not item_id:
+                    raise ProfileError("缺少要恢复的历史条目编号。")
+                history=_normalize_history(doc.get("history"))
+                target=next((i for i in history["items"] if i.get("id")==item_id),None)
+                if target is None:
+                    raise ProfileError("历史画像条目不存在。",404)
+                restored=self._fact({
+                    "topic":target.get("topic",""),
+                    "kind":target.get("kind","fact"),
+                    "text":target.get("text",""),
+                    "alias":target.get("alias",""),
+                    "replaces":[],
+                    "pinned":False,
+                },source="owner",existing={"evidence":list(target.get("evidence",[]))})
+                existing_topic=next((f for f in doc["facts"] if f["topic"].casefold()==restored["topic"].casefold()),None)
+                if existing_topic:
+                    if (existing_topic.get("pinned") or existing_topic.get("source")=="owner"
+                            or existing_topic.get("status")=="deleted"):
+                        raise ProfileError("活跃动态中已存在同主题的固定、主人或已删除条目，禁止覆盖恢复；请先手动编辑或清理该主题。",409)
+                    restored["id"]=existing_topic["id"]
+                    doc["facts"]=[f for f in doc["facts"] if f["id"]!=existing_topic["id"]]+[restored]
+                else:
+                    doc["facts"].append(restored)
+                history["items"]=[i for i in history["items"] if i.get("id")!=item_id]
+                history["pending"]=[i for i in history["pending"] if i.get("id")!=item_id]
+                history["needs_compact"]=bool(history["pending"])
+                doc["history"]=history
             elif operation=="restore_version":
                 version=payload.get("revision")
                 if type(version) is not int:
@@ -329,10 +515,13 @@ class ProfileMemory:
                 saved=json.loads(row[0])
                 self._save_base(conn,gid,uid,saved["base"])
                 doc["facts"]=saved["document"]["facts"]
+                doc["history"]=_normalize_history(saved["document"].get("history"))
             else:
                 raise ProfileError("不支持的画像操作。")
-            if len(doc["facts"])>60:
-                raise ProfileError("画像条目已达上限，请先清理旧条目。")
+            if uid and operation in {"upsert_fact","restore_history_item"}:
+                self.archive_overflow(doc)
+            if len(doc["facts"])>MAX_DYNAMIC_FACTS:
+                raise ProfileError("已固定或主人条目超过 60 条上限，请先取消固定或删除部分旧条目。")
             # Every explicit edit invalidates an in-flight learning batch.
             doc["epoch"]+=1
             doc["since"]=self.clock()
@@ -354,7 +543,7 @@ class ProfileMemory:
         selector=" AND uid=?" if uid is not None else ""
         args=(self.bot,gid,*((uid,) if uid is not None else ()))
         doc=self._doc(conn,gid,uid or 0)
-        doc.update(facts=[],epoch=doc["epoch"]+1,since=self.clock())
+        doc.update(facts=[],history=empty_history(),epoch=doc["epoch"]+1,since=self.clock())
         if uid is None:
             conn.execute("DELETE FROM profile_documents WHERE bot=? AND gid=? AND uid<>0",(self.bot,gid))
         for table in ("profile_versions","profile_operations","profile_inbox"):
@@ -375,8 +564,9 @@ class ProfileMemory:
             return dict(base)
 
     def rendered_group(self,group):
+        gid = group["group_id"]
         with closing(self.db.connect()) as conn:
-            return {**group,"members":{uid:self.effective(base,self._doc(conn,group["group_id"],int(uid)))
+            return {**group,"members":{uid:self.effective(base,self._doc(conn,gid,int(uid)),gid=gid)
                                         for uid,base in group["members"].items()}}
 
     def invalidate_pending(self):

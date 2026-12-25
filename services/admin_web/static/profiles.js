@@ -51,7 +51,10 @@ window.KurisuProfiles = (() => {
     const save=node('button','保存人工底稿','button button-primary');save.type='submit';form.append(save);
     form.onsubmit=async event=>{event.preventDefault();save.disabled=true;try{const data=Object.fromEntries(new FormData(form));data.aliases=data.aliases.split(/[,，]/).map(s=>s.trim()).filter(Boolean);await mutate('upsert_base',data);await detail(selected.user_id);members();}catch(e){error(e.message);}finally{save.disabled=false;}};
     manual.append(form);target.append(manual);
-    const dynamic=node('section',undefined,'profile-section');dynamic.append(node('h3','动态信息'),node('p','事实、互动观察和群梗分别保存。固定或手动更正的内容不会被自动学习改写。','muted'));
+    const dynamic=node('section',undefined,'profile-section');
+    const activeCount=doc.facts.filter(f=>f.status!=='deleted').length;
+    const maxFacts=selected.max_facts||60;
+    dynamic.append(node('h3','动态信息（'+activeCount+' / '+maxFacts+'）'),node('p','事实、互动观察和群梗分别保存。超出上限或过期后，未固定的自动学习条目会移入历史画像。','muted'));
     dynamic.append(button('新增一条信息',()=>editFact(dynamic,null)));
     for(const fact of doc.facts){
       if(fact.status==='deleted')continue;
@@ -64,12 +67,39 @@ window.KurisuProfiles = (() => {
       dynamic.append(card);
     }
     if(!doc.facts.some(f=>f.status!=='deleted'))dynamic.append(node('p','还没有动态信息。','empty-state'));
-    dynamic.append(button('清空动态画像',async()=>{if(!confirm('清空该成员全部动态画像和相关学习记录？人工底稿仍保留。'))return;try{await mutate('clear_dynamic',{});await detail(selected.user_id);}catch(e){error(e.message);}},true));target.append(dynamic);
+    dynamic.append(button('清空动态画像',async()=>{if(!confirm('清空该成员全部动态画像和历史画像？人工底稿仍保留。'))return;try{await mutate('clear_dynamic',{});await detail(selected.user_id);}catch(e){error(e.message);}},true));target.append(dynamic);
+    const hist=doc.history||{summary:'',items:[],pending:[],needs_compact:false,compacted_at:0,archived_total:0};
+    const archiveSec=node('section',undefined,'profile-section');
+    archiveSec.append(node('h3','历史画像'));
+    const statusParts=['累计归档 '+(hist.archived_total||0)+' 条'];
+    if(hist.needs_compact)statusParts.push('待压缩 '+(hist.pending?.length||0)+' 条');
+    if(hist.compacted_at)statusParts.push('最近压缩 '+stamp(hist.compacted_at)+'（北京时间）');
+    archiveSec.append(node('p',statusParts.join(' · '),'muted'));
+    archiveSec.append(node('div',hist.summary||'暂无压缩摘要，条目溢出或过期后会自动整理。','profile-history-summary'));
+    const histItems=[...(hist.items||[])].reverse();
+    if(histItems.length){
+      const listWrap=node('details',undefined,'fact-evidence');
+      listWrap.append(node('summary','已归档条目 · '+histItems.length+' 条'));
+      for(const item of histItems){
+        const card=node('article',undefined,'fact-card');
+        const reasonLabel=item.reason==='expired'?'过期归档':'溢出归档';
+        card.append(node('span',(kinds[item.kind]||item.kind)+' · '+reasonLabel+' · '+stamp(item.archived_at),'fact-label'),node('p',item.text));
+        const acts=node('div',undefined,'control-actions');
+        acts.append(button('恢复到活跃动态',async()=>{try{await mutate('restore_history_item',{id:item.id});await detail(selected.user_id);}catch(e){error(e.message);}}));
+        card.append(acts);
+        listWrap.append(card);
+      }
+      archiveSec.append(listWrap);
+    }else{
+      archiveSec.append(node('p','暂无归档条目。','empty-state'));
+    }
+    archiveSec.append(button('仅清空历史画像',async()=>{if(!confirm('仅清空该成员的历史画像摘要与归档条目？活跃动态与人工底稿仍保留。'))return;try{await mutate('clear_history',{});await detail(selected.user_id);}catch(e){error(e.message);}},true));
+    target.append(archiveSec);
     const history=node('details',undefined,'profile-section');history.append(node('summary','修改记录与版本恢复'));let loaded=false;
     history.ontoggle=async()=>{if(!history.open||loaded)return;loaded=true;const requested=selected.user_id,gid=group;try{const data=await api('groups/'+gid+'/members/'+requested+'/history');if(!authenticated||selected?.user_id!==requested||group!==gid)return;
       for(let i=0;i<data.items.length;i++){const version=data.items[i],previous=data.items[i+1],card=node('article',undefined,'profile-history');
         card.append(node('strong','版本 '+version.revision+' · '+stamp(version.at)),node('p',version.actor==='learner'?'自动学习':version.actor.startsWith('owner:')?'主人修改':version.actor.startsWith('member:')?'本人纠正':'系统记录','muted'));
-        const summary=s=>s?[(s.base?.bio||''),...(s.document?.facts||[]).filter(f=>f.status==='active').map(f=>(kinds[f.kind]||'信息')+'：'+f.text)].filter(Boolean).join('\n'):'无';
+        const summary=s=>s?[(s.base?.bio||''),...(s.document?.facts||[]).filter(f=>f.status==='active').map(f=>(kinds[f.kind]||'信息')+'：'+f.text),s.document?.history?.summary?'历史画像：'+s.document.history.summary:''].filter(Boolean).join('\n'):'无';
         const diff=node('details');diff.append(node('summary','查看前后内容'),node('h4','修改前'),node('pre',summary(previous?.snapshot)),node('h4','修改后'),node('pre',summary(version.snapshot)));card.append(diff);
         if(version.revision!==doc.revision)card.append(button('恢复此版本',async()=>{if(!confirm('将当前成员的人工与动态画像恢复到版本 '+version.revision+'？恢复会产生新的版本记录。'))return;try{await mutate('restore_version',{revision:version.revision});await detail(selected.user_id);}catch(e){error(e.message);}},true));history.append(card);
       }

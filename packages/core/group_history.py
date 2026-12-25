@@ -34,6 +34,7 @@ class GroupContext:
     as_of: float | None = None
     verify_earlier: Callable | None = field(default=None, repr=False, compare=False)
     recent_images: tuple[dict, ...] = field(default=(), repr=False)
+    earlier_summary: str = ""
 
     def validate(self, scope):
         if scope.kind != "group" or self.scope_key != scope.key:
@@ -76,9 +77,10 @@ def _text(message):
 
 
 class GroupHistoryClient:
-    def __init__(self, settings, db, *, napcat=None, clock=time.time):
+    def __init__(self, settings, db, *, napcat=None, clock=time.time, archive=None):
         self.settings, self.db, self.clock = settings, db, clock
         self.napcat = napcat or NapCatClient(settings)
+        self.archive = archive
 
     @property
     def configured(self):
@@ -146,12 +148,16 @@ class GroupHistoryClient:
                 scope, raw, current_id, cutoff,
                 unanchored_neronet=neronet and anchor not in parameters,
             )
+            oldest_live = min((m["time"] for m in messages if m.get("time")), default=cutoff)
+            earlier_summary = self.archive.get_summary(scope.target_id, before_at=oldest_live) if self.archive is not None else ""
             return GroupContext(scope.key, tuple(messages), as_of=cutoff,
                                 verify_earlier=self.verify_earlier if neronet else None,
-                                recent_images=recent_images)
+                                recent_images=recent_images, earlier_summary=earlier_summary)
         except (TimeoutError, httpx.HTTPError, SendRejected, ValueError, TypeError, KeyError):
+            cutoff = _timestamp(message_time) or self.clock()
+            earlier_summary = self.archive.get_summary(scope.target_id, before_at=cutoff) if self.archive is not None else ""
             return GroupContext(scope.key, note="本群近期消息暂时无法读取，本轮使用此前保存的群聊问答。",
-                                as_of=_timestamp(message_time) or self.clock())
+                                as_of=cutoff, earlier_summary=earlier_summary)
         finally:
             observe("group_history", time.monotonic() - started)
 

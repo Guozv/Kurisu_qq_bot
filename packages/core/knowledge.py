@@ -30,6 +30,7 @@ from packages.core.competition import (
 from packages.core.group_view import NAME_QUESTION, SINGLE_AUTHOR
 from packages.core.group_decision import ContextDecision
 from packages.core.hltv_mcp_client import has_tool_records, tool_supports_outlook
+from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, SEARCH_GROUP_MEMORY, GroupMemoryTool
 from packages.core.link_intent import LinkIntentError, normalize_link_url
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.llm import LLMUnavailable
@@ -143,7 +144,7 @@ SOURCE_DIRECTIVE = re.compile(
 FAREWELL = re.compile(r"(?:我?先(?:睡了?|下线了?|走了?|撤了?)?[，,。！! ]*)?(?:晚安[啦呀啊]?|明天见|回头聊|拜拜|再见)[！!。，,.？?～~\s]*")
 
 PROTOCOL = re.compile(
-    r"<\|(?:tool|dsml)|</?(?:tool_call|think|analysis)\b|(?:web_search|read_webpage|hltv_\w+)\s*\(|"
+    r"<\|(?:tool|dsml)|</?(?:tool_call|think|analysis)\b|(?:web_search|read_webpage|search_group_memory|hltv_\w+)\s*\(|"
     r'"(?:tool_calls|arguments|revision_draft)"\s*:|\[\[sources:[^]]*$',
     re.I,
 )
@@ -229,7 +230,7 @@ def protocol_text(text):
     return isinstance(value, dict) and (
         value.get("role") == "tool"
         or "tool_call_id" in value
-        or (isinstance(value.get("name"), str) and value["name"] in {"web_search", "read_webpage"})
+        or (isinstance(value.get("name"), str) and value["name"] in {"web_search", "read_webpage", "search_group_memory"})
         or isinstance(value.get("function"), dict)
     )
 
@@ -464,6 +465,11 @@ class KnowledgeTurn:
                             if isinstance(n, str) and 1 < len(n) <= 100)
         self.evidence_question = f"{coverage.project_hint} {question}" if coverage.project_hint else question
         self.authorize = None
+        self.group_memory_tool = (
+            GroupMemoryTool(chat, scope, authorize=self._group_memory_authorized)
+            if scope.kind == "group" and not observation
+            else None
+        )
         self.explicit = False
         self.identity = False
         self.attribution = False
@@ -640,6 +646,18 @@ class KnowledgeTurn:
         # Reserve time for clean synthesis inside the independent router deadline.
         return max(0.0, min(self.tool_deadline - time.monotonic(), remaining(maximum, 8.0)))
 
+    def _group_memory_authorized(self):
+        if self.authorize is not None and not self.authorize():
+            return False
+        if self.scope.kind != "group":
+            return False
+        return self.scope.target_id in self.chat.db.get_state(
+            "access", "groups", self.chat.settings.group_ids
+        )
+
+    def memory_tool_available(self):
+        return bool(self.group_memory_tool is not None and self.group_memory_tool.available)
+
     def feature(self, name, default):
         return bool(self.chat.db.get_state("features", name, default))
 
@@ -745,10 +763,11 @@ class KnowledgeTurn:
         return set()
 
     async def schemas(self):
+        memory_tool = [SEARCH_GROUP_MEMORY] if self.memory_tool_available() else []
         if self.duel == "prediction" and not self.integrated_group:
-            return []  # The ordinary answer has already received its bounded public evidence.
+            return memory_tool  # The ordinary answer has already received its bounded public evidence.
         if not self.permitted() or (self.coverage.fact and not self.integrated_group) or not self.tool_remaining():
-            return []
+            return memory_tool
         result = []
         cfg = self.chat.settings
         if (
@@ -779,16 +798,22 @@ class KnowledgeTurn:
                 s["function"]["name"]: s for s in schemas if s["function"]["name"] in names
             }
             result.extend(self.hltv_requested.values())
+        result.extend(memory_tool)
         return result
 
     def policy(self, *, casual_group=False):
+        mem_cue = (
+            ("\n" + GROUP_MEMORY_TOOL_POLICY)
+            if (self.group_memory_tool is not None and self.group_memory_tool.enabled and not self.supplied)
+            else ""
+        )
         if self.integrated_group:
             policy = PERSONAL_POLICY
             if self.map_turn:
                 policy += MAP_POLICY
             if self.supplied or self.local_only:
                 policy += "这轮只按对方限定的资料聊，假设保留为假设。"
-            return policy
+            return policy + mem_cue
         if self.discussion:
             return ("接摘录末尾的话题，同一人的连续发言连起来读。成员1在提问，摘录里的“我”指各条发言者。"
                     "只认明说的细节，不猜平时的情况、原因、动机或旁人的反应。指向不清才问。")
@@ -1123,6 +1148,10 @@ class KnowledgeTurn:
         return topic, query, original_key, public_sport
 
     async def dispatch(self, name, args):
+        if name == "search_group_memory":
+            if self.group_memory_tool is None:
+                return {"ok": False, "error": "本群长期记忆检索不可用。"}
+            return self.group_memory_tool.call(args)
         if not self.permitted():
             return {"status": "denied"}
         if not self.tool_remaining():
@@ -1737,14 +1766,16 @@ class KnowledgeTurn:
         return replace(result, text=clean_source_footer(answer).strip())
 
     def offer(self, tools):
-        offered = tools
+        offered = [t for t in tools if t["function"]["name"] != "search_group_memory"]
         if not self.integrated_group and self.prefer_hltv and self.hltv_requested and not self.count:
             offered = list(self.hltv_requested.values())
         elif not self.integrated_group and self.hltv_attempted and not self.hltv_ok and not self.strict_hltv:
-            offered = [t for t in tools if t["function"]["name"] in {"web_search", "read_webpage"}]
+            offered = [t for t in offered if t["function"]["name"] in {"web_search", "read_webpage"}]
         if not self.sources or (self.native_web and
                                 (len(self.opened_pages) >= MAX_PAGES or not self.sources.keys() - self.opened_pages)):
             offered = [t for t in offered if t["function"]["name"] != "read_webpage"]
+        if self.memory_tool_available() and any(t["function"]["name"] == "search_group_memory" for t in tools):
+            offered.append(SEARCH_GROUP_MEMORY)
         return offered
 
     async def execute_calls(self, calls, offered, seen, *, single=False, web_fallback=False):
@@ -1771,6 +1802,22 @@ class KnowledgeTurn:
             f = call.get("function")
             name = f.get("name") if isinstance(f, dict) and isinstance(f.get("name"), str) else None
             result = {"gap": "invalid_call"}
+            if name == "search_group_memory":
+                try:
+                    raw = f.get("arguments") if isinstance(f, dict) else None
+                    args = json.loads(raw) if isinstance(raw, str) and len(raw) <= 2048 else None
+                    if call.get("type") == "function" and name in schemas and self.valid_args(args, schemas[name]):
+                        result = await self.dispatch(name, args)
+                except (TypeError, ValueError, KeyError, RuntimeError):
+                    result = {"ok": False, "error": "记忆检索参数无效。"}
+                results.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": json.dumps(result, ensure_ascii=False),
+                    }
+                )
+                continue
             if self.count >= self.limit or not self.tool_remaining():
                 result = {"gap": "budget_exhausted"}
             elif (

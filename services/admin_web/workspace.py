@@ -5,11 +5,15 @@ from contextlib import closing
 
 from fastapi import Depends, HTTPException, Response
 from packages.core.admin_workspace import WorkspaceStore
-from packages.core.profile_memory import ProfileError
+from packages.core.group_context_history import GroupContextArchive
+from packages.core.group_memory_store import GroupMemoryStore
+from packages.core.profile_memory import ProfileError, number
 
 
 def install(app, settings, db, authenticated):
     store = WorkspaceStore(settings, db)
+    group_memory = GroupMemoryStore(settings, db)
+    group_archive = GroupContextArchive(settings, db, memory_store=group_memory)
 
     def call(function, *args, **kwargs):
         try:
@@ -48,6 +52,43 @@ def install(app, settings, db, authenticated):
     @app.get("/api/workspace/cs-directory", dependencies=[Depends(authenticated)])
     async def cs_directory():
         return store.cs_directory()
+
+    def _require_allowed_group(gid: str) -> int:
+        parsed = number(gid)
+        allowed = db.get_state("access", "groups", settings.group_ids) or []
+        if parsed not in allowed:
+            raise HTTPException(403, "此群未获准。")
+        return parsed
+
+    @app.get("/api/workspace/groups/{gid}/memories", dependencies=[Depends(authenticated)])
+    async def group_memories(gid: str, query: str = "", category: str = "", offset: int = 0):
+        if not 0 <= offset <= 100000 or len(query) > 80 or len(category) > 24:
+            raise HTTPException(422, "搜索条件无效。")
+        group_id = call(_require_allowed_group, gid)
+        return {
+            "group_id": str(group_id),
+            "short": group_archive.status(group_id),
+            "long": group_memory.list_items(group_id, query=query, category=category, offset=offset, limit=30),
+        }
+
+    @app.post("/api/workspace/groups/{gid}/memories/clear-short", dependencies=[Depends(authenticated)])
+    async def clear_short_memories(gid: str):
+        group_id = call(_require_allowed_group, gid)
+        group_archive.clear_short(group_id)
+        return {"ok": True}
+
+    @app.post("/api/workspace/groups/{gid}/memories/clear-long", dependencies=[Depends(authenticated)])
+    async def clear_long_memories(gid: str):
+        group_id = call(_require_allowed_group, gid)
+        group_memory.reset_group(group_id)
+        return {"ok": True}
+
+    @app.delete("/api/workspace/groups/{gid}/memories/{memory_id}", dependencies=[Depends(authenticated)])
+    async def delete_long_memory(gid: str, memory_id: int):
+        group_id = call(_require_allowed_group, gid)
+        if not group_memory.delete_item(group_id, memory_id):
+            raise HTTPException(404, "记忆条目不存在。")
+        return {"ok": True}
 
     @app.get("/api/workspace/artifacts/{identifier}/image", dependencies=[Depends(authenticated)])
     async def artifact(identifier: str):

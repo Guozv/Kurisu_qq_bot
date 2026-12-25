@@ -128,7 +128,8 @@ class Router:
         self.image_search = ImageSearchClient(settings.model_copy(update={"imagesearch_enabled": True}))
         self.link_reader = LinkReader(settings)
         self.chat.link_reader = self.link_reader
-        self.group_history = GroupHistoryClient(settings, db)
+        self.group_context_archive = self.chat.group_archive
+        self.group_history = GroupHistoryClient(settings, db, archive=self.group_context_archive)
         self.profile_learner = ProfileLearner(self.chat.profiles.memory,self.llm)
         self.resets = GroupResets(self)
 
@@ -158,6 +159,7 @@ class Router:
             self.chat.backends.clear_group(group)
             self.autoreply.clear_group(group)
             self.chat.profiles.clear_group(group)
+            self.group_context_archive.clear_group(group)
             self.steam.unsubscribe("group",group)
             with self.db.transaction() as conn:
                 self.cs.unsubscribe_group(group,conn)

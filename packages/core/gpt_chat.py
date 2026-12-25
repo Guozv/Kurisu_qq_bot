@@ -31,6 +31,7 @@ from packages.core.personas import (
 from packages.core.qq_commands import retired_search_command
 from packages.core.refine import requested_json
 from packages.core.search_evidence import history_projection, network_forbidden
+from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, SEARCH_GROUP_MEMORY, GroupMemoryTool
 from packages.core.webpage_tool import READ_WEBPAGE, READ_WEBPAGE_POLICY, WebpageTool
 
 
@@ -289,6 +290,11 @@ async def run_gpt_chat(
     authorized = authorize_tools is None or bool(authorize_tools())
     forbidden = network_forbidden(effective) or retired_search_command(effective)
     webpage = WebpageTool(chat, authorize=authorize_tools, forbidden=forbidden or image_only)
+    group_memory_tool = (
+        GroupMemoryTool(chat, scope, authorize=authorize_tools)
+        if scope.kind == "group" and not image_only
+        else None
+    )
 
     allow_web_search = bool(
         authorized
@@ -380,7 +386,13 @@ async def run_gpt_chat(
         )
         archived = group_view.archived_attachment(focus.archive)
         attachment = group_view.attachment(attachment_context) if attachment_context else ""
-        for ctx in (earlier_block, timeline_block, quoted_block, archived, attachment):
+        short_archive = (
+            "更早的群聊讨论摘要（40 条近期记录之前的群聊背景，仅供理解前情，若与近期记录冲突以近期记录和本轮发言为准）\n"
+            + group_context.earlier_summary
+            if (not image_only and group_context and getattr(group_context, "earlier_summary", ""))
+            else ""
+        )
+        for ctx in (short_archive, earlier_block, timeline_block, quoted_block, archived, attachment):
             if ctx:
                 request_messages.append({"role": "user", "content": ctx})
         if direct_bot_reply:
@@ -440,6 +452,8 @@ async def run_gpt_chat(
         guidance.append(WRITE_POLICY)
     if webpage.enabled:
         guidance.append(READ_WEBPAGE_POLICY)
+    if group_memory_tool is not None and group_memory_tool.enabled:
+        guidance.append(GROUP_MEMORY_TOOL_POLICY)
     if auto_reply:
         guidance.append(AUTO_REPLY_HINT)
     if reminder:
@@ -467,6 +481,8 @@ async def run_gpt_chat(
         turn_tools = list(hltv_tools) if still_authorized else []
         if webpage.available:
             turn_tools.append(READ_WEBPAGE)
+        if group_memory_tool is not None and group_memory_tool.available:
+            turn_tools.append(SEARCH_GROUP_MEMORY)
         if final_only:
             turn_tools = []
         reply_msg = await chat.gpt_llm.complete_message(
@@ -500,6 +516,8 @@ async def run_gpt_chat(
                         tool_output = json.dumps(await webpage.call(args), ensure_ascii=False)
                 except TimeoutError:
                     tool_output = "链接读取超时，请依据已有结果完成回答。"
+            elif fn_name == "search_group_memory" and group_memory_tool is not None:
+                tool_output = json.dumps(group_memory_tool.call(args), ensure_ascii=False)
             elif fn_name not in allowed_tool_names:
                 tool_output = f"不允许调用工具：{fn_name}"
             else:
@@ -571,6 +589,7 @@ async def run_gpt_chat(
         "hltv_tools": tuple(used_hltv),
         "webpage_reads": webpage.reads,
         "webpage_successes": webpage.successes,
+        "group_memory_searches": group_memory_tool.searches if group_memory_tool is not None else 0,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
     if auto_reply:

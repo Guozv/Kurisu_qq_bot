@@ -305,12 +305,35 @@ class StickerService:
         self._inline_sent_at = {}
         self._next_vision = 0
         self._last_cleanup = None
+        self._collect_event: asyncio.Event | None = None
+        self._collect_loop = None
         self.db.execute_script(SCHEMA)
         from packages.core.sticker_notes import StickerNotes, DescriptionWorker
         from packages.core.sticker_choice import AutoSticker
-        self.notes=StickerNotes(settings,db,clock=clock)
+        self.notes=StickerNotes(settings,db,clock=clock,on_enqueue=self._signal_describe)
         self.description_worker=DescriptionWorker(self.notes,self.vision)
         self.auto=AutoSticker(self,getattr(self.vision,"llm",None) or LLMClient(settings))
+
+    def collect_event(self) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        if self._collect_event is None or self._collect_loop is not loop:
+            self._collect_event = asyncio.Event()
+            self._collect_loop = loop
+        return self._collect_event
+
+    def _signal_collect(self) -> None:
+        if self._collect_event is None:
+            return
+        try:
+            if asyncio.get_running_loop() is self._collect_loop:
+                self._collect_event.set()
+        except RuntimeError:
+            pass
+
+    def _signal_describe(self) -> None:
+        worker = getattr(self, "description_worker", None)
+        if worker is not None:
+            worker.signal()
 
     def enabled(self):
         return bool(self.db.get_state("features", "sticker", self.settings.sticker_enabled))
@@ -375,6 +398,8 @@ class StickerService:
                 added += 1
                 if added >= PER_MESSAGE_LIMIT:
                     break
+        if added > 0:
+            self._signal_collect()
 
     async def _download(self, ref, *, automatic=None, fallback=None):
         if not _acceptable_ref(ref):
@@ -409,13 +434,22 @@ class StickerService:
     def _vision_enabled(self):
         return self.vision.configured and self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
 
+    def _has_runnable_work(self) -> bool:
+        if not self._vision_enabled() or not self.enabled() or not self._collection():
+            return False
+        if self._pending and self.clock() >= self._next_vision:
+            return True
+        return bool(self.queue or self._probes) and len(self._pending) < PENDING_LIMIT
+
     async def tick(self):
         if self._tick_lock.locked():
             return
         async with self._tick_lock:
-            await self._tick()
+            processed = await self._tick()
+            if processed and self._has_runnable_work():
+                self._signal_collect()
 
-    async def _tick(self):
+    async def _tick(self) -> bool:
         now = self.clock()
         if self._last_cleanup is None or now - self._last_cleanup >= 300:
             with self.db.transaction() as conn:
@@ -425,34 +459,34 @@ class StickerService:
                 conn.execute("DELETE FROM sticker_vision_cache WHERE expires_at<=?", (now,))
             self._last_cleanup = now
         if not (self.queue or self._probes or self._pending):
-            return
+            return False
         if not self.enabled() or not self._collection():
             self._clear_queue()
-            return
+            return False
         while self._pending and not self._storable(self._pending[0].candidate):
             self._pending.popleft()
         if self._pending and now >= self._next_vision and self._vision_enabled():
             await self._classify(self._pending.popleft())
-            return
+            return True
         queue = self.queue or self._probes
         if not queue:
-            return
+            return False
         item = queue.popleft()
         if not self._storable(item):
-            return
+            return True
         try:
             if not self._vision_enabled() or len(self._pending) >= PENDING_LIMIT and (
                     not item.explicit or all(entry.candidate.explicit for entry in self._pending)):
-                return
+                return False
             image = await self._download(item.ref, automatic=item.explicit, fallback=item.fallback)
             digest, now = _digest(image), self.clock()
             if not self._storable(item) or not self._vision_enabled():
-                return
+                return True
             with self.db.transaction() as conn:
                 if self._restore_or_seen(conn, digest, image, now):
-                    return
+                    return True
             if any(entry.digest == digest for entry in self._pending):
-                return
+                return True
             pending = _Pending(item, digest, image)
             if now >= self._next_vision:
                 await self._classify(pending)
@@ -465,9 +499,10 @@ class StickerService:
                 self._pending.insert(index, pending)
             else:
                 self._pending.append(pending)
+            return True
         except StickerError:
             # Expected download, filtration and quota failures are silent.
-            return
+            return True
 
     def _cached(self, conn, digest, now):
         return conn.execute("SELECT mood FROM sticker_vision_cache WHERE scope=? AND digest=? AND expires_at>?",
@@ -582,6 +617,7 @@ class StickerService:
                             "VALUES(?,?,?,?,NULL,?,?,?,?)", (scope, digest, name, mood, image, size,
                                                             int(manual), now)).lastrowid
         self.notes.ensure(conn,identifier,digest)
+        self._signal_describe()
         return identifier
 
     async def add(self, req, name, mood, ref):

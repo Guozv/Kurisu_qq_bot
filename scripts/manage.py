@@ -194,7 +194,8 @@ async def doctor():
     from packages.core.webchat import WebChatClient
     settings = Settings()
     db = Database(settings.database_path)
-    print("QQ login:", "ready" if await NapCatClient(settings).ready() else "waiting")
+    async with NapCatClient(settings) as napcat:
+        print("QQ login:", "ready" if await napcat.ready() else "waiting")
     if settings.chatgpt_web_token.get_secret_value():
         print("ChatGPT browser:", (await WebChatClient(settings, db).status())["status"])
     llm = LLMClient(settings)

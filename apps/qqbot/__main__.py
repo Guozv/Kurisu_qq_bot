@@ -17,7 +17,7 @@ from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.napcat import NapCatClient
 from packages.core.notifications import Dispatcher
-from packages.core.qq_diagnostics import is_owner, observe_event, owner_phase
+from packages.core.qq_diagnostics import flush_diagnostics, is_owner, observe_event, owner_phase
 from packages.core.media import extract_media
 from packages.core.message_images import CHAT_SEGMENT_TYPES, extract_message_links, plain_quote_text
 from packages.core.qq_probe import probe
@@ -42,10 +42,16 @@ def main():
         router.stickers.auto.recover()
         db.set_state("diagnostics", "onebot_connection", {"connected": False, "at": time.time()})
         async def background():
+            last_status = None
+            last_health_at = 0.0
             while True:
                 try:
                     status = await dispatcher.tick()
-                    db.set_state("health", "dispatcher", {"at": time.time(), "status": status})
+                    now_mono = time.monotonic()
+                    if status != last_status or now_mono - last_health_at >= 15.0:
+                        db.set_state("health", "dispatcher", {"at": time.time(), "status": status})
+                        last_status = status
+                        last_health_at = now_mono
                 except Exception as exc:
                     logger.warning("Notification dispatcher error: {}", type(exc).__name__)
                 await asyncio.sleep(settings.notification_interval)
@@ -53,7 +59,7 @@ def main():
         async def heartbeat():
             while True:
                 db.set_state("health", "qqbot", {"at": time.time(), "status": "running"})
-                await asyncio.sleep(5)
+                await asyncio.sleep(15)
 
         async def compact_group_context():
             while True:
@@ -85,7 +91,33 @@ def main():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await dispatcher.close()
+        try:
+            try:
+                await dispatcher.close()
+            except Exception as exc:
+                logger.warning("Dispatcher close error: {}", type(exc).__name__)
+            seen_clients: set[int] = set()
+            for owner_obj in (
+                getattr(router, "message_images", None),
+                getattr(getattr(router, "stickers", None), "media", None),
+                getattr(getattr(router, "chat", None), "media", None),
+                getattr(router, "group_history", None),
+            ):
+                client = getattr(owner_obj, "napcat", None)
+                if client is None or id(client) in seen_clients:
+                    continue
+                seen_clients.add(id(client))
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    try:
+                        await close_fn()
+                    except Exception as exc:
+                        logger.warning("NapCat client close error: {}", type(exc).__name__)
+        finally:
+            try:
+                flush_diagnostics(db)
+            except Exception as exc:
+                logger.warning("Diagnostics flush error: {}", type(exc).__name__)
 
     matcher = nonebot.on_message(priority=20, block=True)
 

@@ -1317,23 +1317,27 @@ async def send_artifact(app, params, operation_id):
         message_id="admin-send:" + operation_id,
     )
     client = NapCatClient(app.settings)
+    try:
+        async def send(message, **kwargs):
+            body = {
+                "message": [{"type": segment.type, "data": segment.data} for segment in message],
+                "group_id" if gid else "user_id": gid or app.settings.owner_qq,
+            }
+            return await client.call("send_group_msg" if gid else "send_private_msg", body)
 
-    async def send(message, **kwargs):
-        body = {
-            "message": [{"type": segment.type, "data": segment.data} for segment in message],
-            "group_id" if gid else "user_id": gid or app.settings.owner_qq,
-        }
-        return await client.call("send_group_msg" if gid else "send_private_msg", body)
-
-    report = await send_reply(
-        app.chat.deliveries,
-        ConversationScope(req.bot_id, req.kind, req.target_id),
-        req,
-        result,
-        send,
-        lambda: not gid or gid in app.groups,
-        quote_reply=False,
-    )
+        report = await send_reply(
+            app.chat.deliveries,
+            ConversationScope(req.bot_id, req.kind, req.target_id),
+            req,
+            result,
+            send,
+            lambda: not gid or gid in app.groups,
+            quote_reply=False,
+        )
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            await close_fn()
     outcome = "done" if report and report.state == "sent" else "uncertain"
     return {
         "message": "发送回执已确认。" if outcome == "done" else "发送结果需核对，不会自动重发。",

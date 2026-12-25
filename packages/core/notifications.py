@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 import time
+from contextlib import closing
 
 from packages.core import ai_daily_delivery
 from packages.core.bilibili import BILI_STAGING, BiliError, BiliJobs
@@ -80,16 +81,29 @@ class Dispatcher:
             await self.media_task
             self.media_task = None
         now = time.time()
+        with closing(self.db.connect()) as conn:
+            due = conn.execute(
+                "SELECT 1 FROM outbox WHERE status='pending' AND (expires_at<=? OR next_attempt<=?) LIMIT 1",
+                (now, now),
+            ).fetchone()
+        if due is None:
+            return "media_uploading" if self.media_task else "ok"
+        # Merged forwards also upload QQ resources. Keep them behind active media.
+        condition = (" AND message_format='text' AND NOT (target_kind='group' AND dedupe_key LIKE 'steam:%')"
+                     if self.media_task else "")
         with self.db.transaction() as conn:
             conn.execute("UPDATE outbox SET status='expired' WHERE status='pending' AND expires_at<=?", (now,))
+            has_sendable = conn.execute(
+                "SELECT 1 FROM outbox WHERE status='pending' AND next_attempt<=?" + condition + " LIMIT 1",
+                (now,),
+            ).fetchone()
+        if has_sendable is None:
+            return "media_uploading" if self.media_task else "ok"
         if not await self.client.ready():
             return "waiting_for_qq_login"
         now = time.time()
         with self.db.transaction() as conn:
             conn.execute("UPDATE outbox SET status='expired' WHERE status='pending' AND expires_at<=?", (now,))
-            # Merged forwards also upload QQ resources. Keep them behind active media.
-            condition = (" AND message_format='text' AND NOT (target_kind='group' AND dedupe_key LIKE 'steam:%')"
-                         if self.media_task else "")
             row = conn.execute("SELECT * FROM outbox WHERE status='pending' AND next_attempt<=?" + condition + " ORDER BY id LIMIT 1", (now,)).fetchone()
             if not row:
                 return "media_uploading" if self.media_task else "ok"
@@ -345,3 +359,6 @@ class Dispatcher:
         if self.media_task:
             self.media_task.cancel()
             await asyncio.gather(self.media_task, return_exceptions=True)
+        close_client = getattr(self.client, "close", None)
+        if callable(close_client):
+            await close_client()

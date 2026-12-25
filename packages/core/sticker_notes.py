@@ -94,8 +94,9 @@ def validate_description(raw,*,generated=True):
 
 
 class StickerNotes:
-    def __init__(self,settings,db,*,clock=time.time):
+    def __init__(self,settings,db,*,clock=time.time,on_enqueue=None):
         self.settings,self.db,self.clock=settings,db,clock
+        self._on_enqueue=on_enqueue
         db.execute_script(SCHEMA)
 
     def scopes(self,conn):
@@ -203,6 +204,8 @@ class StickerNotes:
                     conn.execute("UPDATE sticker_descriptions SET status='queued',attempts=0,next_attempt=0,lease_until=0,token='',error='' WHERE digest=?",
                                  (row["digest"],))
                     count+=1
+            if count > 0 and callable(self._on_enqueue):
+                self._on_enqueue()
             return {"queued":count,"images":len(rows)}
 
     def pause(self,paused):
@@ -267,15 +270,37 @@ class DescriptionWorker:
     def __init__(self,notes,vision):
         self.notes,self.vision=notes,vision
         self.lock=asyncio.Lock()
+        self._wake_event: asyncio.Event | None = None
+        self._wake_loop = None
+        self._last_cleanup: float | None = None
+
+    def wake_event(self) -> asyncio.Event:
+        loop = asyncio.get_running_loop()
+        if self._wake_event is None or self._wake_loop is not loop:
+            self._wake_event = asyncio.Event()
+            self._wake_loop = loop
+        return self._wake_event
+
+    def signal(self) -> None:
+        if self._wake_event is None:
+            return
+        try:
+            if asyncio.get_running_loop() is self._wake_loop:
+                self._wake_event.set()
+        except RuntimeError:
+            pass
 
     async def tick(self):
         if self.lock.locked():
             return
         n=self.notes
-        with n.db.transaction() as conn:
-            conn.execute("DELETE FROM sticker_notes WHERE asset_id NOT IN (SELECT id FROM sticker_assets)")
-            conn.execute("DELETE FROM sticker_descriptions WHERE digest NOT IN (SELECT digest FROM sticker_assets)")
-            conn.execute("DELETE FROM sticker_note_operations WHERE at<?",(n.clock()-30*86400,))
+        now_clock = n.clock()
+        if self._last_cleanup is None or now_clock - self._last_cleanup >= 300:
+            with n.db.transaction() as conn:
+                conn.execute("DELETE FROM sticker_notes WHERE asset_id NOT IN (SELECT id FROM sticker_assets)")
+                conn.execute("DELETE FROM sticker_descriptions WHERE digest NOT IN (SELECT digest FROM sticker_assets)")
+                conn.execute("DELETE FROM sticker_note_operations WHERE at<?",(now_clock-30*86400,))
+            self._last_cleanup = now_clock
         if not getattr(self.vision,"configured",False) or not callable(getattr(self.vision,"describe",None)):
             return
         if not n.db.get_state("features","sticker",n.settings.sticker_enabled) or not n.db.get_state("features","multimodal",n.settings.multimodal_enabled):
@@ -283,6 +308,17 @@ class DescriptionWorker:
         if n.db.get_state("sticker_descriptions",str(n.settings.bot_qq),{}).get("paused"):
             return
         async with self.lock:
+            now = n.clock()
+            with closing(n.db.connect()) as conn:
+                scopes = n.scopes(conn)
+                has_due = conn.execute(
+                    "SELECT 1 FROM sticker_descriptions d WHERE d.status IN ('queued','running') AND d.next_attempt<=? AND d.lease_until<=? "
+                    "AND EXISTS (SELECT 1 FROM sticker_assets a WHERE a.digest=d.digest AND a.image IS NOT NULL AND a.scope IN ("+
+                    ",".join("?" for _ in scopes)+")) LIMIT 1",
+                    (now, now, *scopes),
+                ).fetchone()
+            if has_due is None:
+                return
             jobs=[]
             with n.db.transaction() as conn:
                 now=n.clock()
@@ -295,6 +331,18 @@ class DescriptionWorker:
                     conn.execute("UPDATE sticker_descriptions SET status='running',attempts=attempts+1,token=?,lease_until=? WHERE digest=?",(token,now+90,row[0]))
                     jobs.append((row[0],token))
             await asyncio.gather(*(self._one(digest,token) for digest,token in jobs))
+            if jobs:
+                now_after = n.clock()
+                with closing(n.db.connect()) as conn:
+                    scopes = n.scopes(conn)
+                    more = conn.execute(
+                        "SELECT 1 FROM sticker_descriptions d WHERE d.status IN ('queued','running') AND d.next_attempt<=? AND d.lease_until<=? "
+                        "AND EXISTS (SELECT 1 FROM sticker_assets a WHERE a.digest=d.digest AND a.image IS NOT NULL AND a.scope IN ("+
+                        ",".join("?" for _ in scopes)+")) LIMIT 1",
+                        (now_after, now_after, *scopes),
+                    ).fetchone()
+                if more is not None:
+                    self.signal()
 
     async def _one(self,digest,token):
         n=self.notes

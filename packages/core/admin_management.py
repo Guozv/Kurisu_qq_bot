@@ -156,11 +156,16 @@ async def process(app):
                     result=await app.handle(req)
                 if result is not None and not isinstance(result,str):
                     client=NapCatClient(app.settings)
-                    async def send(message,**kwargs):
-                        segments=[{"type":segment.type,"data":segment.data} for segment in message]
-                        return await client.call("send_private_msg",{"user_id":app.settings.owner_qq,"message":segments})
-                    report=await send_reply(app.chat.deliveries,ConversationScope(app.settings.bot_qq,"private",app.settings.owner_qq),req,result,send,
-                                            lambda:row["owner"]==app.settings.owner_qq,quote_reply=False)
+                    try:
+                        async def send(message,**kwargs):
+                            segments=[{"type":segment.type,"data":segment.data} for segment in message]
+                            return await client.call("send_private_msg",{"user_id":app.settings.owner_qq,"message":segments})
+                        report=await send_reply(app.chat.deliveries,ConversationScope(app.settings.bot_qq,"private",app.settings.owner_qq),req,result,send,
+                                                lambda:row["owner"]==app.settings.owner_qq,quote_reply=False)
+                    finally:
+                        close_fn=getattr(client,"close",None)
+                        if callable(close_fn):
+                            await close_fn()
                     if report and report.state=="sent":
                         result="结果已发送到主人 QQ，发送回执已确认。"
                     else:

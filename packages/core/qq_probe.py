@@ -88,44 +88,49 @@ async def probe(settings, db):
         return result("not_configured", "missing_qq_configuration")
     client = NapCatClient(settings)
     try:
-        async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
-            login = await client.call("get_login_info", {})
-            status = await client.call("get_status", {})
-        if not isinstance(login, dict) or not isinstance(status, dict):
+        try:
+            async with asyncio.timeout(PROBE_TIMEOUT_SECONDS):
+                login = await client.call("get_login_info", {})
+                status = await client.call("get_status", {})
+            if not isinstance(login, dict) or not isinstance(status, dict):
+                return result("onebot_unreachable", "invalid_onebot_response")
+            account = login.get("user_id")
+            if isinstance(account, bool) or int(account or 0) != settings.bot_qq:
+                return result("wrong_account", "unexpected_qq_account")
+            if status.get("online") is not True:
+                return result("onebot_unreachable", "qq_offline")
+        except TimeoutError:
+            return result("onebot_unreachable", "onebot_timeout")
+        except httpx.HTTPError:
+            return result("onebot_unreachable", "onebot_connection_failed")
+        except SendRejected:
+            return result("onebot_unreachable", "onebot_request_rejected")
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return result("onebot_unreachable", "invalid_onebot_response")
-        account = login.get("user_id")
-        if isinstance(account, bool) or int(account or 0) != settings.bot_qq:
-            return result("wrong_account", "unexpected_qq_account")
-        if status.get("online") is not True:
-            return result("onebot_unreachable", "qq_offline")
-    except TimeoutError:
-        return result("onebot_unreachable", "onebot_timeout")
-    except httpx.HTTPError:
-        return result("onebot_unreachable", "onebot_connection_failed")
-    except SendRejected:
-        return result("onebot_unreachable", "onebot_request_rejected")
-    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
-        return result("onebot_unreachable", "invalid_onebot_response")
-    if isinstance(connection, dict) and connection.get("connected") is False:
-        return result("transport_stale", "onebot_disconnected")
-    if age is None:
-        return result("transport_stale", "qq_transport_not_observed")
-    if age > TRANSPORT_MAX_AGE_SECONDS:
-        return result("transport_stale", "qq_transport_stale")
-    # Heartbeats prove only the local OneBot socket is alive. A recent actual
-    # QQ message or a successful non-cached lookup is required for business readiness.
-    connection_at = connection.get("at", 0) if isinstance(connection, dict) else 0
-    incoming = db.get_state("diagnostics", "last_message_event", {})
-    if (isinstance(incoming, dict) and incoming.get("bot_id") == settings.bot_qq
-            and _fresh(incoming.get("at"), now, NETWORK_SUCCESS_TTL)
-            and incoming["at"] >= connection_at):
+        if isinstance(connection, dict) and connection.get("connected") is False:
+            return result("transport_stale", "onebot_disconnected")
+        if age is None:
+            return result("transport_stale", "qq_transport_not_observed")
+        if age > TRANSPORT_MAX_AGE_SECONDS:
+            return result("transport_stale", "qq_transport_stale")
+        # Heartbeats prove only the local OneBot socket is alive. A recent actual
+        # QQ message or a successful non-cached lookup is required for business readiness.
+        connection_at = connection.get("at", 0) if isinstance(connection, dict) else 0
+        incoming = db.get_state("diagnostics", "last_message_event", {})
+        if (isinstance(incoming, dict) and incoming.get("bot_id") == settings.bot_qq
+                and _fresh(incoming.get("at"), now, NETWORK_SUCCESS_TTL)
+                and incoming["at"] >= connection_at):
+            return result("online", "qq_online")
+        network = await _network_check(settings, db, client, connection_at)
+        if network == "timeout":
+            return result("network_unresponsive", "qq_network_timeout")
+        if network != "ok":
+            return result("network_unverified", "qq_network_check_pending" if network == "pending" else "qq_network_unverified")
         return result("online", "qq_online")
-    network = await _network_check(settings, db, client, connection_at)
-    if network == "timeout":
-        return result("network_unresponsive", "qq_network_timeout")
-    if network != "ok":
-        return result("network_unverified", "qq_network_check_pending" if network == "pending" else "qq_network_unverified")
-    return result("online", "qq_online")
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            await close_fn()
 
 
 def supervisor_status(db):

@@ -103,12 +103,12 @@ def encrypt_sensor_data(sensor_text: str, key: str, encoding: str = "hex") -> st
     return encrypt_for_upload(sensor_text, key, encoding)
 
 
-def open_wcdb(db_path: str, wcdb_key: str = "d8c0521f8bd58cb5eae44f9c4bf647c5"):
+def open_wcdb(db_path: str, wcdb_key: str):
     """
     打开 WCDB 加密数据库。
 
     使用 sqlcipher3 兼容模式：
-        PRAGMA key = 'd8c0521f8bd58cb5eae44f9c4bf647c5';
+        PRAGMA key = '<provided-key>';
         PRAGMA cipher_page_size = 1024;
         PRAGMA cipher_compatibility = 3;
 

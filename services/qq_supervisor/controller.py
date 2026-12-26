@@ -121,7 +121,7 @@ class RecoveryController:
         incident = self.engine["incident_id"]
         elapsed = max(0, int(now - self.engine["first_failure_at"]))
         fault_time = datetime.fromtimestamp(self.engine["first_failure_at"], timezone(timedelta(hours=8)))
-        text = ("Kurisu QQ Bot 登录与连接提醒\n机器人 QQ：3772656164\n"
+        text = ("Kurisu QQ Bot 登录与连接提醒\n"
                 f"故障时间：{fault_time:%Y-%m-%d %H:%M:%S} UTC+8\n已持续：{elapsed} 秒。\n")
         if kind == "reauth_required":
             text += "当前登录需要重新确认。请用机器人 QQ 扫描邮件中的二维码，再在手机上确认登录。\n"

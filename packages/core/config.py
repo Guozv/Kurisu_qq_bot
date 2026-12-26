@@ -104,7 +104,7 @@ class Settings(BaseSettings):
     gmail_client_file: Path = Path("secrets/gmail/gmail-client.json")
     gmail_token_file: Path = Path("secrets/gmail/gmail-token.json")
     hustrun_enabled: bool = True
-    hustrun_public_url: str = "https://kurisu.stickv.cc"
+    hustrun_public_url: str = "https://localhost:16100"
     ddl_enabled: bool = True
     ddl_poll_seconds: float = Field(default=15, ge=1)
     steam_enabled: bool = True

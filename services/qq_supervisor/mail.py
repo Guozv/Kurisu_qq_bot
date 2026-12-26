@@ -23,8 +23,6 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
-SENDER = "3772656164@qq.com"
-RECIPIENT = "1602427689@qq.com"
 KINDS = {"offline", "reauth_required", "recovered", "test"}
 SUBJECTS = {
     "offline": "QQ 连接异常", "reauth_required": "QQ 需要重新扫码登录",
@@ -53,10 +51,10 @@ CREATE INDEX IF NOT EXISTS qq_mail_ready ON qq_mail_outbox(status,next_attempt,i
 class SMTPConfig:
     host: str = "smtp.qq.com"
     port: int = 465
-    user: str = SENDER
+    user: str = ""
     auth_code: str = field(default="", repr=False)
-    from_address: str = SENDER
-    to_address: str = RECIPIENT
+    from_address: str = ""
+    to_address: str = ""
 
 
 @dataclass(frozen=True)
@@ -96,7 +94,7 @@ class _ConfigError(Exception):
     pass
 
 
-def _load_config(path):
+def _load_config(path, bot_qq, owner_qq):
     path = Path(path).absolute()
     if any(part.is_symlink() for part in (path, *path.parents)):
         raise _ConfigError("unsafe_config_path")
@@ -122,25 +120,29 @@ def _load_config(path):
     code = values.get("SMTP_AUTH_CODE", "") or ""
     if not code.strip():
         return None
+    if not all(type(qq) is int and qq > 0 for qq in (bot_qq, owner_qq)):
+        raise _ConfigError("invalid_smtp_config")
+    source = f"{bot_qq}@qq.com"
+    destination = f"{owner_qq}@qq.com"
     try:
         config = SMTPConfig(
             host=values.get("SMTP_HOST") or "smtp.qq.com",
             port=int(values.get("SMTP_PORT") or 465),
-            user=values.get("SMTP_USER") or SENDER,
+            user=values.get("SMTP_USER") or source,
             auth_code=code.strip(),
-            from_address=values.get("MAIL_FROM") or SENDER,
-            to_address=values.get("MAIL_TO") or RECIPIENT,
+            from_address=values.get("MAIL_FROM") or source,
+            to_address=values.get("MAIL_TO") or destination,
         )
     except (TypeError, ValueError):
         raise _ConfigError("invalid_smtp_config") from None
-    if (config.host != "smtp.qq.com" or config.port != 465 or config.user != SENDER
-            or config.from_address != SENDER or config.to_address != RECIPIENT
+    if (config.host != "smtp.qq.com" or config.port != 465 or config.user != source
+            or config.from_address != source or config.to_address != destination
             or len(config.auth_code) > 256 or any(ord(c) < 33 or ord(c) > 126 for c in config.auth_code)):
         raise _ConfigError("invalid_smtp_config")
     return config
 
 
-def _qr_contents(body, login_qr):
+def _qr_contents(body, login_qr, account):
     stamp = datetime.fromtimestamp(login_qr.generated_at, timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S UTC+8")
     # The old alert body contained internal routes/commands. Only a human-readable
     # event timestamp is reused; the primary email is a complete scanning flow.
@@ -152,16 +154,16 @@ def _qr_contents(body, login_qr):
                 event_time = match.group(0)
                 break
     event = f"故障时间：{event_time}\n" if event_time else ""
-    text = ("QQ 机器人 3772656164 需要重新扫码登录。\n"
-            "请使用机器人账号 3772656164 的手机 QQ 扫描邮件里的二维码，并在手机确认。\n"
+    text = (f"QQ 机器人 {account} 需要重新扫码登录。\n"
+            f"请使用机器人账号 {account} 的手机 QQ 扫描邮件里的二维码，并在手机确认。\n"
             f"{event}二维码生成时间：{stamp}\n"
             "二维码短时有效。看不到正文图片时，请打开附件 qq-login-qr.png。\n"
             "如果二维码已过期，请回到当前助手对话里说“刷新二维码”，获取新的图片。\n")
     cid = "qq-login-qr-" + hashlib.sha256(login_qr.png).hexdigest()[:20] + "@kurisu.local"
     event_html = f"<p>故障时间：{html.escape(event_time)}</p>" if event_time else ""
     markup = ("<!doctype html><html><body>"
-              "<p><strong>QQ 机器人 3772656164 需要重新扫码登录。</strong></p>"
-              "<p>请使用机器人账号 <strong>3772656164</strong> 的手机 QQ 扫描下面的二维码，并在手机确认。</p>"
+              f"<p><strong>QQ 机器人 {account} 需要重新扫码登录。</strong></p>"
+              f"<p>请使用机器人账号 <strong>{account}</strong> 的手机 QQ 扫描下面的二维码，并在手机确认。</p>"
               f"{event_html}<p><img src=\"cid:{cid}\" alt=\"QQ 登录二维码\" width=\"260\" height=\"260\"></p>"
               f"<p>二维码生成时间：{html.escape(stamp)}</p>"
               "<p>二维码短时有效。看不到正文图片时，请打开附件 <strong>qq-login-qr.png</strong>。</p>"
@@ -180,7 +182,7 @@ def _send_smtp(config, subject, body, message_id, *, login_qr=None):
     else:
         if not isinstance(login_qr, LoginQR):
             raise MailKnownFailure("invalid_login_qr")
-        text, markup, cid = _qr_contents(body, login_qr)
+        text, markup, cid = _qr_contents(body, login_qr, html.escape(config.user.partition("@")[0]))
         message.set_content(text, charset="utf-8", cte="base64")
         message.add_alternative(markup, subtype="html", charset="utf-8", cte="base64")
         message.get_payload()[-1].add_related(login_qr.png, maintype="image", subtype="png",
@@ -235,7 +237,8 @@ def _send_smtp(config, subject, body, message_id, *, login_qr=None):
 
 
 class MailDispatcher:
-    def __init__(self, db, config_file, *, clock=time.time, sender=None, qr_provider=None):
+    def __init__(self, db, config_file, *, bot_qq, owner_qq, clock=time.time, sender=None, qr_provider=None):
+        self.bot_qq, self.owner_qq = bot_qq, owner_qq
         self.db, self.config_file, self.clock = db, Path(config_file), clock
         self.sender = sender or _send_smtp
         self.qr_provider = qr_provider
@@ -257,7 +260,7 @@ class MailDispatcher:
 
     def _configuration(self):
         try:
-            config = _load_config(self.config_file)
+            config = _load_config(self.config_file, self.bot_qq, self.owner_qq)
             return config, "configured" if config else "unconfigured", None
         except _ConfigError as exc:
             return None, "config_error", str(exc)

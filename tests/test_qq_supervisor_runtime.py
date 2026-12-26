@@ -13,7 +13,7 @@ def test_mail_template_is_private_and_existing_authorization_is_preserved(tmp_pa
     path = tmp_path / "secrets" / "qq-alert-mail.env"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     text = path.read_text()
-    assert "SMTP_AUTH_CODE=\n" in text and "MAIL_TO=1602427689@qq.com" in text
+    assert "SMTP_AUTH_CODE=\n" in text and "MAIL_TO=\n" in text
     path.write_text("SMTP_AUTH_CODE=synthetic-existing-code\n")
     prepare_mail(tmp_path)
     assert path.read_text() == "SMTP_AUTH_CODE=synthetic-existing-code\n"

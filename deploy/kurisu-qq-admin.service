@@ -4,8 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/stickv/myllm
-ExecStart=/home/stickv/myllm/.venv/bin/python -m services.admin_web
+WorkingDirectory=%h/myllm
+ExecStart=%h/myllm/.venv/bin/python -m services.admin_web
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20

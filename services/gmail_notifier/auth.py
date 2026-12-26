@@ -57,7 +57,7 @@ def main() -> None:
     logging.getLogger("oauthlib").setLevel(logging.WARNING)
     flow = InstalledAppFlow.from_client_config(client, scopes=SCOPES)
     print(
-        f"先在本机保持 SSH 转发：ssh -N -L {args.port}:127.0.0.1:{args.port} stickv@10.126.126.3", flush=True
+        f"先在本机保持 SSH 转发：ssh -N -L {args.port}:127.0.0.1:{args.port} user@server.example", flush=True
     )
     try:
         credentials = flow.run_local_server(

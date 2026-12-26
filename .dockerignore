@@ -7,3 +7,12 @@ __pycache__
 .pytest_cache
 .ruff_cache
 dist
+*.sqlite*
+*.db*
+*.pem
+*.key
+*.p12
+*.pfx
+cookies.txt
+gmail-client.json
+gmail-token.json

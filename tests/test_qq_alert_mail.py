@@ -39,7 +39,7 @@ def setup(tmp_path):
     config = tmp_path / "mail.env"
     clock = [1000.0]
     sender = Sender()
-    dispatcher = MailDispatcher(db, config, clock=lambda: clock[0], sender=sender)
+    dispatcher = MailDispatcher(db, config, bot_qq=100001, owner_qq=100002, clock=lambda: clock[0], sender=sender)
     return db, config, clock, sender, dispatcher
 
 
@@ -67,6 +67,9 @@ async def test_missing_credentials_keeps_queue_and_live_reload_delivers_once(set
     assert rows(db)[0]["attempts"] == 1
     assert SECRET not in json.dumps(dispatcher.status())
     assert SECRET not in repr(sender.calls[0][0])
+    sent_config = sender.calls[0][0]
+    assert sent_config.user == sent_config.from_address == "100001@qq.com"
+    assert sent_config.to_address == "100002@qq.com"
     with db.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
 
@@ -99,6 +102,7 @@ async def test_unsafe_secret_files_cannot_send(setup, tmp_path, monkeypatch, uns
 
 @pytest.mark.parametrize("extra", [
     "SMTP_HOST=other.invalid\n", "SMTP_PORT=25\n", "SMTP_PORT=invalid\n",
+    "MAIL_TO=100003@qq.com\n", "MAIL_FROM=100003@qq.com\n",
     "SMTP_USER=someone@qq.com\n", "MAIL_TO=other@qq.com\n", "MAIL_FROM=other@qq.com\n",
 ])
 async def test_configuration_is_limited_to_the_authorized_sender_and_recipient(setup, extra):
@@ -119,7 +123,7 @@ async def test_known_failure_backoff_and_three_attempt_budget_survive_restart(se
     clock[0] = 1059
     assert await dispatcher.tick() == "idle"
     assert len(sender.calls) == 1
-    restarted = MailDispatcher(db, config, clock=lambda: clock[0], sender=sender)
+    restarted = MailDispatcher(db, config, bot_qq=100001, owner_qq=100002, clock=lambda: clock[0], sender=sender)
     clock[0] = 1060
     assert await restarted.tick() == "retrying"
     assert rows(db)[0]["next_attempt"] == 1360
@@ -142,7 +146,7 @@ async def test_uncertain_submission_is_not_automatically_replayed(setup, error):
     assert await dispatcher.tick() == "uncertain"
     sender.error = None
     clock[0] += 10000
-    restarted = MailDispatcher(db, config, clock=lambda: clock[0], sender=sender)
+    restarted = MailDispatcher(db, config, bot_qq=100001, owner_qq=100002, clock=lambda: clock[0], sender=sender)
     assert await restarted.tick() == "idle"
     assert len(sender.calls) == 1
     assert rows(db)[0]["status"] == "uncertain"
@@ -155,7 +159,7 @@ async def test_crash_after_claim_is_retained_as_uncertain_on_restart(setup):
     dispatcher.enqueue("crashed-incident", "offline", "QQ offline")
     with db.transaction() as conn:
         conn.execute("UPDATE qq_mail_outbox SET status='sending',attempts=1")
-    restarted = MailDispatcher(db, config, clock=lambda: clock[0], sender=sender)
+    restarted = MailDispatcher(db, config, bot_qq=100001, owner_qq=100002, clock=lambda: clock[0], sender=sender)
     assert await restarted.tick() == "idle"
     assert rows(db)[0]["status"] == "uncertain"
     assert rows(db)[0]["last_error"] == "interrupted_send"
@@ -210,7 +214,7 @@ async def test_recovery_during_known_failed_send_does_not_emit_stale_mail(setup)
         await finish.wait()
         raise MailKnownFailure("pre_data_connection_failure")
 
-    dispatcher = MailDispatcher(db, config, clock=lambda: clock[0], sender=delayed_sender)
+    dispatcher = MailDispatcher(db, config, bot_qq=100001, owner_qq=100002, clock=lambda: clock[0], sender=delayed_sender)
     dispatcher.enqueue("racing-outage", "offline", "Offline")
     task = asyncio.create_task(dispatcher.tick())
     await started.wait()
@@ -280,7 +284,7 @@ def test_smtp_classifies_submission_boundary_without_leaking_server_text(monkeyp
     smtp = FakeSMTP(fault)
     monkeypatch.setattr("services.qq_supervisor.mail.smtplib.SMTP_SSL", lambda *a, **k: smtp)
     with pytest.raises(expected) as error:
-        _send_smtp(SMTPConfig(auth_code=SECRET), "Test", "Alert", "<test@localhost>")
+        _send_smtp(SMTPConfig(user="100001@qq.com", from_address="100001@qq.com", to_address="100002@qq.com", auth_code=SECRET), "Test", "Alert", "<test@localhost>")
     assert SECRET not in str(error.value)
     assert smtp.closed
     if fault in {"auth", "data_rejected"}:
@@ -290,7 +294,7 @@ def test_smtp_classifies_submission_boundary_without_leaking_server_text(monkeyp
 def test_accepted_smtp_message_remains_sent_if_quit_fails(monkeypatch):
     smtp = FakeSMTP("quit")
     monkeypatch.setattr("services.qq_supervisor.mail.smtplib.SMTP_SSL", lambda *a, **k: smtp)
-    _send_smtp(SMTPConfig(auth_code=SECRET), "Test", "Alert", "<test@localhost>")
+    _send_smtp(SMTPConfig(user="100001@qq.com", from_address="100001@qq.com", to_address="100002@qq.com", auth_code=SECRET), "Test", "Alert", "<test@localhost>")
     assert smtp.data.endswith(b"\r\n.\r\n")
     assert b"Message-ID: <test@localhost>" in smtp.data
     assert SECRET.encode() not in smtp.data
@@ -303,3 +307,15 @@ def test_invalid_alerts_are_rejected_without_inserting_rows(setup, incident, kin
     with pytest.raises(ValueError):
         dispatcher.enqueue(incident, kind, body)
     assert rows(db) == []
+
+
+@pytest.mark.parametrize("bot,owner", [(0, 100002), (100001, 0)])
+async def test_mail_requires_configured_qq_identities(tmp_path, bot, owner):
+    config = tmp_path / "mail.env"
+    write_config(config)
+    sender = Sender()
+    dispatcher = MailDispatcher(Database(tmp_path / "mail.db"), config,
+                                bot_qq=bot, owner_qq=owner, sender=sender)
+    dispatcher.enqueue("invalid-identity", "test", "Explicit test")
+    assert await dispatcher.tick() == "config_error"
+    assert not sender.calls

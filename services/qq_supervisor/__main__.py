@@ -1,4 +1,4 @@
-"""Run outside Docker under stickv's user systemd, with narrowly scoped recovery."""
+"""Run outside Docker under user systemd, with narrowly scoped recovery."""
 import argparse
 import asyncio
 import fcntl
@@ -20,12 +20,13 @@ from .models import SupervisorPolicy
 ROOT = Path(__file__).resolve().parents[2]
 
 MAIL_TEMPLATE = """# QQ mailbox SMTP authorization code; never use the QQ account password.
+# Leave addresses blank to use BOT_QQ and OWNER_QQ from .env.
 SMTP_HOST=smtp.qq.com
 SMTP_PORT=465
-SMTP_USER=3772656164@qq.com
+SMTP_USER=
 SMTP_AUTH_CODE=
-MAIL_FROM=3772656164@qq.com
-MAIL_TO=1602427689@qq.com
+MAIL_FROM=
+MAIL_TO=
 """
 
 
@@ -99,6 +100,7 @@ async def run(root, *, once=False, observe_only=False):
     adapter = HostProbe(root, db, settings)
     native_login = settings.qq_protocol_backend == "napcat"
     mail = MailDispatcher(db, root / "secrets" / "qq-alert-mail.env",
+                          bot_qq=settings.bot_qq, owner_qq=settings.owner_qq,
                           qr_provider=LoginQRProvider(root, db, settings) if native_login else None)
     if not native_login:
         with db.transaction() as conn:

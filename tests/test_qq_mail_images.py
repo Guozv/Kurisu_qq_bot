@@ -71,7 +71,7 @@ def make_dispatcher(tmp_path, provider, *, sender=None, configured=True):
         path.chmod(0o600)
     clock = [1000.0]
     sender = sender or Sender()
-    mail = MailDispatcher(db, path, clock=lambda: clock[0], sender=sender, qr_provider=provider)
+    mail = MailDispatcher(db, path, bot_qq=100001, owner_qq=100002, clock=lambda: clock[0], sender=sender, qr_provider=provider)
     return db, clock, sender, mail
 
 
@@ -89,14 +89,14 @@ def test_qr_email_has_inline_image_downloadable_attachment_and_clean_chinese_cop
     qr = LoginQR(PNG, 1793630583)
     body = ("Kurisu QQ Bot: reauth_required\n原因分类：session_invalidated\n"
             "故障时间：2026-11-02 22:45:00 UTC+8\n"
-            "ssh -N -L 16099:127.0.0.1:16099 stickv@10.126.126.3\n"
+            "ssh -N -L 16099:127.0.0.1:16099 user@server.example\n"
             "浏览器地址：http://127.0.0.1:16099/webui\n")
-    _send_smtp(SMTPConfig(auth_code="synthetic-code"), "QQ 需要扫码", body, "<image-test@localhost>", login_qr=qr)
+    _send_smtp(SMTPConfig(user="100001@qq.com", from_address="100001@qq.com", to_address="100002@qq.com", auth_code="synthetic-code"), "QQ 需要扫码", body, "<image-test@localhost>", login_qr=qr)
     message = BytesParser(policy=SMTP).parsebytes(smtp.data.removesuffix(b".\r\n"))
     assert message.defects == [] and message.get_content_type() == "multipart/mixed"
     plain = message.get_body(preferencelist=("plain",)).get_content()
     markup = message.get_body(preferencelist=("html",)).get_content()
-    assert "3772656164" in plain and "手机 QQ" in plain
+    assert "100001" in plain and "手机 QQ" in plain
     assert "2026-11-02 22:45:00 UTC+8" in plain and "二维码生成时间" in markup
     assert "刷新二维码" in plain and "当前助手对话" in plain
     for content in (plain, markup):
@@ -265,7 +265,7 @@ def test_existing_queue_migrates_without_losing_pending_messages(tmp_path):
     mail.enqueue("existing-image-table", "reauth_required", "Preserve pending body")
     with db.transaction() as conn:
         conn.execute("ALTER TABLE qq_mail_outbox DROP COLUMN qr_failures")
-    MailDispatcher(db, tmp_path / "mail.env")
+    MailDispatcher(db, tmp_path / "mail.env", bot_qq=100001, owner_qq=100002)
     record = rows(db)[0]
     assert record["body"] == "Preserve pending body"
     assert record["status"] == "pending" and record["qr_failures"] == 0

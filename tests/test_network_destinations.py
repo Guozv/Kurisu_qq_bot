@@ -18,7 +18,7 @@ def test_verified_fake_dns_ranges_are_opt_in(address):
 
 
 @pytest.mark.parametrize("address", [
-    "127.0.0.1", "10.126.126.3", "172.18.0.2", "192.168.1.1", "169.254.169.254",
+    "127.0.0.1", "10.0.0.9", "172.18.0.2", "192.168.1.1", "169.254.169.254",
     "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "0.0.0.0", "239.1.1.1", "invalid",
 ])
 def test_proxy_setting_cannot_open_ordinary_private_or_special_destinations(address):

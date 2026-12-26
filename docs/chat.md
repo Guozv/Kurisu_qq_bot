@@ -94,7 +94,7 @@ ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:16456:127.0.0.1:16456 user@serve
 
 语音原文件只用于本地识别，转写文字按原会话和发言者归属保存；各群与主人私聊保持隔离。网页桥接模式暂不处理这些附件，使用 `#web off` 切回模型 API 聊天即可。
 
-后续启用语音时，先把 `.env` 的 `SPEECH_ENABLED` 改为 `true`，准备校验过的本地模型，然后只部署语音及聊天服务：
+语音识别默认关闭。要启用它，先把 `.env` 的 `SPEECH_ENABLED` 改为 `true`，准备校验过的本地模型，然后只部署语音及聊天服务：
 
 ```bash
 .venv/bin/python -m scripts.prepare_speech_model
@@ -119,9 +119,11 @@ GPT 聊天的正式回复默认使用 `CHATGPT_CHAT_REASONING_EFFORT=high`，包
 
 ### ChatGPT 网页私聊
 
-网页桥接只供主人 QQ `<主人QQ>` 的私聊使用，群聊继续调用原来的模型 API。它在独立浏览器中操作 ChatGPT 页面，使用浏览器中所选账号及网页对话；不会把网页聊天内容复制到 API 的聊天记忆、Gmail 摘要或 DDL 解析中。
+只有 `OWNER_QQ` 对应的账号可以在私聊中使用网页桥接。群聊仍使用配置的模型 API。它在独立浏览器中操作 ChatGPT 页面，使用浏览器中所选账号及网页对话；不会把网页聊天内容复制到 API 的聊天记忆、Gmail 摘要或 DDL 解析中。
 
-部署包含 `chatgpt-web` 服务、独立的持久化浏览器目录 `data/chatgpt-web` 和只绑定服务器本机的登录界面。首次登录时，在自己电脑保持 SSH 转发：
+首页的快速开始不会启动 `chatgpt-web`。按[按需服务说明](../deploy/README.md)启动后，浏览器会话保存在 `data/chatgpt-web`，登录界面只监听服务器本机。
+
+首次登录时，在自己的电脑上运行以下命令并保持终端打开。将 `user@server.example` 换成 SSH 登录账号和服务器地址。
 
 ```bash
 ssh -N -L 16380:127.0.0.1:16380 user@server.example

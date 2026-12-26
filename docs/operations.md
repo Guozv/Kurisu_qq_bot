@@ -29,24 +29,26 @@
 
 管理页提供独立密码登录、真实在线状态、最近掉线记录与二维码刷新，支持手机访问。网页服务以用户服务运行，监听 `127.0.0.1:16100`，QQ 离线期间仍可访问。二维码需要手动刷新，扫码后在手机确认；状态每 15 秒更新。
 
-域名由部署者自行配置。更新网页后重启 `kurisu-qq-admin.service`。两个用户服务模板默认使用 `%h/myllm`。若项目位于其他目录，安装前请调整 `WorkingDirectory` 和 `ExecStart`。
+域名由部署者自行配置。更新网页后重启 `kurisu-qq-admin.service`。管理网页和 QQ 监管的 systemd 用户服务模板默认使用 `%h/myllm`，其中 `%h` 是运行该服务的用户主目录。若项目位于其他目录，安装前请调整 `WorkingDirectory` 和 `ExecStart`。
 
-先为管理页准备可用的 HTTPS 内网穿透地址，再安装网页服务：
+先准备一个自己控制的 HTTPS 域名，通过反向代理或内网穿透把请求转发到服务器的 `127.0.0.1:16100`。以下两处命令都要把 `https://admin.example.org` 替换为实际访问地址。使用部署账号在服务器项目目录运行安装脚本。
 
 ```bash
-bash deploy/install-admin.sh https://your-admin-domain
+bash deploy/install-admin.sh https://admin.example.org
 ```
 
 管理地址及随机密码保存在 `secrets/qq-admin-access.json`，密码摘要保存在 `secrets/qq-admin.env`，权限均为 `600`。配置独立于模型、SMTP 和 OneBot 凭据。需要更换密码时运行以下命令，重启网页服务后生效：
 
 ```bash
-.venv/bin/python -m scripts.admin_web --public-url https://your-admin-domain --reset-password
+.venv/bin/python -m scripts.admin_web --public-url https://admin.example.org --reset-password
 systemctl --user restart kurisu-qq-admin.service
 ```
 
-内网穿透的上游指向 `127.0.0.1:16100`。公网使用 HTTPS，管理会话使用 Secure、HttpOnly 和 SameSite Cookie，修改请求校验 Origin 与 CSRF。页面展示连接诊断及功能状态，二维码在服务内存中短时保留。
+使用 HTTPS 打开管理页面。管理会话使用 Secure、HttpOnly 和 SameSite Cookie，修改请求校验 Origin 与 CSRF。页面展示连接诊断及功能状态，二维码在服务内存中短时保留。
 
 ## 维护、备份与回滚
+
+已有部署要更新版本时，请直接看[升级与回滚](#升级与回滚)。下面的监管和告警服务按需安装。
 
 ### QQ 在线监管与邮件告警
 
@@ -75,25 +77,43 @@ SMTP 配置仅在宿主机 `secrets/qq-alert-mail.env` 中，权限须为 600，
 
 QQ 心跳只能确认本地消息连接。业务探测还检查登录账号、在线状态，以及最近的真实消息或网络查询结果。
 
+### 日常检查
+
+| 想确认什么 | 在服务器项目目录运行 | 如何判断 |
+| --- | --- | --- |
+| 容器是否启动 | `docker compose ps` | 查看各服务的运行状态和健康检查结果 |
+| QQ 能否收发消息 | `.venv/bin/python -m scripts.manage qq-status` | 查看 `probe.ready`。若为 `false`，同时检查 `probe.status` 和 `probe.reason` |
+| 配置是否载入 | `docker compose exec qqbot python -m scripts.manage check` | 检查账号、群号和凭据配置状态。分享结果前请脱敏 |
+| 最近有什么错误 | `docker compose logs --tail=100 qqbot worker` | 查看两个基础服务的日志。若已启用 Gmail，可在命令末尾加 `gmail` |
+
+需要验证模型接口时，运行 `docker compose exec qqbot python -m scripts.manage doctor`。它会检查 QQ 登录状态，在已配置模型时发送一次真实测试请求，可能消耗额度。Gmail 和 Steam 显示的是后台任务心跳，不能据此确认已成功收信或查价。
+
+### 升级与回滚
+
+**先备份，再根据原来的部署方式选择升级步骤。** 不要用 `.env.example` 覆盖已有 `.env`。同时记录当前的 Git 提交号或部署版本号，保留配置和凭据的受控副本。
+
 ```bash
-docker compose ps
-docker compose exec qqbot python -m scripts.manage check
-docker compose exec qqbot python -m scripts.manage doctor
-docker compose logs --tail 100 qqbot worker gmail
+git rev-parse HEAD
 .venv/bin/python -m scripts.manage backup
-bash deploy/release.sh
-bash deploy/rollback.sh 版本号
 ```
 
-`check` 输出 QQ 号、群号及凭据是否已配置，分享结果前请脱敏。`doctor` 检查真实 QQ 登录、模型接口、Gmail 同步及 Steam 价格；会产生正常的同步/通知队列写入，但不会主动发测试邮件。健康检查表示进程及时完成调度，等待授权不等于真实业务已验收。
+备份命令输出 SQLite 快照路径。快照按日期命名，同一天再次执行会覆盖当天的文件，系统只保留最近七份。若要长期保留升级前的快照，请把它另存到受保护的位置。数据库包含个人会话和邮件预览，不要放进 Git。
 
-每日首次维护调度通过 SQLite 在线备份保存一致数据库快照，保留最近七份，位于 `data/backups`。备份包含私人会话和邮件通知预览，目录权限为 700；需要异机备份时自行选择受控存储。
+| 原来的部署方式 | 如何升级 | 需要撤回时 |
+| --- | --- | --- |
+| 按首页使用 Docker Compose | 在工作区干净且已确认目标分支时，用 `git pull --ff-only` 更新源码，再运行 `uv sync --frozen --python 3.12` 和 `docker compose up -d --build qqbot worker` | 恢复升级前记录的代码版本，按该版本的依赖重新构建原有服务 |
+| 使用发布脚本，且没有 `deploy/production/pointers.json` | 更新源码后，按需运行 `bash deploy/release.sh qqbot worker` | 旧版回滚脚本没有 `worker` 选项。要同时回退两个基础服务，请恢复升级前的代码版本和依赖，重新构建这两个服务 |
+| 已有 `deploy/production/pointers.json` | 按[生产发布说明](../deploy/README.md)依次生成、检查和激活候选版本 | 先用 `bash deploy/rollback.sh --check` 检查上一版本。确认要切回时再运行 `bash deploy/rollback.sh` |
 
-发布脚本保存无凭据的代码归档及独立应用镜像标签。回滚脚本选择已保留的应用镜像，保留当前数据与 QQ 会话。跨数据库结构版本回滚前必须评估迁移兼容性；必要时在停止本项目后用发布前快照恢复。恢复时同时移走旧数据库的 `-wal`、`-shm`，避免混用日志。
+表中的 `qqbot worker` 仅覆盖基础服务。其他已启用服务也有代码变更时，请按相应指南一起更新。升级后先检查容器和 QQ 连接，再用主人账号私聊发送 `#help`。验证通过就结束，无需执行回滚。
+
+**回滚应用不会自动恢复数据库。** 如果新旧版本的数据结构不兼容，先停止所有会写入该数据库的进程，保留当前数据库及其 `-wal`、`-shm` 文件，再恢复兼容快照。不要让旧快照与其他版本的日志文件混用。
+
+### 消息投递与日志
 
 通知提交成功后标记 sent；OneBot 明确拒绝会有限重试，网络超时或发送中断标记 uncertain，避免盲目重复。`#status` 可查看 uncertain/failed 数量，需人工核实后再处理。容器日志每份最多 10 MB、保留三份。维护脚本不运行全局 Docker 清理。
 
-WSL、Docker Desktop 和 Windows 宿主机必须保持运行。`restart: unless-stopped` 负责 Docker 恢复后的容器重启；Windows 开机启动和休眠策略仍需宿主机管理员配置并在维护窗口验证。
+仅当你通过 Windows 上的 WSL 和 Docker Desktop 部署时，才需要保持这三者运行。`restart: unless-stopped` 负责 Docker 恢复后的容器重启；Windows 开机启动和休眠策略仍需宿主机管理员配置并在维护窗口验证。
 
 ## 验证
 

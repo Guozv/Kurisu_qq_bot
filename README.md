@@ -6,7 +6,7 @@
 
 基于 NoneBot2 和 NeroNet 的自托管 QQ 助手。用它在群里读链接、聊比赛、订阅资讯，在私聊里收邮件和截止日期提醒。网页管理台按群展示开关、成员画像和订阅，日常管理可以直接点按钮。
 
-[快速开始](#快速开始) · [命令速查](docs/commands.md) · [网页管理](docs/operations.md) · [安全反馈](SECURITY.md)
+[快速开始](#快速开始) · [命令速查](docs/commands.md) · [网页管理](docs/operations.md#网页管理与扫码恢复) · [升级与回滚](docs/operations.md#升级与回滚) · [安全反馈](SECURITY.md)
 
 ## 能做什么
 
@@ -21,32 +21,39 @@
 
 ## 快速开始
 
-以下步骤适用于**全新 Linux 环境**，使用独立运行的 **NeroNet** 对接 OneBot v11。本仓库提供机器人和后台服务，QQ 客户端与 NeroNet 需要另外准备。已有部署请先看[备份与回滚](docs/operations.md#维护备份与回滚)和[生产发布说明](deploy/README.md)。
+以下步骤适用于**首次在 Linux 服务器上部署 Kurisu QQ Bot**。可以使用已有的服务器，无需重装系统。
+
+> **已经部署过？** 请直接看[升级与回滚](docs/operations.md#升级与回滚)，保留原有的 `.env`、`data/` 和 `secrets/`。
 
 ### 1. 准备环境
 
-安装 Git、[uv](https://docs.astral.sh/uv/) 和带 Compose v2 的 Docker。部署账号需要能运行 `docker info`。用户服务模板默认使用 `~/myllm`。
+- **QQ 接入**：自行准备 QQ 客户端和 NeroNet。下面的命令只安装机器人和后台服务。
+- **服务器工具**：安装 Git、[uv](https://docs.astral.sh/uv/) 和 Docker。用部署账号运行 `docker info` 和 `docker compose version`，确认都能正常返回。
+- **项目目录**：以下示例使用部署账号主目录下的 `~/myllm`。如果该目录已有其他文件，请换一个空目录，并按[管理网页安装说明](docs/operations.md#网页管理与扫码恢复)调整用户服务路径。
+
+在服务器上执行以下命令。如果克隆失败，请先解决错误再继续。后续命令也在项目根目录中运行，除非另有说明。
 
 ```bash
 git clone https://github.com/Guozv/Kurisu_qq_bot.git ~/myllm
 cd ~/myllm
 uv sync --frozen --python 3.12
-install -m 600 .env.example .env
+if [ ! -e .env ]; then install -m 600 .env.example .env; fi
 ```
 
-### 2. 编辑 `.env`
+### 2. 配置 QQ 账号和 NeroNet
 
-| 配置项 | 填什么 |
+用文本编辑器打开项目根目录下的 `.env`。先配置以下几项，即可测试 QQ 收发消息。
+
+| 配置项 | 填写说明 |
 | --- | --- |
-| `BOT_QQ`、`OWNER_QQ` | 分别填机器人账号和管理者账号，使用不同的 QQ 号 |
-| `QQ_PROTOCOL_BACKEND` | 保持 `neronet` |
-| `NAPCAT_HTTP_URL` | 填写机器人容器可访问的 NeroNet HTTP 地址。这里沿用旧变量名 |
-| `ONEBOT_ACCESS_TOKEN` | 与 NeroNet 的 HTTP 和反向 WebSocket 鉴权令牌一致 |
-| `ALLOWED_GROUPS` | 允许接入的群号，用英文逗号分隔。建议先留空，验证私聊后再添加 |
-| `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` | 启用模型聊天时填写。接口地址通常以 `/v1` 结尾，密钥按服务商要求配置 |
-| `LLM_SUMMARY_MODEL` | 可选。留空时摘要沿用主模型 |
+| `BOT_QQ` | 用于登录 QQ 客户端、收发机器人消息的 QQ 号 |
+| `OWNER_QQ` | 用于私聊管理机器人的个人 QQ 号，下文称为“主人账号”。请与 `BOT_QQ` 区分开 |
+| `QQ_PROTOCOL_BACKEND` | 使用 NeroNet 时填 `neronet` |
+| `NAPCAT_HTTP_URL` | 填 NeroNet 的 OneBot HTTP 地址。变量名沿用旧版，无需安装 NapCat。示例 `http://kurisu-neronet:5700` 中的主机名和端口要与实际部署一致 |
+| `ONEBOT_ACCESS_TOKEN` | 已有令牌就填入现有值。如果还没有令牌，先留空，第 3 步会生成 |
+| `ALLOWED_GROUPS` | 首次测试建议留空，之后可在私聊中授权。预先配置多个群时，群号用英文逗号分隔 |
 
-其他选项见 [`.env.example`](.env.example)。已有网关请填写它使用的令牌。首次部署也可留空，由 `prepare` 生成后再同步到 NeroNet。先关闭不使用的插件，尤其是需要额外账号、公开域名或付费额度的功能。
+**需要 AI 聊天时**，再填写 `LLM_BASE_URL`、`LLM_MODEL` 和服务商要求的 `LLM_API_KEY`。接口地址通常以 `/v1` 结尾，不要追加 `/chat/completions`。`LLM_SUMMARY_MODEL` 留空时，摘要使用主模型。只验证 `#help` 和 `#status` 时可以不配置模型。
 
 ### 3. 启动基础服务
 
@@ -57,32 +64,39 @@ docker compose up -d --build qqbot worker
 docker compose ps
 ```
 
-`qqbot` 负责收发消息，`worker` 调度提醒、折扣与备份。此命令不会安装或重启 NeroNet。
+`prepare` 会补齐缺失的令牌并初始化数据目录。`config --quiet` 成功时通常没有输出。最后检查 `qqbot` 和 `worker` 是否正在运行。
+
+- `qqbot` 负责收发 QQ 消息，`worker` 负责提醒、折扣监控和备份。
+- 这一步只启动这两个服务。[网页管理](docs/operations.md#网页管理与扫码恢复)、[Gmail](docs/notifications.md#连接-gmail) 和[媒体下载](docs/media.md) 需要按各自的指南另行启用。
 
 ### 4. 连接 NeroNet 并验证
 
-在 QQ 客户端完成登录。NeroNet 与机器人之间需要两条连接。
+用 `BOT_QQ` 对应的账号登录 QQ 客户端。如果第 2 步留空了令牌，现在从 `.env` 读取生成的 `ONEBOT_ACCESS_TOKEN`。在 NeroNet 中为下面两条连接配置同一个令牌，消息格式选择数组。
 
 | 方向 | 配置 |
 | --- | --- |
 | 机器人 → NeroNet | `NAPCAT_HTTP_URL` 指向 NeroNet 的 OneBot HTTP 服务，请按实际主机和端口修改示例值 |
 | NeroNet → 机器人 | 如果两个容器在同一 Compose 网络，反向 WebSocket 地址为 `ws://qqbot:8080/onebot/v11/ws` |
 
-跨网络部署时，请先确保双方在受信任的内网可达。默认配置没有把机器人端口发布到宿主机。详见 [NeroNet 连接与排错](docs/operations.md#neronet-连接与排错)。
+如果 NeroNet 没有加入机器人的 Docker 网络，通常无法直接使用 `qqbot` 这个主机名。请先按 [NeroNet 连接与排错](docs/operations.md#neronet-连接与排错) 检查网络。默认配置下，宿主机的 `localhost:8080` 不能直达机器人容器。
+
+在服务器上运行以下命令检查 QQ 连接。
 
 ```bash
 .venv/bin/python -m scripts.manage qq-status
 ```
 
-确认返回 `ready: true` 后，用主人账号做以下检查。需要按群点选功能时，另行安装 [Kurisu 管理网页](docs/operations.md#网页管理与扫码恢复)。
+在返回的 JSON 中找到 `probe`。如果其中的 `"ready"` 为 `true`，就可以用主人账号测试消息收发。如果为 `false`，先查看同一段中的 `status` 和 `reason`。
+
+### 5. 测试私聊和群聊
 
 | 验证步骤 | 预期结果 |
 | --- | --- |
-| 主人私聊发送 `#help` | 收到可用命令列表 |
-| 主人私聊发送 `#status` | 看到服务与通知状态 |
-| 主人私聊发送 `#group allow 群号`，再在该群 @机器人 | 配好模型后，机器人在该群回复 |
+| 私聊机器人，发送 `#help` | 收到可用命令列表 |
+| 私聊机器人，发送 `#status` | 看到服务与通知状态 |
+| 先让机器人加入测试群，再私聊发送 `#group allow 123456`（把 `123456` 换成实际群号），最后在群里 @机器人并提问 | 配好模型后，机器人在该群回复 |
 
-没有收到回复时，先检查扫码账号、主人账号和群授权，再查看 `docker compose logs --tail=80 qqbot`。分享日志前请去掉令牌、二维码和个人信息。
+没有收到回复时，先核对登录的 QQ 号与 `BOT_QQ`、`OWNER_QQ` 是否对应。只有群聊没有回复时，再检查群授权和模型配置。需要排查日志时，运行 `docker compose logs --tail=80 qqbot`。分享日志前请去掉令牌、二维码和个人信息。
 
 ## 数据与权限
 

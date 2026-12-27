@@ -16,6 +16,7 @@ from packages.core.agent_schedule import cadence
 from packages.core.personal_tools import CONTROL, CURRENT, proposal
 from packages.core.personal_delivery import delivery_token, install
 from packages.core.mail_queue import MailQueue, can_process
+from packages.core import agent_quality
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.profile_memory import ProfileError
 from packages.core.reasoning_policy import NS, key_for
@@ -36,6 +37,7 @@ class PersonalAgent:
         install(s, db)
         from packages.core import owner_tools
         owner_tools.install(db)
+        agent_quality.install(db)
 
     def enabled(self):
         return self.store.scope == (self.settings.bot_qq, self.settings.owner_qq) and self.db.get_state(
@@ -71,6 +73,8 @@ class PersonalAgent:
             return result
         text = req.text.strip()
         try:
+            if answer := agent_quality.feedback(self, req):
+                return answer
             if not req.reply_message_id and not req.attachments:
                 from packages.core.mail_reader import command as read_mail
 
@@ -149,6 +153,7 @@ class PersonalAgent:
         token = CURRENT.set(None)
         try:
             with self.metrics.track("direct" if req.addressed or req.kind == "private" else "auto"):
+                started = time.time()
                 with span("turn"):
                     result = await self.router.handle(req, send=send)
                 if getattr(result, "state", None) == "sent" and self.enabled():
@@ -156,6 +161,10 @@ class PersonalAgent:
                         self.dialogue.confirm(req, result)
                     except Exception as exc:
                         log.warning("Skipped private receipt (%s)", type(exc).__name__)
+                    try:
+                        agent_quality.bind_turn(self.settings, self.db, req, result, started)
+                    except Exception as exc:
+                        log.warning("Feedback target unavailable (%s)", type(exc).__name__)
                 if (
                     getattr(result, "state", None) == "sent"
                     and CURRENT.get() is req
@@ -345,6 +354,10 @@ class PersonalAgent:
 
             await asyncio.to_thread(tick, self.settings, self.db)
 
+    async def weekly_quality(self):
+        if self.enabled():
+            await asyncio.to_thread(agent_quality.collect_week, self.settings, self.db)
+
     async def clean_old(self):
         with self.db.transaction() as c:
             now = time.time()
@@ -386,6 +399,7 @@ class PersonalAgent:
             (self.maintain, 30),
             (self.proactive, 30),
             (self.clean_old, 3600),
+            (self.weekly_quality, 600),
         ):
             tasks.append(asyncio.create_task(self.loop(fn, delay)))
         tasks.append(asyncio.create_task(self.metrics.heartbeat()))

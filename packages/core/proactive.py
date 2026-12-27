@@ -10,6 +10,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from packages.core.personal_delivery import DAY, package, put, route, state
+from packages.core.agent_quality import digest_only
 
 ZONE = ZoneInfo("Asia/Shanghai")
 SCHEMA = """
@@ -275,11 +276,17 @@ def render(c, settings, pkg, now):
         return False
     lines = _lines(c, settings, cfg, pkg["token"], now)
     if not evening:
+        muted = digest_only(c, cfg)
         lines = [
             r
             for r in lines
             if (r["level"] == 0 and prefs["urgent"])
-            or (r["level"] == 1 and prefs["daytime"] and 8 <= _moment(now).hour < 23)
+            or (
+                r["level"] == 1
+                and r["category"] not in muted
+                and prefs["daytime"]
+                and 8 <= _moment(now).hour < 23
+            )
         ]
     if not lines:
         return False
@@ -330,10 +337,12 @@ def tick(settings, db, now=None):
             )
 
         if daytime and prefs["daytime"]:
+            muted = digest_only(c, cfg)
             rows = [
                 r
                 for r in pending
                 if r["level"] == 1
+                and r["category"] not in muted
                 and not c.execute(
                     "SELECT token FROM personal_events WHERE bot=? AND owner=? AND mark=? AND token!=''",
                     (bot, owner, r["id"]),

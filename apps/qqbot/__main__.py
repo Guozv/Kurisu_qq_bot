@@ -38,6 +38,7 @@ def main():
 
     @driver.on_startup
     async def startup():
+        router.hybrid.flush()
         router.chat.deliveries.recover()
         router.stickers.auto.recover()
         db.set_state("diagnostics", "onebot_connection", {"connected": False, "at": time.time()})
@@ -69,9 +70,13 @@ def main():
                     logger.warning("Group context archive error: {}", type(exc).__name__)
                 await asyncio.sleep(60)
 
-        async def flush_url_auto_summary_stats():
+        async def flush_model_stats():
             while True:
                 await asyncio.sleep(15)
+                try:
+                    router.hybrid.flush()
+                except Exception as exc:
+                    logger.warning("Hybrid stats flush error: {}", type(exc).__name__)
                 try:
                     router.url_auto_summary.flush_stats()
                 except Exception as exc:
@@ -80,7 +85,7 @@ def main():
         tasks.append(asyncio.create_task(background()))
         tasks.append(asyncio.create_task(heartbeat()))
         tasks.append(asyncio.create_task(compact_group_context()))
-        tasks.append(asyncio.create_task(flush_url_auto_summary_stats()))
+        tasks.append(asyncio.create_task(flush_model_stats()))
         for plugin in router.plugins:
             for task in plugin.background_tasks:
                 tasks.append(asyncio.create_task(run_plugin_task(router, plugin, task)))
@@ -124,6 +129,10 @@ def main():
                         logger.warning("NapCat client close error: {}", type(exc).__name__)
         finally:
             try:
+                await router.hybrid.close()
+            except Exception as exc:
+                logger.warning("Hybrid shutdown error: {}", type(exc).__name__)
+            try:
                 router.url_auto_summary.flush_stats()
             except Exception as exc:
                 logger.warning("URL auto-summary stats flush error: {}", type(exc).__name__)
@@ -164,6 +173,11 @@ def main():
             req = Request(bot_id=int(event.self_id), user_id=event.user_id,
                           kind="group" if group else "private", target_id=event.group_id if group else event.user_id,
                           text=event.get_plaintext(), addressed=event.is_tome(),
+                          mentioned_user_ids=tuple(
+                              int(uid) for seg in event.original_message if seg.type == "at"
+                              and (uid := str(seg.data.get("qq", ""))).isascii()
+                              and uid.isdecimal() and 0 < len(uid) <= 19 and int(uid) != int(event.self_id)
+                          ) if group else (),
                           nickname=event.sender.card or event.sender.nickname or str(event.user_id),
                           message_id=event.message_id, attachments=extract_media(event.message, include_market=group),
                           reply_message_id=reply_id, forward_ids=forward_ids, message_time=event.time,

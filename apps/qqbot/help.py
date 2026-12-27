@@ -177,9 +177,11 @@ def guide(router, req, argument):
     if plugin.name == "ddl":
         example = (datetime.now(ZoneInfo(router.settings.timezone)) + timedelta(days=1)).strftime("%Y-%m-%d")
         return prefix + (
-            "私人DDL指南\n#ddl add 日期 时间 | 任务名 | 提前分钟\n"
+            "私人DDL指南\n"
+            "自然对话（推荐）：在私聊（API 模式）直接告诉红莉栖，例如「明天晚上八点提醒我交报告」「我还有哪些 DDL」「把报告改到周日十点」，她会调用提醒工具自动保存或修改。\n"
+            "手动命令：#ddl add 日期 时间 | 任务名 | 提前分钟\n"
             f"例如 #ddl add {example} 20:00 | 交报告 | 1440,60,0\n"
-            "自然语言：#ddl 下周五晚上八点交报告，提前一天提醒；核对日期后按提示确认。\n"
+            "草稿模式：#ddl 下周五晚上八点交报告，提前一天提醒；核对日期后按提示确认。\n"
             "#ddl list 查看；#ddl edit 编号 日期 时间 | 任务名 修改；#ddl done 编号 完成；#ddl delete 编号 删除。\n"
             "默认北京时间，提前24小时、1小时和到期时提醒。"
         )

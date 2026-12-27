@@ -17,6 +17,13 @@ class Settings(BaseSettings):
     onebot_access_token: SecretStr = SecretStr("")
     qq_protocol_backend: Literal["napcat", "neronet"] = "napcat"
     napcat_http_url: str = "http://napcat:5700"
+    # Independent credentials for opt-in group text tasks. Never inherit the main API key.
+    hybrid_enabled: bool = False
+    local_llm_base_url: str = ""
+    local_llm_api_key: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
+    local_llm_model: str = ""
+    local_llm_max_concurrency: int = Field(default=1, ge=1, le=8)
+    local_llm_connect_timeout: float = Field(default=3, gt=0, le=10)
     llm_base_url: str = ""
     llm_api_key: SecretStr = SecretStr("")
     llm_model: str = ""
@@ -41,7 +48,7 @@ class Settings(BaseSettings):
     linkreader_enabled: bool = True
     url_auto_summary_enabled: bool = True
     chat_keep_turns: int = Field(default=20, ge=1, le=100)
-    chat_system_prompt: str = "你是用户的QQ助手，使用中文清晰简洁地回答。你只能聊天，不能访问邮件、提醒、其他会话或执行命令。"
+    chat_system_prompt: str = "你是用户的QQ助手，使用中文清晰简洁地回答。你只能使用本轮已授权的工具，不能访问未授权的邮件、其他会话或执行系统命令。"
     private_chat_persona: Literal["default", "kurisu"] = "default"
     private_chat_system_prompt: str = ""
     private_chat_role_reminder: bool = True

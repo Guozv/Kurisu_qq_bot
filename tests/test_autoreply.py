@@ -537,9 +537,21 @@ async def test_autoreply_scheme_b_recent_group_images_and_deepseek_vision_judge(
         return "这图看着确实离谱。"
 
     router, db, _ = _make_router(tmp_path, gpt_complete=gpt_fn)
+    router.settings.group_context_enabled = True
     router.autoreply = AutoReplyStore(router.settings, router.db, clock=clock)
     router.autoreply.set_enabled(101, True)
     router.chat.backends.set_group(101, "gpt")
+
+    def choose_image(messages, **kwargs):
+        text = gpt_fn(list(messages), **kwargs)
+        if len(seen_calls) == 2:
+            assert router.chat.media.prepare.await_count == 0
+            assert "get_group_images" in [t["function"]["name"] for t in kwargs["tools"]]
+            return {"role": "assistant", "tool_calls": [{"id": "visual", "type": "function",
+                "function": {"name": "get_group_images", "arguments": '{"image_ids":["P2"]}'}}]}
+        return {"role": "assistant", "content": text}
+
+    router.chat.gpt_llm.complete_message = AsyncMock(side_effect=choose_image)
 
     stale_ref = MediaRef("image", url="https://gchat.qpic.cn/stale.png")
     fresh_ref = MediaRef("image", url="https://gchat.qpic.cn/fresh.png")
@@ -571,11 +583,12 @@ async def test_autoreply_scheme_b_recent_group_images_and_deepseek_vision_judge(
     assert router.chat.media.prepare.await_count == 1
     _, prepared_refs = router.chat.media.prepare.await_args.args
     assert prepared_refs == (fresh_ref,)
-    assert len(seen_calls) == 2
+    assert len(seen_calls) == 3
     assert isinstance(seen_calls[0][0][1]["content"], str)  # Text-only judge when current message has no image
+    assert all(isinstance(m["content"], str) for m in seen_calls[1][0])
     gen_texts = "\n".join(m["content"] for m in seen_calls[1][0] if isinstance(m.get("content"), str))
     assert "刚出分的图" in gen_texts
-    gen_last_user = next(m for m in reversed(seen_calls[1][0]) if m["role"] == "user")
+    gen_last_user = next(m for m in reversed(seen_calls[2][0]) if m["role"] == "user")
     assert isinstance(gen_last_user["content"], list) and fresh_img in gen_last_user["content"]
 
     # DeepSeek vision judge uses vision_model without thinking='disabled' when images are passed

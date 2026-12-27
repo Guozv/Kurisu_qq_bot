@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 
 from packages.core.chat import ChatService, ConversationScope, PreparedTurn
 from packages.core.autoreply import AutoReplyStore, should_auto_reply
+from packages.core.hybrid import AuxiliaryModelRouter, Revoked
 from packages.core.competition import match_map_question
 from packages.core.knowledge import COMPLEX
 from packages.core.search_evidence import network_forbidden, observe, turn_deadline
@@ -77,6 +78,7 @@ class Request:
     share_cards: tuple[ShareCard, ...] = field(default=(), repr=False)
     has_quoted_share_card: bool = False
     sticker_context: dict = field(default_factory=dict, repr=False)
+    mentioned_user_ids: tuple[int, ...] = field(default=(), repr=False)
 
 
 @dataclass
@@ -131,10 +133,12 @@ class Router:
             else self.llm
         )
         self.reminders = ReminderService(settings, db, self.llm)
+        self.chat.reminders = self.reminders
         self.steam = SteamService(settings, db)
         self.bili = BiliJobs(settings, db)
         self.pixiv = PixivJobs(settings, db)
         self.blacklist = GroupReplyBlacklist(db, settings.bot_qq)
+        self.chat.blacklist = self.blacklist
         self.web = web or WebChatClient(settings, db)
         self.hustrun = HustStore(settings, db)
         self.plugins = load_plugins()
@@ -148,6 +152,10 @@ class Router:
         self.group_history = GroupHistoryClient(settings, db, archive=self.group_context_archive)
         self.profile_learner = ProfileLearner(self.chat.profiles.memory,self.llm)
         self.resets = GroupResets(self)
+        self.hybrid = AuxiliaryModelRouter(settings, db)
+        self.group_context_archive.hybrid = self.hybrid
+        self.profile_learner.hybrid = self.hybrid
+        self.stickers.auto.hybrid = self.hybrid
 
     @property
     def groups(self):
@@ -175,12 +183,15 @@ class Router:
             self.chat.backends.clear_group(group)
             self.autoreply.clear_group(group)
             self.url_auto_summary.clear_group(group)
+            self.hybrid.store.clear_group(group)
             self.chat.profiles.clear_group(group)
             self.group_context_archive.clear_group(group)
             self.steam.unsubscribe("group",group)
             with self.db.transaction() as conn:
                 self.cs.unsubscribe_group(group,conn)
                 self.tibo.unsubscribe_group(group,conn)
+                conn.execute("DELETE FROM state WHERE namespace='group_image_stats' AND key=?",
+                             (f"{self.settings.bot_qq}:group:{group}",))
                 conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? AND status='pending'",(group,))
                 conn.execute("DELETE FROM state WHERE namespace='admin_workspace' AND key=?",(f"{self.settings.bot_qq}:members:{group}",))
         self.db.set_state("access","groups",groups)
@@ -343,15 +354,18 @@ class Router:
             judge_images = ()
             if any(ref.kind == "image" for ref in req.attachments):
                 pre_prepared, pre_ctx, pre_refs = await self._prepare_auto_reply_media(
-                    req, scope, group_context, include_recent=False
+                    req, scope, include_shared=False
                 )
                 if not req.text.strip() and (pre_prepared is None or not pre_prepared.images):
                     return None
                 if pre_prepared and pre_prepared.images:
                     prefetched_media = (pre_prepared, pre_ctx, pre_refs)
                     judge_images = pre_prepared.images
+            options = {}
+            if self.settings.hybrid_enabled and not judge_images:
+                options = {"hybrid": self.hybrid, "allowed": lambda: self._auto_reply_eligible(req)}
             if not await should_auto_reply(
-                self.chat, scope, req, group_context=group_context, level=level, images=judge_images
+                self.chat, scope, req, group_context=group_context, level=level, images=judge_images, **options
             ):
                 return None
             started = time.monotonic()
@@ -463,7 +477,10 @@ class Router:
                     return None
                 self.url_auto_summary.record_stat(gid, "llm_calls")
                 known_ids = (gid, self.settings.bot_qq, self.settings.owner_qq, req.user_id)
-                item = await summarize_url_with_deepseek(self.llm, self.settings, page, known_ids=known_ids)
+                item = await summarize_url_with_deepseek(
+                    self.llm, self.settings, page, known_ids=known_ids, hybrid=self.hybrid, gid=gid,
+                    allowed=lambda: self._url_auto_permitted(req, urls=seen_urls, from_share_card=from_share_card),
+                )
                 if item is None:
                     self.url_auto_summary.record_stat(gid, "skipped_llm_error")
                     return None
@@ -511,7 +528,11 @@ class Router:
         if not direct:
             scope = ConversationScope(req.bot_id, req.kind, req.target_id)
             if url_eligible:
-                url_res = await self._handle_url_auto_summary(req, scope, send=send)
+                try:
+                    url_res = await self._handle_url_auto_summary(req, scope, send=send)
+                except Revoked:
+                    # Mixed text + link must not start an auto-reply after the request was withdrawn.
+                    return None
                 if url_res is not None:
                     return url_res
             if url_group_active and (is_pure_link_message(req) or has_private_link(req)):
@@ -549,6 +570,29 @@ class Router:
             observe("queue", time.monotonic() - started)
             if not self._permitted(req) or (send and self.chat.deliveries.seen(scope, req)):
                 return None
+            # Short-circuit redelivery of a message that already committed DDL writes
+            # before a send failure/cancellation, without re-matching or re-invoking the LLM.
+            if (
+                req.kind == "private"
+                and req.user_id == self.settings.owner_qq
+                and req.message_id is not None
+                and str(req.message_id) != ""
+                and getattr(self, "reminders", None) is not None
+                and hasattr(self.reminders, "get_turn_results")
+            ):
+                prior_saved = self.reminders.get_turn_results(scope.key, req.user_id, req.message_id)
+                if any(r.get("ok") and r.get("action") != "list" for r in prior_saved):
+                    from packages.core.ddl_tool import format_ddl_receipt
+
+                    req.sticker_context = {}
+                    replayed_answer = format_ddl_receipt(prior_saved)
+                    if not send:
+                        return replayed_answer if self._permitted(req) else None
+                    return await send_reply(
+                        self.chat.deliveries, scope, req, replayed_answer, send,
+                        lambda: self._permitted(req), metrics={"ddl_replayed": True},
+                        after_text=self._after_text_sticker(req),
+                    )
             kwargs = {"defer_commit": True} if send else {}
             if timed:
                 # An independent speaker gets a full research window after queueing.
@@ -559,6 +603,17 @@ class Router:
                             answer = await self._handle_authorized(req, **kwargs)
                 except TimeoutError:
                     answer = "这次没能在时限内完成，请稍后再试。"
+                    if (
+                        req.kind == "private"
+                        and req.user_id == self.settings.owner_qq
+                        and getattr(self, "reminders", None) is not None
+                        and hasattr(self.reminders, "get_turn_results")
+                    ):
+                        saved = self.reminders.get_turn_results(scope.key, req.user_id, req.message_id)
+                        if any(r.get("ok") and r.get("action") != "list" for r in saved):
+                            from packages.core.ddl_tool import format_ddl_receipt
+
+                            answer = format_ddl_receipt(saved)
                     req.sticker_context = {}
                 finally:
                     observe("turn", time.monotonic() - started)
@@ -583,6 +638,8 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
         if not text and not req.attachments and req.reply_message_id is None and not req.forward_ids and not req.share_cards:
+            if req.kind == "group" and req.addressed and self.group_history.configured and not req.has_nonchat_segments:
+                return await self._chat_turn(req, text="", defer_commit=defer_commit)
             return "请发送文字、图片或语音。"
         if len(text) > 6000:
             return "消息过长，请控制在 6,000 字符以内。"
@@ -719,9 +776,9 @@ class Router:
             if not self.db.get_state("features", "chat", self.settings.chat_enabled):
                 return None
             prepared, attachment_context, _ = await self._prepare_auto_reply_media(
-                req, scope, prefetched_group_context, prefetched=prefetched_media, include_recent=True
+                req, scope, prefetched=prefetched_media, include_shared=True
             )
-            if not text and (prepared is None or not prepared.images):
+            if (not text or any(ref.kind == "image" for ref in req.attachments)) and not (prepared and prepared.images):
                 return None
         elif req.attachments or req.reply_message_id is not None or req.forward_ids:
             try:
@@ -739,18 +796,6 @@ class Router:
                 records = json.loads(attachment_context).get("shared_message_context", [])
                 if any(record.get("share_cards") is True for record in records):
                     text = intent_text = "看看引用或转发的分享卡片。"
-        personal_ddl = re.search(r"(?:我的|我们|咱们).{0,12}(?:DDL|截止日期|待办|提醒)", intent_text, re.I)
-        ddl_action = re.search(r"(?:添加|创建|设置|删除|取消|查看|列出|还有|记录).{0,12}DDL|DDL.{0,8}(?:列表|提醒|截止)",intent_text,re.I)
-        technical_ddl = re.search(r"文档|数据库|SQL|语法|代码|函数|库的|教程|API|是什么",intent_text,re.I)
-        ddl_subject = bool(re.search(r"\bddl\b",intent_text,re.I) and not technical_ddl)
-        natural_ddl = (personal_ddl or "提醒我" in intent_text or ddl_action or ddl_subject or
-                       (re.search(r"明天|后天|下周|本周|周[一二三四五六日天]|\d+[月日号]", intent_text)
-                        and re.search(r"交|提交|完成|截止|提醒", intent_text)))
-        if not auto_reply and not literal_chat and private_owner and not web_private and natural_ddl and self.db.get_state("features", "ddl", self.settings.ddl_enabled):
-            try:
-                return await self.reminders.handle(req.user_id, intent_text)
-            except LLMUnavailable as exc:
-                return str(exc)
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
             return None if auto_reply else "聊天功能已关闭，可以使用 #help 查看其他功能。"
         req.sticker_context = {"has_images":bool(req.attachments or (prepared and prepared.images)),"recent":[]}
@@ -784,6 +829,8 @@ class Router:
                 kwargs["message_id"] = req.message_id
             if req.kind == "group" and req.reply_message_id is not None:
                 kwargs["reply_message_id"] = req.reply_message_id
+            if req.kind == "group" and req.mentioned_user_ids:
+                kwargs["mentioned_user_ids"] = req.mentioned_user_ids
             if defer_commit:
                 kwargs["defer_commit"] = True
             if forced_backend:
@@ -795,6 +842,8 @@ class Router:
             answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
                                            authorize_tools=check_perm, **kwargs, **emotes)
             if isinstance(answer, PreparedTurn):
+                if answer.metrics.get("ddl_calls"):
+                    req.sticker_context = {}
                 answer.answer = self._decorate_chat(req, answer.answer) or answer.assistant["content"]
                 return answer
             return self._decorate_chat(req, answer)
@@ -817,8 +866,8 @@ class Router:
             return self.stickers.decorate(req, answer.text, answer.mood, position=answer.position, inline=answer.inline)
         return answer
 
-    async def _prepare_auto_reply_media(self, req, scope, group_context, *, prefetched=None, include_recent=True):
-        """Best-effort multimodal loading for auto-reply (current, quoted, and recent group images)."""
+    async def _prepare_auto_reply_media(self, req, scope, *, prefetched=None, include_shared=True):
+        """Only current and quoted media. ChatService selects recent images after the judge."""
         if not (
             self.settings.vision_enabled
             and self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
@@ -853,8 +902,9 @@ class Router:
                     prepared = await self.chat.media.prepare(scope, current_refs)
                 except MediaUnavailable:
                     prepared = None
+                    seen_refs.clear()
 
-        if include_recent and (req.reply_message_id is not None or req.forward_ids):
+        if include_shared and (req.reply_message_id is not None or req.forward_ids):
             try:
                 resolved = await self.message_images.resolve(
                     scope,
@@ -875,7 +925,8 @@ class Router:
                         extra_prepared = await self.chat.media.prepare(scope, chosen)
                     except MediaUnavailable:
                         extra_prepared = None
-                seen_refs.extend(chosen)
+                if extra_prepared:
+                    seen_refs.extend(chosen)
                 prepared = _merge(prepared, extra_prepared)
                 if resolved.context:
                     try:
@@ -894,61 +945,6 @@ class Router:
                                     nums.append(mapped)
                         record["image_numbers"] = nums
                     context = json.dumps(data, ensure_ascii=False)
-
-        if include_recent and group_context is not None and getattr(group_context, "recent_images", ()):
-            existing_count = len(prepared.images) if prepared else 0
-            recent_room = min(2, max(0, max_images - existing_count))
-            if recent_room > 0:
-                cutoff = group_context.as_of or req.message_time or time.time()
-                recent_pairs: list[tuple[dict, MediaRef]] = []
-                for entry in reversed(group_context.recent_images):
-                    if len(recent_pairs) >= recent_room:
-                        break
-                    stamp = entry.get("time")
-                    if not isinstance(stamp, (int, float)) or not -5 <= (cutoff - stamp) <= 180:
-                        continue
-                    for ref in reversed(entry.get("refs") or ()):
-                        if ref.kind != "image" or ref.sticker_hint or ref in seen_refs:
-                            continue
-                        seen_refs.append(ref)
-                        recent_pairs.append((entry, ref))
-                        if len(recent_pairs) >= recent_room:
-                            break
-                recent_pairs.reverse()
-                if recent_pairs:
-                    extra_refs = tuple(ref for _, ref in recent_pairs)
-                    try:
-                        extra_prepared = await self.chat.media.prepare(scope, extra_refs)
-                    except MediaUnavailable:
-                        extra_prepared = None
-                    if extra_prepared and extra_prepared.images:
-                        offset = len(prepared.images) if prepared else 0
-                        prepared = _merge(prepared, extra_prepared)
-                        records: list[dict] = []
-                        if context:
-                            try:
-                                records = list(json.loads(context).get("shared_message_context") or [])
-                            except (TypeError, ValueError):
-                                records = []
-                        grouped: dict[str, dict] = {}
-                        for idx, (entry, _ref) in enumerate(recent_pairs[: len(extra_prepared.images)], start=1):
-                            mid = str(entry.get("message_id") or "")
-                            num = offset + idx
-                            rec = grouped.get(mid)
-                            if rec is None:
-                                rec = {
-                                    "source": "recent_group",
-                                    "speaker_id": entry.get("speaker_id"),
-                                    "speaker_name": entry.get("speaker_name") or "",
-                                    "text": entry.get("text") or "",
-                                    "image_numbers": [num],
-                                }
-                                grouped[mid] = rec
-                                records.append(rec)
-                            else:
-                                rec["image_numbers"].append(num)
-                        if records:
-                            context = json.dumps({"shared_message_context": records}, ensure_ascii=False)
 
         return prepared, context, tuple(seen_refs)
 

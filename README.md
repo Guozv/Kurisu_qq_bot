@@ -13,6 +13,7 @@
 | 想做的事 | 从这里开始 |
 | --- | --- |
 | 让机器人接上群里的话题 | [群聊与检索](docs/chat.md) · 按群选择模型，管理上下文、主动接话和表情 |
+| 让独立的 Qwen 分担高频任务 | [按群启用混合模式](docs/chat.md#可选的混合模式) · 聊天正文继续使用 GPT 或 DeepSeek，辅助模型离线时自动回退 |
 | 快速读完一篇文章 | [网页阅读](docs/chat.md#网页阅读) · 主动提问，或按群开启链接和 QQ 分享卡片自动概括 |
 | 跟进 CS2、游戏折扣和 AI 动态 | [订阅与通知](docs/notifications.md) · HLTV 赛果与 Top 20、Steam、AI 日报、Tibo 公告 |
 | 把个人提醒送到 QQ | [Gmail 和 Gemini 通知](docs/notifications.md#连接-gmail) · [截止日期提醒](docs/commands.md#私聊提醒) |

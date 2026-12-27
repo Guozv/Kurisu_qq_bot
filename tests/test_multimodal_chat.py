@@ -523,9 +523,15 @@ async def test_regular_chat_and_ddl_drafts_do_not_trigger_search(tmp_path):
 
     reminder = Reminder()
     router.reminders = reminder
-    assert "确认" in await router.handle(request("明天交报告，提前一小时提醒我"))
+    router.chat.reminders = reminder
+    # Explicit #ddl command still routes directly to ReminderService without search or chat LLM
+    assert "确认" in await router.handle(request("#ddl 明天交报告，提前一小时提醒我"))
     assert len(reminder.calls) == 1 and search.calls == []
     assert len(llm.calls) == 1
+    # Natural-language message enters chat normally (no regex hijack) without triggering web search
+    await router.handle(request("明天交报告，提前一小时提醒我"))
+    assert len(reminder.calls) == 1 and search.calls == []
+    assert len(llm.calls) == 2
 
 
 async def test_help_and_feature_switches_work_without_touching_media_or_search(tmp_path):
@@ -542,28 +548,53 @@ async def test_help_and_feature_switches_work_without_touching_media_or_search(t
     assert result == f"这是一条正常回复 {len(llm.calls)}。" and not search.calls
 
 
-async def test_router_voice_ddl_is_transcribed_once_and_uses_the_existing_confirmation_flow(tmp_path):
-    _, db, llm, media, search, router = make_router(tmp_path)
+async def test_router_voice_ddl_is_transcribed_once_and_routed_to_chat_with_ddl_tool(tmp_path):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from services.ddl_reminder import ReminderService
+
+    s, db, llm, media, search, router = make_router(tmp_path)
     media.transcript = "明天晚上八点交报告，提前一小时提醒我"
+    router.reminders = ReminderService(s, db)
+    router.chat.reminders = router.reminders
+    tomorrow_due = (datetime.now(ZoneInfo(s.timezone)) + timedelta(days=1)).strftime("%Y-%m-%d 20:00")
+    seen_tools = []
+    step = [0]
 
-    class Reminder:
-        def __init__(self):
-            self.calls = []
+    async def voice_complete_message(messages, *, tools=None, **kwargs):
+        seen_tools.append([t["function"]["name"] for t in (tools or ())])
+        step[0] += 1
+        if step[0] == 1:
+            assert media.transcript in str(messages)
+            return {
+                "content": "",
+                "tool_calls": [{
+                    "id": "voice_ddl_1",
+                    "type": "function",
+                    "function": {
+                        "name": "manage_ddl",
+                        "arguments": json.dumps({
+                            "action": "create",
+                            "title": "交报告",
+                            "due_at": tomorrow_due,
+                            "remind_minutes": [60],
+                        }),
+                    },
+                }],
+            }
+        return {"content": f"已帮你设好提醒 #1「交报告」，截止 {tomorrow_due}。", "tool_calls": []}
 
-        async def handle(self, owner, text):
-            self.calls.append((owner, text))
-            return "请确认：明天晚上八点交报告，提前一小时提醒。"
-
-    reminder = Reminder()
-    router.reminders = reminder
+    llm.complete_message = AsyncMock(side_effect=voice_complete_message)
+    llm.complete = AsyncMock(return_value=f"已帮你设好提醒 #1「交报告」，截止 {tomorrow_due}。")
     answer = await router.handle(request(attachments=(MediaRef("audio", "ddl-voice-id"),)))
-    assert "请确认" in answer
-    assert len(reminder.calls) == 1
-    assert reminder.calls[0][0] == 900 and media.transcript in reminder.calls[0][1]
+    assert "#1" in answer and "交报告" in answer
+    assert tomorrow_due in answer
+    assert seen_tools and "manage_ddl" in seen_tools[0]
     assert len(media.calls) == 1
-    assert llm.calls == search.calls == []
+    assert search.calls == []
+    assert len(router.reminders.list(900)) == 1
     with db.transaction() as conn:
-        assert conn.execute("SELECT count(*) FROM conversations").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM conversations").fetchone()[0] == 1
 
 
 async def test_router_voice_preparation_keeps_fifo_and_transcript_is_not_duplicated(tmp_path):

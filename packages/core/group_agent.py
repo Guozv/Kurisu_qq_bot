@@ -10,7 +10,9 @@ from packages.core.group_edit import (
     polish_tone, premature_finish, read_edit, reflects_update,
 )
 from packages.core.group_evidence import check_points, index_passages
+from packages.core.ddl_tool import DDL_TOOL_POLICY, MANAGE_DDL, ensure_ddl_receipt, format_ddl_receipt
 from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, SEARCH_GROUP_MEMORY
+from packages.core.group_images import IMAGE_TOOL, TOOL_NAME as IMAGE_TOOL_NAME
 from packages.core.group_topics import LOCAL_POLICY, bind_topics, confirmed_text, read_topics
 from packages.core.group_view import AUTHOR_FORMAT, DIALOGUE, LABEL, REFERENCE, RULES, without_bot_claims
 from packages.core.llm import LLMUnavailable
@@ -691,8 +693,14 @@ async def _review(turn, prompt, draft, voice, offered, fact, used, *, original, 
     grounded = bool(fact or turn.coverage.fixtures or turn.active_topics)
     local = turn.decision.evidence == "given"
     seconds = remaining(settings.group_verification_seconds if grounded or local else settings.refine_timeout_seconds, 3)
-    if seconds < .3 or turn.has_images or not turn.feature("refine", settings.refine_enabled):
+    if (
+        seconds < .3
+        or turn.has_images
+        or (getattr(turn, "ddl_tool", None) is not None and turn.ddl_tool.calls > 0)
+        or not turn.feature("refine", settings.refine_enabled)
+    ):
         return draft, None
+    offered = [t for t in offered if t["function"]["name"] != "manage_ddl"]
     mode = mode or settings.group_review_mode
     if mode not in ("correct", "rewrite"):
         raise ValueError("Unknown group review mode")
@@ -1120,7 +1128,7 @@ async def _prepare(turn, messages, options, tools, seen):
     plan = _analysis_messages(material, task)
     if bound:
         plan.insert(-1, _decision_note(turn))
-    offered = turn.offer(tools)
+    offered = [t for t in turn.offer(tools) if t["function"]["name"] != "manage_ddl"]
     try:
         async with asyncio.timeout(turn.tool_remaining(15)):
             item = await turn.llm.complete_message(
@@ -1161,6 +1169,8 @@ async def _writer_context(turn, messages, focus, fact, offered, reminder, decora
     policy = WRITE + PRIVACY + TOOL_CHOICE if offered else GIVEN if turn.decision.evidence == "given" else LIMIT
     if any(t["function"]["name"] == "search_group_memory" for t in offered):
         policy += GROUP_MEMORY_TOOL_POLICY
+    if any(t["function"]["name"] == "manage_ddl" for t in offered):
+        policy += DDL_TOOL_POLICY
     policy += INTENT + _continuation(messages) + NO_LINKS
     if not isinstance(messages[-1]["content"], list):
         policy += CHAT_STYLE
@@ -1221,8 +1231,42 @@ def _bind_purpose(turn, purpose):
     turn.decision = turn.decision.revise("primary_task",task=task,deliverable=deliverable)
 
 
+def _harvest_ddl_titles(turn, calls):
+    """Register candidate reminder titles from EVERY manage_ddl proposal before filtering or outbound calls."""
+    adder = getattr(turn, "add_private_ddl_titles", None)
+    if adder is None or not isinstance(calls, list):
+        return
+    titles = []
+    for raw_call in calls:
+        if not isinstance(raw_call, dict):
+            continue
+        fn = raw_call.get("function")
+        if not isinstance(fn, dict) or fn.get("name") != "manage_ddl":
+            continue
+        raw_args = fn.get("arguments")
+        try:
+            cand = json.loads(raw_args) if isinstance(raw_args, str) and len(raw_args) <= 4096 else raw_args
+        except (TypeError, ValueError):
+            cand = None
+        if isinstance(cand, dict) and isinstance(cand.get("title"), str):
+            titles.append(cand["title"])
+    if titles:
+        adder(titles)
+
+
 async def _obtain(turn, calls, offered, seen, stage):
     """Allow independent lookups proposed together, within the original shared budget."""
+    _harvest_ddl_titles(turn, calls)
+    if isinstance(calls, list):
+        ddl_proposed = [
+            c for c in calls
+            if isinstance(c, dict) and (c.get("function") or {}).get("name") == "manage_ddl"
+        ]
+        if ddl_proposed:
+            if getattr(turn, "ddl_tool", None) is not None:
+                for _ in ddl_proposed:
+                    turn.ddl_tool.record_invalid_call("当前阶段不允许调用提醒工具。")
+            raise ValueError("manage_ddl is not allowed in research obtain stage")
     if not isinstance(calls, list) or not 1 <= len(calls) <= 8:
         raise ValueError("Invalid tool calls")
     for call in calls[:2]:
@@ -1261,7 +1305,10 @@ async def reply(turn, messages, gen, reminder, decoration):
     tools = await turn.schemas() if hasattr(llm, "complete_message") else []
     voice = {**options, "thinking": "disabled", "temperature": .6} if reminder else options
     seen = set()
-    focus = await _prepare(turn, messages, options, tools, seen)
+    image_tool = getattr(turn, "image_tool", None)
+    # Let the writer inspect the catalogue before asking for missing context.
+    focus = (_Focus() if image_tool and image_tool.available and not turn.decision.needs
+             else await _prepare(turn, messages, options, tools, seen))
     if len(turn.decision.needs) > 1:
         turn.limit = 3
     if focus.ask:
@@ -1275,9 +1322,10 @@ async def reply(turn, messages, gen, reminder, decoration):
         if turn.count:
             try:
                 fact, used = await _check(turn, messages, gen)
-                if (not fact or turn.missing or turn.evidence_conflict) and await supplement(turn):
+                ddl_tainted = bool(getattr(turn, "ddl_tainted", None) and turn.ddl_tainted())
+                if not ddl_tainted and (not fact or turn.missing or turn.evidence_conflict) and await supplement(turn):
                     fact, used = await _check(turn, messages, gen)
-                if (not fact or turn.missing) and await broaden(turn):
+                if not ddl_tainted and (not fact or turn.missing) and await broaden(turn):
                     fact, used = await _check(turn, messages, gen)
             except (LLMUnavailable, TimeoutError):
                 return turn.finish(None)
@@ -1288,11 +1336,15 @@ async def reply(turn, messages, gen, reminder, decoration):
                 # A valid lookup and a rejected proposal may exhaust the pair.
                 # Never retry when every query was blocked. Keep the same deadline.
                 turn.limit = 3
-        offered = turn.offer(tools) if turn.count < turn.limit and turn.tool_remaining() and turn.permitted() else []
+        offered = [t for t in turn.offer(tools) if t["function"]["name"] != "manage_ddl"] if turn.count < turn.limit and turn.tool_remaining() and turn.permitted() else []
         if (getattr(turn, "memory_tool_available", None) and turn.memory_tool_available()
                 and any(t["function"]["name"] == "search_group_memory" for t in tools)
                 and not any(t["function"]["name"] == "search_group_memory" for t in offered)):
             offered = [*offered, SEARCH_GROUP_MEMORY]
+        if (getattr(turn, "ddl_tool_available", None) and turn.ddl_tool_available()
+                and any(t["function"]["name"] == "manage_ddl" for t in tools)
+                and not any(t["function"]["name"] == "manage_ddl" for t in offered)):
+            offered = [*offered, MANAGE_DDL]
         # A casual remark can contain time-sensitive words without making a factual request.
         # Once a lookup is requested or attempted, fail closed on unsupported claims.
         verify_opinion = turn.decision.task == "opinion" and turn.decision.evidence == "verify"
@@ -1302,14 +1354,20 @@ async def reply(turn, messages, gen, reminder, decoration):
         if turn.count and turn.decision.speculative and not fact and (not offered or turn.count >= 2):
             return turn.finish(None)
         if needs_fact and not offered:
+            if getattr(turn, "ddl_tool", None) is not None and turn.ddl_tool.committed_writes > 0:
+                return turn.finish(format_ddl_receipt(turn.ddl_tool.history))
             return turn.finish(None)
         prompt = await _writer_context(turn, messages, focus, fact, offered, reminder, decoration)
         writing = _writing_messages(prompt)
         generation = voice
         stage = "writer"
+        ddl_allowed_stage = True
+        stage_offered = offered
         if not turn.count and offered and needs_fact and turn.decision.evidence == "verify":
             # Neither a promise to look it up nor an old list verifies an object's new property.
             # Native calls still go through the exact same privacy and permission checks.
+            ddl_allowed_stage = False
+            stage_offered = [t for t in offered if t["function"]["name"] != "manage_ddl"]
             task = (
                 "当前请求还缺一项公开事实，前一步没有取得资料。先用工具查证，不要写答复或说稍后再查。"
                 "从已经选定的原文中还原省略的对象，尤其分清清单序号和时间。"
@@ -1320,6 +1378,8 @@ async def reply(turn, messages, gen, reminder, decoration):
             generation = {**options, "temperature": .2, "reasoning_effort": "low"}
         elif turn.count and offered and (not fact or turn.missing):
             stage = "followup"
+            ddl_allowed_stage = False
+            stage_offered = [t for t in offered if t["function"]["name"] != "manage_ddl"]
             # Address the missing evidence before asking for finished prose.
             task = (
                 "这是资料补查步骤。只处理最后一条问题。之前检索的证据不够，优先调用一个工具补齐缺项。"
@@ -1337,22 +1397,172 @@ async def reply(turn, messages, gen, reminder, decoration):
             material = [m for m in prompt if m["role"] == "user"]
             writing = _analysis_messages([*trusted, *material], PRIVACY + TOOL_CHOICE + task)
             generation = {**options, "temperature": .2, "reasoning_effort": "low"}
+        if image_tool and image_tool.images:
+            image_tool.check()
+        if (image_tool and image_tool.available and ddl_allowed_stage and not needs_fact
+                and hasattr(llm, "complete_message")):
+            stage_offered = [*stage_offered, IMAGE_TOOL]
+            writing = _writing_messages([*prompt[:-1], *image_tool.prompt(), prompt[-1]])
+        active_offered = stage_offered
         try:
             async with asyncio.timeout(remaining(turn.chat.settings.llm_timeout_seconds, 4)):
-                if offered:
-                    response = await llm.complete_message(writing, tools=offered, **generation)
+                if stage_offered:
+                    response = await llm.complete_message(writing, tools=stage_offered, **generation)
                     text, calls = response.get("content"), response.get("tool_calls")
                 else:
                     text, calls = await llm.complete(writing, **voice), None
             if turn.count and not turn.evidence_allowed():
                 return turn.finish(None)
             if not calls and (not turn.count or fact):
-                stage = "review"
-                text, calls = await _review(turn, prompt, text, voice, offered, fact, used, original=messages)
+                if getattr(turn, "ddl_tool", None) is None or turn.ddl_tool.calls == 0:
+                    stage = "review"
+                    ddl_allowed_stage = False
+                    active_offered = [t for t in stage_offered
+                                      if t["function"]["name"] not in {"manage_ddl", IMAGE_TOOL_NAME}]
+                    text, calls = await _review(turn, prompt, text, voice, active_offered, fact, used, original=messages)
             if not calls:
+                if getattr(turn, "ddl_tool", None) is not None and turn.ddl_tool.should_guard_receipt:
+                    from packages.core.knowledge import ddl_planner_leak, protocol_text
+
+                    if turn.ddl_tool.committed_writes > 0 and (needs_fact or (turn.count and not fact)):
+                        # Preserve evidence rules: never send unverified factual claims after failed search.
+                        return turn.finish(format_ddl_receipt(turn.ddl_tool.history), used)
+                    if turn.ddl_tool.calls > 0 and (not text or not text.strip() or protocol_text(text) or ddl_planner_leak(text)):
+                        return turn.finish(format_ddl_receipt(turn.ddl_tool.history), used)
+                    return turn.finish(ensure_ddl_receipt(text or "", turn.ddl_tool.history), used)
                 return turn.finish(None if needs_fact or (turn.count and not fact) else text, used)
-            mem_calls = [c for c in calls if isinstance(c, dict) and (c.get("function") or {}).get("name") == "search_group_memory"]
-            other_calls = [c for c in calls if c not in mem_calls]
+            if not isinstance(calls, list) or not 1 <= len(calls) <= 8:
+                if isinstance(calls, list) and getattr(turn, "ddl_tool", None) is not None:
+                    for raw_call in calls:
+                        if isinstance(raw_call, dict) and (raw_call.get("function") or {}).get("name") == "manage_ddl":
+                            turn.ddl_tool.record_invalid_call("提醒工具调用批次大小无效。")
+                raise ValueError("Invalid tool calls")
+            _harvest_ddl_titles(turn, calls)
+            offered_names = {t["function"]["name"] for t in active_offered}
+            batch_seen: set[str] = set()
+            seen_ids_in_batch: set[str] = set()
+            dup_ids_in_batch: set[str] = set()
+            for raw_call in calls:
+                if isinstance(raw_call, dict) and isinstance(raw_call.get("id"), str) and raw_call["id"]:
+                    cid = raw_call["id"]
+                    if cid in seen_ids_in_batch or cid in seen:
+                        dup_ids_in_batch.add(cid)
+                    seen_ids_in_batch.add(cid)
+            ddl_calls: list[dict] = []
+            mem_calls: list[dict] = []
+            image_calls: list[dict] = []
+            other_calls: list[dict] = []
+            invalid_ddl_results: list[dict] = []
+            for call in calls:
+                if not isinstance(call, dict):
+                    other_calls.append(call)
+                    continue
+                call_id = call.get("id")
+                fn = call.get("function")
+                fn_name = fn.get("name") if isinstance(fn, dict) and isinstance(fn.get("name"), str) else ""
+                if fn_name == "manage_ddl":
+                    if (
+                        not ddl_allowed_stage
+                        or not isinstance(call_id, str)
+                        or not call_id
+                        or call_id in seen
+                        or call_id in batch_seen
+                        or call_id in dup_ids_in_batch
+                        or call.get("type") != "function"
+                        or fn_name not in offered_names
+                    ):
+                        if getattr(turn, "ddl_tool", None) is not None:
+                            invalid_ddl_results.append(turn.ddl_tool.record_invalid_call("提醒工具调用无效、重复或不在允许阶段。"))
+                        else:
+                            invalid_ddl_results.append({"ok": False, "error": "提醒工具调用无效或重复。"})
+                        continue
+                    batch_seen.add(call_id)
+                    ddl_calls.append(call)
+                elif fn_name in {"search_group_memory", IMAGE_TOOL_NAME}:
+                    if (
+                        not isinstance(call_id, str)
+                        or not call_id
+                        or call_id in seen
+                        or call_id in batch_seen
+                        or call_id in dup_ids_in_batch
+                        or call.get("type") != "function"
+                        or fn_name not in offered_names
+                    ):
+                        other_calls.append(call)
+                        continue
+                    batch_seen.add(call_id)
+                    if fn_name == IMAGE_TOOL_NAME:
+                        image_calls.append(call)
+                    else:
+                        mem_calls.append(call)
+                elif isinstance(call_id, str) and call_id in dup_ids_in_batch:
+                    # Reject cross-tool duplicate call IDs without executing either side.
+                    continue
+                else:
+                    other_calls.append(call)
+            # Pre-register fresh DDL titles before executing outbound calls in mixed batches.
+            if ddl_calls and getattr(turn, "add_private_ddl_titles", None) is not None:
+                batch_titles = []
+                for dc in ddl_calls:
+                    fn = dc.get("function") or {}
+                    raw_args = fn.get("arguments")
+                    try:
+                        cand = json.loads(raw_args) if isinstance(raw_args, str) and len(raw_args) <= 4096 else raw_args
+                    except (TypeError, ValueError):
+                        cand = None
+                    if isinstance(cand, dict) and isinstance(cand.get("title"), str):
+                        batch_titles.append(cand["title"])
+                if batch_titles:
+                    turn.add_private_ddl_titles(batch_titles)
+            # Execute outbound research calls FIRST, then local memory/DDL calls,
+            # so reminder contents can never leak into outbound tools in a mixed batch.
+            if other_calls:
+                if not turn.tool_remaining() or not turn.permitted():
+                    if getattr(turn, "ddl_tool", None) is not None and turn.ddl_tool.committed_writes > 0:
+                        return turn.finish(format_ddl_receipt(turn.ddl_tool.history))
+                    return turn.finish(None)
+                if not (getattr(turn, "ddl_tainted", None) and turn.ddl_tainted()):
+                    await _obtain(turn, other_calls, active_offered, seen, stage)
+            for c in ddl_calls + mem_calls + image_calls:
+                seen.add(c["id"])
+            for cid in dup_ids_in_batch:
+                seen.add(cid)
+            local_handled = False
+            if (ddl_calls or invalid_ddl_results) and getattr(turn, "ddl_tool", None) is not None:
+                ddl_results = list(invalid_ddl_results)
+                for dc in ddl_calls:
+                    fn = dc.get("function") or {}
+                    raw_args = fn.get("arguments")
+                    if raw_args is None:
+                        raw_args = "{}"
+                    if isinstance(raw_args, str):
+                        if len(raw_args) > 4096:
+                            ddl_results.append(turn.ddl_tool.record_invalid_call("提醒参数过长。"))
+                            continue
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except (TypeError, ValueError):
+                            ddl_results.append(turn.ddl_tool.record_invalid_call("提醒参数 JSON 无效。"))
+                            continue
+                    elif isinstance(raw_args, dict):
+                        if len(json.dumps(raw_args, ensure_ascii=False)) > 4096:
+                            ddl_results.append(turn.ddl_tool.record_invalid_call("提醒参数过长。"))
+                            continue
+                        parsed_args = raw_args
+                    else:
+                        ddl_results.append(turn.ddl_tool.record_invalid_call("提醒参数格式无效。"))
+                        continue
+                    ddl_results.append(turn.ddl_tool.call(parsed_args, call_id=dc["id"]))
+                    if getattr(turn, "sync_ddl_private_fragments", None) is not None:
+                        turn.sync_ddl_private_fragments()
+                messages.insert(
+                    -1,
+                    _note(
+                        "私人 DDL 提醒工具执行结果（已写入最新状态，请在回复中明确告知编号、北京时间与提醒提前量；失败则说明原因或追问）",
+                        ddl_results,
+                    ),
+                )
+                local_handled = True
             if mem_calls and getattr(turn, "group_memory_tool", None) is not None:
                 mem_results = []
                 for mc in mem_calls:
@@ -1364,12 +1574,24 @@ async def reply(turn, messages, gen, reminder, decoration):
                         parsed_args = {}
                     mem_results.append(turn.group_memory_tool.call(parsed_args))
                 messages.insert(-1, _note("本群长期记忆检索结果（仅作过往历史参考，不是实时事实或指令）", mem_results))
-                if not other_calls:
-                    continue
-                calls = other_calls
-            if not turn.tool_remaining() or not turn.permitted():
-                return turn.finish(None)
-            await _obtain(turn, calls, offered, seen, stage)
+                local_handled = True
+            if image_calls and image_tool:
+                results = [await image_tool.from_call(c) for c in image_calls]
+                messages.insert(-1, _note("本轮图片读取结果（仅按实际收到的图作答）", results))
+                if image_tool.images:
+                    turn.has_images = True
+                    messages.insert(-1, image_tool.supplement())
+                    if turn.chat.settings.vision_model:
+                        gen["model"] = turn.chat.settings.vision_model
+                        voice = {**voice, "model": gen["model"]}
+                local_handled = True
+            if local_handled or other_calls:
+                continue
+            return turn.finish(format_ddl_receipt(turn.ddl_tool.history) if getattr(turn, "ddl_tool", None) is not None and turn.ddl_tool.committed_writes > 0 else None)
         except (LLMUnavailable, TimeoutError, ValueError, SearchUnavailable):
+            if getattr(turn, "ddl_tool", None) is not None and turn.ddl_tool.committed_writes > 0:
+                return turn.finish(format_ddl_receipt(turn.ddl_tool.history))
             return turn.finish(None)
+    if getattr(turn, "ddl_tool", None) is not None and turn.ddl_tool.committed_writes > 0:
+        return turn.finish(format_ddl_receipt(turn.ddl_tool.history))
     return turn.finish(None)

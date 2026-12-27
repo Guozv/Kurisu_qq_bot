@@ -94,6 +94,10 @@ def without_member(summary, history, member):
         owner = _assistant_speaker(message, previous) if message.get("role") == "assistant" else current
         previous = current
         if not owner or owner["speaker_id"] != member:
+            # Implicit lookups belong to the source member. Explicitly shared
+            # quotes still belong to the quoting turn and have no image_sources.
+            if any(p.get("speaker_id") == member for p in message.get("image_sources", ())):
+                message = {k: v for k, v in message.items() if k not in {"image_ids", "image_sources"}}
             keep.append(message)
     return summary, keep
 

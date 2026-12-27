@@ -17,6 +17,7 @@ from packages.core.autoreply import (
 )
 from packages.core.chat_backend import ChatBackendStore
 from packages.core.group_profiles import GroupProfileStore
+from packages.core.hybrid_state import HybridStore, validate_changes
 from packages.core.profile_memory import ProfileError, number, packed, state
 from packages.core.sticker_notes import StickerNotes
 from packages.core.url_auto_summary import (
@@ -36,6 +37,10 @@ CREATE TABLE IF NOT EXISTS admin_artifacts (
 OPERATIONS = {
     "ui.refresh": ({"kind"}, {"group", "force"}, False),
     "ui.group.access": ({"group", "enabled"}, set(), True),
+    "ui.group.hybrid": ({"group", "changes"}, set(), False),
+    "ui.hybrid.enabled": ({"enabled"}, set(), False),
+    "ui.hybrid.check": ({"kind"}, set(), False),
+    "ui.hybrid.resume": (set(), set(), False),
     "ui.group.backend": ({"group", "backend"}, set(), False),
     "ui.group.autoreply": ({"group", "changes"}, set(), False),
     "ui.group.url_auto_summary": ({"group", "changes"}, set(), False),
@@ -89,6 +94,14 @@ def validate_operation(action, params, confirmed=False):
         raise ProfileError("操作参数不完整或含未知字段。")
     if action == "ui.group.access" and params.get("enabled") is True:
         danger = False
+    if action == "ui.group.hybrid":
+        try:
+            validate_changes(params["changes"])
+        except ValueError as exc:
+            raise ProfileError(str(exc)) from None
+        danger = params["changes"].get("mode") == "hybrid"
+    if action == "ui.hybrid.check" and params["kind"] not in ("models", "inference"):
+        raise ProfileError("请选择连接测试或推理测试。")
     if danger and confirmed is not True:
         raise ProfileError("请确认当前对象及操作影响。", 409)
     for key in ("group", "user", "task", "reminder", "sticker"):
@@ -140,6 +153,7 @@ class WorkspaceStore:
         self.profiles = GroupProfileStore(settings, db)
         self.auto = AutoReplyStore(settings, db)
         self.url_auto = UrlAutoSummaryStore(settings, db)
+        self.hybrid = HybridStore(settings, db, clock=clock)
         self.backends = ChatBackendStore(settings, db)
         self.stickers = StickerNotes(settings, db)
         db.execute_script(SCHEMA)
@@ -237,6 +251,8 @@ class WorkspaceStore:
                 "global": self.backends.default(),
             },
             "autoreply": self.auto.config(gid),
+            "hybrid": self.hybrid.view(gid),
+            "group_image_stats": self.db.get_state("group_image_stats", f"{self.bot}:group:{gid}", {}),
             "url_auto_summary": self.url_auto.config(gid),
             "url_auto_summary_stats": self.url_auto.stats(gid),
             "profiles": {
@@ -606,6 +622,7 @@ class WorkspaceStore:
                 "private": self.backends.private_override() or "default",
                 "private_effective": self.backends.private_override() or self.backends.default(),
             },
+            "hybrid": self.hybrid.view(),
             "models": self.cache("models"),
             "web": web,
             "blacklist": blocks,
@@ -789,7 +806,28 @@ async def execute(app, action, params, operation_id):
         return {"message": message, "data": {"group_id": str(gid), "allowed": gid in app.groups}}
     if action.startswith("ui.group.") or action.startswith("ui.member.") or action.startswith("ui.cs."):
         store.require_group(gid)
-    if action == "ui.group.backend":
+    if action == "ui.hybrid.enabled":
+        if params["enabled"] and not app.settings.hybrid_enabled:
+            raise ProfileError("请先在 qqbot 服务配置 HYBRID_ENABLED。")
+        app.hybrid.store.set_enabled(params["enabled"])
+        app.hybrid.flush()
+        return {"message": "已启用分流，只有选用混合模式的群会生效。" if params["enabled"]
+                else "已停用全部分流，各群设置保留。", "data": {}}
+    if action == "ui.hybrid.resume":
+        app.hybrid.resume()
+        return {"message": "已清除暂停状态，原有开关保持不变。", "data": {}}
+    if action == "ui.hybrid.check":
+        if params["kind"] not in ("models", "inference"):
+            raise ProfileError("测试类型无效。")
+        reason = await app.hybrid.probe(inference=params["kind"] == "inference")
+        return {"message": "测试未通过，请检查配置或稍后重试。" if reason else "模型测试通过。",
+                "data": {"reason": reason}, "outcome": "failed" if reason else "done"}
+    if action == "ui.group.hybrid":
+        try:
+            app.hybrid.store.update(gid, params["changes"])
+        except ValueError as exc:
+            raise ProfileError(str(exc)) from None
+    elif action == "ui.group.backend":
         backend = params["backend"]
         if backend not in {"gpt", "deepseek", "default"}:
             raise ProfileError("聊天后端无效。")

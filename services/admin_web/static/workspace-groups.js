@@ -12,13 +12,37 @@ window.KurisuGroupWorkspace=(()=>{
     else if(route.tab==='stickers')await window.KurisuGlobalWorkspace.stickers(gid,root,token);
     else settings(data,gid,root);
   }
+  function imageStats(parent, stats = {}) {
+    const panel = U.node('details', undefined, 'image-stats');
+    panel.append(U.node('summary', '近期群图读取统计'));
+    const metrics = U.node('dl', undefined, 'image-metrics');
+    const rate = (value, total) => total ? ((value || 0) * 100 / total).toFixed(1) + '%' : '—';
+    const items = [
+      ['工具调用', stats.calls || 0],
+      ['工具成功率', rate(stats.successes, stats.calls)],
+      ['送入模型', (stats.sent || 0) + ' 张'],
+      ['未能读取', (stats.failed || 0) + ' 张'],
+      ['缓存命中率', rate(stats.cache_hits, stats.requested)],
+      ['平均取图耗时', stats.batches ? Math.round(stats.elapsed_ms / stats.batches) + ' ms' : '—'],
+    ];
+    for (const [label, value] of items) {
+      const item = U.node('div');
+      item.append(U.node('dt', label), U.node('dd', String(value)));
+      metrics.append(item);
+    }
+    panel.append(metrics, U.node('p', '累计统计本群历史图片。工具成功表示至少取回一张。张数和耗时也包含明确指定的历史图。', 'muted'));
+    parent.append(panel);
+  }
   function settings(data,gid,root){
     const scope=U.node('p','以下设置只作用于 '+data.group.name+'。全局总开关关闭时，本群设置会保留。','scope-notice');root.append(scope);
     const chat=U.card('聊天后端');
     chat.append(U.segments('本群使用', [['default','跟随全局'],['deepseek','DeepSeek'],['gpt','GPT']],data.backend.override,
       value=>U.job('ui.group.backend',{group:gid,backend:value},{label:'切换本群后端'}),
       '当前生效：'+(data.backend.effective==='gpt'?'GPT':'DeepSeek')+'；GPT 的具体模型由全局设置统一管理。'));
-    chat.append(U.link('查看全局模型','#global/models','control-link'));root.append(chat);
+    chat.append(U.link('查看全局模型','#global/models','control-link'));
+    imageStats(chat, data.group_image_stats);
+    root.append(chat);
+    window.KurisuHybrid.render(root, data.hybrid, gid);
     const auto=U.card('自动接话');
     auto.append(U.toggle('允许本群主动接话',data.autoreply.enabled,value=>U.job('ui.group.autoreply',{group:gid,changes:{enabled:value}},{label:'更新自动接话'}),
       !data.flags.chat?'全局聊天已关闭，当前不会接话。':!data.flags.autoreply?'全局自动接话已关闭，本群设置暂不生效。':'关闭后仍可通过 @ 机器人进行正常对话。'));
@@ -27,7 +51,7 @@ window.KurisuGroupWorkspace=(()=>{
     auto.append(U.stepper('接话判断间隔',data.autoreply.check_interval,data.limits.check_interval,value=>U.job('ui.group.autoreply',{group:gid,changes:{check_interval:value}},{label:'更新判断间隔'})));root.append(auto);
     const urlCfg=data.url_auto_summary||{enabled:false,cooldown:30,include_share_cards:true,blocked_domains:[]};
     const urlStats=data.url_auto_summary_stats||{};
-    const urlCard=U.card('群内链接自动概括（DeepSeek）','独立于自动接话开关，仅使用 DeepSeek 解析公开网页并引用回复标题、概括与标签；失败/重复/冷却均静默跳过。');
+    const urlCard=U.card('群内链接自动概括','独立于自动接话。默认使用 DeepSeek，混合模式可先用 Qwen 概括。失败、重复或冷却时静默跳过。');
     urlCard.append(U.toggle('开启本群链接自动概括',urlCfg.enabled,value=>U.job('ui.group.url_auto_summary',{group:gid,changes:{enabled:value}},{label:'更新链接自动概括'}),
       !data.flags.linkreader?'全局链接阅读已关闭，当前不会解析。':!data.flags.url_auto_summary?'全局链接自动概括已关闭，本群设置暂不生效。':'纯链接解析失败、重复或冷却时静默结束，不会转交 GPT。'));
     urlCard.append(U.toggle('同时解析 QQ 分享卡片链接',urlCfg.include_share_cards,value=>U.job('ui.group.url_auto_summary',{group:gid,changes:{include_share_cards:value}},{label:'更新卡片解析开关'})));

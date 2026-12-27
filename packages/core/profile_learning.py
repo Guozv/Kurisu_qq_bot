@@ -7,6 +7,7 @@ import uuid
 from contextlib import closing
 
 from packages.core.group_context import suspect_summary
+from packages.core.hybrid import LocalCall, Revoked, auxiliary, json_object
 from packages.core.memory_privacy import redact_list, redact_private_links, redact_privacy, safe_display_name
 from packages.core.profile_memory import MAX_HISTORY_SUMMARY_LEN, _normalize_history, packed
 from packages.core.qq_commands import split_command
@@ -171,12 +172,7 @@ class ProfileLearner:
                 for f in current[uid_str]
             ]
 
-        try:
-            async with asyncio.timeout(45):
-                result=await self.llm.complete([{"role":"system","content":PROMPT},
-                    {"role":"user","content":packed({"messages":messages,"base":sanitized_bases,"current":sanitized_current})}],
-                    max_tokens=3500,temperature=.1,thinking="disabled")
-            data=json.loads(result.strip().removeprefix("```json").removesuffix("```"))
+        def parse(data, evidence_map=None):
             items=data.get("items")
             if not isinstance(items,list) or len(items)>20:
                 raise ValueError("invalid_items")
@@ -185,6 +181,12 @@ class ProfileLearner:
             for item in items:
                 if not isinstance(item,dict):
                     raise ValueError("unknown_member")
+                if evidence_map is not None and (
+                    not isinstance(item.get("topic"), str) or not item["topic"].strip()
+                    or item.get("kind") not in {"fact", "observation", "recent", "joke"}
+                    or suspect_summary(str(item.get("text", ""))) or suspect_summary(item["topic"])
+                ):
+                    raise ValueError("invalid local fact")
                 temp_id=item.get("user_id")
                 if not isinstance(temp_id,str) or temp_id not in alias_to_uid:
                     raise ValueError("unknown_member")
@@ -194,7 +196,13 @@ class ProfileLearner:
                     raise ValueError("missing_evidence")
                 verified=[]
                 for entry in evidence:
-                    row=by_id.get(entry.get("message_id")) if isinstance(entry,dict) else None
+                    if evidence_map is not None:
+                        origin = evidence_map[entry["message_id"]]
+                        if entry.get("quote") not in origin["text"]:
+                            raise ValueError("unsupported_evidence")
+                        row = by_id[origin["original_id"]]
+                    else:
+                        row=by_id.get(entry.get("message_id")) if isinstance(entry,dict) else None
                     quote=entry.get("quote") if isinstance(entry,dict) else None
                     src_text=redacted_texts.get(row["message_id"],"") if row else ""
                     if not row or int(row["uid"])!=uid or not isinstance(quote,str) or not 2<=len(quote)<=180 or quote not in src_text:
@@ -216,6 +224,42 @@ class ProfileLearner:
                 fact=m._fact(sanitized_item,source="auto")
                 fact["evidence"]=verified
                 proposals.append((uid,fact))
+            return proposals
+
+        async def original_call():
+            result = await self.llm.complete([{"role":"system","content":PROMPT},
+                {"role":"user","content":packed({"messages":messages,"base":sanitized_bases,"current":sanitized_current})}],
+                max_tokens=3500,temperature=.1,thinking="disabled")
+            return parse(json_object(result))
+
+        def prepare(privacy):
+            # Never forward the manual profile, aliases, original IDs, or evidence metadata.
+            for row in rows:
+                privacy.add(row["uid"], row["name"])
+            sources, projected = {}, []
+            for idx, msg in enumerate(messages, 1):
+                mid = f"msg_{idx}"
+                body = privacy.required(msg["text"])
+                projected.append({"message_id": mid, "user_id": msg["user_id"], "text": body})
+                sources[mid] = {"original_id": msg["message_id"], "text": body}
+            topics = {alias: [{"topic": privacy.text(f["topic"], 80), "kind": f["kind"]}
+                               for f in facts if f["source"] == "auto" and f["status"] == "active"
+                               and not f["pinned"]][:20] for alias, facts in sanitized_current.items()}
+            return LocalCall(PROMPT, {"messages": projected, "current": topics}, 3500,
+                             lambda raw: parse(json_object(raw), sources))
+
+        def current_batch():
+            with closing(self.db.connect()) as conn:
+                job = conn.execute("SELECT lease FROM profile_jobs WHERE bot=? AND gid=?", (m.bot, gid)).fetchone()
+                return (job and job[0] == lease and m._doc(conn,gid,0)["epoch"] == rows[0]["group_epoch"]
+                        and all(m.learning(conn,gid,int(uid)) and
+                                m._doc(conn,gid,int(uid))["revision"] == doc["revision"]
+                                for uid,doc in documents.items()))
+
+        try:
+            async with asyncio.timeout(45):
+                proposals = await auxiliary(getattr(self, "hybrid", None), gid, "learning",
+                                            original_call, prepare, current_batch)
         except Exception as exc:
             with self.db.transaction() as conn:
                 conn.execute("UPDATE profile_jobs SET lease_until=0,error=? WHERE bot=? AND gid=? AND lease=?",
@@ -315,6 +359,49 @@ class ProfileLearner:
                     (m.bot,gid,uid,now,now+backoff,failures,error[:80]),
                 )
 
+    async def _summarize_history(self, gid, uid, doc, group_epoch, payload, known_ids):
+        def parse(raw):
+            parsed = json_object(raw)
+            if not isinstance(parsed,dict) or "summary" not in parsed:
+                raise ValueError("invalid_history_summary_payload")
+            raw_summary=parsed["summary"]
+            if not isinstance(raw_summary,str):
+                raise ValueError("invalid_history_summary_type")
+            if raw_summary and suspect_summary(raw_summary):
+                raise ValueError("suspect_history_summary")
+            summary=redact_privacy(raw_summary,known_ids=known_ids,limit=MAX_HISTORY_SUMMARY_LEN)
+            if not summary:
+                raise ValueError("empty_history_summary")
+            return summary
+
+        async def original_call():
+            return parse(await self.llm.complete(
+                [{"role":"system","content":HISTORY_COMPACT_PROMPT},
+                 {"role":"user","content":packed(payload)}],
+                max_tokens=800,temperature=0.1,thinking="disabled",
+            ))
+
+        def prepare(privacy):
+            privacy.add(uid)
+            clean = {
+                "existing_summary": privacy.text(payload["existing_summary"], MAX_HISTORY_SUMMARY_LEN),
+                "pending_items": [{"topic": privacy.text(item["topic"], 80),
+                                   "text": privacy.required(item["text"], 240),
+                                   "kind": item["kind"]} for item in payload["pending_items"]],
+                "active_topics": [privacy.text(f["topic"], 80) for f in doc["facts"]
+                                  if f["status"] == "active" and f["source"] == "auto" and not f["pinned"]][:60],
+            }
+            return LocalCall(HISTORY_COMPACT_PROMPT, clean, 800, parse)
+
+        def current():
+            m = self.memory
+            with closing(self.db.connect()) as conn:
+                return (m.learning(conn, gid, uid) and m._doc(conn,gid,0)["epoch"] == group_epoch
+                        and m._doc(conn,gid,uid)["revision"] == doc["revision"])
+
+        async with asyncio.timeout(30):
+            return await auxiliary(getattr(self, "hybrid", None), gid, "history", original_call, prepare, current)
+
     async def _compact_histories(self):
         m=self.memory
         now=self.clock()
@@ -375,24 +462,9 @@ class ProfileLearner:
             }
             attempt_at=self.clock()
             try:
-                async with asyncio.timeout(30):
-                    raw=await self.llm.complete(
-                        [{"role":"system","content":HISTORY_COMPACT_PROMPT},
-                         {"role":"user","content":packed(payload)}],
-                        max_tokens=800,temperature=0.1,thinking="disabled",
-                    )
-                text_raw=raw.strip().removeprefix("```json").removesuffix("```").strip()
-                parsed=json.loads(text_raw)
-                if not isinstance(parsed,dict) or "summary" not in parsed:
-                    raise ValueError("invalid_history_summary_payload")
-                raw_summary=parsed["summary"]
-                if not isinstance(raw_summary,str):
-                    raise ValueError("invalid_history_summary_type")
-                if raw_summary and suspect_summary(raw_summary):
-                    raise ValueError("suspect_history_summary")
-                summary=redact_privacy(raw_summary,known_ids=known_ids,limit=MAX_HISTORY_SUMMARY_LEN)
-                if not summary:
-                    raise ValueError("empty_history_summary")
+                summary = await self._summarize_history(gid, uid, original, group_epoch, payload, known_ids)
+            except Revoked:
+                continue
             except Exception as exc:
                 logger.warning("Profile history compaction failed: %s", type(exc).__name__)
                 self._record_history_job(gid,uid,now=attempt_at,ok=False,error=type(exc).__name__)

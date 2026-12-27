@@ -9,10 +9,12 @@ import time
 import uuid
 from contextlib import closing
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from packages.core.group_context import normalize_group_reply, suspect_summary
 from packages.core.group_memory_store import CATEGORY_SET, GroupMemoryStore
+from packages.core.hybrid import LocalCall, auxiliary
 from packages.core.memory_privacy import redact_list, redact_private_links, redact_privacy, safe_display_name
 from packages.core.qq_commands import split_command
 
@@ -119,9 +121,13 @@ class GroupContextArchive:
         payload: dict,
         *,
         known_ids: tuple[int, ...],
+        gid: int,
+        allowed,
+        speaker_aliases: dict[int, str],
+        speaker_names: dict[str, str],
         require_segment_summary: bool = True,
     ) -> tuple[str, str, list, bool]:
-        async with asyncio.timeout(30):
+        async def original():
             raw = await self.llm.complete(
                 [
                     {"role": "system", "content": COMPACT_PROMPT},
@@ -132,6 +138,57 @@ class GroupContextArchive:
                 temperature=0.2,
                 thinking="disabled",
             )
+            return self._parse_compaction(raw, known_ids, require_segment_summary)
+
+        def prepare(privacy):
+            privacy.ids.update(known_ids)
+            privacy.add(None, *speaker_names.values())
+            messages = [
+                {"seq": row["seq"], "speaker": speaker_aliases[row["seq"]],
+                 "text": privacy.text(row["text"], 500)}
+                for row in payload["messages"]
+            ]
+            if not any(row["text"] for row in messages):
+                raise ValueError("empty redacted segment")
+            projected = {
+                "messages": messages,
+                "extract_long_term": payload["extract_long_term"],
+                "recent_segments": [
+                    {"summary": privacy.text(seg["summary"], MAX_SEGMENT_LEN)}
+                    for seg in payload["recent_segments"]
+                ],
+            }
+
+            def decode(raw):
+                parsed = self._parse_compaction(raw, known_ids, require_segment_summary)
+                segment, rolling, entries, ignorable = parsed
+                if (entries and not payload["extract_long_term"]) or len(entries) > 3:
+                    raise ValueError("invalid memory count")
+                if not require_segment_summary and ignorable:
+                    raise ValueError("invalid synthesis")
+                for item in entries:
+                    seqs = item.get("evidence_seqs")
+                    if not isinstance(seqs, list) or not seqs or not all(
+                        type(seq) is int and seq in speaker_aliases and messages[seq-1]["text"] for seq in seqs
+                    ):
+                        raise ValueError("invalid source")
+                    who = item.get("participants", [])
+                    if not isinstance(who, list) or any(alias not in speaker_aliases.values() for alias in who):
+                        raise ValueError("unknown participant")
+                    if item.get("category") not in CATEGORY_SET:
+                        raise ValueError("invalid category")
+                    if (not isinstance(item.get("keywords", []), list)
+                            or not all(isinstance(k, str) for k in item.get("keywords", []))):
+                        raise ValueError("invalid keywords")
+                    item["participants"] = [speaker_names[a] for a in who if a in speaker_names]
+                return segment, rolling, entries, ignorable
+
+            return LocalCall(COMPACT_PROMPT, projected, 1200, decode, .2)
+
+        async with asyncio.timeout(30):
+            return await auxiliary(getattr(self, "hybrid", None), gid, "memory", original, prepare, allowed)
+
+    def _parse_compaction(self, raw, known_ids, require_segment_summary):
         text_raw = raw.strip().removeprefix("```json").removesuffix("```").strip()
         data = json.loads(text_raw)
         if not isinstance(data, dict):
@@ -535,9 +592,6 @@ class GroupContextArchive:
                 old_segments = []
             reset_at = float(group_reset["at"]) if group_reset.get("at") else 0.0
             valid_old = self._filter_segments(old_segments, now=now, reset_at=reset_at, gid=gid)
-            previous_summary = (archive["summary"] or "").strip()
-            if len(valid_old) != len(old_segments):
-                previous_summary = self._rebuild_summary(valid_old)
 
         batch_speakers: list[int] = []
         for r in usable:
@@ -590,6 +644,24 @@ class GroupContextArchive:
         # Strict TTL + MAX_SEGMENTS bound: only pass surviving segments that will stay in window.
         surviving_old = valid_old[-(MAX_SEGMENTS - 1) :] if MAX_SEGMENTS > 1 else []
         synthesis_old: list[dict] = []
+
+        def current_batch():
+            with closing(self.db.connect()) as conn:
+                row = conn.execute(
+                    "SELECT lease,epoch,version FROM group_context_archives WHERE bot=? AND gid=?",
+                    (self.bot, gid),
+                ).fetchone()
+                return (self._archive_enabled(conn) and gid in self._allowed_groups(conn)
+                        and row and row["lease"] == lease and row["epoch"] == group_epoch
+                        and row["version"] == archive_version
+                        and (not extract_ltm or (self._ltm_enabled(conn)
+                             and self.memory_store.get_epoch(gid, conn=conn) == ltm_epoch)))
+
+        routing = {
+            "gid": gid, "allowed": current_batch,
+            "speaker_aliases": {seq: anon_labels.get(uid, "机器人") for seq, uid in seq_to_uid.items()},
+            "speaker_names": {anon_labels[uid]: name for uid, name in uid_to_display_name.items()},
+        }
         try:
             if not surviving_old:
                 payload = {
@@ -598,7 +670,7 @@ class GroupContextArchive:
                     "messages": transcript,
                 }
                 segment_summary, rolling_summary, raw_ltm, _ = await self._invoke_compaction_llm(
-                    payload,
+                    payload, **routing,
                     known_ids=known_ids,
                 )
             else:
@@ -610,7 +682,7 @@ class GroupContextArchive:
                     "messages": transcript,
                 }
                 segment_summary, seg_rolling_summary, seg_raw_ltm, seg_ignorable = await self._invoke_compaction_llm(
-                    seg_payload,
+                    seg_payload, **routing,
                     known_ids=known_ids,
                 )
                 if seg_ignorable:
@@ -667,7 +739,7 @@ class GroupContextArchive:
                             "messages": transcript,
                         }
                         _, rolling_summary, raw_ltm, synth_ignorable = await self._invoke_compaction_llm(
-                            synth_payload,
+                            synth_payload, **routing,
                             known_ids=known_ids,
                             require_segment_summary=False,
                         )

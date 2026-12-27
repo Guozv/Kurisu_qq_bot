@@ -36,10 +36,15 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
         bot_qq=800,
         owner_qq=900,
         allowed_groups="101,102",
+        hybrid_enabled=True,
+        local_llm_base_url="https://local.example/v1",
+        local_llm_model="Qwen-offline",
+        local_llm_api_key="synthetic-browser-only",
         websearch_auto=False,
     )
     db = Database(settings.database_path)
     router = Router(settings, db, llm=SimpleNamespace(configured=False))
+    router.hybrid.flush()
     router.chat.profiles.import_bundle(
         {
             "groups": {
@@ -202,6 +207,15 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
                 "link", name="管理这个群"
             ).click()
             page.get_by_role("switch", name="允许本群主动接话").wait_for()
+            page.get_by_text("近期群图读取统计", exact=True).click()
+            playwright.expect(page.get_by_text("工具成功率", exact=True)).to_be_visible()
+            page.get_by_role("button", name="混合模式", exact=True).click()
+            learning = page.get_by_role("switch", name="动态画像学习", exact=True)
+            playwright.expect(learning).to_have_attribute("aria-checked", "false")
+            learning.click()
+            playwright.expect(learning).to_have_attribute("aria-checked", "true")
+            assert cache.group(102)["hybrid"]["mode"] == "original"
+            assert "synthetic-browser-only" not in page.content()
             original = cache.group(102)["autoreply"]
             toggle = page.get_by_role("switch", name="允许本群主动接话")
             wanted = toggle.get_attribute("aria-checked") != "true"
@@ -261,6 +275,12 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             assert router.bili.get(job_id)["state"] == "cancelled"
             page.get_by_role("link", name="全局管理", exact=True).click()
             page.get_by_role("link", name="模型与私聊", exact=True).click()
+            page.get_by_role("button", name="全部停用", exact=True).click()
+            master = page.get_by_role("switch", name="全局允许分流", exact=True)
+            playwright.expect(master).to_have_attribute("aria-checked", "false")
+            assert cache.group(101)["hybrid"]["mode"] == "hybrid"
+            master.click()
+            playwright.expect(master).to_have_attribute("aria-checked", "true")
             page.get_by_label('私聊与明确提问',exact=True).select_option('max')
             page.get_by_role('button',name='保存推理设置',exact=True).click()
             playwright.expect(page.get_by_label('私聊与明确提问',exact=True)).to_have_value('max')
@@ -367,7 +387,17 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             ).click()
             page.get_by_role("switch", name="允许本群主动接话").wait_for()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.locator(".image-stats summary").click()
+            page.locator(".image-metrics").wait_for()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.locator(".hybrid-stats summary").click()
+            page.locator(".hybrid-metrics").wait_for()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.screenshot(path=str(artifacts / "group-mobile.png"), full_page=True)
+            page.get_by_role("button", name="原模式", exact=True).click()
+            playwright.expect(page.get_by_role("button", name="原模式", exact=True)).to_have_attribute(
+                "aria-pressed", "true"
+            )
             page.set_viewport_size({"width": 1360, "height": 960})
             assert_readable(
                 page, [".setting-row p", ".scope-notice", ".switch-button", ".segmented button", ".button"]

@@ -71,7 +71,7 @@ def extract_media(message, *, include_market=False) -> tuple[MediaRef, ...]:
         market = kind == "mface" and include_market and data.get("type") != "flash"
         if kind not in {"image", "record"} and not market:
             continue
-        file_id = data.get("file") or (data.get("file_id") if market else "")
+        file_id = data.get("file") or (data.get("file_id") if market or (include_market and kind == "image") else "")
         url = data.get("url", "")
         file_id = file_id if isinstance(file_id, str) else ""
         url = url if isinstance(url, str) else ""

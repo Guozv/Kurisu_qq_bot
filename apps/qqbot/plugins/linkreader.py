@@ -13,7 +13,7 @@ USAGE = (
     "网页阅读支持公开链接。私聊可直接发链接，群里可用 #读链接 或 @机器人后发链接。\n"
     "例如 #读链接 https://example.org 这页在讲什么？\n"
     "省略问题时概括正文。每次读一个链接，需要登录或依赖网页脚本才能显示正文的页面可能无法读取。\n"
-    "主人可管理群内自动概括（仅 DeepSeek）：#读链接 自动 状态|开启 [群号]|关闭 [群号]|冷却 [群号] <秒>|卡片 [群号] on|off|黑名单 [群号] 列表|添加 <域名>|删除 <域名>|清空"
+    "主人可管理群内自动概括：#读链接 自动 状态|开启 [群号]|关闭 [群号]|冷却 [群号] <秒>|卡片 [群号] on|off|黑名单 [群号] 列表|添加 <域名>|删除 <域名>|清空"
 )
 READ_POLICY = (
     "按用户 question 回答，空问题就概括网页的主题和要点。用中文直接回复。"
@@ -84,7 +84,7 @@ async def _handle_auto(ctx, parts):
         global_on = bool(ctx.db.get_state("features", "url_auto_summary", getattr(ctx.settings, "url_auto_summary_enabled", True)))
         reader_on = bool(ctx.db.get_state("features", "linkreader", ctx.settings.linkreader_enabled))
         lines = [
-            f"链接自动概括（仅 DeepSeek）｜全局开关：{'开启' if global_on else '关闭'} · 链接阅读：{'开启' if reader_on else '关闭'}"
+            f"链接自动概括｜全局开关：{'开启' if global_on else '关闭'} · 链接阅读：{'开启' if reader_on else '关闭'}"
         ]
         if in_group:
             lines.append(_format_group_line(current_gid))
@@ -118,7 +118,7 @@ async def _handle_auto(ctx, parts):
             return "请指定已授权群号，或在已授权群内执行：#读链接 自动 开启|关闭 [群号]"
         enable = sub in {"开启", "on"}
         store.update(gid, {"enabled": enable})
-        return f"群 {gid} 的链接自动概括已{'开启' if enable else '关闭'}（仅使用 DeepSeek，独立于自动接话）。"
+        return f"群 {gid} 的链接自动概括已{'开启' if enable else '关闭'}（独立于自动接话）。"
 
     if sub in {"冷却", "cooldown"}:
         gid, next_i, err = _resolve_group(2, expects_arg=True)

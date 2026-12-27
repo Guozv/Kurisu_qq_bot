@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from packages.core.group_context import suspect_summary
+from packages.core.hybrid import LocalCall, Revoked, auxiliary
 from packages.core.link_intent import (
     LinkIntentError,
     _NO_FETCH,
@@ -572,7 +573,8 @@ def _clean_plain(value: str, *, known_ids=(), limit: int) -> str:
     return " ".join(cleaned.split())[:limit]
 
 
-async def summarize_url_with_deepseek(llm, settings, page: Page, *, known_ids=()) -> UrlSummary | None:
+async def summarize_url_with_deepseek(llm, settings, page: Page, *, known_ids=(), hybrid=None,
+                                      gid=None, allowed=None) -> UrlSummary | None:
     if not getattr(llm, "configured", False):
         return None
     payload = {
@@ -581,18 +583,27 @@ async def summarize_url_with_deepseek(llm, settings, page: Page, *, known_ids=()
         "published_at": str(page.published_at or "")[:40],
         "truncated": bool(page.truncated or len(page.text or "") > MAX_PAGE_CHARS_FOR_DS),
     }
-    try:
-        async with asyncio.timeout(25):
-            raw = await llm.complete(
-                [
-                    {"role": "system", "content": SUMMARIZE_PROMPT},
-                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-                ],
-                model=getattr(settings, "llm_summary_model", None) or None,
-                max_tokens=450,
-                temperature=0.2,
-                thinking="disabled",
-            )
+
+    async def original():
+        raw = await llm.complete(
+            [
+                {"role": "system", "content": SUMMARIZE_PROMPT},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ],
+            model=getattr(settings, "llm_summary_model", None) or None,
+            max_tokens=450,
+            temperature=0.2,
+            thinking="disabled",
+        )
+        return parse(raw)
+
+    def prepare(privacy):
+        clean = {**payload, "page_title": privacy.text(payload["page_title"], 200),
+                 "page_text": privacy.required(payload["page_text"], MAX_PAGE_CHARS_FOR_DS),
+                 "published_at": privacy.text(payload["published_at"], 40)}
+        return LocalCall(SUMMARIZE_PROMPT, clean, 450, parse, .2)
+
+    def parse(raw):
         if not isinstance(raw, str) or not raw.strip():
             return None
         text_raw = raw.strip()
@@ -635,6 +646,12 @@ async def summarize_url_with_deepseek(llm, settings, page: Page, *, known_ids=()
         if _EMAIL_RE.search(rendered) or _PRIVATE_DATA.search(rendered) or _MOBILE_RE.search(rendered) or suspect_summary(rendered):
             return None
         return summary_obj
+
+    try:
+        async with asyncio.timeout(25):
+            return await auxiliary(hybrid, gid, "url", original, prepare, allowed)
+    except Revoked:
+        raise
     except Exception as exc:
         logger.warning("URL auto summary LLM failed: %s", type(exc).__name__)
         return None

@@ -41,7 +41,24 @@ CREATE TABLE IF NOT EXISTS ddl_drafts (
     payload TEXT NOT NULL,
     expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ddl_tool_idempotency (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_key TEXT NOT NULL,
+    owner_id INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    op_key TEXT NOT NULL,
+    run_id TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    target_id INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    UNIQUE (scope_key, owner_id, message_id, op_key)
+);
+CREATE INDEX IF NOT EXISTS ddl_idem_msg ON ddl_tool_idempotency(scope_key, owner_id, message_id, seq);
 """
+
+
+_TZ_OFFSET_RE = re.compile(r"(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z")
 
 
 class ReminderService:
@@ -52,6 +69,54 @@ class ReminderService:
         self.db = db
         self.llm = llm
         self.tz = ZoneInfo(settings.timezone)
+        with db.transaction() as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(ddl_tool_idempotency)").fetchall()}
+            if cols and not {"seq", "run_id", "action", "target_id"} <= cols:
+                old_rows = conn.execute(
+                    "SELECT scope_key, owner_id, message_id, op_key, result_json, created_at "
+                    "FROM ddl_tool_idempotency ORDER BY rowid ASC"
+                ).fetchall()
+                conn.execute("DROP INDEX IF EXISTS ddl_idem_msg")
+                conn.execute("DROP TABLE ddl_tool_idempotency")
+                conn.execute(
+                    """
+                    CREATE TABLE ddl_tool_idempotency (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        scope_key TEXT NOT NULL,
+                        owner_id INTEGER NOT NULL,
+                        message_id TEXT NOT NULL,
+                        op_key TEXT NOT NULL,
+                        run_id TEXT NOT NULL DEFAULT '',
+                        action TEXT NOT NULL DEFAULT '',
+                        target_id INTEGER NOT NULL DEFAULT 0,
+                        result_json TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        UNIQUE (scope_key, owner_id, message_id, op_key)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX ddl_idem_msg ON ddl_tool_idempotency(scope_key, owner_id, message_id, seq)"
+                )
+                for row in old_rows:
+                    raw_json = row[4]
+                    act = ""
+                    tid = 0
+                    try:
+                        parsed = json.loads(raw_json)
+                        if isinstance(parsed, dict):
+                            if isinstance(parsed.get("action"), str):
+                                act = parsed["action"]
+                            if type(parsed.get("id")) is int:
+                                tid = parsed["id"]
+                    except (TypeError, ValueError):
+                        pass
+                    conn.execute(
+                        "INSERT INTO ddl_tool_idempotency("
+                        "scope_key,owner_id,message_id,op_key,run_id,action,target_id,result_json,created_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?)",
+                        (row[0], row[1], row[2], row[3], "legacy", act, tid, raw_json, row[5]),
+                    )
         db.execute_script(SCHEMA)
 
     def _check_owner(self, owner_id: int, scope: str = "private") -> None:
@@ -71,16 +136,33 @@ class ReminderService:
             raise ValueError("提前量必须是 0 到 525600 的整数分钟。")
         return sorted(set(offsets), reverse=True)
 
+    def _require_feature_enabled(self, conn: Any) -> None:
+        default_enabled = bool(getattr(self.settings, "ddl_enabled", True))
+        row = conn.execute(
+            "SELECT value FROM state WHERE namespace='features' AND key='ddl'"
+        ).fetchone()
+        enabled = bool(json.loads(row[0])) if row else default_enabled
+        if not enabled:
+            raise PermissionError("DDL 功能已关闭，本次提醒操作未执行。")
+
     def _validate(self, title: Any, due_at: Any, offsets: Any, now: float) -> dict[str, Any]:
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
             raise ValueError("请输入 1 到 200 字的任务名称。")
         if isinstance(due_at, str):
             # An explicit clock time is required; a date-only guess could silently
             # create the wrong deadline. Relative language belongs in draft parsing.
-            if not re.search(r"[T ]\d{2}:\d{2}", due_at):
+            raw_due = due_at.strip()
+            match = re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(.+)?",
+                raw_due,
+            )
+            if not match:
                 raise ValueError("请提供具体时间，例如 2026-11-05 20:00。")
+            suffix = match.group(1) or ""
+            if suffix and not _TZ_OFFSET_RE.fullmatch(suffix):
+                raise ValueError("截止日期时区格式无效，请使用 +08:00 或 Z。")
             try:
-                parsed = datetime.fromisoformat(due_at.replace("Z", "+00:00"))
+                parsed = datetime.fromisoformat(raw_due.replace("Z", "+00:00").replace("z", "+00:00"))
                 if parsed.tzinfo is None:
                     parsed = parsed.replace(tzinfo=self.tz)
                 timestamp = parsed.timestamp()
@@ -114,56 +196,329 @@ class ReminderService:
                     (reminder_id, revision, offset, scheduled_at),
                 )
 
-    def create(self, owner_id: int, title: str, due_at: Any, offsets: Any = None, *, scope: str = "private", now: float | None = None) -> int:
+    @staticmethod
+    def _prune_idempotency(conn: Any, now: float) -> None:
+        conn.execute("DELETE FROM ddl_tool_idempotency WHERE created_at < ?", (now - 7 * 86400,))
+
+    def get_turn_results(self, scope_key: str, owner_id: int, message_id: Any) -> list[dict[str, Any]]:
+        if not scope_key or message_id is None or str(message_id) == "":
+            return []
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT result_json FROM ddl_tool_idempotency "
+                "WHERE scope_key=? AND owner_id=? AND message_id=? ORDER BY seq ASC",
+                (scope_key, owner_id, str(message_id)),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row[0])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict):
+                out.append(parsed)
+        return out
+
+    @staticmethod
+    def _unpack_idempotency(idempotency: tuple[str, ...] | None) -> tuple[str, str, str, str]:
+        if idempotency is None:
+            return "", "", "", ""
+        if len(idempotency) == 4:
+            scope_key, msg_id, op_key, run_id = idempotency
+            return str(scope_key or ""), str(msg_id or ""), str(op_key or ""), str(run_id or "")
+        scope_key, msg_id, op_key = idempotency
+        return str(scope_key or ""), str(msg_id or ""), str(op_key or ""), ""
+
+    @staticmethod
+    def _store_idempotency(
+        conn: Any,
+        scope_key: str,
+        owner_id: int,
+        msg_id: str,
+        op_key: str,
+        run_id: str,
+        action: str,
+        target_id: int,
+        result: dict[str, Any],
+        current: float,
+    ) -> None:
+        conn.execute(
+            "DELETE FROM ddl_tool_idempotency WHERE scope_key=? AND owner_id=? AND message_id=? AND op_key=?",
+            (scope_key, owner_id, msg_id, op_key),
+        )
+        conn.execute(
+            "INSERT INTO ddl_tool_idempotency("
+            "scope_key,owner_id,message_id,op_key,run_id,action,target_id,result_json,created_at"
+            ") VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                scope_key,
+                owner_id,
+                msg_id,
+                op_key,
+                run_id,
+                action,
+                int(target_id),
+                json.dumps(result, ensure_ascii=False),
+                current,
+            ),
+        )
+
+    def create(self, owner_id: int, title: str, due_at: Any, offsets: Any = None, *, scope: str = "private", now: float | None = None, require_feature: bool = False) -> int:
+        snapshot, _ = self.create_with_snapshot(
+            owner_id, title, due_at, offsets, scope=scope, now=now, require_feature=require_feature
+        )
+        return int(snapshot["id"])
+
+    def create_with_snapshot(
+        self,
+        owner_id: int,
+        title: str,
+        due_at: Any,
+        offsets: Any = None,
+        *,
+        scope: str = "private",
+        now: float | None = None,
+        require_feature: bool = False,
+        idempotency: tuple[str, ...] | None = None,
+        format_result: Any = None,
+    ) -> tuple[dict[str, Any], bool]:
         self._check_owner(owner_id, scope)
         current = time.time() if now is None else now
         data = self._validate(title, due_at, offsets, current)
         with self.db.transaction() as conn:
+            if require_feature:
+                self._require_feature_enabled(conn)
+            self._prune_idempotency(conn, current)
+            scope_key, msg_id, op_key, run_id = self._unpack_idempotency(idempotency)
+            if scope_key and msg_id and op_key:
+                if run_id:
+                    prior_run = conn.execute(
+                        "SELECT result_json FROM ddl_tool_idempotency "
+                        "WHERE scope_key=? AND owner_id=? AND message_id=? AND action='create' AND run_id!=? "
+                        "ORDER BY seq DESC LIMIT 1",
+                        (scope_key, owner_id, msg_id, run_id),
+                    ).fetchone()
+                    if prior_run is not None:
+                        return json.loads(prior_run[0]), True
+                existing_idem = conn.execute(
+                    "SELECT result_json FROM ddl_tool_idempotency "
+                    "WHERE scope_key=? AND owner_id=? AND message_id=? AND op_key=?",
+                    (scope_key, owner_id, msg_id, op_key),
+                ).fetchone()
+                if existing_idem is not None:
+                    return json.loads(existing_idem[0]), True
             cursor = conn.execute(
                 "INSERT INTO ddl_reminders(owner_id,title,due_at,remind_minutes,created_at,updated_at) VALUES(?,?,?,?,?,?)",
                 (owner_id, data["title"], data["due_at"], json.dumps(data["remind_minutes"]), current, current),
             )
-            reminder_id = cursor.lastrowid
+            reminder_id = int(cursor.lastrowid)
             self._schedule(conn, reminder_id, 1, data, current)
-        return int(reminder_id)
+            snapshot = {
+                "id": reminder_id,
+                "owner_id": owner_id,
+                "title": data["title"],
+                "due_at": data["due_at"],
+                "remind_minutes": json.dumps(data["remind_minutes"]),
+                "revision": 1,
+                "status": "active",
+                "created_at": current,
+                "updated_at": current,
+            }
+            result = format_result(snapshot) if format_result is not None else snapshot
+            if scope_key and msg_id and op_key:
+                self._store_idempotency(
+                    conn, scope_key, owner_id, msg_id, op_key, run_id, "create", reminder_id, result, current
+                )
+        return result, False
 
-    def edit(self, owner_id: int, reminder_id: int, title: str, due_at: Any, offsets: Any = None, *, scope: str = "private", now: float | None = None, expected_revision: int | None = None) -> None:
+    def edit(self, owner_id: int, reminder_id: int, title: str, due_at: Any, offsets: Any = None, *, scope: str = "private", now: float | None = None, expected_revision: int | None = None, require_feature: bool = False) -> None:
+        self.edit_with_snapshot(
+            owner_id, reminder_id, title, due_at, offsets,
+            scope=scope, now=now, expected_revision=expected_revision, require_feature=require_feature,
+        )
+
+    def edit_with_snapshot(
+        self,
+        owner_id: int,
+        reminder_id: int,
+        title: str,
+        due_at: Any,
+        offsets: Any = None,
+        *,
+        scope: str = "private",
+        now: float | None = None,
+        expected_revision: int | None = None,
+        require_feature: bool = False,
+        idempotency: tuple[str, ...] | None = None,
+        format_result: Any = None,
+    ) -> tuple[dict[str, Any], bool]:
         self._check_owner(owner_id, scope)
         current = time.time() if now is None else now
         data = self._validate(title, due_at, offsets, current)
         with self.db.transaction() as conn:
-            row = conn.execute("SELECT * FROM ddl_reminders WHERE id=? AND owner_id=? AND status='active'", (reminder_id, owner_id)).fetchone()
+            if require_feature:
+                self._require_feature_enabled(conn)
+            self._prune_idempotency(conn, current)
+            row = conn.execute(
+                "SELECT * FROM ddl_reminders WHERE id=? AND owner_id=? AND status='active'",
+                (reminder_id, owner_id),
+            ).fetchone()
+            scope_key, msg_id, op_key, run_id = self._unpack_idempotency(idempotency)
+            if scope_key and msg_id and op_key:
+                if run_id:
+                    prior_run = conn.execute(
+                        "SELECT result_json FROM ddl_tool_idempotency "
+                        "WHERE scope_key=? AND owner_id=? AND message_id=? AND action='edit' AND target_id=? AND run_id!=? "
+                        "ORDER BY seq DESC LIMIT 1",
+                        (scope_key, owner_id, msg_id, int(reminder_id), run_id),
+                    ).fetchone()
+                    if prior_run is not None:
+                        return json.loads(prior_run[0]), True
+                existing_idem = conn.execute(
+                    "SELECT result_json FROM ddl_tool_idempotency "
+                    "WHERE scope_key=? AND owner_id=? AND message_id=? AND op_key=?",
+                    (scope_key, owner_id, msg_id, op_key),
+                ).fetchone()
+                if existing_idem is not None:
+                    stored = json.loads(existing_idem[0])
+                    # Only deduplicate when the reminder is still at the exact revision
+                    # written by that earlier call; same-run A -> B -> A must re-apply A.
+                    if row is not None and int(row["revision"]) == int(stored.get("revision", -1)):
+                        return stored, True
             if row is None:
                 raise ValueError("没有找到这个未完成的 DDL。")
             if expected_revision is not None and row["revision"] != expected_revision:
                 raise ValueError("该任务已被修改，请重新生成修改草稿。")
-            revision = row["revision"] + 1
+            revision = int(row["revision"]) + 1
             self._cancel_queued(conn, reminder_id)
             conn.execute("DELETE FROM ddl_jobs WHERE reminder_id=?", (reminder_id,))
-            conn.execute("UPDATE ddl_reminders SET title=?,due_at=?,remind_minutes=?,revision=?,updated_at=? WHERE id=?", (data["title"], data["due_at"], json.dumps(data["remind_minutes"]), revision, current, reminder_id))
+            conn.execute(
+                "UPDATE ddl_reminders SET title=?,due_at=?,remind_minutes=?,revision=?,updated_at=? WHERE id=?",
+                (data["title"], data["due_at"], json.dumps(data["remind_minutes"]), revision, current, reminder_id),
+            )
             self._schedule(conn, reminder_id, revision, data, current)
+            snapshot = {
+                "id": int(reminder_id),
+                "owner_id": owner_id,
+                "title": data["title"],
+                "due_at": data["due_at"],
+                "remind_minutes": json.dumps(data["remind_minutes"]),
+                "revision": revision,
+                "status": "active",
+                "created_at": row["created_at"],
+                "updated_at": current,
+            }
+            result = format_result(snapshot) if format_result is not None else snapshot
+            if scope_key and msg_id and op_key:
+                self._store_idempotency(
+                    conn, scope_key, owner_id, msg_id, op_key, run_id, "edit", int(reminder_id), result, current
+                )
+        return result, False
 
-    def _finish(self, owner_id: int, reminder_id: int, status: str, scope: str) -> None:
+    def _finish(self, owner_id: int, reminder_id: int, status: str, scope: str, *, expected_revision: int | None = None, require_feature: bool = False) -> None:
+        self.finish_with_snapshot(
+            owner_id, reminder_id, status,
+            scope=scope, expected_revision=expected_revision, require_feature=require_feature,
+        )
+
+    def finish_with_snapshot(
+        self,
+        owner_id: int,
+        reminder_id: int,
+        status: str,
+        *,
+        scope: str = "private",
+        now: float | None = None,
+        expected_revision: int | None = None,
+        require_feature: bool = False,
+        idempotency: tuple[str, ...] | None = None,
+        format_result: Any = None,
+    ) -> tuple[dict[str, Any], bool]:
         self._check_owner(owner_id, scope)
+        current = time.time() if now is None else now
+        action_name = "complete" if status == "completed" else "delete"
         with self.db.transaction() as conn:
-            changed = conn.execute("UPDATE ddl_reminders SET status=?,updated_at=? WHERE id=? AND owner_id=? AND status='active'", (status, time.time(), reminder_id, owner_id)).rowcount
+            if require_feature:
+                self._require_feature_enabled(conn)
+            self._prune_idempotency(conn, current)
+            scope_key, msg_id, op_key, run_id = self._unpack_idempotency(idempotency)
+            if scope_key and msg_id and op_key:
+                if run_id:
+                    prior_run = conn.execute(
+                        "SELECT result_json FROM ddl_tool_idempotency "
+                        "WHERE scope_key=? AND owner_id=? AND message_id=? AND action IN ('complete','delete') "
+                        "AND target_id=? AND run_id!=? ORDER BY seq DESC LIMIT 1",
+                        (scope_key, owner_id, msg_id, int(reminder_id), run_id),
+                    ).fetchone()
+                    if prior_run is not None:
+                        return json.loads(prior_run[0]), True
+                existing_idem = conn.execute(
+                    "SELECT result_json FROM ddl_tool_idempotency "
+                    "WHERE scope_key=? AND owner_id=? AND message_id=? AND op_key=?",
+                    (scope_key, owner_id, msg_id, op_key),
+                ).fetchone()
+                if existing_idem is not None:
+                    return json.loads(existing_idem[0]), True
+            row = conn.execute(
+                "SELECT * FROM ddl_reminders WHERE id=? AND owner_id=? AND status='active'",
+                (reminder_id, owner_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("没有找到这个未完成的 DDL。")
+            if expected_revision is not None and row["revision"] != expected_revision:
+                raise ValueError("该任务已被修改，请先重新查看列表。")
+            if expected_revision is not None:
+                changed = conn.execute(
+                    "UPDATE ddl_reminders SET status=?,updated_at=? WHERE id=? AND owner_id=? AND status='active' AND revision=?",
+                    (status, current, reminder_id, owner_id, expected_revision),
+                ).rowcount
+            else:
+                changed = conn.execute(
+                    "UPDATE ddl_reminders SET status=?,updated_at=? WHERE id=? AND owner_id=? AND status='active'",
+                    (status, current, reminder_id, owner_id),
+                ).rowcount
             if not changed:
                 raise ValueError("没有找到这个未完成的 DDL。")
             self._cancel_queued(conn, reminder_id)
             conn.execute("DELETE FROM ddl_jobs WHERE reminder_id=?", (reminder_id,))
             conn.execute("DELETE FROM ddl_drafts WHERE reminder_id=? AND owner_id=?", (reminder_id, owner_id))
+            snapshot = {
+                "id": int(row["id"]),
+                "owner_id": owner_id,
+                "title": str(row["title"]),
+                "due_at": float(row["due_at"]),
+                "remind_minutes": row["remind_minutes"],
+                "revision": int(row["revision"]),
+                "status": status,
+                "updated_at": current,
+            }
+            result = format_result(snapshot) if format_result is not None else snapshot
+            if scope_key and msg_id and op_key:
+                self._store_idempotency(
+                    conn, scope_key, owner_id, msg_id, op_key, run_id, action_name, int(reminder_id), result, current
+                )
+        return result, False
 
-    def complete(self, owner_id: int, reminder_id: int, *, scope: str = "private") -> None:
-        self._finish(owner_id, reminder_id, "completed", scope)
+    def complete(self, owner_id: int, reminder_id: int, *, scope: str = "private", expected_revision: int | None = None, require_feature: bool = False) -> None:
+        self._finish(owner_id, reminder_id, "completed", scope, expected_revision=expected_revision, require_feature=require_feature)
 
-    def delete(self, owner_id: int, reminder_id: int, *, scope: str = "private") -> None:
-        self._finish(owner_id, reminder_id, "deleted", scope)
+    def delete(self, owner_id: int, reminder_id: int, *, scope: str = "private", expected_revision: int | None = None, require_feature: bool = False) -> None:
+        self._finish(owner_id, reminder_id, "deleted", scope, expected_revision=expected_revision, require_feature=require_feature)
 
     def list(self, owner_id: int, *, scope: str = "private") -> list[dict[str, Any]]:
         self._check_owner(owner_id, scope)
         with self.db.transaction() as conn:
             rows = conn.execute("SELECT * FROM ddl_reminders WHERE owner_id=? AND status='active' ORDER BY due_at,id", (owner_id,)).fetchall()
         return [dict(row) for row in rows]
+
+    def get_active(self, owner_id: int, reminder_id: int, *, scope: str = "private") -> dict[str, Any] | None:
+        self._check_owner(owner_id, scope)
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM ddl_reminders WHERE id=? AND owner_id=? AND status='active'",
+                (reminder_id, owner_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
 
     async def tick(self, now: float | None = None) -> str:
         if not self.settings.owner_qq:

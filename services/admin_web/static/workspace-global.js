@@ -55,6 +55,7 @@ window.KurisuGlobalWorkspace = (() => {
     root.append(grid);
   }
   function models(data, root, token) {
+    window.KurisuHybrid.render(root, data.hybrid);
     const reasoning=U.card('推理强度与等待时间','仅影响 GPT 对话。输出不设置本地 token 上限；模型本身仍有服务限制。'),form=U.node('form',undefined,'workspace-form');
     const levels=[['provider_default','模型默认'],['low','低'],['medium','中'],['high','高'],['xhigh','很高'],['max','最高（max）']];
     const direct=U.select(form,'私聊与明确提问','direct',levels,data.reasoning.direct),automatic=U.select(form,'主动接话','automatic',levels,data.reasoning.automatic);
@@ -274,7 +275,7 @@ window.KurisuGlobalWorkspace = (() => {
     const c = U.card('最近操作', '显示后台实际处理状态；结果待确认的操作不会自动重试。'); c.append(U.button('刷新记录', () => U.reload())); root.append(c);
     const data = await (await request('/api/management/jobs')).json(); if (!U.live(token)) return;
     const labels = {queued: '等待处理', running: '正在处理', done: '已完成', failed: '未完成', uncertain: '结果待确认'};
-    const actions = {'feature':'功能总开关','ui.refresh':'刷新目录','ui.group.access':'群授权','ui.group.backend':'群聊天后端','ui.group.autoreply':'自动接话','ui.group.stickers':'群配图','ui.group.profiles':'群画像','ui.group.learning':'群画像学习','ui.group.subscription':'群订阅','ui.group.backfill':'Tibo 当日补发','ui.group.reset':'清空群记忆','ui.group.clear_profiles':'清空群画像','ui.member.setting':'成员设置','ui.cs.subscribe':'赛事关注','ui.cs.defaults':'默认赛事订阅','ui.task.create':'新建下载','ui.task.cancel':'取消下载','ui.task.resend':'重发下载','ui.reminder.save':'保存提醒','ui.reminder.complete':'完成提醒','ui.reminder.delete':'删除提醒','ui.model.backend':'聊天后端','ui.model.select':'选择 GPT 模型','ui.query':'网页查询','ui.artifact.send':'发送查询结果','ui.sticker.upload':'上传表情','ui.sticker.delete':'删除表情','ui.sticker.send':'发送表情','ui.daily.resend':'补发日报','ui.tibo.check':'检查 Tibo 公告'};
+    const actions = {'feature':'功能总开关','ui.refresh':'刷新目录','ui.group.access':'群授权','ui.group.backend':'群聊天后端','ui.group.hybrid':'群辅助任务分流','ui.hybrid.enabled':'混合模式总开关','ui.hybrid.resume':'恢复分流','ui.hybrid.check':'辅助模型测试','ui.group.autoreply':'自动接话','ui.group.stickers':'群配图','ui.group.profiles':'群画像','ui.group.learning':'群画像学习','ui.group.subscription':'群订阅','ui.group.backfill':'Tibo 当日补发','ui.group.reset':'清空群记忆','ui.group.clear_profiles':'清空群画像','ui.member.setting':'成员设置','ui.cs.subscribe':'赛事关注','ui.cs.defaults':'默认赛事订阅','ui.task.create':'新建下载','ui.task.cancel':'取消下载','ui.task.resend':'重发下载','ui.reminder.save':'保存提醒','ui.reminder.complete':'完成提醒','ui.reminder.delete':'删除提醒','ui.model.backend':'聊天后端','ui.model.select':'选择 GPT 模型','ui.query':'网页查询','ui.artifact.send':'发送查询结果','ui.sticker.upload':'上传表情','ui.sticker.delete':'删除表情','ui.sticker.send':'发送表情','ui.daily.resend':'补发日报','ui.tibo.check':'检查 Tibo 公告'};
     for (const item of data.items) {
       const row = U.row((actions[item.action]||'管理操作')+' · '+(labels[item.state] || item.state), U.stamp(item.created_at)); row.main.append(U.node('pre', item.result || '后台处理中…', 'job-result'));
       if (item.data?.group_id && item.data.group_id !== '0') row.main.append(U.node('p', '目标群：' + scopeName(item.data.group_id), 'scope-notice'));

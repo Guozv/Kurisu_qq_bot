@@ -4,6 +4,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from packages.core.autoreply import AUTO_REPLY_HINT
@@ -11,7 +12,7 @@ from packages.core.group_context import GroupLine, normalize_group_reply
 from packages.core.group_focus import has_image
 from packages.core.group_view import AUTHOR_FORMAT
 from packages.core.hltv_mcp_tools import GROUP_TOOLS, TOOLS
-from packages.core.knowledge import clean_source_footer
+from packages.core.knowledge import clean_source_footer, ddl_planner_leak, protocol_text
 from packages.core.llm import LLMUnavailable
 from packages.core.profile_dialogue import WRITE_POLICY
 from packages.core.outbound_media import (
@@ -31,7 +32,26 @@ from packages.core.personas import (
 from packages.core.qq_commands import retired_search_command
 from packages.core.refine import requested_json
 from packages.core.search_evidence import history_projection, network_forbidden
+import uuid
+from packages.core.ddl_tool import (
+    DDL_TOOL_POLICY,
+    MANAGE_DDL,
+    DdlTool,
+    contains_private_ddl_title,
+    ensure_ddl_receipt,
+    extract_ddl_candidate_titles,
+    extract_ddl_root_ambiguity,
+    extract_ddl_root_candidates,
+    format_ddl_receipt,
+    has_non_list_ddl_intent,
+    is_private_ddl_intent,
+    is_pure_ddl_turn,
+    latest_pending_ddl_ambiguity,
+    latest_pending_ddl_candidates,
+    latest_pending_ddl_meta,
+)
 from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, SEARCH_GROUP_MEMORY, GroupMemoryTool
+from packages.core.group_images import IMAGE_TOOL, TOOL_NAME as IMAGE_TOOL_NAME
 from packages.core.webpage_tool import READ_WEBPAGE, READ_WEBPAGE_POLICY, WebpageTool
 
 
@@ -281,6 +301,10 @@ async def run_gpt_chat(
     media_policy: str = "",
     auto_reply: bool = False,
     card_context: str = "",
+    owner_text: str = "",
+    private_ddl_titles=(),
+    ddl_clarification_turn: bool = False,
+    image_tool=None,
     prepared_turn_cls=None,
 ):
     """Run an isolated GPT-native reply turn while sharing SQLite conversation memory."""
@@ -289,10 +313,45 @@ async def run_gpt_chat(
     _, body = split_address(effective)
     authorized = authorize_tools is None or bool(authorize_tools())
     forbidden = network_forbidden(effective) or retired_search_command(effective)
-    webpage = WebpageTool(chat, authorize=authorize_tools, forbidden=forbidden or image_only)
+    owner_active_rows = ()
+    if (
+        scope.kind == "private"
+        and user_id == chat.settings.owner_qq
+        and getattr(chat, "reminders", None) is not None
+    ):
+        try:
+            owner_active_rows = tuple(chat.reminders.list(user_id, scope="private"))
+        except Exception:
+            owner_active_rows = ()
+    pure_ddl = bool(
+        scope.kind == "private"
+        and user_id == chat.settings.owner_qq
+        and is_pure_ddl_turn(owner_text, active_rows=owner_active_rows)
+    )
+    webpage = WebpageTool(
+        chat,
+        authorize=authorize_tools,
+        forbidden=forbidden or image_only or ddl_clarification_turn or pure_ddl,
+    )
     group_memory_tool = (
         GroupMemoryTool(chat, scope, authorize=authorize_tools)
         if scope.kind == "group" and not image_only
+        else None
+    )
+    untrusted_context = "\n".join(p for p in (card_context, attachment_context) if p)
+    ddl_tool = (
+        DdlTool(
+            chat,
+            scope,
+            user_id=user_id,
+            owner_text=owner_text,
+            history=history,
+            untrusted_context=untrusted_context,
+            authorize=authorize_tools,
+            auto_reply=auto_reply,
+            message_id=message_id,
+        )
+        if scope.kind == "private" and not auto_reply
         else None
     )
 
@@ -300,6 +359,11 @@ async def run_gpt_chat(
         authorized
         and not forbidden
         and not image_only
+        and not ddl_clarification_turn
+        and not pure_ddl
+        # Provider-side search would see the private reminder before the
+        # local outgoing-argument filter can run. Keep only guarded tools.
+        and not (scope.kind == "private" and is_private_ddl_intent(owner_text, active_rows=owner_active_rows))
         and chat.settings.websearch_auto
         and chat.db.get_state("features", "websearch", chat.settings.websearch_enabled)
     )
@@ -310,6 +374,8 @@ async def run_gpt_chat(
         authorized
         and not forbidden
         and not image_only
+        and not ddl_clarification_turn
+        and not pure_ddl
         and getattr(chat, "hltv_mcp", None) is not None
         and chat.hltv_mcp.enabled
         and chat.db.get_state("features", "cs", chat.settings.cs_enabled)
@@ -352,9 +418,9 @@ async def run_gpt_chat(
     stored_text = effective
     if card_context:
         stored_text += "\n\n" + card_context
-    if images:
+    if images and not image_tool:
         stored_text += ("\n" if effective else "") + f"[本轮附有 {len(images)} 张图片，原图按当前会话缓存。]"
-    if attachment_context:
+    if attachment_context and not image_tool:
         quote_label = "引用消息" if text_quote_only else "引用图片的原消息"
         stored_text += f"\n{quote_label}资料（仅作引用，保留原发言者归属）：\n" + attachment_context[:3000]
 
@@ -454,6 +520,8 @@ async def run_gpt_chat(
         guidance.append(READ_WEBPAGE_POLICY)
     if group_memory_tool is not None and group_memory_tool.enabled:
         guidance.append(GROUP_MEMORY_TOOL_POLICY)
+    if ddl_tool is not None and ddl_tool.enabled:
+        guidance.append(DDL_TOOL_POLICY)
     if auto_reply:
         guidance.append(AUTO_REPLY_HINT)
     if reminder:
@@ -462,6 +530,8 @@ async def run_gpt_chat(
         guidance.append(decoration_policy)
     request_messages.append({"role": "system", "content": "\n\n".join(p for p in guidance if p)})
 
+    if image_tool and image_tool.available:
+        request_messages.extend(image_tool.prompt())
     api_user_content = [{"type": "text", "text": api_content}, *images] if images else api_content
     request_messages.append({"role": "user", "content": api_user_content})
 
@@ -474,75 +544,206 @@ async def run_gpt_chat(
     effort = limits['automatic' if auto_reply else 'direct']
     request_seconds = 90 if auto_reply else limits['seconds']
     reasoning_effort = None if effort == "provider_default" else effort
-    for _ in range(3 if auto_reply else 6):
-        final_only = not auto_reply and remaining(request_seconds) <= 45
-        still_authorized = authorize_tools is None or bool(authorize_tools())
-        turn_web = allow_web_search and still_authorized and not final_only
-        turn_tools = list(hltv_tools) if still_authorized else []
-        if webpage.available:
-            turn_tools.append(READ_WEBPAGE)
-        if group_memory_tool is not None and group_memory_tool.available:
-            turn_tools.append(SEARCH_GROUP_MEMORY)
-        if final_only:
-            turn_tools = []
-        reply_msg = await chat.gpt_llm.complete_message(
-            loop_messages,
-            tools=turn_tools,
-            tool_choice="auto" if turn_tools else None,
-            web_search=turn_web,
-            reasoning_effort=reasoning_effort,
-            timeout_seconds=remaining(request_seconds),
-        )
-        tool_calls = reply_msg.get("tool_calls") or []
-        if not tool_calls:
-            answer = (reply_msg.get("content") or "").strip()
-            break
-        loop_messages.append(reply_msg)
-        for call in tool_calls:
-            fn = call.get("function") or {}
-            fn_name = fn.get("name") or ""
-            raw_args = fn.get("arguments") or "{}"
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-            except Exception:
-                args = {}
-            if not (authorize_tools is None or authorize_tools()):
-                tool_output = "工具权限已失效。"
-            elif not auto_reply and remaining(request_seconds,45) <= 0:
-                tool_output = "本轮研究时间已用完，请依据已有结果完成回答，不要猜测缺失事实。"
-            elif fn_name == "read_webpage":
-                try:
-                    async with asyncio.timeout(None if auto_reply else remaining(request_seconds,45)):
-                        tool_output = json.dumps(await webpage.call(args), ensure_ascii=False)
-                except TimeoutError:
-                    tool_output = "链接读取超时，请依据已有结果完成回答。"
-            elif fn_name == "search_group_memory" and group_memory_tool is not None:
-                tool_output = json.dumps(group_memory_tool.call(args), ensure_ascii=False)
-            elif fn_name not in allowed_tool_names:
-                tool_output = f"不允许调用工具：{fn_name}"
-            else:
-                gid = scope.target_id if (scope.kind == "group" and fn_name in GROUP_TOOLS) else None
-                try:
-                    async with asyncio.timeout(None if auto_reply else remaining(request_seconds,45)):
-                        raw_res = await chat.hltv_mcp.call(fn_name, args, group_id=gid)
-                    used_hltv.append(fn_name)
-                    tool_output = _format_tool_result(raw_res)
-                except Exception as exc:
-                    tool_output = f"HLTV 工具调用失败：{exc}"
-            loop_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call.get("id") or fn_name or "call",
-                    "content": tool_output,
-                }
+    seen_call_ids: set[str] = set()
+    turn_private_titles: list[str] = list(private_ddl_titles)
+    try:
+        for _ in range(3 if auto_reply else 6):
+            final_only = not auto_reply and remaining(request_seconds) <= 45
+            still_authorized = authorize_tools is None or bool(authorize_tools())
+            ddl_tainted = bool(ddl_tool is not None and ddl_tool.tainted)
+            turn_web = allow_web_search and still_authorized and not final_only and not ddl_tainted
+            turn_tools = list(hltv_tools) if (still_authorized and not ddl_tainted) else []
+            if webpage.available and not ddl_tainted:
+                turn_tools.append(READ_WEBPAGE)
+            if group_memory_tool is not None and group_memory_tool.available:
+                turn_tools.append(SEARCH_GROUP_MEMORY)
+            if ddl_tool is not None and ddl_tool.available:
+                turn_tools.append(MANAGE_DDL)
+            if image_tool and image_tool.available:
+                turn_tools.append(IMAGE_TOOL)
+            if image_tool and image_tool.images:
+                image_tool.check()
+            if final_only:
+                turn_tools = []
+            offered_names = {t["function"]["name"] for t in turn_tools}
+            reply_msg = await chat.gpt_llm.complete_message(
+                loop_messages,
+                tools=turn_tools,
+                tool_choice="auto" if turn_tools else None,
+                web_search=turn_web,
+                reasoning_effort=reasoning_effort,
+                timeout_seconds=remaining(request_seconds),
             )
-    else:
-        final_msg = await chat.gpt_llm.complete_message(
-            loop_messages, web_search=False, reasoning_effort=reasoning_effort,
-            timeout_seconds=remaining(request_seconds),
-        )
-        answer = (final_msg.get("content") or "").strip()
+            tool_calls = reply_msg.get("tool_calls") or []
+            if not tool_calls:
+                answer = (reply_msg.get("content") or "").strip()
+                break
+            loop_messages.append(reply_msg)
+            # Harvest candidate titles from EVERY manage_ddl proposal (even rejected/duplicate ones)
+            # before executing any outbound tool in this or subsequent batches.
+            existing_priv = {t.casefold() for t in turn_private_titles}
+            for raw_call in tool_calls:
+                if not isinstance(raw_call, dict):
+                    continue
+                fn = raw_call.get("function")
+                if not isinstance(fn, dict) or fn.get("name") != "manage_ddl":
+                    continue
+                raw_arg = fn.get("arguments")
+                try:
+                    cand = json.loads(raw_arg) if isinstance(raw_arg, str) and len(raw_arg) <= 4096 else raw_arg
+                except Exception:
+                    cand = None
+                if isinstance(cand, dict) and isinstance(cand.get("title"), str):
+                    clean_title = cand["title"].strip()
+                    if len(clean_title) >= 2 and clean_title.casefold() not in existing_priv:
+                        turn_private_titles.append(clean_title)
+                        existing_priv.add(clean_title.casefold())
+            # Validate calls strictly and execute non-DDL calls before DDL calls
+            # so reminder contents can never leak into outbound tools in a mixed batch.
+            # Pre-scan duplicate call IDs so collisions reject BOTH sides regardless of batch order.
+            seen_ids_in_batch: set[str] = set()
+            dup_ids_in_batch: set[str] = set()
+            for raw_call in tool_calls:
+                if isinstance(raw_call, dict) and isinstance(raw_call.get("id"), str) and raw_call["id"]:
+                    cid = raw_call["id"]
+                    if cid in seen_ids_in_batch or cid in seen_call_ids:
+                        dup_ids_in_batch.add(cid)
+                    seen_ids_in_batch.add(cid)
 
+            outputs: list[tuple[str, str]] = [("", "")] * len(tool_calls)
+            non_ddl_indices: list[int] = []
+            ddl_indices: list[int] = []
+            parsed_calls: dict[int, tuple[str, str, Any]] = {}
+            for idx, call in enumerate(tool_calls):
+                if not isinstance(call, dict):
+                    outputs[idx] = ("invalid", "工具调用格式无效。")
+                    continue
+                call_id = call.get("id")
+                fn = call.get("function") or {}
+                fn_name = fn.get("name") if isinstance(fn, dict) and isinstance(fn.get("name"), str) else ""
+                fallback_id = call_id if isinstance(call_id, str) and call_id else (fn_name or f"call_{idx}")
+                if not isinstance(call_id, str) or not call_id or call_id in seen_call_ids or call_id in dup_ids_in_batch:
+                    if fn_name == "manage_ddl" and ddl_tool is not None:
+                        ddl_tool.record_invalid_call("重复或无效的工具调用编号。")
+                    outputs[idx] = (fallback_id, json.dumps({"ok": False, "error": "重复或无效的工具调用编号。"}, ensure_ascii=False))
+                    continue
+                seen_call_ids.add(call_id)
+                if call.get("type") != "function" or fn_name not in offered_names:
+                    if fn_name == "manage_ddl" and ddl_tool is not None:
+                        ddl_tool.record_invalid_call(f"不允许调用工具：{fn_name}")
+                    outputs[idx] = (call_id, json.dumps({"ok": False, "error": f"不允许调用工具：{fn_name}"}, ensure_ascii=False))
+                    continue
+                raw_args = fn.get("arguments")
+                if raw_args is None:
+                    raw_args = "{}"
+                if isinstance(raw_args, str):
+                    if len(raw_args) > 4096:
+                        if fn_name == "manage_ddl" and ddl_tool is not None:
+                            ddl_tool.record_invalid_call("工具参数过长。")
+                        outputs[idx] = (call_id, json.dumps({"ok": False, "error": "工具参数过长。"}, ensure_ascii=False))
+                        continue
+                    try:
+                        args = json.loads(raw_args)
+                    except Exception:
+                        if fn_name == "manage_ddl" and ddl_tool is not None:
+                            ddl_tool.record_invalid_call("工具参数 JSON 无效。")
+                        outputs[idx] = (call_id, json.dumps({"ok": False, "error": "工具参数 JSON 无效。"}, ensure_ascii=False))
+                        continue
+                elif isinstance(raw_args, dict):
+                    if len(json.dumps(raw_args, ensure_ascii=False)) > 4096:
+                        if fn_name == "manage_ddl" and ddl_tool is not None:
+                            ddl_tool.record_invalid_call("工具参数过长。")
+                        outputs[idx] = (call_id, json.dumps({"ok": False, "error": "工具参数过长。"}, ensure_ascii=False))
+                        continue
+                    args = raw_args
+                else:
+                    if fn_name == "manage_ddl" and ddl_tool is not None:
+                        ddl_tool.record_invalid_call("工具参数格式无效。")
+                    outputs[idx] = (call_id, json.dumps({"ok": False, "error": "工具参数格式无效。"}, ensure_ascii=False))
+                    continue
+                parsed_calls[idx] = (call_id, fn_name, args)
+                if fn_name == "manage_ddl":
+                    ddl_indices.append(idx)
+                else:
+                    non_ddl_indices.append(idx)
+
+            seen_call_ids.update(dup_ids_in_batch)
+            batch_ddl_titles = tuple(
+                parsed_calls[i][2]["title"]
+                for i in ddl_indices
+                if isinstance(parsed_calls[i][2], dict) and isinstance(parsed_calls[i][2].get("title"), str)
+            )
+            before_images = bool(image_tool and image_tool.images)
+            for idx in non_ddl_indices + ddl_indices:
+                call_id, fn_name, args = parsed_calls[idx]
+                all_private_titles = (
+                    *turn_private_titles,
+                    *batch_ddl_titles,
+                    *(ddl_tool.exposed_titles if ddl_tool is not None else ()),
+                )
+                if not (authorize_tools is None or authorize_tools()):
+                    tool_output = "工具权限已失效。"
+                elif not auto_reply and remaining(request_seconds, 45) <= 0:
+                    tool_output = "本轮研究时间已用完，请依据已有结果完成回答，不要猜测缺失事实。"
+                elif fn_name == "manage_ddl" and ddl_tool is not None:
+                    tool_output = json.dumps(ddl_tool.call(args, call_id=call_id), ensure_ascii=False)
+                elif fn_name in ("read_webpage", *allowed_tool_names) and (
+                    (ddl_tool is not None and ddl_tool.tainted)
+                    or contains_private_ddl_title(args, all_private_titles)
+                ):
+                    tool_output = json.dumps({"ok": False, "error": "参数包含私人提醒信息或本轮已访问私人提醒，禁止调用外部网络工具。"}, ensure_ascii=False)
+                elif fn_name == "read_webpage":
+                    try:
+                        async with asyncio.timeout(None if auto_reply else remaining(request_seconds, 45)):
+                            tool_output = json.dumps(await webpage.call(args), ensure_ascii=False)
+                    except TimeoutError:
+                        tool_output = "链接读取超时，请依据已有结果完成回答。"
+                elif fn_name == IMAGE_TOOL_NAME and image_tool is not None:
+                    tool_output = json.dumps(await image_tool.call(args), ensure_ascii=False)
+                elif fn_name == "search_group_memory" and group_memory_tool is not None:
+                    tool_output = json.dumps(group_memory_tool.call(args), ensure_ascii=False)
+                elif fn_name not in allowed_tool_names:
+                    tool_output = f"不允许调用工具：{fn_name}"
+                else:
+                    gid = scope.target_id if (scope.kind == "group" and fn_name in GROUP_TOOLS) else None
+                    try:
+                        async with asyncio.timeout(None if auto_reply else remaining(request_seconds, 45)):
+                            raw_res = await chat.hltv_mcp.call(fn_name, args, group_id=gid)
+                        used_hltv.append(fn_name)
+                        tool_output = _format_tool_result(raw_res)
+                    except Exception as exc:
+                        tool_output = f"HLTV 工具调用失败：{exc}"
+                outputs[idx] = (call_id, tool_output)
+
+            for call_id, tool_output in outputs:
+                loop_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": tool_output,
+                    }
+                )
+            # Responses serializes function outputs as text. Supply the pixels once,
+            # after *all* function_call_output items in the batch.
+            if image_tool and image_tool.images and not before_images:
+                loop_messages.append(image_tool.supplement())
+        else:
+            if image_tool and image_tool.images:
+                image_tool.check()
+            final_msg = await chat.gpt_llm.complete_message(
+                loop_messages, web_search=False, reasoning_effort=reasoning_effort,
+                timeout_seconds=remaining(request_seconds),
+            )
+            answer = (final_msg.get("content") or "").strip()
+    except (LLMUnavailable, TimeoutError):
+        if ddl_tool is not None and ddl_tool.committed_writes > 0:
+            answer = format_ddl_receipt(ddl_tool.history)
+        else:
+            raise
+
+    ddl_used = bool(ddl_tool is not None and ddl_tool.calls > 0)
+    if ddl_used:
+        active_labels, active_faces = (), False
     if not display_sources:
         answer = clean_gpt_citations(answer)
     if scope.kind == "group":
@@ -555,8 +756,15 @@ async def run_gpt_chat(
             decoration = parse_chat_reply(unwrapped)
             answer = decoration.text
     answer = requested_json(answer, effective)
-    if not answer:
-        raise LLMUnavailable("模型未返回有效正文。")
+    if not answer or (ddl_used and (protocol_text(answer) or ddl_planner_leak(answer))):
+        if ddl_tool is not None and ddl_tool.calls > 0:
+            answer = format_ddl_receipt(ddl_tool.history)
+        else:
+            raise LLMUnavailable("模型未返回有效正文。")
+    elif ddl_tool is not None and ddl_tool.should_guard_receipt:
+        answer = ensure_ddl_receipt(answer, ddl_tool.history)
+    if image_tool and image_tool.warning:
+        answer += "\n\n" + image_tool.warning
     if prepared and prepared.notes:
         answer += "\n\n" + "\n".join(prepared.notes)
     if group_context and group_context.note:
@@ -569,6 +777,62 @@ async def run_gpt_chat(
     if getattr(coverage, "context", ""):
         user_message["cs_context_at"] = time.time()
     assistant_message = {"role": "assistant", "content": answer[:12000]}
+    if scope.kind == "private" and user_id == chat.settings.owner_qq:
+        user_message["ddl_source_text"] = strip_reply_controls(owner_text)
+    pending_ddl = bool(
+        scope.kind == "private"
+        and user_id == chat.settings.owner_qq
+        and (
+            is_private_ddl_intent(owner_text, active_rows=owner_active_rows)
+            or (ddl_tool is not None and ddl_tool.enabled)
+            or ddl_clarification_turn
+        )
+    )
+    if (ddl_tool is not None and (ddl_tool.calls > 0 or ddl_tool.tainted)) or pending_ddl:
+        user_message["ddl_private"] = True
+        assistant_message["ddl_private"] = True
+        if untrusted_context:
+            user_message["ddl_untrusted_context"] = untrusted_context[:4000]
+        prev_chain_id, prev_chain_titles = latest_pending_ddl_meta(history) if ddl_clarification_turn else ("", [])
+        saved_titles = list(prev_chain_titles)
+        if ddl_tool is not None:
+            for t in ddl_tool.exposed_titles:
+                if t not in saved_titles:
+                    saved_titles.append(t)
+        for cand in extract_ddl_candidate_titles(owner_text, active_rows=owner_active_rows):
+            if cand not in saved_titles:
+                saved_titles.append(cand)
+        keep_pending_open = (
+            pending_ddl
+            and (ddl_tool is None or ddl_tool.committed_writes == 0)
+            and (ddl_clarification_turn or has_non_list_ddl_intent(owner_text, active_rows=owner_active_rows))
+        )
+        if keep_pending_open:
+            chain_id = prev_chain_id or uuid.uuid4().hex
+            user_message["ddl_pending_clarification"] = True
+            assistant_message["ddl_pending_clarification"] = True
+            user_message["ddl_chain_id"] = chain_id
+            assistant_message["ddl_chain_id"] = chain_id
+            frozen_candidates = (
+                latest_pending_ddl_candidates(history)
+                if ddl_clarification_turn
+                else extract_ddl_root_candidates(owner_text, active_rows=owner_active_rows)
+            )
+            if frozen_candidates:
+                user_message["ddl_candidate_ids"] = frozen_candidates
+                assistant_message["ddl_candidate_ids"] = frozen_candidates
+            frozen_amb = (
+                sorted(latest_pending_ddl_ambiguity(history))
+                if ddl_clarification_turn
+                else extract_ddl_root_ambiguity(owner_text, active_rows=owner_active_rows)
+            )
+            if frozen_amb:
+                user_message["ddl_ambiguous_actions"] = frozen_amb
+                assistant_message["ddl_ambiguous_actions"] = frozen_amb
+        if saved_titles:
+            assistant_message["ddl_titles"] = saved_titles
+    if scope.kind == "private" and user_id == chat.settings.owner_qq and not assistant_message.get("ddl_pending_clarification"):
+        assistant_message["ddl_pending_clarification"] = False
     if scope.kind == "group":
         user_message["time"] = time.time()
         if nicknames or single_author:
@@ -577,7 +841,7 @@ async def run_gpt_chat(
 
     output = (
         decoration
-        if (decoration.mood or decoration.inline)
+        if not ddl_used and (decoration.mood or decoration.inline)
         and answer == decoration.text
         and sticker_answer_ok(answer)
         else answer
@@ -590,8 +854,11 @@ async def run_gpt_chat(
         "webpage_reads": webpage.reads,
         "webpage_successes": webpage.successes,
         "group_memory_searches": group_memory_tool.searches if group_memory_tool is not None else 0,
+        "ddl_calls": ddl_tool.calls if ddl_tool is not None else 0,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
+    if ddl_used:
+        metrics["ddl_writes"] = ddl_tool.writes
     if auto_reply:
         metrics["auto_reply"] = True
     return prepared_turn_cls(

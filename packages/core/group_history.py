@@ -233,12 +233,12 @@ class GroupHistoryClient:
             if "user_id" in message and _integer(message["user_id"]) != speaker_id:
                 continue
             seen.add(identifier)
-            raw_segments = message.get("message")
+            raw_segments = _segments(message.get("message"))
             text, mentioned, reply_id = _text(raw_segments)
             image_refs = tuple(
-                ref for ref in extract_media(_segments(raw_segments), include_market=True) if ref.kind == "image"
+                ref for ref in extract_media(raw_segments, include_market=True) if ref.kind == "image"
             )
-            if image_refs:
+            if image_refs and not any(_segment(seg)[1].get("type") == "flash" for seg in raw_segments):
                 image_refs_by_id[identifier] = image_refs
             name = sender.get("card") or sender.get("nickname") or str(speaker_id)
             candidates.append({"message_id": identifier, "time": stamp, "speaker_id": speaker_id,
@@ -264,9 +264,25 @@ class GroupHistoryClient:
         candidates = self._after_member_resets(scope, candidates)
         DeliveryLog.reconcile(self.db, scope, candidates)
         authors = {item["message_id"]: item["speaker_id"] for item in candidates}
+        # Keep the scoped media index independent of the (much smaller) text budget.
+        # Offsets count intervening turns even if their text does not fit in the prompt.
+        window = candidates[-self.settings.group_context_messages:]
+        recent_images = tuple(
+            {
+                "message_id": item["message_id"],
+                "time": item["time"],
+                "speaker_id": item["speaker_id"],
+                "speaker_name": item["speaker_name"],
+                "text": item["text"][:160],
+                "offset": i - len(window),
+                "refs": image_refs_by_id[item["message_id"]],
+            }
+            for i, item in enumerate(window)
+            if item["role"] == "user" and item["message_id"] in image_refs_by_id
+        )
         remaining = self.settings.group_context_max_chars
         retained = []
-        for message in reversed(candidates[-self.settings.group_context_messages:]):
+        for message in reversed(window):
             if remaining <= 0:
                 break
             if not message["text"]:
@@ -277,18 +293,6 @@ class GroupHistoryClient:
             message["reply_to_speaker_id"] = authors.get(message["reply_to_message_id"])
             retained.append(message)
         ordered = list(reversed(retained))
-        recent_images = tuple(
-            {
-                "message_id": item["message_id"],
-                "time": item["time"],
-                "speaker_id": item["speaker_id"],
-                "speaker_name": item["speaker_name"],
-                "text": item["text"][:160],
-                "refs": image_refs_by_id[item["message_id"]],
-            }
-            for item in ordered
-            if item.get("role") != "assistant" and image_refs_by_id.get(item["message_id"])
-        )
         return ordered, recent_images
 
 

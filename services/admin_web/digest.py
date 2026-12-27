@@ -6,20 +6,25 @@ from contextlib import closing
 
 from fastapi import Depends, HTTPException, Request, Response
 
-from packages.core import gemini_mail, mail_queue, personal_delivery as delivery
+from packages.core import gemini_mail, mail_queue, personal_delivery as delivery, proactive
 from packages.core.personal_briefing import render
 from .profiles import read_body
 
 
 def install(app, settings, db, authenticated):
-    db.execute_script(delivery.SCHEMA + mail_queue.SCHEMA + gemini_mail.SCHEMA)
+    db.execute_script(delivery.SCHEMA + mail_queue.SCHEMA + gemini_mail.SCHEMA + proactive.SCHEMA)
     bot, owner = settings.bot_qq, settings.owner_qq
     access = [Depends(authenticated)]
     base = "/api/workspace/agent"
     scope = f"{bot}:{owner}"
 
     def require(c):
-        if not bot or not owner or not delivery.route(c, settings):
+        if (
+            not bot
+            or not owner
+            or (bot, owner) != (settings.bot_qq, settings.owner_qq)
+            or not delivery.route(c, settings)
+        ):
             raise HTTPException(403, "此私人助手未启用或授权已经变更。")
 
     def attention(c, kind):
@@ -55,8 +60,10 @@ def install(app, settings, db, authenticated):
             drafts = [
                 dict(r)
                 for r in c.execute(
-                    "SELECT d.id,d.title,d.due,d.reminder,d.revision,d.mail,m.sender,m.subject "
-                    "FROM personal_mail_drafts d JOIN personal_mail m ON d.mail=m.id "
+                    """SELECT d.id,d.title,d.due,d.reminder,d.revision,d.mail,m.sender,m.subject,
+                    i.project,i.old_due,substr(m.body,i.begin+1,i.stop-i.begin) AS evidence
+                    FROM personal_mail_drafts d JOIN personal_mail m ON d.mail=m.id
+                    LEFT JOIN personal_draft_evidence i ON i.draft=d.id """
                     "WHERE m.bot=? AND m.owner=? AND d.status='pending' AND d.due>? ORDER BY d.due LIMIT 100",
                     (bot, owner, time.time()),
                 )
@@ -116,6 +123,8 @@ def install(app, settings, db, authenticated):
         payload = await read_body(request)
         if set(payload) != {"action"}:
             raise HTTPException(422)
+        with closing(db.connect()) as c:
+            require(c)
         try:
             return mail_queue.review(settings, db, key, payload["action"])
         except (PermissionError, ValueError) as exc:
@@ -140,7 +149,28 @@ def install(app, settings, db, authenticated):
                         r[0]
                         for r in c.execute("SELECT part FROM personal_receipts WHERE token=?", (p["token"],))
                     ]
+            cfg = delivery.route(c, settings)
+            live = proactive.active(c, settings, cfg, time.time())
+            evening = c.execute(
+                "SELECT * FROM personal_packages WHERE bot=? AND owner=? AND kind='evening' "
+                "ORDER BY created DESC LIMIT 1",
+                (bot, owner),
+            ).fetchone()
+            last_evening = None
+            if evening:
+                snapshot = dict(evening)
+                if proactive.render(c, settings, snapshot, time.time()):
+                    last_evening = dict(
+                        title=snapshot["title"], text=snapshot["brief"], created=snapshot["created"]
+                    )
             return {
+                "notices": proactive.preferences(c, cfg),
+                "events": [
+                    {k: r[k] for k in ("id", "text", "level", "at", "category")}
+                    for r in live.values()
+                    if not r.get("muted")
+                ][:100],
+                "evening": last_evening,
                 "briefing": delivery.preference(c, bot, owner, "briefing"),
                 "news_enabled": delivery.state(c, "features", "aidaily", settings.aidaily_enabled),
                 "latest": item,
@@ -148,13 +178,29 @@ def install(app, settings, db, authenticated):
                 "attention": attention(c, "briefing"),
             }
 
+    @app.post(base + "/digest/events/{mark}/dismiss", dependencies=access)
+    def dismiss(mark: str):
+        with db.transaction() as c:
+            require(c)
+            cfg = delivery.route(c, settings)
+            items = proactive.active(c, settings, cfg, time.time(), record=True)
+            if mark not in items:
+                raise HTTPException(409, "动态已变化，请刷新列表。")
+            c.execute(
+                "UPDATE personal_events SET muted=1 WHERE bot=? AND owner=? AND mark=?", (bot, owner, mark)
+            )
+        return {"ok": True}
+
     @app.post(base + "/digest/settings", dependencies=access)
     async def change(request: Request):
         payload = await read_body(request)
         if (
             len(payload) != 1
-            or not set(payload) <= {"briefing", "mail_analysis"}
-            or not all(type(v) is bool for v in payload.values())
+            or not set(payload) <= {"briefing", "mail_analysis", *proactive.DEFAULTS}
+            or not all(
+                (type(v) is int and 0 <= v <= 20) if k == "daily_limit" else type(v) is bool
+                for k, v in payload.items()
+            )
         ):
             raise HTTPException(422)
         with db.transaction() as c:

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS agent_samples(
  ms REAL, first_ms REAL, input_tokens INTEGER, output_tokens INTEGER, outcome TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_samples_date ON agent_samples(bot,owner,at);
+CREATE INDEX IF NOT EXISTS agent_samples_stage ON agent_samples(bot,owner,stage,at);
 CREATE TABLE IF NOT EXISTS agent_run_usage(
  bot INTEGER, owner INTEGER, job TEXT, run INTEGER, requests INTEGER NOT NULL,
  PRIMARY KEY(bot,owner,job));

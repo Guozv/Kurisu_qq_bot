@@ -39,7 +39,8 @@ def install(settings, db):
     """Only the active qqbot publishes its route. Gmail and DDL have no BOT_QQ environment."""
     from packages.core.mail_queue import SCHEMA as MAIL_SCHEMA
 
-    db.execute_script(SCHEMA + MAIL_SCHEMA)
+    from packages.core.proactive import SCHEMA as EVENT_SCHEMA
+    db.execute_script(SCHEMA + MAIL_SCHEMA + EVENT_SCHEMA)
     if settings.owner_qq and settings.bot_qq and settings.owner_qq != settings.bot_qq:
         with db.transaction() as c:
             # Legacy dispatchers after a binary rollback must never send opaque references.
@@ -254,6 +255,13 @@ def lookup(c, settings, row):
 
         if not enabled(c, route(c, settings)):
             return None
+    elif pkg["kind"] in ("urgent","alert","evening"):
+        from packages.core.proactive import render
+
+        current = dict(pkg)
+        if key[2] != "brief" or not render(c, settings, current, time.time()):
+            return None
+        return current
     elif pkg["kind"] not in ("briefing", "ddl"):
         return None
     return dict(pkg)

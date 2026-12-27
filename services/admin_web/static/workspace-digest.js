@@ -57,12 +57,19 @@ window.KurisuDigest = (() => {
       const drafts=U.card('提醒草稿','来源邮件只能提出建议，确认后才写入日程。截止时间为北京时间。');
       if(!result.drafts.length)U.empty(drafts,'没有待确认的邮件事项。');
       for(const d of result.drafts){
-        const row=U.row(d.title,U.stamp(d.due)+' · '+d.sender);
+        const when=d.old_due?U.stamp(d.old_due)+' → '+U.stamp(d.due):U.stamp(d.due);
+        const row=U.row(d.title,when+' · '+d.sender);
+        row.main.append(U.node('p',d.subject,'muted'));
+        if(d.evidence)row.main.append(paragraph('原文依据　'+d.evidence));
+        else row.main.append(U.node('p','未定位到直接引文，请核实原邮件。','muted'));
         const update=d.reminder?'修改 #'+d.reminder:'创建提醒';
         const url='agent/mail/drafts/'+d.id;
         row.actions.append(U.button('查看原邮件',()=>preview(d.mail,token)),
-          U.button(update,()=>{if(confirm(update+'「'+d.title+'」\n截止 '+U.stamp(d.due)+'？'))return change(url,{action:'approve'});},{primary:true}),
-          U.button('忽略',()=>change(url,{action:'reject'})));
+          U.button(update,()=>{if(confirm(update+'「'+d.title+'」\n截止 '+when+'？'))return change(url,{action:'approve'});},{primary:true}));
+        if(d.reminder)row.actions.append(U.button('另建提醒',()=>{
+          if(confirm('保留原提醒，另建「'+d.title+'」\n截止 '+U.stamp(d.due)+'？'))return change(url,{action:'create'});
+        }));
+        row.actions.append(U.button('忽略',()=>change(url,{action:'reject'})));
         drafts.append(row.element);
       }
       root.append(card,drafts);
@@ -80,6 +87,30 @@ window.KurisuDigest = (() => {
       root.append(inbox);
     }
 
+    function activity(result){
+      const p=result.notices;
+      const card=U.card('晚报与主动提醒','北京时间 21:00 有进展才发晚报。23:00 到早上 08:00 只发临近截止且需立即处理的新提醒。已订阅消息、邮件和 DDL 仍按原有规则投递。');
+      for(const [name,label] of [['proactive','启用个人动态'],['evening','发送晚报'],['urgent','最后一小时提醒确认邮件待办'],['daytime','白天及时通知重要变化']]){
+        card.append(U.toggle(label,p[name],v=>settings(name,v)));
+      }
+      const form=U.node('div',undefined,'workspace-form');
+      const cap=U.field(form,'每日主动消息上限（不含临近截止和早晚报）','daily_limit',p.daily_limit,'number');
+      cap.min=0;cap.max=20;cap.required=true;
+      form.append(U.button('保存上限',()=>{if(cap.reportValidity())return settings('daily_limit',Number(cap.value));}));
+      card.append(form);
+      if(result.evening)card.append(paragraph(result.evening.text));
+      const events=U.card('个人动态','忽略仅隐藏本次状态，不会修改原日程及任务。');
+      const links={draft:'mail',mail:'mail',job:'agent/jobs',report:'agent/reports',service:'agent/perf',ddl:'reminders'};
+      for(const e of result.events){
+        const row=U.row(e.text,['紧急','重要','汇总','仅网页'][e.level]+' · '+U.stamp(e.at));
+        row.actions.append(U.link('查看','#global/'+links[e.category]),
+          U.button('忽略本次',()=>change('agent/digest/events/'+e.id+'/dismiss',{})));
+        events.append(row.element);
+      }
+      if(!result.events.length)U.empty(events,p.proactive?'暂无新动态。':'已关闭个人动态。');
+      root.append(card,events);
+    }
+
     function briefing(result){
       const card=U.card('每日个人早报','北京时间 07:30 准备新闻，08:00 汇总待办。到点提醒始终独立受 DDL 开关控制。');
       card.append(U.toggle('每日早报',result.briefing,v=>settings('briefing',v)));
@@ -87,6 +118,7 @@ window.KurisuDigest = (() => {
       card.append(U.link('管理日程与 DDL','#global/reminders'));
       root.append(card);
       receipts(result.attention);
+      activity(result);
       const issue=result.latest;
       if(!issue){U.empty(card,'尚未生成个人早报。');return;}
       const detail=U.card(issue.title,'已确认送达 '+issue.receipts.length+' / 2');

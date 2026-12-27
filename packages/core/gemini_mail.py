@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS gemini_mail_assets (
 CREATE TABLE IF NOT EXISTS gemini_mail_requests (
  owner INTEGER NOT NULL,id TEXT NOT NULL,kind TEXT NOT NULL,state TEXT NOT NULL,
  at REAL NOT NULL,error TEXT NOT NULL DEFAULT '',PRIMARY KEY(owner,id));
+CREATE TABLE IF NOT EXISTS gemini_mail_threads (
+ owner INTEGER NOT NULL,id TEXT NOT NULL,thread TEXT NOT NULL,PRIMARY KEY(owner,id));
 CREATE TABLE IF NOT EXISTS gemini_mail_deliveries (
  owner INTEGER NOT NULL,id TEXT NOT NULL,created REAL NOT NULL,PRIMARY KEY(owner,id));
 """
@@ -182,6 +184,8 @@ class GeminiMail:
                 image_ids.append(aid)
                 c.execute("INSERT OR IGNORE INTO gemini_mail_assets VALUES(?,?,?)", (self.owner, aid, image))
             p = message.get("payload", {})
+            if isinstance(message.get("threadId"),str):
+                c.execute("INSERT OR REPLACE INTO gemini_mail_threads VALUES(?,?,?)",(self.owner,mid,message["threadId"]))
             c.execute(
                 "INSERT OR REPLACE INTO gemini_mail_messages VALUES(?,?,?,?,?,?,?,?)",
                 (
@@ -224,10 +228,11 @@ class GeminiMail:
             from packages.core.personal_delivery import route, state
             if route(c,self.settings):
                 account=state(c,"gemini_mail_account",self.owner,"")
+                thread=c.execute("SELECT thread FROM gemini_mail_threads WHERE owner=? AND id=?",(self.owner,mid)).fetchone()
                 key=mail_queue.capture(
                     c,self.settings,account,mid,row["sender"],row["subject"],row["stamp"],row["text"],
                     gemini=True,images=json.loads(row["images"]),notes=json.loads(row["warnings"]),
-                    rule_since=current["since"])
+                    rule_since=current["since"],thread=thread[0] if thread else "")
                 if not key:
                     raise ProfileError("邮箱已变更，请重新核对。",409)
                 if manual:

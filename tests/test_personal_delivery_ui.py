@@ -83,6 +83,16 @@ def test_mail_and_digest_navigation(env, width):
         flag.click()
         pw.expect(flag).to_have_attribute("aria-checked", "false")
         assert not env.db.get_state("personal_delivery", "800:900")["briefing"]
+        evening = page.get_by_role("switch", name="发送晚报")
+        evening.click()
+        pw.expect(evening).to_have_attribute("aria-checked", "false")
+        page.get_by_label("每日主动消息上限", exact=False).fill("2")
+        page.get_by_role("button", name="保存上限").click()
+        pw.expect(page.get_by_text("操作成功。").first).to_be_visible()
+        pw.expect(page.get_by_label("每日主动消息上限", exact=False)).to_have_value("2")
+        assert env.db.get_state("personal_delivery", "800:900")["daily_limit"] == 2
+        assert not env.db.get_state("personal_delivery", "800:900")["evening"]
+        pw.expect(page.get_by_text("个人动态", exact=True)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
         assert errors == []
         browser.close()

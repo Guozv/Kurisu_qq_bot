@@ -14,6 +14,7 @@ from datetime import datetime
 
 from packages.core.personal_delivery import excerpt, package, preference, route, state, put
 from packages.core.personal_briefing import ZONE
+from packages.core.mail_evidence import changed, context_match, evidence
 from services.ddl_reminder import ReminderService
 
 SCHEMA = """
@@ -30,6 +31,12 @@ CREATE TABLE IF NOT EXISTS personal_mail_drafts(
  title TEXT NOT NULL,due REAL NOT NULL,status TEXT NOT NULL,reminder INTEGER,revision INTEGER,
  UNIQUE(mail,title,due));
 CREATE INDEX IF NOT EXISTS mail_proposals ON personal_mail_drafts(status,mail);
+CREATE TABLE IF NOT EXISTS personal_mail_threads(
+ mail TEXT PRIMARY KEY REFERENCES personal_mail(id) ON DELETE CASCADE,thread TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS personal_draft_evidence(
+ draft TEXT PRIMARY KEY REFERENCES personal_mail_drafts(id) ON DELETE CASCADE,project TEXT NOT NULL,
+ begin INTEGER NOT NULL,stop INTEGER NOT NULL,old_due REAL);
+
 """
 
 
@@ -91,6 +98,7 @@ def capture(
     images=(),
     notes=(),
     rule_since=0,
+    thread="",
 ):
     cfg = route(c, settings)
     if not cfg:
@@ -120,6 +128,8 @@ def capture(
             json.dumps(list(notes), ensure_ascii=False),
         ),
     )
+    if isinstance(thread, str) and thread:
+        c.execute("INSERT OR IGNORE INTO personal_mail_threads VALUES(?,?)", (key, _hash(account, thread)))
     return key
 
 
@@ -160,7 +170,9 @@ def _propose(c, service, row, drafts, now):
     if not isinstance(drafts, list):
         return 0
     count = 0
-    for item in drafts[:10]:
+    origin = c.execute("SELECT thread FROM personal_mail_threads WHERE mail=?", (row["id"],)).fetchone()
+    thread = origin[0] if origin else ""
+    for item in drafts[:40]:
         if not isinstance(item, dict) or not isinstance(item.get("due"), str):
             continue
         try:
@@ -175,41 +187,76 @@ def _propose(c, service, row, drafts, now):
         title, due = data["title"], data["due_at"]
         if re.search(r"[\x00-\x1f\ud800-\udfff]|\[CQ:|https?://", title, re.I):
             continue
-        related = c.execute(
-            "SELECT d.*,m.stamp FROM personal_mail_drafts d JOIN personal_mail m ON m.id=d.mail "
-            "WHERE m.bot=? AND m.owner=? AND m.account=? AND m.sender=? AND d.status IN ('pending','approved') "
-            "ORDER BY m.stamp DESC",
-            (row["bot"], row["owner"], row["account"], row["sender"]),
-        ).fetchall()
-        previous = next((d for d in related if _title_key(d["title"]) == _title_key(title)), None)
-        if previous and (
-            previous["due"] == due or previous["stamp"] > row["stamp"] or previous["mail"] == row["id"]
+        start, stop = evidence(item, row)
+        quote = row["body"][start:stop]
+        project = item.get("project", "")
+        if (
+            not isinstance(project, str)
+            or not 1 < len(project.strip()) <= 50
+            or re.search(r"[\x00-\x1f\ud800-\udfff]|\[CQ:|https?://", project, re.I)
+            or project.strip() not in row["subject"] + " " + quote
         ):
+            project = ""
+        else:
+            project = project.strip()
+            if project not in title:
+                try:
+                    title = service._validate(f"【{project}】{title}", due, None, now)["title"]
+                except ValueError:
+                    project = ""
+        related = c.execute(
+            """SELECT d.*,m.stamp,m.subject,m.body,m.gemini,t.thread,e.project
+               FROM personal_mail_drafts d JOIN personal_mail m ON d.mail=m.id
+               LEFT JOIN personal_mail_threads t ON t.mail=m.id
+               LEFT JOIN personal_draft_evidence e ON e.draft=d.id
+               WHERE m.bot=? AND m.owner=? AND m.account=? AND m.sender=? AND m.gemini=?
+                 AND m.id!=? AND d.status IN ('pending','approved') ORDER BY m.stamp DESC""",
+            (row["bot"], row["owner"], row["account"], row["sender"], row["gemini"], row["id"]),
+        )
+        matches = [
+            r
+            for r in related
+            if _title_key(r["title"]) == _title_key(title)
+            and context_match(row, r, thread, project)
+            and available(c, service.settings, r["mail"])
+        ]
+        if matches and (matches[0]["due"] == due or matches[0]["stamp"] > row["stamp"]):
             continue
-        previous_id, rev = None, None
-        if previous:
-            previous_id, rev = previous["reminder"], previous["revision"]
-            c.execute(
-                "UPDATE personal_mail_drafts SET status='superseded' WHERE id=? AND status='pending'",
-                (previous["id"],),
-            )
+        pending = [r for r in matches if r["status"] == "pending"]
+        active_ids = {r["reminder"] for r in matches if r["reminder"] is not None}
+        previous_id = rev = old_due = None
+        if matches and len(pending) <= 1 and len(active_ids) <= 1 and changed(row, quote):
+            previous = matches[0]
+            previous_id, rev, old_due = previous["reminder"], previous["revision"], previous["due"]
             if previous_id:
                 active = c.execute(
-                    "SELECT revision FROM ddl_reminders WHERE owner_id=? AND id=? AND status='active'",
+                    "SELECT revision,due_at FROM ddl_reminders WHERE owner_id=? AND id=? AND status='active'",
                     (row["owner"], previous_id),
                 ).fetchone()
-                if not active:
-                    previous_id = rev = None
+                if not active or active["revision"] != rev:
+                    previous_id = rev = old_due = None
+                else:
+                    old_due = active["due_at"]
+            if previous["status"] == "pending":
+                c.execute(
+                    "UPDATE personal_mail_drafts SET status='superseded' WHERE id=? AND status='pending'",
+                    (previous["id"],),
+                )
         key = _hash(row["id"], _title_key(title), due)
-        count += c.execute(
+        inserted = c.execute(
             "INSERT OR IGNORE INTO personal_mail_drafts VALUES(?,?,?,?,'pending',?,?)",
             (key, row["id"], title, due, previous_id, rev),
         ).rowcount
+        if inserted:
+            c.execute(
+                "INSERT INTO personal_draft_evidence VALUES(?,?,?,?,?)", (key, project, start, stop, old_due)
+            )
+            count += 1
     return count
 
 
 def review(settings, db, key, action):
-    if action not in ("approve", "reject"):
+    if action not in ("approve", "reject", "create"):
         raise ValueError("无效操作。")
     service = ReminderService(settings, db)
     with db.transaction() as c:
@@ -223,6 +270,8 @@ def review(settings, db, key, action):
         if action == "reject":
             c.execute("UPDATE personal_mail_drafts SET status='rejected' WHERE id=?", (key,))
             return {"status": "rejected"}
+        if action == "create":
+            row = dict(row, reminder=None, revision=None)
         identifier, rev = service.apply_mail_draft(c, row)
         c.execute(
             "UPDATE personal_mail_drafts SET status='approved',reminder=?,revision=? WHERE id=?",
@@ -268,7 +317,7 @@ class MailQueue:
             binding = _ACTIVE_MAIL.set((self.db, self.settings, key, lease))
             try:
                 async with asyncio.timeout(100):
-                    answer = await process(text[:20000], bool(row["gemini"])) if can_process() else {}
+                    answer = await process(text, bool(row["gemini"])) if can_process() else {}
                 if isinstance(answer, dict):
                     result = answer
             except Exception:

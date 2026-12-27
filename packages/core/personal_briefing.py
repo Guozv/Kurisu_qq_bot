@@ -101,6 +101,9 @@ def assemble(c, settings, db, current, due):
         expires = now.replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
         token = _claim(c, settings, db, current, morning, "briefing", scope + ":" + stamp, expires=expires)
         if token:
+            from packages.core.proactive import collect_morning
+
+            collect_morning(c, settings, cfg, token, current)
             put(c, "morning", scope, dict(day=stamp, token=token))
             if source:
                 put(c, "aidaily", scope, {**source, "delivery": "personal:" + token})
@@ -229,7 +232,9 @@ def render(settings, c, pkg):
     parts = (
         [title + "\n" + ("\n".join(values) or "无") for title, values in sections.items()] if active else []
     )
-    pkg.update(brief=text, detail="\n\n".join([*parts, *stories]))
+    from packages.core.proactive import morning_lines
+
+    pkg.update(brief=text, detail="\n\n".join([*parts, *morning_lines(c, settings, cfg, pkg), *stories]))
     return True
 
 

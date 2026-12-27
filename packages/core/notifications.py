@@ -124,7 +124,7 @@ class Dispatcher:
             self._expire(conn, now)
             row = conn.execute("SELECT * FROM outbox WHERE status='pending' AND next_attempt<=?" + condition +
                                " ORDER BY CASE WHEN dedupe_key LIKE 'ddl:%' OR (dedupe_key LIKE 'personal:%:brief' "
-                               "AND EXISTS (SELECT 1 FROM personal_packages p WHERE p.token=outbox.body AND p.kind IN ('ddl','briefing'))) "
+                               "AND EXISTS (SELECT 1 FROM personal_packages p WHERE p.token=outbox.body AND p.kind IN ('ddl','briefing','urgent'))) "
                                "THEN 0 ELSE 1 END,id LIMIT 1", (now,)).fetchone()
             if not row:
                 return "media_uploading" if self.media_task else "ok"

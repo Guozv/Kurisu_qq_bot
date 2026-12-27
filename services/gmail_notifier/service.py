@@ -215,7 +215,7 @@ class GmailNotifier:
                     payload=original.get("payload",{})
                     saved=mail_queue.capture(
                         conn,self.settings,account,message_id,header(payload,"From"),header(payload,"Subject"),
-                        int(original.get("internalDate",0))/1000,body[0],notes=body[1])
+                        int(original.get("internalDate",0))/1000,body[0],notes=body[1],thread=original.get("threadId",""))
                     if not saved:
                         raise GmailError("Owner routing changed")
                     continue

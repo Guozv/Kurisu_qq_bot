@@ -470,3 +470,18 @@ def test_internal_source_pointers_deduplicate_without_leaking_evidence(env):
         row = conn.execute("SELECT * FROM group_long_term_memories").fetchone()
         assert json.loads(row["evidence_ids_json"]) == ["private-mid-1", "private-mid-2"]
         assert json.loads(row["source_segments_json"]) == ["private-seg-1"]
+
+
+def test_personal_facts_with_same_display_name_and_topic_do_not_merge_across_members(env):
+    m = env.store
+    shared = dict(category="fact", topic="小明的显卡", speakers=[201, 202, 203], speaker_names=["小明"],
+                  event_key="小明的显卡", publisher=203, evidence_speakers=[203])
+    m.upsert_memories(101, [
+        dict(shared, subjects=[201], summary="使用甲型号"),
+        dict(shared, subjects=[202], summary="使用乙型号"),
+        dict(shared, subjects=[], summary="另有一块旧卡"),
+        dict(shared, subjects=[201], summary="已改为丙型号", correction=True),
+    ])
+    items = m.search(101, "显卡")
+    assert {item["summary"] for item in items} == {"使用乙型号", "另有一块旧卡", "已改为丙型号"}
+    assert m.reset_member(101, 202) == 3  # The entire batch still participates in privacy erasure.

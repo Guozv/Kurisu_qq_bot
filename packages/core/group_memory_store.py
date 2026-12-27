@@ -203,6 +203,18 @@ def _pointers(values):
     return list(dict.fromkeys(str(v) for v in values if type(v) in (str, int) and 0 < len(str(v)) <= 128))
 
 
+def _same_subject(row, category, subjects, publisher):
+    """A matching display name or shared batch must never merge two members' facts."""
+    if "fact" not in (row["category"], category):
+        return True
+    if row["category"] != category:
+        return False
+    previous = set(_unique_ints(json.loads(row["subjects_json"])))
+    if previous or subjects:
+        return previous == set(subjects)
+    return publisher is not None and publisher == row["publisher"]
+
+
 class GroupMemoryStore:
     """Stores distilled long-term group memories for on-demand tool retrieval."""
 
@@ -402,7 +414,7 @@ class GroupMemoryStore:
             )
             previous = next((r for r in rows if policy.same_event(
                 r, topic=topic, key=key, recent=abs(r["end_at"] - start_at) <= _MERGE_WINDOW_SECONDS,
-                correction=correction)), None)
+                correction=correction) and _same_subject(r, cat, relations["subjects"], publisher)), None)
             disputed = raw.get("conflict") is True
             if previous is None:
                 if disputed or correction and not publisher:

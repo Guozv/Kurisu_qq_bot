@@ -1,0 +1,18 @@
+[Unit]
+Description=Kurisu offline calculation broker
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=DOCKER_HOST=unix://%t/docker.sock
+# Adapt the user-owned data location to the host's bind mount for /app/data.
+ExecStart=/usr/bin/python3 -IB %h/.local/share/kurisu/sandbox_host.py --directory %h/myllm/data/agent-sandbox --image kurisu-python:4.2
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

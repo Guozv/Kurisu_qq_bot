@@ -159,10 +159,17 @@ class AutoSticker:
                               "AND NOT EXISTS(SELECT 1 FROM sticker_recent r WHERE r.scope=? AND r.digest=s.digest AND r.picked_at>?)",
                               (scope,self.service.global_scope,now-AUTO_TTL,scope,now-REPEAT_WINDOW)).fetchall()
             items=[]
+            rejected=0
+            blocked=self.service.blocked_automatic(req)
             for row in rows:
                 item=self.notes._detail(conn,row)
-                if item["auto_eligible"]:
+                if row["id"] in blocked or item.get("review_reason"):
+                    rejected+=1
+                elif item["auto_eligible"]:
                     items.append({**item,"picked_at":row["picked_at"],"digest":row["digest"]})
+        if rejected and req.kind=="group":
+            from packages.core import chat_runtime
+            chat_runtime.event(self.db,req.bot_id,req.target_id,"sticker_review","blocked",n=rejected)
         if not items:
             return stop("no_candidates")
         candidates=shortlist(items,req.text,answer)
@@ -259,6 +266,8 @@ class AutoSticker:
         return ChosenSticker(chosen["id"],chosen["revision"],chosen["digest"],scope,delivery_id,row["image"],policy["level"])
 
     def current(self,req,choice):
+        if choice.asset_id in self.service.blocked_automatic(req):
+            return False
         policy=self.notes.policy(choice.scope)
         if not self.service._allowed(req) or not policy["enabled"] or policy["level"]!=choice.level:
             return False

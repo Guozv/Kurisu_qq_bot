@@ -740,17 +740,22 @@ class StickerService:
         cached = self._cached(conn, row["digest"], self.clock())
         return row["manual"] or bool(cached and cached["mood"] is not None)
 
+    def blocked_automatic(self, req):
+        store = getattr(self, "interactions", None)
+        return store.blocked_assets(req.target_id) if store and req.kind == "group" else set()
+
     def labels(self, req):
         if not self._allowed(req):
             return ()
         scope, now = _scoped(req), self.clock()
+        blocked = self.blocked_automatic(req)
         with closing(self.db.connect()) as conn:
             if not self._ready(conn, scope, now):
                 return ()
             selection, params = self._selection(scope, now)
             rows = set()
             for row in conn.execute("SELECT s.id,s.digest,s.scope,s.name,s.mood,s.manual" + selection, params):
-                if row["mood"] not in rows and self._hint_eligible(conn, row):
+                if row["id"] not in blocked and row["mood"] not in rows and self._hint_eligible(conn, row):
                     rows.add(row["mood"])
         return tuple(mood for mood in MOODS if mood in rows)
 
@@ -780,7 +785,8 @@ class StickerService:
             matches = conn.execute("SELECT s.id,s.digest,s.scope,s.name,s.mood,s.manual" + selection +
                                    "AND s.mood=? ORDER BY s.picked_at,s.manual DESC,(s.scope=?) DESC,s.id",
                                    (*params, mood, scope))
-            candidate = next((item for item in matches if self._hint_eligible(conn, item)), None)
+            blocked = self.blocked_automatic(req)
+            candidate = next((item for item in matches if item["id"] not in blocked and self._hint_eligible(conn, item)), None)
             if candidate is None:
                 return fallback
             row = conn.execute("SELECT id,digest,image,face_id FROM sticker_assets WHERE id=?", (candidate["id"],)).fetchone()

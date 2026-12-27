@@ -97,6 +97,7 @@ async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, 
                 await _sticker(after_text, report, send, permitted, current)
             finally:
                 log.record(report)
+            return report
         report.decoration = schedule(deliver)
     return report
 

@@ -13,6 +13,7 @@ from packages.core.share_cards import render_share_cards
 from packages.core.chat_backend import ChatBackendStore
 from packages.core.group_context_history import GroupContextArchive
 from packages.core.group_memory_store import GroupMemoryStore
+from packages.core.interaction import InteractionStore
 from packages.core.group_profiles import GroupProfileStore
 from packages.core.profile_dialogue import WRITE_POLICY
 from packages.core.chat_delivery import DeliveryLog
@@ -154,6 +155,7 @@ class ChatService:
         self.backends = ChatBackendStore(settings, db)
         self.profiles = profiles if profiles is not None else GroupProfileStore(settings, db)
         self.group_turns = None
+        self.interactions = InteractionStore(settings, db)
         self.group_memory = group_memory if group_memory is not None else GroupMemoryStore(settings, db)
         self.group_archive = (
             group_archive if group_archive is not None
@@ -189,6 +191,7 @@ class ChatService:
                 reset = {"at": time.time(), "message_id": str(message_id) if message_id is not None else None}
                 conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",
                              ("group_member_reset", f"{scope.key}:{sender}", json.dumps(reset)))
+                self.interactions.reset(scope.target_id, sender, conn=conn)
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=? AND sender=?", (scope.key, sender))
                 if clear_profiles:
                     self.profiles.memory.reset(scope.target_id,sender,conn=conn)
@@ -207,6 +210,8 @@ class ChatService:
                 return False
             with self.db.transaction() as conn:
                 conn.execute("DELETE FROM conversations WHERE scope=?", (scope.key,))
+                if scope.kind == "group":
+                    self.interactions.reset(scope.target_id, conn=conn)
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=?", (scope.key,))
                 conn.execute("DELETE FROM state WHERE namespace IN ('ddl_pending_chain','ddl_private_titles') AND key=?",
                              (scope.key,))

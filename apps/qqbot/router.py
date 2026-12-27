@@ -83,6 +83,8 @@ class Request:
     sticker_context: dict = field(default_factory=dict, repr=False)
     mentioned_user_ids: tuple[int, ...] = field(default=(), repr=False)
     turn: object = field(default=None, repr=False)
+    observed: bool = False
+    feedback: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -162,6 +164,7 @@ class Router:
         self.group_context_archive.hybrid = self.hybrid
         self.profile_learner.hybrid = self.hybrid
         self.stickers.auto.hybrid = self.hybrid
+        self.stickers.interactions = self.chat.interactions
 
     @property
     def groups(self):
@@ -195,6 +198,7 @@ class Router:
             self.hybrid.store.clear_group(group)
             self.chat.profiles.clear_group(group)
             self.group_context_archive.clear_group(group)
+            self.chat.interactions.reset(group)
             self.steam.unsubscribe("group",group)
             with self.db.transaction() as conn:
                 self.cs.unsubscribe_group(group,conn)
@@ -203,6 +207,7 @@ class Router:
                              (f"{self.settings.bot_qq}:group:{group}",))
                 conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? AND status='pending'",(group,))
                 conn.execute("DELETE FROM chat_events WHERE bot=? AND gid=?", (self.settings.bot_qq, group))
+                conn.execute("DELETE FROM chat_deliveries WHERE scope=?", (f"{self.settings.bot_qq}:group:{group}",))
                 conn.execute("DELETE FROM chat_progress WHERE bot=? AND scope=?", (self.settings.bot_qq, f"{self.settings.bot_qq}:group:{group}"))
                 conn.execute("DELETE FROM state WHERE namespace='chat_controls' AND key=?", (f"{self.settings.bot_qq}:group:{group}",))
                 conn.execute("DELETE FROM state WHERE namespace='admin_workspace' AND key=?",(f"{self.settings.bot_qq}:members:{group}",))
@@ -355,6 +360,7 @@ class Router:
             if send and self.chat.deliveries.seen(scope, req):
                 return None
             self.autoreply.mark_checked(req.target_id)
+            self.turns.start(scope, req)
             group_context = (
                 await self.group_history.fetch(scope, message_id=req.message_id, message_time=req.message_time)
                 if self.group_history.configured
@@ -363,6 +369,8 @@ class Router:
             if not self._auto_reply_eligible(req):
                 return None
             level = self.autoreply.config(req.target_id)["level"]
+            if self.chat.interactions.restrained(req.target_id):
+                level = "low"
             prefetched_media = None
             judge_images = ()
             if any(ref.kind == "image" for ref in req.attachments):
@@ -377,23 +385,32 @@ class Router:
             options = {}
             if self.settings.hybrid_enabled and not judge_images:
                 options = {"hybrid": self.hybrid, "allowed": lambda: self._auto_reply_eligible(req)}
-            if not await should_auto_reply(
+            passed = await should_auto_reply(
                 self.chat, scope, req, group_context=group_context, level=level, images=judge_images, **options
-            ):
+            )
+            chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", "judge_pass" if passed else "judge_skip")
+            if not passed or not self.turns.valid(req):
                 return None
+            self.reply_tasks.advance(scope.key)
             started = time.monotonic()
             seconds = self._turn_timeout(req, automatic=True)
             try:
                 with turn_deadline(seconds):
                     async with asyncio.timeout(seconds):
-                        answer = await self._chat_turn(
-                            req,
-                            text=req.text.strip(),
-                            defer_commit=bool(send),
-                            auto_reply=True,
-                            prefetched_group_context=group_context,
-                            prefetched_media=prefetched_media,
-                        )
+                        for attempt in range(2):
+                            answer = await self._chat_turn(
+                                req, text=req.text.strip(), defer_commit=True, auto_reply=True,
+                                prefetched_group_context=group_context, prefetched_media=prefetched_media,
+                            )
+                            if not answer or not self.turns.valid(req):
+                                return None
+                            outcome = self.turns.review(req, retried=bool(attempt))
+                            if outcome == "keep":
+                                break
+                            chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", outcome)
+                            if outcome == "cancel" or not self._auto_reply_eligible(req):
+                                return None
+                            group_context = self.turns.updated_context(scope, req, group_context)
             except TimeoutError:
                 return None
             finally:
@@ -401,6 +418,12 @@ class Router:
             if not answer or not self._auto_reply_eligible(req):
                 return None
             if not send:
+                if isinstance(answer, PreparedTurn):
+                    async with self.chat.lock(scope):
+                        if not self.turns.valid(req) or not self._auto_reply_eligible(req):
+                            return None
+                        await self.chat._save(answer)
+                    answer = answer.answer
                 self.autoreply.mark_replied(req.target_id)
                 return answer
             draft = answer if isinstance(answer, PreparedTurn) else None
@@ -416,11 +439,12 @@ class Router:
                 lambda: self._auto_reply_eligible(req) and self.turns.valid(req),
                 metrics=draft.metrics if draft else None,
                 on_confirm=partial(self.chat.confirm, draft) if draft else None,
-                quote_reply=False, schedule=self.reply_tasks.scheduler(scope),
+                quote_reply=False, schedule=self.reply_tasks.scheduler(scope, req),
                 after_text=self._after_text_sticker(req),
             )
             if report is not None and (report.parts_sent > 0 or report.state == "sent"):
                 self.autoreply.mark_replied(req.target_id)
+                chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", "sent")
             return report
 
     async def _handle_url_auto_summary(self, req: Request, scope: ConversationScope, *, send=None):
@@ -530,10 +554,35 @@ class Router:
                     self.url_auto_summary.record_stat(gid, "send_failed")
                 return report
 
+    def observe_group(self, req):
+        if req.observed or req.kind != "group":
+            return
+        req.observed = True
+        if (req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id
+                or req.target_id not in self.groups or self.blacklist.blocked(req.target_id, req.user_id)
+                or has_private_link(req)):
+            return
+        if req.reply_message_id is not None and self.db.get_state("features", "chat", self.settings.chat_enabled):
+            req.feedback = self.chat.interactions.feedback(req)
+            if req.feedback:
+                # feedback() verified the quoted receipt belongs to this bot and this group.
+                req.addressed = True
+                return
+        self.turns.observe(req)
+        self.chat.interactions.observe(req)
+
     async def handle(self, req: Request, *, send=None):
         req.sticker_context = {}
         req.turn = None
+        self.observe_group(req)
         direct = self._permitted(req)
+        if req.feedback:
+            if not direct:
+                return None
+            if not send:
+                return req.feedback
+            scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+            return await send_reply(self.chat.deliveries, scope, req, req.feedback, send, lambda: self._permitted(req))
         url_group_active = (not direct) and self._url_auto_permitted(req)
         url_eligible = (not direct) and self._url_auto_eligible(req)
         is_auto = (not direct) and self._auto_reply_eligible(req)
@@ -607,6 +656,9 @@ class Router:
                         lambda: self._permitted(req), metrics={"ddl_replayed": True},
                         after_text=self._after_text_sticker(req),
                     )
+            if timed and req.kind == "group":
+                self.turns.start(scope, req)
+                self.reply_tasks.advance(scope.key)
             kwargs = {"defer_commit": True} if send else {}
             queue_ms = round((time.monotonic() - started) * 1000)
             progress = None
@@ -651,7 +703,7 @@ class Router:
                 draft.metrics["queue_ms"] = queue_ms
             return await send_reply(self.chat.deliveries, scope, req, answer, send,
                                     lambda: self._permitted(req) and self.turns.valid(req), metrics=draft.metrics if draft else None,
-                                    schedule=self.reply_tasks.scheduler(scope),
+                                    schedule=self.reply_tasks.scheduler(scope, req),
                                     on_confirm=partial(self.chat.confirm, draft) if draft else None,
                                     after_text=self._after_text_sticker(req))
         finally:
@@ -869,9 +921,20 @@ class Router:
                 kwargs["auto_reply"] = True
             if req.share_cards:
                 kwargs["share_cards"] = req.share_cards
-            answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
-                                           authorize_tools=lambda: check_perm() and self.turns.valid(req),
-                                           **kwargs, **emotes)
+            measured = time.monotonic()
+            outcome = "failed"
+            try:
+                answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
+                                               authorize_tools=lambda: check_perm() and self.turns.valid(req),
+                                               **kwargs, **emotes)
+                outcome = "success" if answer else "failed"
+            except (TimeoutError, asyncio.CancelledError):
+                outcome = "timeout"
+                raise
+            finally:
+                if req.kind == "group":
+                    chat_runtime.event(self.db, req.bot_id, req.target_id, "chat", outcome,
+                                       ms=(time.monotonic()-measured)*1000)
             if not self.turns.valid(req):
                 return None
             if isinstance(answer, PreparedTurn):

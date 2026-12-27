@@ -192,6 +192,11 @@ def main():
                           quoted_text=plain_quote_text(event.reply.message) if event.reply is not None else "")
             if group:
                 try:
+                    router.observe_group(req)
+                except Exception as exc:
+                    logger.warning("Interaction observation failed: {}", type(exc).__name__)
+            if group and not req.feedback:
+                try:
                     router.group_context_archive.offer(req)
                 except Exception as exc:
                     logger.warning("Group context observation failed: {}", type(exc).__name__)

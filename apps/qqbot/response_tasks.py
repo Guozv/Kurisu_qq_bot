@@ -21,7 +21,7 @@ class ReplyTasks:
     def advance(self, key):
         self.versions[key] = self.versions.get(key, 0) + 1
 
-    def scheduler(self, scope):
+    def scheduler(self, scope, req=None):
         self.advance(scope.key)
         if not self.live:
             return None
@@ -30,7 +30,14 @@ class ReplyTasks:
         def schedule(callback):
             async def run():
                 try:
-                    await callback(lambda: self.versions.get(scope.key) == generation)
+                    def fresh():
+                        return not req or not req.turn or self.router.turns.review(req) == "keep"
+                    start = time.monotonic()
+                    report = await callback(lambda: self.versions.get(scope.key) == generation and fresh())
+                    if report and scope.kind == "group":
+                        chat_runtime.event(self.router.db, scope.bot_id, scope.target_id, "sticker",
+                                           report.optional_state if report.optional_state != "none" else "skipped",
+                                           ms=(time.monotonic()-start)*1000)
                 except Exception as exc:
                     logger.warning("Optional reply: %s", type(exc).__name__)
                 finally:

@@ -6,11 +6,12 @@ import asyncio
 import json
 import re
 from contextlib import closing
+from urllib.parse import urlsplit
 
 from packages.core.agent_metrics import GUARD
 from packages.core.chat import ConversationScope
 from packages.core.document_text import MAX_SIZE
-from packages.core.media import _file_identifier, MediaRef
+from packages.core.media import _file_identifier, _url_host, MediaRef
 from packages.core.message_images import _segments, _segment
 from packages.core.private_documents import EXPLICIT, safe_name
 from packages.core.private_hybrid import clean, options, owner
@@ -86,9 +87,14 @@ async def _ingest(router, req, library, project, permanent):
             payload["file_hash"] = _file_identifier(item["file_hash"])
         result = await media.napcat.call("get_private_file_url", payload, max_response_bytes=32_768)
         url = result.get("url")
+        # NeroNet 2.2.2 formats its privateFileUrl result as http://host:port.
+        # Use TLS for the signed link, including redirects. Never log the URL.
+        if isinstance(url, str) and url.lower().startswith("http://"):
+            host, _ = _url_host(url)
+            url = urlsplit(url)._replace(scheme="https", netloc=host).geturl()
         if not isinstance(url, str) or not url.lower().startswith("https://"):
             raise ProfileError("QQ 未提供可用的安全下载地址。请在管理页的私人知识库上传。")
-        body, _ = await media._fetch(url, MAX_SIZE)
+        body, _ = await media._fetch(url, MAX_SIZE, https_only=True)
     elif req.attachments:
         allowed = [a for a in req.attachments if isinstance(a, MediaRef) and a.kind == "image"]
         if len(allowed) != 1:

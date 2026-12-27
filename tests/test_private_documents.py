@@ -197,18 +197,21 @@ async def test_upload_and_search_admin_permissions(env):
         assert (await c.get(doc + "/download?version=1")).status_code == 404
 
 
-async def test_private_file_no_chat_leak_and_late_delete(env, monkeypatch):
+@pytest.mark.parametrize("source", ["https://example.org/file", "http://file.qq.com:80/document?auth=demo"])
+async def test_private_file_no_chat_leak_and_late_delete(env, monkeypatch, source):
     app = PersonalAgent(env.router)
     env.router.personal = env.router.chat.personal = app
     router = env.router
     media = router.chat.media
     data = "## 总结\n测试结果为 14"
-    fake = AsyncMock(return_value={"url": "https://example.org/file"})
+    fake = AsyncMock(return_value={"url": source})
     monkeypatch.setattr(media.napcat, "call", fake)
     monkeypatch.setattr(media, "_fetch", AsyncMock(return_value=(data.encode(), "text/plain")))
     incoming = req(document_files=({"name": "研究.md", "file_id": "qqdocument", "file_size": "25"},))
     assert "临时保留" in await router.handle(incoming)
     assert fake.await_args.args[0] == "get_private_file_url"
+    assert media._fetch.await_args.args[0] == source.replace("http://file.qq.com:80", "https://file.qq.com")
+    assert media._fetch.await_args.kwargs["https_only"]
     incoming.user_id = 201
     assert await answer(router, incoming) is None
     assert fake.await_count == 1

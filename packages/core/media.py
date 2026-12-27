@@ -193,11 +193,13 @@ class MediaService:
         if not allowed:
             raise MediaUnavailable("附件地址无法安全读取，请重新发送原图或语音。")
 
-    async def _fetch(self, url, limit):
+    async def _fetch(self, url, limit, *, https_only=False):
         async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport, trust_env=False,
                                      follow_redirects=False, headers={"Accept-Encoding": "identity"}) as client:
             current = url
             for redirect in range(4):
+                if https_only and urlsplit(current).scheme != "https":
+                    raise MediaUnavailable("私人附件需要 HTTPS。")
                 await self._validate_url(current)
                 async with client.stream("GET", current) as response:
                     if response.status_code in {301, 302, 303, 307, 308}:

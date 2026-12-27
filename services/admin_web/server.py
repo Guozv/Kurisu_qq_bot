@@ -342,6 +342,14 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     from .chat_runtime import install as install_runtime
     install_interaction(app, settings, shared_db, authenticated)
     install_runtime(app, settings, shared_db, authenticated)
+    from .reasoning import install as install_reasoning
+    install_reasoning(app, settings, shared_db, authenticated)
+    from .private_memory import install as install_private_memory
+    from .digest import install as install_digest
+    install_private_memory(app, settings, shared_db, authenticated)
+    install_digest(app, settings, shared_db, authenticated)
+    from .agent import install as install_agent
+    install_agent(app, settings, shared_db, authenticated)
     from .top20 import install as install_top20
     install_top20(app,settings,shared_db,authenticated)
     from .gemini_mail import install as install_gemini_mail

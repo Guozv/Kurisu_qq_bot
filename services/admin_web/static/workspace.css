@@ -58,3 +58,14 @@
   .memory-view .workspace-select{flex:1}
   .memory-view .workspace-toolbar .workspace-input{flex-basis:100%}
 }
+
+.agent-links,.agent-grid{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 16px}
+.agent-links [aria-current=page]{background:#304960;color:#fff;border:1px solid #83b1d7}
+.agent-tile{display:grid;flex:1 0 130px;gap:6px;padding:15px;border:1px solid var(--line);border-radius:12px;background:var(--input)}
+.agent-tile span{color:var(--muted);font-size:14px}
+.agent-tile strong{font-size:26px;color:var(--text)}
+.agent-body,.agent-section,.workspace-dialog{overflow-wrap:anywhere;line-height:1.65}
+.agent-body{white-space:pre-wrap}
+.agent-section .control-actions{margin:14px 0}
+.agent-section .entity-main h3{white-space:pre-wrap}
+@media(max-width:550px){.agent-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.agent-tile{padding:10px}.agent-links .button{flex:1 1 100px}.agent-section .entity-actions{width:100%}}

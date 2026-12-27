@@ -1,0 +1,188 @@
+"""Drive the local Agent console through its real admin login and ASGI routes only."""
+
+from contextlib import closing
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+from fastapi.testclient import TestClient
+
+from packages.core import personal_delivery
+from packages.core.agent_metrics import Metrics, measure
+from packages.core.agent_store import JobStore
+from test_admin_management import ORIGIN, PASSWORD, env as env
+from test_admin_workspace import directory
+
+
+def _seed(env):
+    directory(env)
+    personal_delivery.install(env.s, env.db)
+    store = JobStore(env.s, env.db)
+    store.create({"kind": "research", "title": "样例研究报告", "query": "公开资料"}, epoch=0, mid="a")
+    job = store.claim()
+    store.checkpoint(job, "report", {"hidden": "步骤里的资料不进入任务列表"})
+    store.finish(
+        job,
+        {
+            "summary": "首屏结论",
+            "body": "核验记录[1]\n" + "x" * 900 + "\n报告结束 <b>普通文字</b>",
+            "sources": [
+                {
+                    "title": "第一份公开资料",
+                    "url": "https://example.org/paper",
+                    "checked": "2026-01-02 11:03",
+                    "published": "2026-01-01",
+                }
+            ],
+        },
+    )
+    metrics = Metrics(env.s, env.db)
+    with metrics.track("agent"):
+        measure("gpt", 170, first_ms=74, input_tokens=420, output_tokens=55)
+    with metrics.track("direct"):
+        measure("queue", 12.3)
+
+
+@pytest.mark.parametrize("width", [375, 1360])
+def test_agent_owner_dashboard(env, width):
+    pw = pytest.importorskip("playwright.sync_api")
+    _seed(env)
+    problems, approvals = [], []
+    with TestClient(env.app, base_url=ORIGIN) as client, pw.sync_playwright() as p:
+        base = "/api/workspace/agent/"
+        for suffix in ("overview", "reports/fake", "jobs/fake", "metrics"):
+            assert client.get(base + suffix).status_code == 401
+        if not Path(p.chromium.executable_path).is_file():
+            pytest.skip("Chromium not installed")
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+        page = browser.new_page(viewport={"width": width, "height": 840})
+        page.set_default_timeout(6500)
+        page.on("pageerror", lambda exc: problems.append(str(exc)))
+
+        def respond(route):
+            req = route.request
+            url = urlsplit(req.url)
+            assert url.hostname == "admin.example"
+            headers = {k: v for k, v in req.headers.items() if k.lower() not in {"host", "content-length"}}
+            response = client.request(
+                req.method, url.path + "?" + url.query, content=req.post_data_buffer or b"", headers=headers
+            )
+            if url.path.startswith(base) and not response.is_success:
+                problems.append((url.path, response.status_code))
+            route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+        def approve(dialog):
+            assert dialog.type == "confirm"
+            approvals.append(dialog.message)
+            dialog.accept()
+
+        def button(title, within=page):
+            return within.get_by_role("button", name=title, exact=True)
+
+        def tab(title):
+            nav = page.get_by_role("navigation", name="个人助手栏目")
+            nav.get_by_role("link", name=title, exact=True).click()
+            pw.expect(nav.locator('[aria-current="page"]')).to_have_text(title)
+
+        def fits():
+            assert page.evaluate("document.documentElement.scrollWidth<=innerWidth"), page.url
+            assert page.evaluate(
+                "Array.from(document.querySelectorAll('dialog[open]')).every(d=>d.scrollWidth<=d.clientWidth)"
+            ), page.url
+
+        page.route("**/*", respond)
+        page.on("dialog", approve)
+        page.goto(ORIGIN + "/#groups")
+        page.locator("#password").fill(PASSWORD)
+        page.locator("#login-form button").click()
+        page.locator(".group-card").first.wait_for()
+        assert client.post(base + "config", json={"enabled": False}).status_code == 403
+        page.evaluate("location.hash='#global/agent'")
+        app = page.locator(".agent-section")
+        dialog = page.locator("dialog[open]")
+        pw.expect(app.locator(".agent-tile").filter(has_text="已完成").locator("strong")).to_have_text("1")
+        button("暂停后台任务", app).click()
+        button("启用后台任务", app).wait_for()
+        pw.expect(button("新建任务", app)).to_be_disabled()
+        button("启用后台任务", app).click()
+        button("暂停后台任务", app).wait_for()
+        fits()
+
+        tab("任务中心")
+        button("查看步骤", app).click()
+        pw.expect(dialog).to_contain_text("核验并生成报告")
+        pw.expect(dialog).not_to_contain_text("步骤里的资料不进入任务列表")
+        button("关闭", dialog).click()
+        button("新建任务", app).click()
+        dialog.get_by_label("任务类型").select_option("github")
+        dialog.get_by_label("任务目标").fill("跟踪测试项目")
+        dialog.locator('[name="repo"]').fill("sample/public-project")
+        dialog.get_by_label("检查方式").select_option("daily")
+        dialog.get_by_label("北京时间").fill("12:33")
+        fits()
+        button("创建任务", dialog).click()
+        row = app.locator("article").filter(has_text="跟踪测试项目")
+        pw.expect(row).to_contain_text("待确认")
+        pw.expect(row).to_contain_text("12:33")
+        with closing(env.db.connect()) as c:
+            assert tuple(
+                c.execute("SELECT state,version FROM agent_jobs WHERE kind='github'").fetchone()
+            ) == (
+                "awaiting",
+                1,
+            )
+
+        tab("待我确认")
+        button("确认启动", row).click()
+        pw.expect(app).to_contain_text("暂无待确认的个人任务")
+        assert len(approvals) == 1 and "12:33" in approvals[0] and "sample/public-project" in approvals[0]
+        tab("定时与监控")
+        pw.expect(row).to_contain_text("已排队")
+        button("暂停", row).click()
+        pw.expect(row).to_contain_text("已暂停")
+        button("恢复", row).click()
+        pw.expect(row).to_contain_text("已排队")
+        button("补充要求", row).click()
+        dialog.get_by_label("北京时间").fill("13:17")
+        button("保存新版本", dialog).click()
+        pw.expect(row).to_contain_text("13:17")
+        pw.expect(row).to_contain_text("待确认")
+        fits()
+        button("取消任务", row).click()
+        pw.expect(row).to_contain_text("已取消")
+        assert "跟踪测试项目" in approvals[-1]
+
+        tab("研究报告")
+        button("阅读全文", app).click()
+        pw.expect(dialog).to_contain_text("首屏结论")
+        pw.expect(dialog).to_contain_text("报告结束 <b>普通文字</b>")
+        pw.expect(dialog).to_contain_text("核验 2026-01-02 11:03")
+        source = dialog.get_by_role("link", name="第一份公开资料")
+        pw.expect(source).to_have_attribute("href", "https://example.org/paper")
+        assert {"noreferrer", "noopener"} <= set(source.get_attribute("rel").split())
+        fits()
+        button("关闭", dialog).click()
+        button("删除", app).click()
+        pw.expect(app).to_contain_text("还没有研究报告")
+        assert "私人记忆" in approvals[-1]
+        with closing(env.db.connect()) as c:
+            for table in ("agent_reports", "agent_steps", "personal_packages"):
+                assert not c.execute(f"SELECT 1 FROM {table}").fetchone()
+            assert not c.execute("SELECT 1 FROM outbox WHERE status='pending'").fetchone()
+
+        tab("模型用量")
+        pw.expect(app).to_contain_text("420 / 55")
+        button("30 天", app).click()
+        pw.expect(app.locator("button.button-primary").filter(has_text="30 天")).to_be_visible()
+        app.get_by_label("每日提醒阈值").fill("12")
+        app.get_by_label("后台请求硬上限").fill("30")
+        button("保存额度设置", app).click()
+        pw.expect(page.get_by_text("额度设置已保存。", exact=True)).to_be_visible()
+        assert env.db.get_state("agent_limits", "800:900") == {"warn": 12, "limit": 30}
+        fits()
+        tab("性能分析")
+        pw.expect(app).to_contain_text("会话排队")
+        pw.expect(app).to_contain_text("12.3 / 12.3 / 12.3 ms")
+        fits()
+        assert problems == []
+        browser.close()

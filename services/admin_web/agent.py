@@ -1,0 +1,257 @@
+"""Private dashboard; all writes are owner-scoped and use authenticated POST."""
+
+import json
+import re
+import time
+from contextlib import closing
+from datetime import datetime
+from fastapi import Depends, HTTPException
+from packages.core.agent_metrics import Metrics, ZONE
+from packages.core.agent_store import JobStore, LABELS, describe, reason_text
+from packages.core.private_hybrid import configured
+from packages.core.private_memory import PrivateMemory
+from packages.core.personal_delivery import delivery_token, route
+
+
+def install(app, settings, db, authenticated):
+    if not configured(settings):
+        return
+    store = JobStore(settings, db)
+    memory = PrivateMemory(settings, db)
+    metrics = Metrics(settings, db)
+    bot, owner = store.scope
+    base = "/api/workspace/agent"
+
+    def require():
+        with closing(db.connect()) as c:
+            if not route(c, settings) or (settings.bot_qq, settings.owner_qq) != store.scope:
+                raise HTTPException(403, "私人助手尚未启动或主人账号已变更。")
+
+    auth = [Depends(authenticated), Depends(require)]
+
+    def public(job):
+        job = dict(job)
+        spec = json.loads(job["spec"])
+        job["schedule"] = describe(spec)
+        job["label"] = LABELS[job["state"]]
+        job["error"] = reason_text(job["reason"]) if job["reason"] else ""
+        job["work"] = job["elapsed"] + (
+            max(0, time.time() - job["started"]) if job["state"] == "running" else 0
+        )
+        return {
+            k: job[k]
+            for k in (
+                "id",
+                "title",
+                "kind",
+                "project_id",
+                "schedule",
+                "version",
+                "label",
+                "state",
+                "created",
+                "updated",
+                "next_at",
+                "run",
+                "work",
+                "tools",
+                "attempts",
+                "error",
+            )
+        }
+
+    @app.get(base + "/overview", dependencies=auth)
+    def overview(offset: int = 0, view: str = "home"):
+        if not 0 <= offset <= 100000:
+            raise HTTPException(422, "页码无效。")
+        with closing(db.connect()) as c:
+            c.execute("BEGIN")
+            counts = {
+                k: n
+                for k, n in c.execute(
+                    "SELECT state,count(*) FROM agent_jobs WHERE bot=? AND owner=? GROUP BY state",
+                    store.scope,
+                )
+            }
+            today = datetime.now(ZONE).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            tasks = (
+                c.execute(
+                    "SELECT count(*) FROM ddl_reminders WHERE owner_id=? AND status='active' AND due_at<?",
+                    (owner, today + 86400),
+                ).fetchone()[0]
+                if c.execute("SELECT 1 FROM sqlite_master WHERE name='ddl_reminders'").fetchone()
+                else 0
+            )
+            projects = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT id,name FROM private_projects WHERE scope=? AND status='active' ORDER BY name",
+                    (memory.scope,),
+                )
+            ]
+            drafts = c.execute(
+                "SELECT count(*) FROM personal_mail_drafts d JOIN personal_mail m ON d.mail=m.id WHERE m.bot=? AND m.owner=? AND d.status='pending'",
+                store.scope,
+            ).fetchone()[0]
+            where = {
+                "monitor": " AND kind IN ('schedule','github','watch')",
+                "pending": " AND state='awaiting'",
+            }.get(view, "")
+            jobs = [
+                public(row)
+                for row in c.execute(
+                    "SELECT * FROM agent_jobs WHERE bot=? AND owner=?"
+                    + where
+                    + " ORDER BY updated DESC,id LIMIT 21 OFFSET ?",
+                    (*store.scope, offset),
+                )
+            ]
+            reports = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT id,title,created,job,project_id FROM agent_reports WHERE bot=? AND owner=? ORDER BY created DESC LIMIT 21 OFFSET ?",
+                    (*store.scope, offset),
+                )
+            ]
+            require()
+            return dict(
+                counts=counts,
+                projects=projects,
+                drafts=drafts,
+                tasks=tasks,
+                items=jobs[:20],
+                more=len(jobs) > 20,
+                reports=reports[:20],
+                more_reports=len(reports) > 20,
+                enabled=db.get_state("features", "personal_agent", True),
+            )
+
+    @app.post(base + "/jobs", dependencies=auth)
+    def create(body: dict):
+        values = body.get("spec")
+        pid = body.get("project", 0)
+        nonce = body.get("request_id")
+        if not db.get_state("features", "personal_agent", True):
+            raise HTTPException(409, "个人任务已暂停。")
+        if (
+            type(pid) is not int
+            or not 0 <= pid < 2**63
+            or not isinstance(nonce, str)
+            or not re.fullmatch(r"[\da-zA-Z_-]{12,64}", nonce)
+        ):
+            raise HTTPException(422, "请求标识或项目无效。")
+        if pid:
+            with closing(db.connect()) as c:
+                if not c.execute(
+                    "SELECT 1 FROM private_projects WHERE scope=? AND id=? AND status='active'",
+                    (memory.scope, pid),
+                ).fetchone():
+                    raise HTTPException(409, "请重新选择项目。")
+        try:
+            return {"receipt": store.create(values, mid="web:" + nonce, epoch=memory.epoch(), project=pid)}
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.get(base + "/jobs/{task}", dependencies=auth)
+    def detail(task: str):
+        with closing(db.connect()) as c:
+            try:
+                row = store._job(c, task)
+            except ValueError:
+                raise HTTPException(404, "任务不存在。") from None
+            steps = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT step,at,run FROM agent_steps WHERE job=? ORDER BY at DESC LIMIT 30", (task,)
+                )
+            ]
+            return dict(public(row), steps=steps, definition=json.loads(row["spec"]))
+
+    @app.post(base + "/jobs/{task}", dependencies=auth)
+    def control(task: str, body: dict):
+        if not isinstance(body.get("action"), str):
+            raise HTTPException(422, "请指定操作。")
+        try:
+            return {
+                "receipt": store.control(
+                    task, body["action"], body.get("version"), changes=body.get("changes")
+                )
+            }
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from None
+
+    def report(c, rid):
+        row = c.execute(
+            "SELECT * FROM agent_reports WHERE bot=? AND owner=? AND id=?", (*store.scope, rid)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "报告不存在。")
+        return dict(row)
+
+    @app.get(base + "/reports/{rid}", dependencies=auth)
+    def get_report(rid: str):
+        with closing(db.connect()) as c:
+            row = report(c, rid)
+            return {
+                **{k: row[k] for k in ("id", "title", "created", "summary", "body", "project_id")},
+                "sources": json.loads(row["sources"]),
+            }
+
+    @app.post(base + "/reports/{rid}/delete", dependencies=auth)
+    def delete_report(rid: str, body: dict):
+        if body.get("confirm") is not True:
+            raise HTTPException(422, "请确认删除。")
+        with closing(db.connect()) as c:
+            row = report(c, rid)
+        memory.forget_source(row["source_key"])
+        token = delivery_token(settings, row["source_key"])
+        with db.transaction() as c:
+            report(c, rid)
+            c.execute("DELETE FROM agent_reports WHERE id=?", (rid,))
+            c.execute("DELETE FROM agent_steps WHERE job=? AND run=?", (row["job"], row["run"]))
+            c.execute(
+                "UPDATE outbox SET status='cancelled' WHERE target_id=? AND status='pending' AND body=?",
+                (owner, token),
+            )
+            c.execute("DELETE FROM personal_packages WHERE token=?", (token,))
+        return {"ok": True}
+
+    @app.get(base + "/metrics", dependencies=auth)
+    def statistics(days: int = 7):
+        if days not in (1, 7, 30):
+            raise HTTPException(422, "时间范围无效。")
+        data = metrics.summary(days)
+        data["runtime"] = db.get_state("agent_performance", metrics.key, {})
+        with closing(db.connect()) as c:
+            data["tasks"] = {
+                k: n
+                for k, n in c.execute(
+                    "SELECT state,count(*) FROM agent_jobs WHERE bot=? AND owner=? AND updated>=? GROUP BY state",
+                    (*store.scope, time.time() - days * 86400),
+                )
+            }
+        return data
+
+    @app.post(base + "/config", dependencies=auth)
+    def configure(body: dict):
+        if set(body) == {"enabled"} and type(body["enabled"]) is bool:
+            db.set_state("features", "personal_agent", body["enabled"])
+        elif (
+            set(body) in ({"warn", "limit"}, {"warn", "limit", "per_run"})
+            and all(type(n) is int and 0 <= n <= 100000 for n in body.values())
+            and body["warn"] > 0
+        ):
+            with db.transaction() as c:
+                row = c.execute(
+                    "SELECT value FROM state WHERE namespace='agent_limits' AND key=?", (metrics.key,)
+                ).fetchone()
+                limits = {**(json.loads(row[0]) if row else {}), **body}
+                if not limits.get("per_run"):
+                    limits.pop("per_run", None)
+                c.execute(
+                    "INSERT OR REPLACE INTO state VALUES('agent_limits',?,?)",
+                    (metrics.key, json.dumps(limits)),
+                )
+        else:
+            raise HTTPException(422, "阈值需为正整数，上限 0 表示不限制。")
+        return {"ok": True}

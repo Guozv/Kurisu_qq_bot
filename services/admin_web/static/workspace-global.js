@@ -22,6 +22,11 @@ window.KurisuGlobalWorkspace = (() => {
     switch (route.tab) {
       case 'gemini': await window.KurisuGeminiMail(root); break;
       case 'settings': settings(data, root); break;
+      case 'agent': await window.KurisuAgent.render(root,data,route,token); break;
+      case 'private-memory': await window.KurisuPrivateMemory.render(root,data,route,token); break;
+      case 'mail':
+      case 'briefing': await window.KurisuDigest.render(root,data,route,token); break;
+      case 'reasoning': await window.KurisuReasoning.render(root,data,route,token); break;
       case 'runtime': await window.KurisuRuntime.render(root, data, route, token); break;
       case 'models': models(data, root, token); break;
       case 'reminders': await reminders(root, token); break;
@@ -57,10 +62,10 @@ window.KurisuGlobalWorkspace = (() => {
   }
   function models(data, root, token) {
     window.KurisuHybrid.render(root, data.hybrid);
-    const reasoning=U.card('推理强度与等待时间','仅影响 GPT 对话。输出不设置本地 token 上限；模型本身仍有服务限制。'),form=U.node('form',undefined,'workspace-form');
+    const reasoning=U.card('推理强度与等待时间','这里的档位只作用于原有模式。智能分级请前往「推理分级」，最长等待 300 秒。'),form=U.node('form',undefined,'workspace-form');
     const levels=[['provider_default','模型默认'],['low','低'],['medium','中'],['high','高'],['xhigh','很高'],['max','最高（max）']];
     const direct=U.select(form,'私聊与明确提问','direct',levels,data.reasoning.direct),automatic=U.select(form,'主动接话','automatic',levels,data.reasoning.automatic);
-    const seconds=U.field(form,'直接对话最长处理时间（秒，含排队）','seconds',data.reasoning.seconds,'number');seconds.min=60;seconds.max=600;
+    const seconds=U.field(form,'直接对话最长处理时间（秒，含排队）','seconds',data.reasoning.seconds,'number');seconds.min=60;seconds.max=300;
     submitForm(form,'保存推理设置',()=>U.job('ui.model.reasoning',{direct:direct.value,automatic:automatic.value,seconds:Number(seconds.value)},{label:'保存推理设置'}));reasoning.append(form);root.append(reasoning);
 
     const c = U.card('默认聊天后端');

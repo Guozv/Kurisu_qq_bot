@@ -6,12 +6,14 @@
 
 基于 NoneBot2 和 NeroNet 的自托管 QQ 助手。用它在群里读链接、聊比赛、订阅资讯，在私聊里收邮件和截止日期提醒。网页管理台按群展示开关、成员画像和订阅，日常管理可以直接点按钮。
 
-[快速开始](#快速开始) · [命令速查](docs/commands.md) · [网页管理](docs/operations.md#网页管理与扫码恢复) · [升级与回滚](docs/operations.md#升级与回滚) · [安全反馈](SECURITY.md)
+[快速开始](#快速开始) · [个人助手](docs/personal-agent.md) · [命令速查](docs/commands.md) · [网页管理](docs/operations.md#网页管理与扫码恢复) · [升级与回滚](docs/operations.md#升级与回滚) · [安全反馈](SECURITY.md)
 
 ## 能做什么
 
 | 想做的事 | 从这里开始 |
 | --- | --- |
+| 让机器人后台调研、读 PDF 或跟踪仓库发布 | [个人助手](docs/personal-agent.md) · 主人私聊委托，管理页确认周期任务、查看报告和控制额度 |
+| 管理私人记忆和每日早报 | [项目与记忆](docs/personal-agent.md#私人记忆和项目) · [早报和待办](docs/personal-agent.md#早报和邮件投递) · [GPT 私聊推理分级](docs/personal-agent.md#模型和额度) |
 | 让机器人接上群里的话题 | [群聊与检索](docs/chat.md) · 按群选择模型，管理上下文、主动接话和表情 |
 | 让独立的 Qwen 分担高频任务 | [按群启用混合模式](docs/chat.md#可选的混合模式) · 聊天正文继续使用 GPT 或 DeepSeek，辅助模型离线时自动回退 |
 | 快速读完一篇文章 | [网页阅读](docs/chat.md#网页阅读) · 主动提问，或按群开启链接和 QQ 分享卡片自动概括 |
@@ -67,7 +69,7 @@ docker compose ps
 
 `prepare` 会补齐缺失的令牌并初始化数据目录。`config --quiet` 成功时通常没有输出。最后检查 `qqbot` 和 `worker` 是否正在运行。
 
-- `qqbot` 负责收发 QQ 消息，`worker` 负责提醒、折扣监控和备份。
+- `qqbot` 负责收发 QQ 消息和运行个人助手，`worker` 负责提醒、早报汇总、折扣监控和备份。
 - 这一步只启动这两个服务。[网页管理](docs/operations.md#网页管理与扫码恢复)、[Gmail](docs/notifications.md#连接-gmail) 和[媒体下载](docs/media.md) 需要按各自的指南另行启用。
 
 ### 4. 连接 NeroNet 并验证

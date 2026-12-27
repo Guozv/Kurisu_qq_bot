@@ -5,6 +5,7 @@ window.KurisuGroupWorkspace=(()=>{
     const root=U.el('workspace-content');root.replaceChildren();const gid=route.group;
     if(!data.group.allowed){const c=U.card('这个群尚未授权','允许后，可以设置本群的接话、成员画像和订阅。');c.append(U.button('允许机器人使用此群',()=>U.job('ui.group.access',{group:gid,enabled:true},{label:'授权当前群'}),{primary:true}));root.append(c);return;}
     if(route.tab==='settings')settings(data,gid,root);
+    else if(route.tab==='reasoning')await window.KurisuReasoning.render(root,data,route,token);
     else if(route.tab==='runtime')await window.KurisuRuntime.render(root,data,route,token);
     else if(route.tab==='interaction')await window.KurisuInteraction.render(root,data,route,token);
     else if(route.tab==='memories')await window.KurisuMemories.render(root,data,route,token);

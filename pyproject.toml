@@ -17,6 +17,7 @@ dependencies = [
   "google-auth-oauthlib>=1.2,<2",
   "requests>=2.32,<3",
   "beautifulsoup4>=4.13,<5",
+  "pypdf==7.4.2",
   "qrcode>=8.2,<9",
   "pypng>=0.20220715.0,<1",
   "Pillow>=12,<14",

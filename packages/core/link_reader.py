@@ -235,7 +235,8 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query:
 
 
 class LinkReader:
-    def __init__(self, settings, *, transport=None):
+    def __init__(self, settings, *, transport=None, private_documents=False):
+        self.private_documents = private_documents
         self.settings = settings
         self.transport = transport
         self.slots = asyncio.Semaphore(2)
@@ -268,7 +269,10 @@ class LinkReader:
                 if url_policy is not None:
                     url_policy(str(article_api))
                 return await self._read_wmpvp(client, current, article_api, query)
-            response = await self._fetch(client, current)
+            if self.private_documents:
+                response = await self._fetch(client,current,accept=PAGE_ACCEPT+", application/pdf, application/json")
+            else:
+                response = await self._fetch(client, current)
             try:
                 if response.status_code in REDIRECT_CODES:
                     location = response.headers.get("location")
@@ -288,6 +292,11 @@ class LinkReader:
                 if not response.is_success:
                     raise LinkReadUnavailable(UNREACHABLE)
                 mime = _content_type(response)
+                if self.private_documents and mime == "application/pdf":
+                    from packages.core.agent_documents import read_pdf
+                    return await read_pdf(str(current),await _body(response,20*1024*1024))
+                if self.private_documents and mime == "application/json" and current.host=="api.github.com":
+                    return Page(str(current),"GitHub",(await _body(response,MAX_BODY_BYTES)).decode())
                 if mime not in WEB_TYPES:
                     raise LinkReadUnavailable(UNSUPPORTED)
                 body = await _body(response, MAX_BODY_BYTES)

@@ -447,3 +447,38 @@ async def test_doc_selection_revoked_if_toggle_off_then_back(env):
     send = AsyncMock()
     assert await router.personal.route(req("文件 #1 内容"), send) is None
     send.assert_not_called()
+
+
+def test_exact_filename_never_adds_unrelated_suffix_inputs(env):
+    m = PrivateMemory(env.s, env.db)
+    lib = m.library
+    p = m.project("create", name="其他项目")
+    lib.add("report.csv", b"secret", project=p)
+    lib.add("材料.txt", b"secret", project=p)
+    lib.add("project-report.csv", b"public")
+    lib.add("实验材料.txt", b"public")
+    assert [r["id"] for r in lib.resolve(req("分析 project-report.csv"))] == [3]
+    assert [r["id"] for r in lib.resolve(req("分析实验材料.txt"))] == [4]
+    assert [r["id"] for r in lib.resolve(req("比较文件 #4 和 #3 与 #1"))] == [4, 3, 1]
+    assert not lib.resolve(req("分析 other-report.csv"))
+    lib.add("report.csv", b"more")
+    with pytest.raises(ProfileError):
+        lib.resolve(req("分析 report.csv"))
+
+
+def test_private_daily_backup_excludes_temporary_artifacts_and_mail(tmp_path):
+    from packages.core.maintenance import backup
+    import sqlite3
+
+    from packages.core.db import Database
+
+    db = Database(tmp_path / "test.sqlite3")
+    with db.transaction() as c:
+        for name in ("mail_reads", "owner_artifacts"):
+            c.execute(f"CREATE TABLE {name} (body BLOB)")
+            c.execute(f"INSERT INTO {name} VALUES(?)", (b"ephemeral result",))
+    path = backup(db, tmp_path / "backups", "day")
+    assert b"ephemeral result" not in path.read_bytes()
+    with closing(sqlite3.connect(path)) as c:
+        for name in ("mail_reads", "owner_artifacts"):
+            assert c.execute("SELECT count(*) FROM " + name).fetchone()[0] == 0

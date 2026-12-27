@@ -42,6 +42,7 @@ VISIBLE = """d.scope=? AND (d.expires IS NULL OR d.expires>?)
  AND (d.project=0 OR EXISTS (SELECT 1 FROM private_projects p
  WHERE p.id=d.project AND p.scope=d.scope AND p.status='active'))"""
 EXPLICIT = re.compile(r"(?:文件|资料|文档|论文)\s*[#＃]\s*(\d{1,18})")
+MORE = re.compile(r"\s*(?:[,，、]|和|以及|与|跟)\s*[#＃]\s*(\d{1,18})")
 MAX_HITS = 5
 
 
@@ -176,7 +177,13 @@ class Library:
             return []
         with closing(self.db.connect()) as c:
             self._require(c)
-            ids = [int(x) for x in EXPLICIT.findall(req.text)]
+            ids = []
+            for first in EXPLICIT.finditer(req.text):
+                ids.append(int(first[1]))
+                end = first.end()
+                while more := MORE.match(req.text, end):
+                    ids.append(int(more[1]))
+                    end = more.end()
             if not ids and req.reply_message_id:
                 ids = [
                     r[0]
@@ -186,15 +193,32 @@ class Library:
                     )
                 ]
             if not ids:
-                matches = [
-                    r
-                    for r in c.execute(
-                        f"SELECT id,name FROM private_documents d WHERE {VISIBLE}", self._visible()
-                    )
-                    if r["name"].casefold() in req.text.casefold()
-                ]
-                if len(matches) != len({r["name"].casefold() for r in matches}):
-                    raise ProfileError("有同名文件，请指定文件编号。")
+                # Do not grant access to report.csv when project-report.csv was named.
+                # Keep only the longest explicitly named span, including Chinese names.
+                text = req.text.casefold()
+                spans = []
+                for row in c.execute(
+                    f"SELECT id,name FROM private_documents d WHERE {VISIBLE}", self._visible()
+                ):
+                    key = row["name"].casefold()
+                    if key not in text:
+                        continue
+                    for part in re.finditer(
+                        r"(?<![a-z0-9._/-])" + re.escape(key) + r"(?![a-z0-9._/-])", text
+                    ):
+                        spans.append((part.start(), part.end(), row))
+                matches = []
+                last_end = 0
+                for start, end, row in sorted(spans, key=lambda v: (v[0], -v[1])):
+                    if start < last_end:
+                        continue
+                    if sum((i, j) == (start, end) for i, j, _ in spans) > 1:
+                        raise ProfileError("有同名文件，请指定文件编号。")
+                    last_end = end
+                    if row not in matches:
+                        matches.append(row)
+                    if len(matches) > 5:
+                        raise ProfileError("一次最多指定 5 个文件。")
                 ids = [r["id"] for r in matches]
             if len(ids) > 5:
                 raise ProfileError("一次最多指定 5 个文件。")

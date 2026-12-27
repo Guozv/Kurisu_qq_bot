@@ -20,12 +20,19 @@ def backup(db, directory, day):
             # The final snapshot must not depend on a WAL named after the staging file.
             target.execute("PRAGMA journal_mode=DELETE")
             # Temporary imports are deliberately absent from daily snapshots.
-            if target.execute("SELECT 1 FROM sqlite_master WHERE name='private_documents'").fetchone():
-                target.execute("PRAGMA foreign_keys=ON")
+            target.execute("PRAGMA foreign_keys=ON")
+            tables = {r[0] for r in target.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            removed = 0
+            for table in ("mail_reads", "owner_artifacts"):
+                if table in tables:
+                    removed += target.execute(f"DELETE FROM {table}").rowcount
+            if "private_documents" in tables:
                 if target.execute("DELETE FROM private_documents WHERE expires IS NOT NULL").rowcount:
-                    target.execute("INSERT INTO private_passage_fts(private_passage_fts) VALUES('optimize')")
-                    target.commit()
-                    target.execute("VACUUM")
+                    target.execute("INSERT INTO private_passage_fts(private_passage_fts) VALUES('rebuild')")
+                    removed += 1
+            target.commit()
+            if removed:
+                target.execute("VACUUM")
         os.chmod(tmp, 0o600)
         tmp.replace(path)
     finally:

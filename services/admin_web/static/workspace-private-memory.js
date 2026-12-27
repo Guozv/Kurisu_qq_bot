@@ -56,7 +56,7 @@ window.KurisuPrivateMemory = (() => {
       for(const p of view.projects) {
         const area=U.row(p.name,(p.keywords.join(' · ')||'仅匹配项目名称')+' · '+U.stamp(p.updated));
         area.main.append(U.badge(projectLabels[p.status],p.status==='active',p.status==='pending'));
-        if(p.status!=='pending')area.actions.append(U.link('打开工作区','#global/documents/'+p.id));
+        if(p.status!=='pending')area.actions.append(U.link('打开工作区','#global/projects/'+p.id));
         const change=(action,extra={})=>save('/projects',{project:p.id,version:p.version,action,...extra});
         if(p.status==='pending')area.actions.append(U.button('确认创建',()=>change('confirm'),{primary:true}));
         if(p.status==='active')area.actions.append(

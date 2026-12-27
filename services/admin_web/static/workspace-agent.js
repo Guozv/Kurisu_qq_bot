@@ -250,11 +250,22 @@ window.KurisuAgent = (() => {
           await api('config',{enabled:!result.enabled});await refresh();
         }));
         const shortcuts=group();
-        for (const [id,label] of [['reminders','日程与 DDL'],['briefing','个人早报'],['mail','邮件中心'],['private-memory','项目与私人记忆'],['documents','私人知识库'],['reasoning','模型与推理']])shortcuts.append(U.link(label,'#global/'+id));
+        for (const [id,label] of [['projects','项目工作区'],['reminders','日程与 DDL'],['briefing','通知与早晚报'],['quality','质量与反馈'],['mail','邮件中心'],['private-memory','项目与私人记忆'],['documents','私人知识库'],['reasoning','模型与推理']])shortcuts.append(U.link(label,'#global/'+id));
         intro.append(shortcuts);
       }
       if(page==='pending')toolbar.append(U.link('邮件提醒草稿 · '+result.drafts,'#global/mail'));
       intro.append(toolbar);content.append(intro);
+      if(page==='home'&&window.KurisuProjectHub){
+        const attention=node('div');
+        content.append(attention);
+        const total=await window.KurisuProjectHub.pending(attention,token);
+        if(!live()||seq!==generation)return;
+        if(Number.isInteger(total)){
+          const count=intro.querySelectorAll('.agent-tile strong')[2];
+          count.textContent=String(total);
+          count.previousElementSibling.textContent='需要我处理';
+        }
+      }
       if(page==='reports')reports(intro,result.reports);
       else{
         if(!result.items.length)U.empty(intro,page==='pending'?'暂无待确认的个人任务。':'还没有任务。');

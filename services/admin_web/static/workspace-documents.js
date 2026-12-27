@@ -36,11 +36,11 @@ window.KurisuDocuments = (() => {
       const choices=[['0','通用资料'],...active.map(p=>[String(p.id),p.name])];
       const enabled=view.enabled&&(pid===0||active.some(x=>x.id===pid));
       const title=view.projects.find(p=>p.id===pid)?.name||'通用资料';
-      const intro=U.card('项目工作区','按项目查看资料、人物与设备、任务和报告。QQ 私聊发送文件默认保留 24 小时。');
+      const intro=U.card('项目资料','QQ 私聊发送文件默认保留 24 小时。');
       const header=node('div',undefined,'workspace-toolbar');
       const selector=U.select(header,'工作区项目','doc-project',all,String(pid));
       selector.onchange=()=>{location.hash='#global/documents/'+selector.value;};
-      header.append(U.link('管理项目','#global/private-memory'),U.button('刷新',load));
+      header.append(U.link('打开工作区','#global/projects/'+pid),U.link('管理项目','#global/private-memory'),U.button('刷新',load));
       intro.append(header,U.toggle('私人文件处理',view.enabled,async value=>{
         await U.api('agent/memory/policy',{changes:{documents:value},revision:view.revision});
         await load();

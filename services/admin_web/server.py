@@ -350,6 +350,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     from .digest import install as install_digest
     install_private_memory(app, settings, shared_db, authenticated)
     install_digest(app, settings, shared_db, authenticated)
+    from .project_hub import install as install_project_hub
+    install_project_hub(app, settings, shared_db, authenticated)
     from .agent import install as install_agent
     install_agent(app, settings, shared_db, authenticated)
     from .quality import install as install_quality

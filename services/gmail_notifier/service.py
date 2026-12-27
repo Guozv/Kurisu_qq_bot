@@ -89,7 +89,14 @@ class GmailNotifier:
         from packages.core.gemini_mail import GeminiMail
         self.gemini = GeminiMail(settings, db, self.api)
         self.account: str | None = None
+        if isinstance(self.api, GmailClient):
+            self.api.on_change = self._authorization_changed
         self.db.execute_script(SCHEMA)
+
+    def _authorization_changed(self):
+        from packages.core.mail_queue import bind_account
+        self.account = None
+        bind_account(self.db, self.settings, "")
 
     def _state(self, account: str) -> dict | None:
         with self.db.transaction() as conn:
@@ -101,6 +108,8 @@ class GmailNotifier:
             return conn.execute("SELECT 1 FROM gmail_seen WHERE account=? AND message_id=?", (account, message_id)).fetchone() is not None
 
     async def tick(self) -> str:
+        if isinstance(self.api, GmailClient):
+            self.api.check_authorization()
         try:
             await self.gemini.tick()
             self.db.set_state('health','gemini_mail',{'status':'ok','at':self.clock()})
@@ -122,12 +131,13 @@ class GmailNotifier:
 
     async def sync(self) -> str:
         sync_started = self.clock()
-        if self.account is None:
-            profile = await self.api.profile()
-            address = profile.get("emailAddress", "").strip().lower()
-            if not address or not profile.get("historyId"):
-                raise GmailError("Gmail incomplete profile")
-            self.account = hashlib.sha256(address.encode()).hexdigest()[:24]
+        profile = await self.api.profile()
+        address = profile.get("emailAddress", "").strip().lower()
+        if not address or not profile.get("historyId"):
+            raise GmailError("Gmail incomplete profile")
+        observed = hashlib.sha256(address.encode()).hexdigest()[:24]
+        if self.account != observed:
+            self.account = observed
             from packages.core.mail_queue import bind_account
             bind_account(self.db,self.settings,self.account)
             if self._state(self.account) is None:
@@ -151,6 +161,8 @@ class GmailNotifier:
             # Capture the cursor BEFORE listing: arrivals during recovery will
             # be replayed by history on the next pass and safely deduplicated.
             profile = await self.api.profile()
+            if profile.get("emailAddress", "").strip().lower() != address:
+                raise GmailError("Mailbox changed during history recovery")
             next_history = str(profile["historyId"])
             candidate_ids = sorted(await self.api.matching_ids(
                 self.settings.gmail_query, max(state["baseline_at"], state["synced_at"] - 120),
@@ -200,6 +212,10 @@ class GmailNotifier:
                 notifications.append((message["id"],(body or message.get("snippet",""),notes)))
             else:
                 notifications.append((message["id"], await self.render(message)))
+        if isinstance(self.api, GmailClient):
+            self.api.ensure_current()
+        if self.account != account:
+            raise GmailError("Mailbox changed during sync")
         committed_at = self.clock()
         with self.db.transaction() as conn:
             # Guard against two accidental workers advancing the same cursor.

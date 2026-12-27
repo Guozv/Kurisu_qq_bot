@@ -13,7 +13,12 @@ from pathlib import Path
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 
 
-def save_credentials(path: Path, contents: str) -> None:
+def credential_revision(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def save_credentials(path: Path, contents: str, *, expected=None) -> tuple[int, ...]:
     """Atomically replace the token, with no window where it is world-readable."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     descriptor, temporary = tempfile.mkstemp(prefix=".gmail-token-", dir=path.parent)
@@ -22,8 +27,18 @@ def save_credentials(path: Path, contents: str) -> None:
             stream.write(contents)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        path.chmod(0o600)
+        # The interactive authorizer and worker must not overwrite each other's
+        # newer authorization while a remote refresh is in flight.
+        with (path.parent / ".gmail-auth.lock").open("a") as lock:
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            if expected is not None and credential_revision(path) != expected:
+                raise ValueError("Gmail authorization was replaced")
+            os.replace(temporary, path)
+            path.chmod(0o600)
+            return credential_revision(path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

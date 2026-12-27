@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 
-from .auth import SCOPES, save_credentials
+from .auth import SCOPES, credential_revision, save_credentials
 
 
 class GmailError(Exception):
@@ -32,27 +33,64 @@ class GmailClient:
         self._credentials: Credentials | None = None
         self._transport = transport
         self._lock = asyncio.Lock()
+        self._revision = None
+        self._generation = 0
+        self._bound_generation = ContextVar("gmail_profile_generation", default=None)
+        self.on_change = None
+
+    def check_authorization(self):
+        """A token path can be re-authorized while either consumer is processing a batch."""
+        try:
+            current = credential_revision(self.token_file)
+        except OSError:
+            current = None
+        if self._revision is not None and current != self._revision:
+            self._credentials = None
+            self._generation += 1
+            self._revision = None
+            if self.on_change:
+                self.on_change()
+        return current
+
+    def ensure_current(self):
+        self.check_authorization()
+        generation = self._bound_generation.get()
+        if generation is not None and generation != self._generation:
+            raise AuthorizationRequired("Gmail authorization changed")
 
     def configured(self) -> bool:
+        self.check_authorization()
         return self.token_file.is_file()
 
     async def _token(self) -> str:
         async with self._lock:
             try:
+                revision = self.check_authorization()
+                if revision is None:
+                    raise AuthorizationRequired("Gmail authorization required")
                 if self._credentials is None:
+                    self._revision = revision
                     self._credentials = Credentials.from_authorized_user_file(str(self.token_file), SCOPES)
-                if not self._credentials.valid:
-                    if not self._credentials.refresh_token:
+                    if self.check_authorization() != revision:
+                        raise AuthorizationRequired("Gmail authorization changed")
+                creds = self._credentials
+                if not creds.valid:
+                    if not creds.refresh_token:
                         raise AuthorizationRequired("Gmail authorization required")
-                    await asyncio.to_thread(self._credentials.refresh, Request())
-                    save_credentials(self.token_file, self._credentials.to_json())
-                return str(self._credentials.token)
-            except (RefreshError, ValueError, FileNotFoundError):
+                    await asyncio.to_thread(creds.refresh, Request())
+                    if self.check_authorization() != revision or self._credentials is not creds:
+                        raise AuthorizationRequired("Gmail authorization changed")
+                    self._revision = save_credentials(self.token_file, creds.to_json(), expected=revision)
+                return str(creds.token)
+            except (RefreshError, ValueError, OSError):
                 self._credentials = None
                 raise AuthorizationRequired("Gmail authorization required") from None
 
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict:
         token = await self._token()
+        generation = self._generation
+        if path != "profile":
+            self.ensure_current()
         async with httpx.AsyncClient(
             base_url="https://gmail.googleapis.com/gmail/v1/users/me/",
             timeout=30,
@@ -63,6 +101,9 @@ class GmailClient:
                 result = await client.get(path, params=params)
             except httpx.HTTPError:
                 raise GmailError("Gmail connection failed") from None
+        self.check_authorization()
+        if self._generation != generation:
+            raise AuthorizationRequired("Gmail authorization changed")
         if result.status_code == 401:
             self._credentials = None
             raise AuthorizationRequired("Gmail authorization required")
@@ -78,7 +119,9 @@ class GmailClient:
             raise GmailError("Gmail invalid response") from None
 
     async def profile(self) -> dict:
-        return await self._get("profile")
+        profile = await self._get("profile")
+        self._bound_generation.set(self._generation)
+        return profile
 
     async def history(self, start: str) -> tuple[list[str], str]:
         ids: dict[str, None] = {}

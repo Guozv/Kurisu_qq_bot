@@ -17,6 +17,7 @@ from packages.core.memory_privacy import contains_private_link, redact_privacy
 from packages.core.profile_memory import ProfileError, packed, state
 
 TASKS = {
+    "file": "文件处理",
     "mail": "邮件分类和整理",
     "meeting": "邮件事项提取",
     "memory": "私人记忆提取与整理",
@@ -27,6 +28,7 @@ DEFAULTS = {
     "memory": True,
     "learning": True,
     "private_qwen": False,
+    "documents": True,
     **{f"qwen_{k}": True for k in TASKS},
 }
 _OPTIONS = "private_agent_policy"
@@ -133,6 +135,8 @@ class PrivateAuxiliary:
             if state(conn, "features", "personal_agent", True) is not True:
                 raise Revoked()
             master = state(conn, NS, str(self.settings.bot_qq), {})
+            if task == "file" and not cfg["documents"]:
+                raise Revoked()
             if task == "memory" and not (cfg["memory"] and cfg["learning"]):
                 raise Revoked()
             enabled = (

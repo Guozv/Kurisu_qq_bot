@@ -10,6 +10,7 @@ from nonebot.exception import IgnoredException
 from starlette.responses import JSONResponse
 
 from apps.qqbot.router import Request, Router
+from apps.qqbot.document_chat import file_segments
 from apps.qqbot import personal
 from packages.core.agent_metrics import span
 from apps.qqbot.transport import send_reply
@@ -194,6 +195,7 @@ def main():
                           nickname=event.sender.card or event.sender.nickname or str(event.user_id),
                           message_id=event.message_id, attachments=extract_media(event.message, include_market=group),
                           reply_message_id=reply_id, forward_ids=forward_ids, message_time=event.time,
+                          document_files=() if group else file_segments(event.original_message),
                           has_nonchat_segments=any(s.type not in CHAT_SEGMENT_TYPES for s in event.original_message),
                           share_cards=extract_share_cards(event.original_message),
                           has_quoted_share_card=bool(event.reply is not None and extract_share_cards(event.reply.message)),

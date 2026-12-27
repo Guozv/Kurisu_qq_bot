@@ -4,7 +4,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 UV_COMPILE_BYTECODE=1
 WORKDIR /app
 RUN pip install --no-cache-dir uv==0.13.0
 # libcairo lets cairosvg rasterise the SVG team logos used by the CS2 cards.
-RUN apt-get update && apt-get install -y --no-install-recommends libcairo2 \
+RUN apt-get update && apt-get install -y --no-install-recommends libcairo2 tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml uv.lock ./
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright

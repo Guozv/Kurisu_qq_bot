@@ -3,7 +3,7 @@ window.KurisuPrivateMemory = (() => {
   const U = window.KurisuUI;
   const path = 'agent/memory';
   const origins = {owner:'主人确认',auto:'自动学习',report:'任务报告'};
-  const statuses = {active:'生效中',candidate:'待补充证据',pending:'待确认归属'};
+  const statuses = {active:'生效中',candidate:'待补充证据',pending:'待确认归属',invalid:'已失效'};
   const projectLabels = {active:'可用',archived:'已归档',pending:'待确认'};
   const group = () => U.node('div',undefined,'control-actions');
   function form(parent) {
@@ -56,6 +56,7 @@ window.KurisuPrivateMemory = (() => {
       for(const p of view.projects) {
         const area=U.row(p.name,(p.keywords.join(' · ')||'仅匹配项目名称')+' · '+U.stamp(p.updated));
         area.main.append(U.badge(projectLabels[p.status],p.status==='active',p.status==='pending'));
+        if(p.status!=='pending')area.actions.append(U.link('打开工作区','#global/documents/'+p.id));
         const change=(action,extra={})=>save('/projects',{project:p.id,version:p.version,action,...extra});
         if(p.status==='pending')area.actions.append(U.button('确认创建',()=>change('confirm'),{primary:true}));
         if(p.status==='active')area.actions.append(
@@ -71,14 +72,14 @@ window.KurisuPrivateMemory = (() => {
         if(p.status!=='pending'&&targets.length)area.actions.append(U.button('合并',()=>{
           const d=U.dialog('合并项目');
           const sel=U.select(form(d.body),'目标项目','merge',targets);
-          d.body.append(U.node('p','将「'+p.name+'」的记忆移动到所选项目，随后删除原项目。','muted'));
+          d.body.append(U.node('p','将「'+p.name+'」的记忆和文件移动到所选项目，随后删除原项目。','muted'));
           submitDialog(d,'确认合并',async()=>{
             filter.project=null;
             await change('merge',{target:Number(sel.value),confirmed:true});
           });
         }));
         area.actions.append(U.button(p.status==='pending'?'驳回':'删除',async()=>{
-          if(!confirm('删除项目「'+p.name+'」及其私人记忆、历史和索引？该操作无法撤销。'))return;
+          if(!confirm('删除项目「'+p.name+'」及其私人记忆、文件、历史和索引？该操作无法撤销。'))return;
           if(filter.project===p.id)filter.project=null;
           await change('delete',{confirmed:true});
         },{danger:true}));
@@ -133,7 +134,7 @@ window.KurisuPrivateMemory = (() => {
         const area=U.row('#'+item.id+' '+item.text,detail);
         area.main.append(U.badge(proj?.status==='archived'?'已归档':statuses[item.status],
           active&&item.status==='active'&&proj?.status!=='archived',item.status!=='active'));
-        if(item.status!=='active')area.actions.append(U.button('确认',()=>edit(item,'confirm'),{primary:true}));
+        if(item.status!=='active'&&item.status!=='invalid')area.actions.append(U.button('确认',()=>edit(item,'confirm'),{primary:true}));
         if(proj?.status!=='archived')area.actions.append(U.button('更正',()=>edit(item,'edit')));
         if(item.status!=='pending')area.actions.append(U.button('调整归属',()=>edit(item,'move')));
         area.actions.append(U.button('历史',async()=>{

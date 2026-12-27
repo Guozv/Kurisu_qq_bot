@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import closing
 import os
 import sqlite3
 from datetime import datetime
@@ -14,8 +15,17 @@ def backup(db, directory, day):
     tmp = path.with_suffix(".tmp")
     source = db.connect()
     try:
-        with sqlite3.connect(tmp) as target:
+        with closing(sqlite3.connect(tmp)) as target:
             source.backup(target)
+            # The final snapshot must not depend on a WAL named after the staging file.
+            target.execute("PRAGMA journal_mode=DELETE")
+            # Temporary imports are deliberately absent from daily snapshots.
+            if target.execute("SELECT 1 FROM sqlite_master WHERE name='private_documents'").fetchone():
+                target.execute("PRAGMA foreign_keys=ON")
+                if target.execute("DELETE FROM private_documents WHERE expires IS NOT NULL").rowcount:
+                    target.execute("INSERT INTO private_passage_fts(private_passage_fts) VALUES('optimize')")
+                    target.commit()
+                    target.execute("VACUUM")
         os.chmod(tmp, 0o600)
         tmp.replace(path)
     finally:

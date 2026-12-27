@@ -39,7 +39,10 @@ class _Record(_Command):
 
 
 def install(app, settings, db, authenticated):
+    from services.admin_web.documents import install as install_documents
+
     store = PrivateMemory(settings, db)
+    install_documents(app, settings, db, authenticated, store)
     base = "/api/workspace/agent/memory"
     owner = [Depends(authenticated)]
 

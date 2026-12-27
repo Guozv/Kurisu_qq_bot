@@ -354,6 +354,7 @@ class PersonalAgent:
         ):
             tasks.append(asyncio.create_task(self.loop(fn, delay)))
         tasks.append(asyncio.create_task(self.metrics.heartbeat()))
+        tasks.append(asyncio.create_task(self.memory.library.loop(lambda:self.metrics.foreground)))
 
 
 def private_trial(settings, db):

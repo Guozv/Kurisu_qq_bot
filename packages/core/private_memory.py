@@ -14,7 +14,8 @@ import sqlite3
 import time
 from contextlib import closing
 
-from packages.core import chat_runtime
+from packages.core import chat_runtime, private_entities
+from packages.core.private_documents import Library
 from packages.core.group_context import suspect_summary
 from packages.core.hybrid import Revoked, UnsafePayload, json_object
 from packages.core.message_images import _message_id
@@ -153,7 +154,8 @@ class PrivateMemory:
         self.settings, self.db, self.semantic, self.clock = settings, db, semantic, clock
         self.scope = private_scope(settings)
         self.aux = PrivateAuxiliary(settings, db, hybrid, llm)
-        db.execute_script(SCHEMA)
+        db.execute_script(SCHEMA + private_entities.SCHEMA)
+        self.library = Library(self)
         db.execute_script(chat_runtime.SCHEMA)
 
     def _require(self):
@@ -237,18 +239,25 @@ class PrivateMemory:
             "SELECT * FROM private_projects WHERE scope=? AND status='active'", (self.scope,)
         ).fetchall()
         exact, keyword = {}, set()
+        keyword_owners = {}
         for p in projects:
             token = p["name_key"]
             if _match_word(token, query) and (len(token) > 1 or "项目" + token in query):
                 exact[p["id"]] = token
-            if any(_match_word(word.casefold(), query) for word in json.loads(p["keywords"])):
-                keyword.add(p["id"])
+            for word in json.loads(p["keywords"]):
+                if _match_word(word.casefold(), query):
+                    keyword.add(p["id"])
+                    keyword_owners.setdefault(word.casefold(), set()).add(p["id"])
         if exact or keyword:
             # A longer project name can contain a shorter one. Select it
             # only when the short name does not also occur independently.
             matches = {
                 pid for pid, token in exact.items() if token in _without_longer(query, token, exact.values())
             } or keyword
+            if exact:
+                for word, ids in keyword_owners.items():
+                    if len(ids) == 1 and _match_word(word, _without_longer(query, word, exact.values())):
+                        matches.update(ids)
             return next(iter(matches)) if len(matches) == 1 else None
         if re.search(r"(?:新建|创建|切换到?|指定|换个|另一个)项目|项目[：:]", query):
             return None
@@ -323,11 +332,16 @@ class PrivateMemory:
                 "UPDATE private_memories SET project=?,version=version+1 WHERE scope=? AND project=?",
                 (target, self.scope, pid),
             )
+            c.execute(
+                "UPDATE private_documents SET project=?,version=version+1 WHERE scope=? AND project=?",
+                (target, self.scope, pid),
+            )
         if action in ("merge", "delete"):
             if not confirmed:
                 raise ProfileError("请确认删除项目及其中的记忆。")
             if action == "delete":
                 self._purge(c, pid)
+                c.execute("DELETE FROM private_documents WHERE scope=? AND project=?", (self.scope, pid))
             c.execute("DELETE FROM private_projects WHERE scope=? AND id=?", (self.scope, pid))
         else:
             transitions = {
@@ -413,6 +427,8 @@ class PrivateMemory:
                     "WHERE scope=? AND id=?",
                     (origin, now, self.scope, identifier),
                 )
+        if not item or item["origin"] == "auto":
+            private_entities.sync_fact(self, c, identifier)
         self._added(c)
         return identifier
 
@@ -521,6 +537,7 @@ class PrivateMemory:
                     item,
                 ),
             )
+            private_entities.sync_fact(self, c, item, confirmed=promote)
         else:
             raise ProfileError("记忆操作无效。")
         self._invalidate(c, cfg)
@@ -608,17 +625,7 @@ class PrivateMemory:
                     self._activate(c, cfg, row[0], True)
                     return "已切换项目。"
                 if add:
-                    text = add[1].strip()
-                    pid = self._match(c, req, cfg)
-                    kind = (
-                        "procedure"
-                        if re.search(r"模板|流程|以后(?:回答|回复|写)|格式要求", text)
-                        else "semantic"
-                    )
-                    item = self._save(c, pid or 0, kind, text, "owner", source=source, ambiguous=pid is None)
-                    if pid is None:
-                        return "项目归属不明确，已暂存到「私人记忆」待确认。"
-                    return f"已记住，编号 #{item}。"
+                    return private_entities.save_explicit(self, c, req, cfg, add[1].strip(), source)
                 item = number((edit or forget)[1])
                 row = c.execute(
                     "SELECT version FROM private_memories WHERE scope=? AND id=?", (self.scope, item)
@@ -742,6 +749,13 @@ class PrivateMemory:
 
     def _valid(self, c, context):
         cfg = self._options(c)
+        if context.get("documents"):
+            return (
+                self.library.check(c, context["documents"])
+                and context.get("scope") == self.scope
+                and context.get("policy_revision", cfg["revision"]) == cfg["revision"]
+                and context.get("project_pin", cfg["active"]) == cfg["active"]
+            )
         if (
             context.get("scope") != self.scope
             or not cfg["memory"]
@@ -766,7 +780,7 @@ class PrivateMemory:
             return self._valid(c, context)
 
     def confirmed(self, req, context):
-        if not self._owner(req) or not context or not req.message_id:
+        if not self._owner(req) or not context or not req.message_id or context.get("documents"):
             return
         value = req.text.strip()
         if (
@@ -954,7 +968,7 @@ class PrivateMemory:
     def view(self, *, project=None, offset=0, query="", status=""):
         if type(offset) is not int or not 0 <= offset <= 100000 or len(query) > 80:
             raise ProfileError("无效的分页或查询条件。")
-        if status not in ("", "pending", "candidate", "active"):
+        if status not in ("", "pending", "candidate", "active", "invalid"):
             raise ProfileError("筛选状态无效。")
         with closing(self.db.connect()) as c:
             c.execute("BEGIN")

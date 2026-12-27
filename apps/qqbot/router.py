@@ -88,6 +88,7 @@ class Request:
     observed: bool = False
     feedback: str | None = field(default=None, repr=False)
     personal: object = field(default=None, repr=False)
+    document_files: tuple[dict,...] = field(default=(),repr=False)
 
 
 @dataclass
@@ -734,6 +735,11 @@ class Router:
     async def _handle_authorized(self, req, *, defer_commit=False):
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
+        if owner and req.kind=="private" and (req.document_files or getattr(self.personal,"memory",None)):
+            from apps.qqbot.document_chat import answer as document_answer
+            document_response=await document_answer(self,req)
+            if document_response is not None:
+                return document_response
         if not text and not req.attachments and req.reply_message_id is None and not req.forward_ids and not req.share_cards:
             if req.kind == "group" and req.addressed and self.group_history.configured and not req.has_nonchat_segments:
                 return await self._chat_turn(req, text="", defer_commit=defer_commit)

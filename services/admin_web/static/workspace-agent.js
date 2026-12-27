@@ -240,7 +240,7 @@ window.KurisuAgent = (() => {
           await api('config',{enabled:!result.enabled});await refresh();
         }));
         const shortcuts=group();
-        for (const [id,label] of [['reminders','日程与 DDL'],['briefing','个人早报'],['mail','邮件中心'],['private-memory','项目与私人记忆'],['reasoning','模型与推理']])shortcuts.append(U.link(label,'#global/'+id));
+        for (const [id,label] of [['reminders','日程与 DDL'],['briefing','个人早报'],['mail','邮件中心'],['private-memory','项目与私人记忆'],['documents','私人知识库'],['reasoning','模型与推理']])shortcuts.append(U.link(label,'#global/'+id));
         intro.append(shortcuts);
       }
       if(page==='pending')toolbar.append(U.link('邮件提醒草稿 · '+result.drafts,'#global/mail'));

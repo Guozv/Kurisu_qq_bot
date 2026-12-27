@@ -331,6 +331,9 @@ class ChatService:
                 row = conn.execute("SELECT * FROM conversations WHERE scope=?", (scope.key,)).fetchone()
             summary = row["summary"] if row else ""
             history = json.loads(row["messages"]) if row else []
+            if scope.kind == "private":
+                # Personal context must be reauthorized from its own versioned store on each turn.
+                history = [m for m in history if not m.get("agent_private")]
             recall = bool(re.search(r'(?:复述|回忆|当时|上次).{0,15}(?:说|回答|提到)|只问当时', effective))
             recall = recall and not CURRENT_TIME.search(effective)
             fresh = bool(VOLATILE.search(effective) and not recall)
@@ -1044,7 +1047,7 @@ class ChatService:
                 older_text = [
                     {"role": item["role"], "content": item["content"]}
                     for item in older
-                    if not item.get("ddl_private")
+                    if not item.get("ddl_private") and not item.get("agent_private")
                 ]
                 private_titles = {
                     t.strip()

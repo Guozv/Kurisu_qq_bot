@@ -10,6 +10,8 @@ from nonebot.exception import IgnoredException
 from starlette.responses import JSONResponse
 
 from apps.qqbot.router import Request, Router
+from apps.qqbot import personal
+from packages.core.agent_metrics import span
 from apps.qqbot.transport import send_reply
 from apps.qqbot.background import run_plugin_task
 from packages.core.chat import ConversationScope
@@ -39,6 +41,7 @@ def main():
 
     @driver.on_startup
     async def startup():
+        personal.start(router,tasks)
         router.hybrid.flush()
         router.chat.deliveries.recover()
         router.stickers.auto.recover()
@@ -171,7 +174,10 @@ def main():
             if not attempted:
                 attempted = True
                 owner_phase(db, settings, event, "routed")
-            return await bot.send(event, message, **kwargs)
+            with span("send"):
+                return await bot.send(event, message, **kwargs)
+
+        send.forward = bot.call_api
 
         try:
             owner_phase(db, settings, event, "received")
@@ -215,7 +221,8 @@ def main():
                 if not router._can_handle(req):
                     owner_phase(db, settings, event, "no_reply")
                     return
-            result = await router.handle(req, send=send)
+            result = (await router.personal.route(req,send) if router.personal
+                      else await router.handle(req,send=send))
             if result is None:
                 owner_phase(db, settings, event, "no_reply")
                 return

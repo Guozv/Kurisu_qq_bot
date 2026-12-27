@@ -53,7 +53,9 @@ from apps.qqbot.memory import GroupResets
 from apps.qqbot.transport import send_reply
 from apps.qqbot.response_tasks import ReplyTasks
 from apps.qqbot.group_turn import GroupTurns
-from packages.core import chat_runtime
+from packages.core import chat_runtime, reasoning_turn
+from packages.core.agent_metrics import span
+from packages.core.reasoning_policy import NS as TIER_NS, tiering
 from apps.qqbot.plugins.gpt import _active_model, _gpt_status, parse_gpt_oneshot
 from packages.core.chat_backend import label as backend_label
 from packages.core.qq_commands import retired_search_command, split_command
@@ -85,6 +87,7 @@ class Request:
     turn: object = field(default=None, repr=False)
     observed: bool = False
     feedback: str | None = field(default=None, repr=False)
+    personal: object = field(default=None, repr=False)
 
 
 @dataclass
@@ -150,6 +153,8 @@ class Router:
         self.plugins = load_plugins()
         self.request_locks = {}
         self.reply_tasks = ReplyTasks(self)
+        self.personal = None
+        db.execute_script(reasoning_turn.SCHEMA)
         self.turns = self.chat.group_turns = GroupTurns(self.chat)
         self.message_images = MessageImageResolver(settings)
         self.stickers = StickerService(settings, db, blacklist=self.blacklist)
@@ -207,6 +212,9 @@ class Router:
                              (f"{self.settings.bot_qq}:group:{group}",))
                 conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? AND status='pending'",(group,))
                 conn.execute("DELETE FROM chat_events WHERE bot=? AND gid=?", (self.settings.bot_qq, group))
+                scope_key = f"{self.settings.bot_qq}:group:{group}"
+                conn.execute("DELETE FROM state WHERE namespace=? AND key=?", (TIER_NS, scope_key))
+                conn.execute("DELETE FROM gpt_tier_turns WHERE bot=? AND scope=?", (self.settings.bot_qq, scope_key))
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=?", (f"{self.settings.bot_qq}:group:{group}",))
                 conn.execute("DELETE FROM chat_progress WHERE bot=? AND scope=?", (self.settings.bot_qq, f"{self.settings.bot_qq}:group:{group}"))
                 conn.execute("DELETE FROM state WHERE namespace='chat_controls' AND key=?", (f"{self.settings.bot_qq}:group:{group}",))
@@ -335,8 +343,7 @@ class Router:
 
     def _turn_timeout(self, req, *, automatic=False):
         if not automatic and self._direct_gpt(req):
-            from packages.core.reasoning_policy import policy
-            return policy(self.settings, self.db)['seconds']
+            return tiering(self.settings, self.db, req.kind, req.target_id)["seconds"]
         # Public research can follow an independent speaker check. Reserve time
         # for evidence verification and writing even when a second lookup is slow.
         research = self._research_budget(req)
@@ -385,9 +392,10 @@ class Router:
             options = {}
             if self.settings.hybrid_enabled and not judge_images:
                 options = {"hybrid": self.hybrid, "allowed": lambda: self._auto_reply_eligible(req)}
-            passed = await should_auto_reply(
-                self.chat, scope, req, group_context=group_context, level=level, images=judge_images, **options
-            )
+            with span("judge"):
+                passed = await should_auto_reply(
+                    self.chat, scope, req, group_context=group_context, level=level, images=judge_images, **options
+                )
             chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", "judge_pass" if passed else "judge_skip")
             if not passed or not self.turns.valid(req):
                 return None
@@ -395,7 +403,7 @@ class Router:
             started = time.monotonic()
             seconds = self._turn_timeout(req, automatic=True)
             try:
-                with turn_deadline(seconds):
+                with turn_deadline(seconds), reasoning_turn.track(self.settings, self.db, scope, automatic=True):
                     async with asyncio.timeout(seconds):
                         for attempt in range(2):
                             answer = await self._chat_turn(
@@ -571,7 +579,12 @@ class Router:
         self.turns.observe(req)
         self.chat.interactions.observe(req)
 
+    def _personal_current(self, req):
+        return req.kind != "private" or not self.personal or req.personal is None or self.personal.valid(req)
+
     async def handle(self, req: Request, *, send=None):
+        received = time.monotonic()
+        req.personal = None
         req.sticker_context = {}
         req.turn = None
         self.observe_group(req)
@@ -620,12 +633,16 @@ class Router:
         seconds = self._turn_timeout(req) if timed else None
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
-        started = time.monotonic()
+        started = received
         direct_gpt = timed and self._direct_gpt(req)
         research = timed and not direct_gpt and bool(self._research_budget(req))
         try:
-            async with asyncio.timeout(seconds * 2 if research else seconds):
-                await lock.acquire()
+            with span("queue"):
+                queue_budget = seconds * 2 if research else seconds
+                if direct_gpt:
+                    queue_budget = max(.001, seconds - (time.monotonic()-started))
+                async with asyncio.timeout(queue_budget):
+                    await lock.acquire()
         except TimeoutError:
             # Do not initiate a new send while an earlier delivery owns the scope.
             return None if send or not self._permitted(req) else "这次没能在时限内完成，请稍后再试。"
@@ -663,12 +680,13 @@ class Router:
             queue_ms = round((time.monotonic() - started) * 1000)
             progress = None
             if timed:
-                if send:
-                    progress = asyncio.create_task(self.reply_tasks.progress(req, scope, send, started))
                 # An independent speaker gets a full research window after queueing.
                 budget = seconds if research else max(.001, seconds - (time.monotonic() - started))
                 try:
-                    with turn_deadline(budget):
+                    with turn_deadline(budget), reasoning_turn.track(self.settings, self.db, scope, started=started) as turn:
+                        if send:
+                            needed = turn.confirmed if direct_gpt and turn.config["mode"] == "smart" else None
+                            progress = asyncio.create_task(self.reply_tasks.progress(req, scope, send, started, needed=needed))
                         async with asyncio.timeout(budget):
                             answer = await self._handle_authorized(req, **kwargs)
                 except TimeoutError:
@@ -692,6 +710,8 @@ class Router:
                     observe("turn", time.monotonic() - started)
             else:
                 answer = await self._handle_authorized(req, **kwargs)
+            if not self._personal_current(req):
+                return None
             if not send:
                 return answer if self._permitted(req) else None
             if not answer:
@@ -702,7 +722,8 @@ class Router:
                 draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
                 draft.metrics["queue_ms"] = queue_ms
             return await send_reply(self.chat.deliveries, scope, req, answer, send,
-                                    lambda: self._permitted(req) and self.turns.valid(req), metrics=draft.metrics if draft else None,
+                                    lambda: self._permitted(req) and self.turns.valid(req) and self._personal_current(req),
+                                    metrics=draft.metrics if draft else None,
                                     schedule=self.reply_tasks.scheduler(scope, req),
                                     on_confirm=partial(self.chat.confirm, draft) if draft else None,
                                     after_text=self._after_text_sticker(req))
@@ -797,6 +818,11 @@ class Router:
                 return "参数不正确，请查看 #help。"
             except LLMUnavailable as exc:
                 return str(exc)
+        if (self.personal and private_owner and req.target_id == req.user_id and not web_private
+                and not command and self.db.get_state("features", "chat", self.settings.chat_enabled)):
+            answer = await self.personal.handle(req)
+            if answer is not None:
+                return answer
         return await self._chat_turn(req, text=text, defer_commit=defer_commit)
 
     async def _chat_turn(
@@ -925,7 +951,7 @@ class Router:
             outcome = "failed"
             try:
                 answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
-                                               authorize_tools=lambda: check_perm() and self.turns.valid(req),
+                                               authorize_tools=lambda: check_perm() and self.turns.valid(req) and self._personal_current(req),
                                                **kwargs, **emotes)
                 outcome = "success" if answer else "failed"
             except (TimeoutError, asyncio.CancelledError):
@@ -935,12 +961,12 @@ class Router:
                 if req.kind == "group":
                     chat_runtime.event(self.db, req.bot_id, req.target_id, "chat", outcome,
                                        ms=(time.monotonic()-measured)*1000)
-            if not self.turns.valid(req):
+            if not self.turns.valid(req) or not self._personal_current(req):
                 return None
             if isinstance(answer, PreparedTurn):
                 if req.turn:
                     answer.memory_hits = tuple(req.turn.hits)
-                if answer.metrics.get("ddl_calls"):
+                if answer.metrics.get("ddl_calls") or answer.metrics.get("agent_operation"):
                     req.sticker_context = {}
                 answer.answer = self._decorate_chat(req, answer.answer) or answer.assistant["content"]
                 return answer

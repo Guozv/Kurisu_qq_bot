@@ -10,7 +10,9 @@ import time
 
 import httpx
 
+from packages.core.agent_metrics import before_gpt, measure
 from packages.core.chatgpt_login import API, ChatGPTLogin, LoginError
+from packages.core.reasoning_turn import check_allowed, observe_attempt
 from packages.core.llm import LLMUnavailable
 
 logger = logging.getLogger(__name__)
@@ -123,7 +125,39 @@ def _to_responses_tools(tools, tool_choice):
     return converted, choice
 
 
-async def _completed_chat(response):
+async def _unsupported_effort(response, sent):
+    """Only a structured, explicit unsupported-effort error can lower the effort."""
+    if response.status_code != 400 or not sent:
+        return False
+    raw = bytearray()
+    try:
+        async for chunk in response.aiter_bytes():
+            if len(raw) + len(chunk) > 65536:
+                return False
+            raw.extend(chunk)
+        data = json.loads(raw)
+    except (ValueError, httpx.HTTPError, RecursionError):
+        return False
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict):
+        return False
+    param = error.get("param")
+    msg = str(error.get("message","")).casefold()
+    targeted = param in ("reasoning.effort", "reasoning_effort") or (
+        param is None and re.search(r"reasoning[._ ]effort",msg) and re.search(r"\b"+re.escape(sent)+r"\b",msg))
+    return bool(targeted and (error.get("code") in ("unsupported_value","unsupported_parameter")
+                              or any(phrase in msg for phrase in ("not supported","unsupported","does not support"))))
+
+
+def _usage(result):
+    usage = result.get("usage") if isinstance(result,dict) else None
+    if not isinstance(usage,dict):
+        return (None,None)
+    pair = (usage.get("input_tokens"),usage.get("output_tokens"))
+    return tuple(i if type(i) is int and 0 <= i <= 2**31 else None for i in pair)
+
+
+async def _completed_chat(response, timing=None):
     size = 0
     event = []
     finished = {}
@@ -144,6 +178,8 @@ async def _completed_chat(response):
                 "response.incomplete",
             }:
                 return {}
+            if data.get("type") == "response.output_text.delta" and data.get("delta") and timing is not None:
+                timing.setdefault("first", time.monotonic())
             if data.get("type") == "response.created":
                 response_id = (data.get("response") or {}).get("id")
             if data.get("type") == "response.output_item.done":
@@ -255,6 +291,7 @@ class ChatGPTLLMClient:
         self.login = ChatGPTLogin(root, transport=transport)
         self.model = (model or "").strip()
         self.transport = transport
+        self._unsupported = {}
         self._pool = None
         self._pool_loop = None
 
@@ -360,8 +397,10 @@ class ChatGPTLLMClient:
             "instructions": instructions,
             "input": items,
         }
-        if reasoning_effort is not None:
-            body["reasoning"] = {"effort": reasoning_effort}
+        model_key = (access.revision, body["model"])
+        if len(self._unsupported) > 64:
+            self._unsupported.clear()
+        rejected = self._unsupported.setdefault(model_key, set())
         if include_web_sources:
             body["include"] = ["web_search_call.action.sources"]
         converted_tools, converted_choice = _to_responses_tools(tools, tool_choice)
@@ -378,6 +417,21 @@ class ChatGPTLLMClient:
         last_elapsed = 0.0
         try:
             while True:
+                if not self.login.current(access.revision):
+                    raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")
+                sent = reasoning_effort
+                while sent in rejected:
+                    sent = {"max":"xhigh","xhigh":"high","high":"medium","medium":"low"}.get(sent)
+                if sent:
+                    body["reasoning"] = {"effort": sent}
+                else:
+                    body.pop("reasoning",None)
+                check_allowed()
+                await before_gpt()
+                check_allowed()
+                timing = {}
+                result = None
+                outcome = "failed"
                 t0 = time.monotonic()
                 stage = "headers"
                 req_timeout = httpx.Timeout(budget(), connect=min(8, budget()))
@@ -392,6 +446,10 @@ class ChatGPTLLMClient:
                             timeout=req_timeout,
                         ) as response:
                             if response.status_code != 200:
+                                if await _unsupported_effort(response, sent):
+                                    rejected.add(sent)
+                                    outcome = "fallback"
+                                    continue
                                 messages_by_code = {
                                     400: "ChatGPT 请求参数或模型不支持（400）。",
                                     401: "ChatGPT 授权已失效（401），请重新登录。",
@@ -406,9 +464,16 @@ class ChatGPTLLMClient:
                                     )
                                 )
                             stage = "stream"
-                            result = await _completed_chat(response)
+                            result = await _completed_chat(response, timing)
+                            if result:
+                                outcome = "ok"
                         break
                     finally:
+                        ms = round((time.monotonic()-t0)*1000)
+                        first = round((timing["first"]-t0)*1000) if "first" in timing else None
+                        tokens = _usage(result)
+                        observe_attempt(sent, ms, first, tokens, outcome)
+                        measure("gpt", ms, first_ms=first, input_tokens=tokens[0], output_tokens=tokens[1], outcome=outcome)
                         if ephemeral:
                             await client.aclose()
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as exc:

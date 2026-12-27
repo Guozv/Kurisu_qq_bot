@@ -53,7 +53,7 @@ class ReplyTasks:
             task.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
 
-    async def progress(self, req, scope, send, started):
+    async def progress(self, req, scope, send, started, *, needed=None):
         router = self.router
         gid = scope.target_id if scope.kind == "group" else 0
         mid = _message_id(req.message_id)
@@ -63,6 +63,8 @@ class ReplyTasks:
         if not cfg["progress"]:
             return
         delay = cfg["group_delay" if gid else "private_delay"]
+        if needed is not None:
+            await needed.wait()
         await asyncio.sleep(max(0, started + delay - time.monotonic()))
         if not router._permitted(req) or not chat_runtime.controls(router.db, scope.bot_id, gid)["progress"]:
             return

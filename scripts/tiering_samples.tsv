@@ -1,0 +1,201 @@
+scope	context	label	text
+private	plain	casual	在吗
+group	plain	casual	@红莉栖 在不在呀
+group	plain	casual	你怎么这么笨
+private	plain	casual	今天好累啊
+private	plain	casual	你还挺懂啊
+group	plain	casual	笑死我了，这也能赢？
+group	plain	casual	赢麻了兄弟们！
+private	plain	casual	你是不是偷偷在摸鱼？
+private	plain	casual	又到星期一了，救命
+group	plain	casual	有的人表面说不玩，背地里开了十把
+private	plain	casual	GPT 你终于回来了！
+group	plain	casual	我都无语了，这场也太抽象了
+private	plain	casual	给我讲个冷笑话
+group	plain	casual	今天这游戏还能玩吗，给我整笑了
+group	plain	casual	不是吧，你管这叫神作？
+private	plain	casual	你觉得我可不可爱呀
+group	plain	casual	好家伙今天一个比一个卷
+private	plain	casual	不用分析，陪我吐槽两句就好
+private	plain	casual	别再分析，今天我只想歇着
+group	plain	casual	这年头还有人相信玄学吗哈哈哈
+group	plain	casual	给我个面子，就这一次
+private	plain	casual	明明加了班还是一堆活，老板真行
+private	plain	casual	没事，我只是随口一说
+group	plain	casual	你俩太好笑了
+private	plain	casual	我又来啦
+group	plain	casual	这还需要我说吗？
+group	plain	casual	谁懂这种快乐啊
+private	plain	casual	Can we just chat for a moment?
+private	plain	casual	今晚先别聊论文了
+group	plain	casual	笑死，你还会写代码呢
+group	plain	casual	我愿称之为年度史诗级 bug
+private	plain	casual	你今天怎么老是怼我
+private	plain	casual	好啊你，背着我升级了
+group	plain	casual	No way! Seriously?
+group	plain	casual	被你发现了
+private	plain	casual	我不需要解释，只需要一个拥抱
+group	plain	casual	今天的瓜吃饱了
+private	plain	casual	程序又崩了，今天彻底摆烂
+private	plain	casual	早上好，昨晚梦到自己被代码追着跑
+group	plain	casual	我寻思这也没啥区别啊
+private	plain	casual	夸夸我吧
+group	plain	casual	还有谁敢比我更倒霉？
+private	plain	casual	这个角色好像你
+group	plain	casual	谁给你的自信啊哈哈
+private	plain	casual	你又嘴硬
+group	plain	casual	这代码能跑也是奇迹
+group	plain	casual	能不能别秀了，笑死
+private	plain	casual	随便聊聊，今天没事做
+group	plain	casual	好好好，真是天才
+private	plain	casual	谢谢你啦，晚安
+group	image	casual	这张好可爱！
+private	image	casual	这只猫好像老板
+group	image	casual	哈哈哈，你看他的表情
+private	image	casual	刚画完，好开心
+group	image	casual	表情包真抽象
+private	image	casual	你和照片里的一样傲娇
+group	image	casual	好家伙，这波绝了
+private	image	casual	送你一张壁纸
+group	image	casual	看图也能笑一天
+private	image	casual	今天的晚饭真香
+private	follow	casual	那你还挺厉害的
+group	follow	casual	好懂王啊
+private	follow	casual	头都大了，改天再弄
+group	follow	casual	你看我像懂了吗哈哈哈
+private	follow	casual	那就这样吧，先去吃饭
+group	follow	casual	算了不聊这个
+private	follow	casual	懂了，多谢
+group	follow	casual	然后呢，给我说个笑话
+private	follow	casual	换个话题，聊聊你
+group	follow	casual	难得你今天这么正经
+auto	plain	casual	兄弟们我又丢分了
+auto	plain	casual	小陈你那边装下来多大？
+auto	plain	casual	你们两个怎么修这个 bug 的
+auto	plain	casual	我感觉 4090 也快不行了
+auto	plain	casual	显存炸了哈哈哈
+auto	plain	casual	小王，你这题怎么推导？
+auto	plain	casual	你们接着说，我先做笔记
+auto	plain	casual	这脚法，离谱
+auto	plain	casual	小刘你帮我分析一下这个报错
+auto	plain	casual	你们谁能解释下这场比赛
+private	plain	operation	明天八点提醒我交报告
+private	plain	operation	把刚才那条提醒取消一下
+private	plain	operation	把代码复查日期改到下周三
+private	plain	operation	我今天有啥待办
+private	plain	operation	列出本周的 DDL
+private	plain	operation	把提醒三标为已完成
+private	plain	operation	下午三点开会，提前半小时叫我
+private	plain	operation	把之前的提醒改到晚上
+private	plain	operation	记住我更喜欢简短回复
+private	plain	operation	查一下刚才的任务进度
+private	plain	operation	帮我暂停上个任务
+private	plain	operation	重新启动之前的监控
+private	plain	operation	打开我的项目列表
+private	plain	operation	把任务移到我的个人项目
+private	plain	operation	每天早晨给我汇总一次发布信息
+private	plain	operation	帮我新建一个名为笔记的项目
+private	plain	operation	记一下我在用台式机
+private	plain	operation	查看最近一次的研究报告
+private	plain	operation	取消刚才建的日程
+private	plain	operation	帮我查一下下周有哪些提醒
+private	plain	question	什么是 MoE？
+group	plain	question	4060 能跑这个模型吗
+private	plain	question	华中科技大学在哪个城市
+group	plain	question	二氧化碳分子量多少？
+private	plain	question	高铁站到学校要多久
+group	plain	question	CS2 这次大更新都改了什么
+private	plain	question	CUDA 和显卡驱动是什么关系
+group	plain	question	一张 4090 到底有多少显存
+private	plain	question	光合作用的反应式
+group	plain	question	向量检索用余弦有什么优势
+private	plain	question	帮我看下这条新闻是否可信
+group	plain	question	什么时候公布正式榜单
+private	plain	question	Claude 和 GPT 的价格差多少
+group	plain	question	这个比赛在哪办
+private	plain	question	跑一千米配速 5 分钟是多少时速
+group	plain	question	光年是距离还是时间单位
+private	plain	question	现在主流的文档数据库有哪些
+group	plain	question	Why does this condition hold?
+private	plain	question	Qwen 的量化参数啥意思
+group	plain	question	这个词怎么翻译更自然
+private	plain	question	这个报错怎么解决
+group	plain	question	帮我分析一下这个模型的运行成本
+private	plain	question	请帮我设计部署方案
+group	plain	question	详细分析下显存不足的原因
+private	plain	question	麻烦排查一下异步任务卡住的问题
+group	plain	question	推导一下这个式子
+private	plain	question	证明这个命题是错的
+group	plain	question	详细解释一下为什么会这样
+private	plain	question	深入分析进程退出码和底层原因
+group	plain	question	如何配置多卡并行
+private	plain	question	请全面评估迁移的风险
+group	plain	question	如何修复 SQLite 写锁问题
+private	plain	question	怎么安装这个包
+group	plain	question	这段代码为什么在空数组报错
+private	plain	question	帮我排查这个网络错误
+group	plain	question	请检查代码有没有竞态
+private	plain	question	综合分析一下可用性
+group	plain	question	写一个排序函数
+private	plain	question	帮我实现完整的文件解析器
+group	plain	question	程序崩溃，怎么定位问题
+private	plain	question	设计一套消息中间件的容灾方案
+group	plain	question	能否计算一下平均延迟
+private	plain	question	请优化代码的内存占用
+group	plain	question	这个 bug 怎么修
+private	plain	question	Review my architecture and suggest changes
+group	plain	question	错误 403 是什么原因
+private	plain	question	深度调研一下这个开源项目
+group	plain	question	推导从第一行到第二行的过程
+private	plain	question	调试下面这个报错，列出步骤
+group	plain	question	我的程序为何不工作，怎么修
+private	image	question	帮我看看这张图有什么问题
+group	image	question	这张图里写了什么
+private	image	question	把这张表格转成文本
+group	image	question	截图中的错误怎么修
+private	image	question	看图分析仪表盘表现
+group	image	question	提取图片中的全部数字
+private	image	question	翻译里面的英文
+group	image	question	截图什么意思
+private	image	question	这段输出看不懂
+group	image	question	这里显示的是什么进程
+private	image	question	帮我找出图中哪里有异常
+group	image	question	图表里增长最快的是哪一列
+private	image	question	请识别屏幕里的小字
+group	image	question	识字，保留换行
+private	image	question	看下这个界面咋操作
+group	image	question	这个图反映了什么现象
+private	image	question	帮我解释图上的按钮
+group	image	question	请告诉我高亮的位置为什么错了
+private	image	question	从这张照片辨认设备型号
+group	image	question	OCR 提取一下内容
+private	follow	question	那换成 4090 呢
+group	follow	question	那这个模型呢
+private	follow	question	如果换成两块卡呢
+group	follow	question	然后呢
+private	follow	question	为什么
+group	follow	question	上一步再详细点
+private	follow	question	那换成 Rust 会怎样
+group	follow	question	能给个完整示范么
+private	follow	question	那怎么处理锁竞争
+group	follow	question	具体点
+private	follow	question	换一种方法说明
+group	follow	question	还有其他办法吗
+private	follow	question	那能部署在本地吗
+group	follow	question	用 CPU 呢？
+private	follow	question	我还是不太懂
+group	follow	question	要是没有网会怎么样
+private	follow	question	举个例子
+group	follow	question	继续推导
+private	follow	question	那么优势呢
+group	follow	question	这一步我该怎么修改
+auto	quote	question	机器人，帮我分析刚才那条消息
+auto	quote	question	刚才你说的原因是什么意思
+auto	quote	question	红莉栖，请详细解释那个名词
+auto	quote	question	我照你说的做了，还是报错怎么解决
+auto	quote	question	那你说的另一种方案可行吗
+auto	quote	question	刚才你提到的配置能展开讲讲吗
+auto	quote	question	那个推导为什么可以成立
+auto	quote	question	按你的方案，我的机器怎么办
+auto	quote	question	你说的模型支持多轮吗
+auto	quote	question	你能给我代码示例吗

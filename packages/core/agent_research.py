@@ -96,6 +96,7 @@ class Research:
                 6,
             )
         self.parallel = self.parallel and config.get("enabled", True)
+        job["team_active"] = self.parallel
 
     def parent(self):
         if not self.spec.get("parent_report"):
@@ -109,6 +110,10 @@ class Research:
     def allowed(self):
         return (
             self.app.enabled()
+            and (
+                not self.parallel
+                or self.store.db.get_state("agent_team", self.app.metrics.key, {}).get("enabled", True)
+            )
             and (not self.spec.get("parent_report") or self.parent() is not None)
             and self.store.current(self.job)
             and self.app.project_available(self.job["project_id"])

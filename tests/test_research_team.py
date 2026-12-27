@@ -112,3 +112,31 @@ async def test_concurrent_branches_share_cap_and_avoid_duplicate_calls(agent):
             RUN.reset(token)
     assert agent.metrics.summary()["requests"] == 6
     assert agent.store.get(job["id"])["tools"] == 1
+
+
+async def test_running_limits_rechecked_before_dispatch(agent):
+    from packages.core.agent_store import Stale
+
+    job = job_for(agent)
+    team = Research(agent, job)
+    key = agent.metrics.key
+    with agent.metrics.track("agent"):
+        token = RUN.set(job)
+        try:
+            await before_gpt()
+            agent.db.set_state("agent_team", key, dict(enabled=True, limit=1))
+            with pytest.raises(RunLimitExceeded):
+                await before_gpt()
+            agent.db.set_state("agent_team", key, dict(enabled=False, limit=6))
+            assert not team.allowed()
+            with pytest.raises(Stale):
+                await before_gpt()
+        finally:
+            RUN.reset(token)
+    assert agent.metrics.summary()["requests"] == 1
+
+
+def test_padding_not_an_evidence_quote(agent):
+    item = dict(kind="事实", text="无证据", quote="测               试", source=1)
+    with pytest.raises(ValueError):
+        checked_claims({"claims": [item]}, [{"excerpt": "测 试"}], agent.settings)

@@ -61,7 +61,8 @@ def checked_claims(doc, evidence, settings):
         kind = entry.get("kind")
         if (
             kind not in ("事实", "推断", "冲突", "建议")
-            or not 8 <= len(quote) <= 180
+            or not 8 <= len("".join(quote.split())) <= 180
+            or len(quote) > 180
             or _normalize(quote) not in excerpt
             or not 1 <= len(claim) <= 600
             or re.search(r"https?://|\[\d+\]", claim + quote, re.I)

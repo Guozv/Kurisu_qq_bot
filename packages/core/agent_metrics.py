@@ -190,9 +190,16 @@ class Metrics:
                     (self.bot, self.owner, job["id"], job["run"]),
                 ).fetchone()
                 used = count[0] if count else 0
-                if (config.get("per_run", 0) and used >= config["per_run"]) or (
-                    job.get("research_cap") and used >= job["research_cap"]
-                ):
+                cap = job.get("research_cap")
+                if cap:
+                    policy_row = c.execute(
+                        "SELECT value FROM state WHERE namespace='agent_team' AND key=?", (self.key,)
+                    ).fetchone()
+                    policy = json.loads(policy_row[0]) if policy_row else {}
+                    if job.get("team_active") and not policy.get("enabled", True):
+                        raise Stale
+                    cap = min(cap, policy.get("limit", 6))
+                if (config.get("per_run", 0) and used >= config["per_run"]) or (cap and used >= cap):
                     raise RunLimitExceeded
                 c.execute(
                     "INSERT OR REPLACE INTO agent_run_usage VALUES(?,?,?,?,?)",

@@ -352,6 +352,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     install_digest(app, settings, shared_db, authenticated)
     from .agent import install as install_agent
     install_agent(app, settings, shared_db, authenticated)
+    from .quality import install as install_quality
+    install_quality(app,settings,shared_db,authenticated)
     from .owner_tools import install as install_owner_tools
     install_owner_tools(app,settings,shared_db,authenticated,origin)
     from .top20 import install as install_top20

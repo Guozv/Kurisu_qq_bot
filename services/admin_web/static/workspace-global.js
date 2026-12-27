@@ -22,6 +22,7 @@ window.KurisuGlobalWorkspace = (() => {
     switch (route.tab) {
       case 'gemini': await window.KurisuGeminiMail(root); break;
       case 'settings': settings(data, root); break;
+      case 'quality': await window.KurisuQuality.render(root,data,route,token); break;
       case 'agent': await window.KurisuAgent.render(root,data,route,token); break;
       case 'documents': await window.KurisuDocuments.render(root,route,token); break;
       case 'private-memory': await window.KurisuPrivateMemory.render(root,data,route,token); break;

@@ -129,7 +129,8 @@ async def collaborate(team, evidence, request):
     request = {**request, "untrusted_notes": [analyst, critic]}
 
     async def draft():
-        raw = await team.gpt(INSTRUCTION, packed(request))
+        from packages.core.agent_quality import guidance
+        raw = await team.gpt(INSTRUCTION+guidance(team.store.db,team.s), packed(request))
         doc = decode_object(raw["content"])
         if "claims" not in doc and "summary" in doc and "body" in doc:
             return []

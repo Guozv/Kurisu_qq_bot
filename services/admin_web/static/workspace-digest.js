@@ -49,6 +49,74 @@ window.KurisuDigest = (() => {
       root.append(card);
     }
 
+    function reader(state){
+      const card=U.card('Gmail 只读查询','只按你的要求查信，不修改邮件或开启自动转发。结果保留一小时，附件需单独选择。');
+      const label={search:'搜索',open:'邮件',thread:'会话',attachment:'附件'};
+      const status={queued:'等待查询',running:'正在查询',ready:'已就绪',failed:'查询失败'};
+      card.append(U.toggle('允许主动查询 Gmail',state.enabled,v=>settings('mail_read',v)));
+      root.append(card);
+      if(!state.active){
+        U.empty(card,state.enabled?'私人助手已暂停，暂时无法查询。':'主动查询已关闭。');return;
+      }
+      const show=async id=>{
+        if(!U.live(token))return;
+        const dlg=U.dialog('Gmail 只读查询');
+        const live=()=>dlg.element.isConnected&&U.live(token);
+        async function refresh(){
+          if(!live())return;
+          const msg=await U.api('agent/inbox/'+id);
+          if(!live())return;
+          const box=dlg.body;
+          box.replaceChildren(U.node('p',status[msg.status]+' · 有效期至 '+U.stamp(msg.expires),'muted'));
+          if(msg.status==='failed'){U.empty(box,msg.error);return;}
+          if(msg.status!=='ready'){
+            setTimeout(()=>refresh().catch(e=>{if(live())dlg.error.textContent=e.message;}),2500);return;
+          }
+          const follow=(kind,index)=>submit({kind,index,parent:id});
+          if(msg.items){
+            if(!msg.items.length)U.empty(box,'未找到匹配邮件。');
+            msg.items.forEach((m,i)=>{
+              const row=U.row(m.subject,m.sender+' · '+U.stamp(m.stamp));
+              row.actions.append(U.button('阅读邮件',()=>follow('open',i)));
+              if(msg.kind==='search')row.actions.append(U.button('查看会话',()=>follow('thread',i)));
+              box.append(row.element);
+            });
+          }else if(msg.kind==='open'){
+            box.append(U.node('h3',msg.subject),U.node('p',msg.sender+' · '+U.stamp(msg.stamp),'muted'),paragraph(msg.text));
+            const a=U.link('在 Gmail 打开原文',msg.url);a.target='_blank';a.rel='noopener noreferrer';
+            box.append(a);
+            if(msg.truncated)box.append(U.node('p','此处为节选，完整内容请查看原文。','muted'));
+            msg.files.forEach((file,i)=>{
+              const row=U.row(file.name,Math.ceil(file.size/1024)+' KiB');
+              row.actions.append(U.button('临时导入附件',()=>{
+                if(confirm('将此附件导入知识库，保留 24 小时并按私人文件设置处理？'))return follow('attachment',i);
+              },{disabled:!file.size||file.size>20*1024*1024}));
+              box.append(row.element);
+            });
+          }else box.append(paragraph('已临时导入「'+msg.name+'」，请在知识库查看。'));
+        }
+        try{await refresh();}catch(e){if(live())dlg.error.textContent=e.message;}
+      };
+      const submit=async body=>{
+        const result=await U.api('agent/inbox',{...body,nonce:crypto.randomUUID()});
+        return show(result.id);
+      };
+      const form=U.node('div',undefined,'workspace-form');
+      const q=U.field(form,'关键词或 Gmail 搜索条件','query');
+      q.maxLength=300;q.required=true;
+      form.append(U.button('搜索邮件',()=>{if(q.reportValidity())return submit({kind:'search',query:q.value.trim()});},{primary:true}));
+      card.append(form);
+      if(!state.recent.length)return;
+      const history=U.node('details');
+      history.append(U.node('summary','最近一小时的查询（'+state.recent.length+'）'));
+      for(const msg of state.recent){
+        const row=U.row(msg.query||label[msg.kind],U.stamp(msg.created)+' · '+status[msg.status]);
+        row.actions.append(U.button('查看结果',()=>show(msg.id)));
+        history.append(row.element);
+      }
+      card.append(history);
+    }
+
     function mailbox(result){
       const card=U.card('邮件通知','普通 Gmail 和 Gemini Agent 独立控制。关闭内容整理仍保留原文投递。');
       card.append(U.toggle('整理邮件并提取待确认事项',result.mail_analysis,v=>settings('mail_analysis',v)),
@@ -135,10 +203,10 @@ window.KurisuDigest = (() => {
     let serial=0;
     async function reload(){
       const current=++serial;
-      const result=await U.api(path+(mail?'?offset='+offset:''));
+      const [result,manual]=await Promise.all([U.api(path+(mail?'?offset='+offset:'')),mail?U.api('agent/inbox'):null]);
       if(!U.live(token)||current!==serial)return;
       root.replaceChildren();
-      if(mail)mailbox(result);else briefing(result);
+      if(mail){reader(manual);mailbox(result);}else briefing(result);
       root.append(U.button('刷新',reload));
     }
     await reload();

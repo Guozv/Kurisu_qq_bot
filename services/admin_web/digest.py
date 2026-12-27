@@ -6,13 +6,15 @@ from contextlib import closing
 
 from fastapi import Depends, HTTPException, Request, Response
 
-from packages.core import gemini_mail, mail_queue, personal_delivery as delivery, proactive
+from packages.core import gemini_mail, mail_queue, personal_delivery as delivery, proactive, mail_reader
 from packages.core.personal_briefing import render
 from .profiles import read_body
 
 
 def install(app, settings, db, authenticated):
-    db.execute_script(delivery.SCHEMA + mail_queue.SCHEMA + gemini_mail.SCHEMA + proactive.SCHEMA)
+    db.execute_script(
+        delivery.SCHEMA + mail_queue.SCHEMA + gemini_mail.SCHEMA + proactive.SCHEMA + mail_reader.SCHEMA
+    )
     bot, owner = settings.bot_qq, settings.owner_qq
     access = [Depends(authenticated)]
     base = "/api/workspace/agent"
@@ -42,6 +44,55 @@ def install(app, settings, db, authenticated):
                 (bot, owner, time.time(), int(kind == "mail"), mail_queue.account_for(c, settings)),
             )
         ]
+
+    @app.get(base + "/inbox", dependencies=access)
+    def inbox():
+        with closing(db.connect()) as c:
+            c.execute("BEGIN")
+            require(c)
+            target = mail_reader.current(c, settings)
+            recent = []
+            if target:
+                recent = [
+                    mail_reader.output(r, summary=True)
+                    for r in c.execute(
+                        "SELECT id,created,expires,kind,args,status,'{}' AS result FROM mail_reads WHERE "
+                        "bot=? AND owner=? AND account=? AND expires>? ORDER BY created DESC LIMIT 20",
+                        (*target, time.time()),
+                    )
+                ]
+            return {
+                "enabled": delivery.preference(c, bot, owner, "mail_read"),
+                "active": bool(target),
+                "recent": recent,
+            }
+
+    @app.get(base + "/inbox/{key}", dependencies=access)
+    def inbox_item(key: str):
+        with closing(db.connect()) as c:
+            c.execute("BEGIN")
+            require(c)
+            entry = mail_reader.read(c, settings, key)
+            if not entry:
+                raise HTTPException(404, mail_reader.NOTICE)
+            return mail_reader.output(entry)
+
+    @app.post(base + "/inbox", dependencies=access)
+    async def enqueue(request: Request):
+        body = await read_body(request)
+        expected = (
+            {"kind", "nonce", "query"}
+            if body.get("kind") == "search"
+            else {"kind", "nonce", "parent", "index"}
+        )
+        if set(body) != expected:
+            raise HTTPException(422, "请填写搜索条件或指定邮件。")
+        with closing(db.connect()) as c:
+            require(c)
+        try:
+            return {"id": mail_reader.new(settings, db, **body)}
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
 
     @app.get(base + "/mail", dependencies=access)
     def mail(offset: int = 0):
@@ -196,7 +247,7 @@ def install(app, settings, db, authenticated):
         payload = await read_body(request)
         if (
             len(payload) != 1
-            or not set(payload) <= {"briefing", "mail_analysis", *proactive.DEFAULTS}
+            or not set(payload) <= {"briefing", "mail_analysis", "mail_read", *proactive.DEFAULTS}
             or not all(
                 (type(v) is int and 0 <= v <= 20) if k == "daily_limit" else type(v) is bool
                 for k, v in payload.items()
@@ -208,6 +259,8 @@ def install(app, settings, db, authenticated):
             values = delivery.state(c, "personal_delivery", scope, {})
             values.update(payload)
             delivery.put(c, "personal_delivery", scope, values)
+            if payload.get("mail_read") is False:
+                c.execute("DELETE FROM mail_reads WHERE bot=? AND owner=?", (bot, owner))
         return {"ok": True}
 
     @app.post(base + "/digest/delivery/{identifier}", dependencies=access)

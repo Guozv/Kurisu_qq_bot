@@ -40,7 +40,9 @@ def install(settings, db):
     from packages.core.mail_queue import SCHEMA as MAIL_SCHEMA
 
     from packages.core.proactive import SCHEMA as EVENT_SCHEMA
-    db.execute_script(SCHEMA + MAIL_SCHEMA + EVENT_SCHEMA)
+    from packages.core.mail_reader import SCHEMA as READER_SCHEMA
+
+    db.execute_script(SCHEMA + MAIL_SCHEMA + EVENT_SCHEMA + READER_SCHEMA)
     if settings.owner_qq and settings.bot_qq and settings.owner_qq != settings.bot_qq:
         with db.transaction() as c:
             # Legacy dispatchers after a binary rollback must never send opaque references.
@@ -255,7 +257,14 @@ def lookup(c, settings, row):
 
         if not enabled(c, route(c, settings)):
             return None
-    elif pkg["kind"] in ("urgent","alert","evening"):
+    elif pkg["kind"] == "mail_read":
+        from packages.core.mail_reader import render
+
+        current = dict(pkg)
+        if key[2] != "brief" or not render(c, settings, current):
+            return None
+        return current
+    elif pkg["kind"] in ("urgent", "alert", "evening"):
         from packages.core.proactive import render
 
         current = dict(pkg)

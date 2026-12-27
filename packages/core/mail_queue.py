@@ -70,6 +70,11 @@ def bind_account(db, settings, identity):
         prior = state(c, "personal_mailbox", cfg["owner"], {})
         if prior.get("account") != incoming or prior.get("bot") != cfg["bot"]:
             put(c, "personal_mailbox", cfg["owner"], {"bot": cfg["bot"], "account": incoming})
+            if c.execute("SELECT 1 FROM sqlite_master WHERE name='mail_reads'").fetchone():
+                c.execute(
+                    "DELETE FROM mail_reads WHERE owner=? AND (bot!=? OR account!=?)",
+                    (cfg["owner"], cfg["bot"], incoming),
+                )
 
 
 def account_for(c, settings):

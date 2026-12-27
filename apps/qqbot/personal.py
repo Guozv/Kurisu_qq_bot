@@ -71,6 +71,11 @@ class PersonalAgent:
             return result
         text = req.text.strip()
         try:
+            if not req.reply_message_id and not req.attachments:
+                from packages.core.mail_reader import command as read_mail
+
+                if receipt := read_mail(self.settings, self.db, text, mid):
+                    return receipt
             if cmd := CONTROL.fullmatch(text):
                 act, tid, arg = cmd.groups()
                 job = self.store.get(tid)
@@ -349,6 +354,10 @@ class PersonalAgent:
             c.execute(
                 "DELETE FROM agent_samples WHERE bot=? AND owner=? AND at<?",
                 (*self.store.scope, now - 30 * 86400),
+            )
+            c.execute(
+                "DELETE FROM mail_reads WHERE bot=? AND owner=? AND expires<=?",
+                (*self.store.scope, now),
             )
             c.execute(
                 "DELETE FROM agent_commands WHERE bot=? AND owner=? AND created<?",

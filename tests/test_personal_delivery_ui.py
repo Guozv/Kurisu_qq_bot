@@ -78,6 +78,45 @@ def test_mail_and_digest_navigation(env, width):
         page.get_by_role("button", name="创建提醒").click()
         page.get_by_text("没有待确认的邮件事项。", exact=True).wait_for()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        from packages.core.mail_reader import Queue
+
+        service = Queue(env.s, env.db)
+        page.get_by_label("关键词或 Gmail 搜索条件").fill("讲座")
+        page.get_by_role("button", name="搜索邮件", exact=True).click()
+        pw.expect(page.locator("dialog").last).to_contain_text("等待查询")
+        job = service.claim()
+        result = {
+            "sender": "a@example.org",
+            "subject": "公开讲座安排",
+            "stamp": time.time(),
+            "mid": "56",
+            "thread": "56",
+        }
+        assert service.finish(job, {"items": [result]})
+        page.get_by_role("button", name="阅读邮件").click()
+        pw.expect(page.locator("dialog").last).to_contain_text("等待查询")
+        assert service.finish(
+            service.claim(),
+            dict(
+                result,
+                text="只读搜索结果正文",
+                truncated=False,
+                url="https://mail.google.com/mail/u/0/#all/56",
+                files=[dict(name="材料.pdf", size=100, part="1")],
+            ),
+        )
+        pw.expect(page.locator("dialog").last).to_contain_text("只读搜索结果正文")
+        assert page.evaluate(
+            "Array.from(document.querySelectorAll('dialog')).every(d=>d.scrollWidth<=d.clientWidth)"
+        )
+        page.get_by_role("button", name="临时导入附件").click()
+        pw.expect(page.locator("dialog").last).to_contain_text("等待查询")
+        imported = service.claim()
+        assert imported["kind"] == "attachment"
+        assert service.finish(imported, {"id": 123, "name": "材料.pdf"})
+        pw.expect(page.locator("dialog").last).to_contain_text("已临时导入")
+        for _ in range(3):
+            page.locator("dialog").last.get_by_role("button", name="关闭", exact=True).click()
         page.evaluate("window.location.hash='#global/briefing'")
         flag = page.get_by_role("switch", name="每日早报")
         flag.click()

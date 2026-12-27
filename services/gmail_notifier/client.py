@@ -1,4 +1,5 @@
 """Small read-only Gmail REST client. Exceptions never include token material."""
+
 from __future__ import annotations
 
 import asyncio
@@ -53,7 +54,8 @@ class GmailClient:
     async def _get(self, path: str, params: dict[str, Any] | None = None) -> dict:
         token = await self._token()
         async with httpx.AsyncClient(
-            base_url="https://gmail.googleapis.com/gmail/v1/users/me/", timeout=30,
+            base_url="https://gmail.googleapis.com/gmail/v1/users/me/",
+            timeout=30,
             transport=self._transport,
             headers={"Authorization": f"Bearer {token}", "User-Agent": "myllm-qqbot/0.1"},
         ) as client:
@@ -102,8 +104,11 @@ class GmailClient:
         ids: set[str] = set()
         token = None
         while True:
-            params = {"q": f"({query}) after:{max(0, int(since))}", "maxResults": 500,
-                      "includeSpamTrash": "false"}
+            params = {
+                "q": f"({query}) after:{max(0, int(since))}",
+                "maxResults": 500,
+                "includeSpamTrash": "false",
+            }
             if token:
                 params["pageToken"] = token
             result = await self._get("messages", params)
@@ -112,9 +117,27 @@ class GmailClient:
             if not token:
                 return ids
 
+    async def search(self, query: str) -> list[dict]:
+        data = await self._get("messages", {"q": query, "maxResults": 10, "includeSpamTrash": "false"})
+        return data.get("messages", [])
+
+    async def metadata(self, message_id: str) -> dict:
+        return await self._get(
+            f"messages/{message_id}", {"format": "metadata", "metadataHeaders": ["From", "Subject"]}
+        )
+
+    async def thread(self, thread_id: str) -> list[dict]:
+        result = await self._get(
+            f"threads/{thread_id}", {"format": "metadata", "metadataHeaders": ["From", "Subject"]}
+        )
+        return result.get("messages", [])
+
     async def message(self, message_id: str) -> dict:
         return await self._get(f"messages/{message_id}", {"format": "full"})
 
     async def attachment(self, message_id: str, attachment_id: str) -> dict:
         from urllib.parse import quote
-        return await self._get(f"messages/{quote(message_id, safe='')}/attachments/{quote(attachment_id, safe='')}")
+
+        return await self._get(
+            f"messages/{quote(message_id, safe='')}/attachments/{quote(attachment_id, safe='')}"
+        )

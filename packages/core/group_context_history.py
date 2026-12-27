@@ -597,7 +597,8 @@ class GroupContextArchive:
                     return
             lifetime = min(BUFFER_TTL_SECONDS, self.short_ttl_seconds)
             batch = compaction_queue.pick(overflow, now, maximum=BATCH_MAX_SIZE,
-                                          span=MAX_SEGMENT_SPAN_SECONDS, lifetime=lifetime)
+                                          span=MAX_SEGMENT_SPAN_SECONDS, lifetime=lifetime,
+                                          last_failed=bool(archive["error"]))
             if not batch:
                 return
             # A later overflow still needs the short summary for previously extracted messages.

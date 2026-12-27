@@ -175,3 +175,18 @@ def test_last_chance_preempts_traffic_but_obeys_backoff():
     assert chosen() == [fresh]
     retried.update(at=now - 86400 + 1200, retry_at=now)
     assert chosen() == [fresh]
+
+
+def test_consecutive_bad_urgent_chunks_leave_room_for_normal_work():
+    from packages.core.compaction_queue import pick
+
+    now = 90000
+    bad = [
+        {"at": now - 86400 + 455 + i * 120, "chunk": str(i), "attempts": 2, "retry_at": now - 30}
+        for i in range(60)
+    ]
+    fresh = [{"at": now - 600 + i, "chunk": None, "attempts": None, "retry_at": None} for i in range(10)]
+    opts = {"maximum": 60, "span": 3600, "lifetime": 86400}
+    assert pick(bad + fresh, now, **opts) == bad[:1]
+    assert pick(bad[1:] + fresh, now + 120, last_failed=True, **opts) == fresh
+    assert pick(bad[1:], now + 240, last_failed=True, **opts) == bad[1:2]

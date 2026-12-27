@@ -128,6 +128,8 @@ class GmailNotifier:
             if not address or not profile.get("historyId"):
                 raise GmailError("Gmail incomplete profile")
             self.account = hashlib.sha256(address.encode()).hexdigest()[:24]
+            from packages.core.mail_queue import bind_account
+            bind_account(self.db,self.settings,self.account)
             if self._state(self.account) is None:
                 # Profile's history cursor is the boundary. We never fetch a
                 # recent-mail list here, which could swallow post-cursor mail.
@@ -172,18 +174,32 @@ class GmailNotifier:
             matching = await self.api.matching_ids(self.settings.gmail_query, oldest - 1)
             messages = [message for message in messages if message["id"] in matching]
         messages.sort(key=lambda message: int(message.get("internalDate", "0")))
-        notifications: list[tuple[str, str]] = []
+        from packages.core.personal_delivery import route
+        from packages.core import mail_queue
+        from packages.core.gemini_mail import extract
+        with self.db.transaction() as conn:
+            routed = bool(route(conn,self.settings))
+        notifications = []
         for message in messages:
             # Hard privacy boundary: regardless of filter, spam/trash never
             # generates a notification, and every target is the owner private.
-            if set(message.get("labelIds", [])) & {"SPAM", "TRASH"}:
+            if set(message.get("labelIds", [])) & {"SPAM", "TRASH","DRAFT"}:
                 continue
             from packages.core.gemini_mail import config, matches
             if matches(message, config(self.db, self.settings.owner_qq)):
                 continue
             if not self.db.get_state("features", "gmail", self.settings.gmail_enabled):
                 continue
-            notifications.append((message["id"], await self.render(message)))
+            if routed:
+                payload=message.get("payload",{})
+                try:
+                    body,_,notes=await extract(payload,self.api,message["id"],include_images=False)
+                except (ValueError,UnicodeError,LookupError):
+                    body=clean_body(payload)
+                    notes=["部分内容未能解码，请查看 Gmail 原邮件。"]
+                notifications.append((message["id"],(body or message.get("snippet",""),notes)))
+            else:
+                notifications.append((message["id"], await self.render(message)))
         committed_at = self.clock()
         with self.db.transaction() as conn:
             # Guard against two accidental workers advancing the same cursor.
@@ -194,6 +210,14 @@ class GmailNotifier:
                 from packages.core.gemini_mail import config, matches
                 original = next(item for item in messages if item['id'] == message_id)
                 if matches(original, config(self.db, self.settings.owner_qq)):
+                    continue
+                if routed:
+                    payload=original.get("payload",{})
+                    saved=mail_queue.capture(
+                        conn,self.settings,account,message_id,header(payload,"From"),header(payload,"Subject"),
+                        int(original.get("internalDate",0))/1000,body[0],notes=body[1])
+                    if not saved:
+                        raise GmailError("Owner routing changed")
                     continue
                 self.db.enqueue(
                     f"gmail:{account}:{message_id}:{self.settings.owner_qq}", "private", self.settings.owner_qq,

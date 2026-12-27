@@ -82,7 +82,7 @@ def save_config(db, owner, value):
     return rule
 
 
-async def extract(payload, api, mid):
+async def extract(payload, api, mid, *, include_images=True):
     """Prefer one alternative; never truncate text or fetch remote image URLs."""
     from services.gmail_notifier.service import header
     from packages.core.outbound_media import normalize_image
@@ -115,6 +115,9 @@ async def extract(payload, api, mid):
         mime = part.get("mimeType", "").lower()
         name = part.get("filename", "")
         if mime.startswith("image/"):
+            if not include_images:
+                warnings.append("图片请在原邮件查看：" + (name or "内嵌图片"))
+                return ""
             try:
                 if part.get("body", {}).get("size", 0) > 8 * 1024 * 1024:
                     raise ValueError("large_image")
@@ -217,6 +220,25 @@ class GeminiMail:
                 return
             if not manual and row["stamp"] < current["since"]:
                 return
+            from packages.core import mail_queue
+            from packages.core.personal_delivery import route, state
+            if route(c,self.settings):
+                account=state(c,"gemini_mail_account",self.owner,"")
+                key=mail_queue.capture(
+                    c,self.settings,account,mid,row["sender"],row["subject"],row["stamp"],row["text"],
+                    gemini=True,images=json.loads(row["images"]),notes=json.loads(row["warnings"]),
+                    rule_since=current["since"])
+                if not key:
+                    raise ProfileError("邮箱已变更，请重新核对。",409)
+                if manual:
+                    mail=c.execute("SELECT token FROM personal_mail WHERE id=?",(key,)).fetchone()
+                    if mail and mail["token"] and mail_queue.available(c,self.settings,key):
+                        c.execute("UPDATE outbox SET status='pending',attempts=0,next_attempt=0 "
+                                  "WHERE body=? AND dedupe_key LIKE 'personal:%' AND status='failed' "
+                                  "AND NOT EXISTS(SELECT 1 FROM personal_receipts WHERE token=? AND part='fallback')",
+                                  (mail["token"],mail["token"]))
+                c.execute("INSERT OR IGNORE INTO gemini_mail_deliveries VALUES(?,?,?)",(self.owner,mid,time.time()))
+                return
             stamp = datetime.fromtimestamp(row["stamp"], ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
             title = f"Gemini Agent · {stamp}（北京时间）\n{row['subject']}\n发件人：{row['sender']}\n"
             body = row["text"] or "（此邮件无文字正文）"
@@ -266,6 +288,8 @@ class GeminiMail:
             return
         profile = await self.api.profile()
         identity = hashlib.sha256(profile["emailAddress"].strip().lower().encode()).hexdigest()
+        from packages.core.mail_queue import bind_account
+        bind_account(self.db,self.settings,identity)
         previous = self.db.get_state("gemini_mail_account", str(self.owner))
         if previous and previous != identity:
             raise ValueError("mailbox_changed")

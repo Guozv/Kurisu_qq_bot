@@ -34,8 +34,15 @@ def pick(rows, now, *, maximum, span, lifetime):
     ready = [r for r in rows if (r["retry_at"] or 0) <= now]
     if not ready:
         return []
-    first = min(ready, key=lambda r: (
-        (r["attempts"] or 0) >= 2, r["at"] > now - lifetime + 7200, r["attempts"] or 0, r["at"]))
+    # A due retry near expiry must also make progress under continuous traffic.
+    # Backoff still applies. Within the final ten minutes serve the oldest first.
+    def priority(row):
+        remaining = row["at"] + lifetime - now
+        attempts = row["attempts"] or 0
+        if remaining <= 600:
+            return (0, remaining, attempts)
+        return (2 if attempts >= 2 else 1, remaining > 7200, attempts, row["at"])
+    first = min(ready, key=priority)
     return [r for r in ready if r["chunk"] == first["chunk"]
             and first["at"] <= r["at"] <= first["at"] + span][:maximum]
 

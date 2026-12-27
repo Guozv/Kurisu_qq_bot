@@ -158,3 +158,20 @@ async def test_urgent_retry_repairs_contradiction_without_replaying_bad_text(env
     assert env.archive.status(101)["buffered_count"] == 40
     assert env.archive.get_summary(101) == ""
     assert not db_values(env, "SELECT * FROM group_compaction_retry")
+
+
+def test_last_chance_preempts_traffic_but_obeys_backoff():
+    from packages.core.compaction_queue import pick
+
+    now = 90000
+    retried = {"at": now - 86400 + 455, "chunk": "old", "attempts": 2, "retry_at": now - 30}
+    fresh = {"at": now - 600, "chunk": None, "attempts": None, "retry_at": None}
+
+    def chosen():
+        return pick([retried, fresh], now, maximum=60, span=3600, lifetime=86400)
+
+    assert chosen() == [retried]
+    retried["retry_at"] = now + 40
+    assert chosen() == [fresh]
+    retried.update(at=now - 86400 + 1200, retry_at=now)
+    assert chosen() == [fresh]

@@ -5,6 +5,7 @@ window.KurisuGroupWorkspace=(()=>{
     const root=U.el('workspace-content');root.replaceChildren();const gid=route.group;
     if(!data.group.allowed){const c=U.card('这个群尚未授权','允许后，可以设置本群的接话、成员画像和订阅。');c.append(U.button('允许机器人使用此群',()=>U.job('ui.group.access',{group:gid,enabled:true},{label:'授权当前群'}),{primary:true}));root.append(c);return;}
     if(route.tab==='settings')settings(data,gid,root);
+    else if(route.tab==='memories')await window.KurisuMemories.render(root,data,route,token);
     else if(route.tab==='members')await members(data,gid,root,token);
     else if(route.tab==='member')await profile(data,gid,route.member,root,token);
     else if(route.tab==='subscriptions')await subscriptions(data,gid,root,token);
@@ -78,7 +79,7 @@ window.KurisuGroupWorkspace=(()=>{
     profiles.append(U.toggle('自动学习本群新消息',data.profiles.learning,value=>U.job('ui.group.learning',{group:gid,enabled:value},{label:'更新画像学习'}),data.flags.group_profile_learning?'人工底稿保留，动态信息单独记录。':'全局画像学习已暂停。'));
     profiles.append(U.link('查看群成员与画像','#group/'+gid+'/members'));root.append(profiles);
     const danger=U.card('记忆与授权','清空记忆与移除授权会影响群资料，请核对目标。');
-    danger.append(U.button('查看群聊短期摘要与长期记忆',()=>memories(gid,data.group.name)));
+    danger.append(U.link('查看三层记忆','#group/'+gid+'/memories'),U.button('管理共享摘要与长期记忆',()=>memories(gid,data.group.name)));
     danger.append(U.button('清空本群聊天与动态画像',()=>U.job('ui.group.reset',{group:gid},{label:'清空本群记忆',confirm:'清空「'+data.group.name+'」的聊天记忆、动态画像和图片缓存？人工底稿保留。'}),{danger:true}),U.node('p','移除授权会清理本群配置、画像、订阅和待发通知；暂停主动接话请使用上面的开关。','muted'),U.button('移除此群授权',()=>U.job('ui.group.access',{group:gid,enabled:false},{label:'移除群授权',confirm:'从允许名单移除「'+data.group.name+'」？该群配置、人工与动态画像、订阅和待发通知将被清理。'}),{danger:true}));danger.append(U.button('清空本群全部画像',()=>U.job('ui.group.clear_profiles',{group:gid},{label:'清空本群画像',confirm:'删除「'+data.group.name+'」所有人工底稿与动态画像，并关闭本群画像？聊天记忆仍保留。'}),{danger:true}));root.append(danger);
   }
   async function memories(gid,groupName){
@@ -149,6 +150,7 @@ window.KurisuGroupWorkspace=(()=>{
     async function load(){const requestId=++seq;const result=await U.api('groups/'+gid+'/members?query='+encodeURIComponent(search.value.trim())+'&offset='+offset);if(!U.live(token)||requestId!==seq)return;
       state.textContent=result.error||('共 '+result.total+' 位 · '+(result.stale?'包含缓存资料':'目录已更新')+' · '+U.stamp(result.at));list.replaceChildren();pages.replaceChildren();
       for(const member of result.items){const row=U.row(member.name,'QQ '+member.id+(member.kind==='bot'?' · 机器人':'')+(member.cached_profile?' · 已存资料':''));row.main.append(U.badge(member.has_profile?'已有画像':'尚未建画像',member.has_profile));
+        row.actions.append(U.link('查看三层记忆','#group/'+gid+'/memories/'+member.id));
         row.actions.append(U.link(member.has_profile?'查看／编辑画像':'建立画像','#group/'+gid+'/member/'+member.id));
         row.actions.append(U.button(member.learning?'暂停学习':'恢复学习',async()=>{await U.job('ui.member.setting',{group:gid,user:member.id,setting:'profile_learning',enabled:!member.learning},{label:'更新成员学习',refresh:false});await load();}));
         const more=U.node('details');more.append(U.node('summary','回复与重置权限'));const controls=U.node('div',undefined,'control-actions');
@@ -166,7 +168,7 @@ window.KurisuGroupWorkspace=(()=>{
   async function profile(data,gid,uid,root,token){
     const members=await U.api('groups/'+gid+'/members?query='+encodeURIComponent(uid||''));if(!U.live(token))return;
     const member=members.items.find(m=>m.id===uid);if(!member){U.empty(root,'成员不在当前目录中，请返回成员列表刷新。');root.append(U.link('返回成员列表','#group/'+gid+'/members'));return;}
-    root.append(U.link('返回成员列表','#group/'+gid+'/members'),U.button('刷新当前画像',async()=>{if(window.KurisuProfiles.canLeave())await window.KurisuProfiles.openMember(gid,uid,member);}));const host=U.mountExisting('console-profiles');host.classList.add('embedded-profiles');await window.KurisuProfiles.openMember(gid,uid,member);
+    root.append(U.link('返回成员列表','#group/'+gid+'/members'),U.link('查看三层记忆','#group/'+gid+'/memories/'+uid),U.button('刷新当前画像',async()=>{if(window.KurisuProfiles.canLeave())await window.KurisuProfiles.openMember(gid,uid,member);}));const host=U.mountExisting('console-profiles');host.classList.add('embedded-profiles');await window.KurisuProfiles.openMember(gid,uid,member);
   }
   async function posters(gid,groupName){
     const d=U.dialog('Top 20 海报 · '+groupName),path='top20-posters';

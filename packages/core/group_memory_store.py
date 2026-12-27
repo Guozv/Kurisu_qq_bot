@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import Counter
 from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -462,7 +463,20 @@ class GroupMemoryStore:
             for _, item in scored[:limit]
         ]
 
-    def list_items(self, gid: int, *, query: str = "", category: str = "", offset: int = 0, limit: int = 30) -> dict:
+    def source_counts(self, gid: int) -> Counter[int]:
+        """Count distinct shared entries per source member, never by display name."""
+        counts = Counter()
+        with closing(self.db.connect()) as conn:
+            for row in conn.execute(
+                "SELECT speakers_json FROM group_long_term_memories WHERE bot=? AND gid=?", (self.bot, int(gid))
+            ):
+                counts.update(_unique_ints(json.loads(row[0] or "[]")))
+        return counts
+
+    def list_items(
+        self, gid: int, *, query: str = "", category: str = "", offset: int = 0,
+        limit: int = 30, member_id: int | None = None,
+    ) -> dict:
         gid = int(gid)
         q = _clean_text(query, 80).casefold()
         cat = str(category or "").strip().casefold()
@@ -480,6 +494,10 @@ class GroupMemoryStore:
             rows = conn.execute(sql, params).fetchall()
         items = []
         for row in rows:
+            # Provenance covers the contributing batches, including earlier
+            # segments. The separate names list is only for display.
+            if member_id is not None and member_id not in _unique_ints(json.loads(row["speakers_json"] or "[]")):
+                continue
             pub = self._public_row(row)
             if q:
                 haystack = " ".join([pub["topic"], pub["summary"], *pub["keywords"], *pub["participants"]]).casefold()

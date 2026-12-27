@@ -29,3 +29,32 @@
 :is(.hybrid-metrics,.image-metrics) dt{font-size:.84rem;color:var(--muted)}
 :is(.hybrid-metrics,.image-metrics) dd{font-size:1.05rem;font-weight:650;margin:6px 0 0}
 .hybrid-share strong,:is(.hybrid-metrics,.image-metrics) dd{font-variant-numeric:tabular-nums}
+
+.memory-view{min-width:0;overflow-wrap:anywhere}
+.memory-view>p{line-height:1.7;margin:8px 0 16px}
+.memory-heading,.memory-jump{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.memory-heading{justify-content:space-between}
+.memory-heading h2{margin:0;font-size:20px}
+.memory-jump{margin-bottom:20px}
+.memory-jump .button{flex:1 1 145px;min-height:48px}
+.memory-view .workspace-card{scroll-margin-top:80px}
+.memory-view .workspace-card>p.muted{margin:8px 0 14px;line-height:1.6}
+.memory-view .memory-profiles .control-actions{align-items:center}
+.memory-view .workspace-card:focus-visible{outline:2px solid var(--focus)}
+.memory-view .workspace-select{width:auto;flex:0 1 155px}
+.memory-view .control-actions:not(:empty){margin:12px 0}
+.memory-directory{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:12px}
+.memory-directory .memory-person{display:grid;align-content:start;gap:6px;padding:16px;border:1px solid var(--line);border-radius:10px;background:var(--raised);text-decoration:none;color:var(--text)}
+.memory-directory .memory-person:hover,.memory-directory .memory-person:focus-visible{border-color:var(--accent);background:var(--accent-soft)}
+.memory-person strong{font-size:16px;color:var(--accent)}
+.memory-person span,.memory-person small,.memory-view small.muted{font-size:13px;line-height:1.6}
+.memory-segment,.memory-facts li{padding:14px 0;border-top:1px solid var(--line)}
+.memory-segment p,.memory-facts p{margin:6px 0;line-height:1.65}
+.memory-profiles h3{margin-top:18px}
+.memory-facts{padding:0;margin:0;list-style:none}
+@media(max-width:540px){
+  .memory-jump{gap:6px}
+  .memory-jump .button{flex:1 1 0;min-width:0;padding:8px 6px;font-size:13px;white-space:normal}
+  .memory-view .workspace-select{flex:1}
+  .memory-view .workspace-toolbar .workspace-input{flex-basis:100%}
+}

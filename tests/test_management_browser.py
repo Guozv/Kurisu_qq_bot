@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import json
 import re
 import socket
 import threading
@@ -60,6 +61,14 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
         }
     )
     cache = workspace(router)
+    router.group_context_archive.memory_store.upsert_memories(101, [
+        {"topic": "团建安排", "category": "decision", "summary": "周末约好去郊游。", "speakers": [201, 202]},
+        {"topic": "相机交流", "category": "discussion", "summary": "交流了镜头参数。", "speakers": [202]},
+    ])
+    with db.transaction() as conn:
+        segments = [{"text": "讨论了出发时间。", "speakers": [201, 202], "start_at": time.time()-90, "end_at": time.time()-60}]
+        conn.execute("INSERT INTO group_context_archives(bot,gid,segments_json,summary) VALUES(800,101,?,?)",
+                     (json.dumps(segments), "大家在商量周末活动。"))
     cache.cached(
         "groups",
         [
@@ -230,6 +239,27 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
                 .filter(has_text="接话积极度")
                 .get_by_role("button", name="低", exact=True)
             ).to_have_attribute("aria-pressed", "true")
+            memory_shots = Path("/tmp/kurisu-workspace-browser")
+            memory_shots.mkdir(exist_ok=True)
+            page.get_by_role("link", name="三层记忆", exact=True).click()
+            playwright.expect(page.locator(".memory-short")).to_contain_text("大家在商量周末活动")
+            playwright.expect(page.locator(".memory-long")).to_contain_text("相机交流")
+            page.get_by_role("searchbox", name="搜索昵称、名片、别名或 QQ 号").fill("小测试")
+            playwright.expect(page.locator(".memory-person")).to_have_count(1)
+            page.locator(".memory-person").click()
+            playwright.expect(page.locator(".memory-profiles")).to_contain_text("喜欢 Python")
+            playwright.expect(page.locator(".memory-short")).to_contain_text("讨论了出发时间")
+            playwright.expect(page.locator(".memory-short")).not_to_contain_text("大家在商量")
+            playwright.expect(page.locator(".memory-long")).to_contain_text("团建安排")
+            playwright.expect(page.locator(".memory-long")).not_to_contain_text("相机交流")
+            page.screenshot(path=str(memory_shots / "member-memories-desktop.png"), full_page=True)
+            page.get_by_label("筛选记忆类别", exact=True).select_option("meme")
+            playwright.expect(page.locator(".memory-long")).to_contain_text("没有匹配的长期记忆")
+            page.get_by_role("link", name="返回本群记忆", exact=True).click()
+            playwright.expect(page.locator(".memory-person")).to_have_count(2)
+            page.get_by_role("link", name="成员与画像", exact=True).click()
+            page.locator(".entity-row").filter(has_text="测试群友").get_by_role("link", name="查看三层记忆").click()
+            playwright.expect(page.locator(".memory-profiles")).to_contain_text("喜欢 Python")
             page.get_by_role("link", name="成员与画像", exact=True).click()
             page.locator(".entity-row").filter(has_text="测试群友").get_by_role(
                 "link", name="查看／编辑画像"
@@ -405,6 +435,12 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             page.locator(".hybrid-metrics").wait_for()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.screenshot(path=str(artifacts / "group-mobile.png"), full_page=True)
+            page.get_by_role("link", name="三层记忆", exact=True).click()
+            page.locator(".memory-person").filter(has_text="测试群友").click()
+            playwright.expect(page.locator(".memory-profiles")).to_contain_text("喜欢使用 Vim")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.screenshot(path=str(artifacts / "member-memories-mobile.png"), full_page=True)
+            page.get_by_role("link", name="聊天与配图", exact=True).click()
             page.get_by_role("button", name="原模式", exact=True).click()
             playwright.expect(page.get_by_role("button", name="原模式", exact=True)).to_have_attribute(
                 "aria-pressed", "true"

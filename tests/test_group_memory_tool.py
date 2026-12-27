@@ -16,7 +16,6 @@ from packages.core.group_context_history import GroupContextArchive
 from packages.core.group_history import GroupContext
 from packages.core.group_memory_store import GroupMemoryStore
 from packages.core.group_memory_tool import GroupMemoryTool
-from services.admin_web.server import create_app
 
 
 @pytest.fixture
@@ -1045,3 +1044,102 @@ async def test_ltm_and_short_summary_do_not_reappear_across_multiple_batches_aft
         assert all(202 not in s.get("speakers", []) for s in segs)
 
 
+
+def memory_client(env):
+    from fastapi import FastAPI
+    from services.admin_web import workspace as ws
+
+    app = FastAPI()
+    ws.install(app, env.s, env.db, lambda: True)
+    return TestClient(app)
+
+
+def test_memory_layers_filter_shared_provenance_not_names_or_current_chats(env):
+    import time
+    from packages.core.admin_workspace import WorkspaceStore
+    from packages.core.profile_memory import empty_document
+
+    work = WorkspaceStore(env.s, env.db)
+    work.cached("members:101", [{"id": "203", "name": "暂无画像"}])
+    work.profiles.import_bundle({"groups": {
+        "101": {"enabled": True, "members": [
+            {"user_id": 201, "nickname": "重名", "bio": "人工资料", "aliases": ["小点"]},
+            {"user_id": 202, "nickname": "重名", "bio": "另一位的资料"},
+        ]},
+        "102": {"enabled": True, "members": [{"user_id": 201, "nickname": "别群昵称", "bio": "别群资料"}]},
+    }})
+    doc = empty_document()
+    fact = dict(text="喜欢咖啡", kind="fact", pinned=False, updated_at=1, source="self",
+                status="active", evidence=[{"quote": "不应展示证据原文"}])
+    doc["facts"] = [fact, dict(fact, status="deleted", text="删除内容"), dict(fact, text="已过期", expires_at=2),
+                    dict(fact, status="candidate", text="未确认内容")]
+    doc["history"].update(summary="以前喜欢喝茶。", items=[dict(fact, id="h", text="从前爱看电影")])
+    now = time.time()
+    segments = [
+        {"speakers": [201], "start_at": now-90000, "end_at": now-20, "text": "过期分段"},
+        {"speakers": [202], "end_at": now-90, "text": "无关分段"},
+        {"speakers": [201, 202], "end_at": now-45, "text": "共享郊游安排", "speaker_names": ["重名"]},
+    ]
+    with env.db.transaction() as conn:
+        conn.execute("INSERT INTO profile_documents VALUES(800,101,201,?)", (json.dumps(doc),))
+        conn.execute("INSERT INTO profile_documents VALUES(999,101,201,?)", (json.dumps(empty_document()),))
+        conn.execute("INSERT INTO group_context_archives(bot,gid,summary,segments_json) VALUES(800,101,?,?)",
+                     ("全群汇总", json.dumps(segments)))
+        conn.execute("INSERT INTO group_context_buffer(bot,gid,message_id,speaker_id,speaker_name,role,text,at) "
+                     "VALUES(800,101,'a',201,'重名','user','最近发言原文',?)", (now,))
+    env.store.upsert_memories(101, [
+        dict(topic="共同计划", summary="周六出发", speakers=[201,202], speaker_names=["其他人"], category="decision"),
+        dict(topic="另一项目", summary="肖像画", speakers=[202], speaker_names=["重名"]),
+        dict(topic="历史来源", summary="暑假行程", speakers=[2010], speaker_names=[]),
+    ])
+    env.store.upsert_memories(102,[dict(topic="别群计划", summary="不显示", speakers=[201])])
+    client = memory_client(env)
+    path = "/api/workspace/groups/101/memories"
+    all_rows = client.get(path).json()
+    assert all_rows["members"]["count"] == 4
+    assert all_rows["long"]["total"] == 3
+    assert len(all_rows["short"]["segments"]) == 2
+    assert "最近发言原文" not in str(all_rows)
+    found = client.get(path, params={"member_query": "小点"}).json()["members"]
+    assert found["total"] == 1 and found["items"][0]["id"] == "201"
+    assert found["items"][0]["short_count"] == found["items"][0]["long_count"] == 1
+    view = client.get(path, params={"member": "201"}).json()
+    assert view["member"]["id"] == "201" and "members" not in view
+    assert view["profile"]["bio"] == "人工资料"
+    assert [a["text"] for a in view["profile"]["active"]] == ["喜欢咖啡"]
+    assert view["profile"]["history_summary"] == "以前喜欢喝茶。"
+    assert view["profile"]["history"][0]["text"] == "从前爱看电影"
+    assert not view["short"]["summary"]
+    assert [a["text"] for a in view["short"]["segments"]] == ["共享郊游安排"]
+    assert [a["topic"] for a in view["long"]["items"]] == ["共同计划"]
+    for value in ("别群", "全群汇总", "无关分段", "过期分段", "删除内容", "未确认内容", "已过期",
+                  "另一位的资料", "不应展示证据原文", "最近发言原文", "speakers", "evidence"):
+        assert value not in str(view)
+    assert client.get(path+"?member=2010").json()["long"]["total"] == 1
+    empty = client.get(path+"?member=203").json()
+    assert not empty["short"]["segments"] and not empty["long"]["items"] and not empty["profile"]["active"]
+    assert client.get(path+"?member=998").status_code == 404
+    assert client.get(path+"?member=0").status_code == 400
+    assert client.get(path+"?member=bad").status_code == 400
+    assert client.get(path+"?member_offset=-1").status_code == 400
+    assert client.get("/api/workspace/groups/102/memories?member=201").json()["profile"]["bio"] == "别群资料"
+    env.db.set_state("access", "groups", [102])
+    assert client.get(path+"?member=201").status_code == 403
+    env.llm.complete.assert_not_awaited()
+    env.llm.complete_message.assert_not_awaited()
+
+
+def test_memory_member_filter_precedes_pagination_search_and_reset(env):
+    env.store.upsert_memories(101, [
+        dict(topic=f"会议{i}", summary="重要议题", category="event", speakers=[201, 202])
+        for i in range(35)
+    ] + [dict(topic="会议讨论", summary="另一批次", category="event", speakers=[202])])
+    client = memory_client(env)
+    path = "/api/workspace/groups/101/memories"
+    page = client.get(path+"?member=201&category=event&offset=30").json()["long"]
+    assert page["total"] == 35 and len(page["items"]) == 5
+    assert client.get(path+"?member=201&query=另一批次").json()["long"]["total"] == 0
+    assert client.get(path+"?member=201&category=meme").json()["long"]["total"] == 0
+    env.archive.reset_member(101,201)
+    assert client.get(path+"?member=201").status_code == 404
+    assert client.get(path+"?member=202").json()["long"]["total"] == 1

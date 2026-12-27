@@ -8,6 +8,7 @@ from packages.core.admin_workspace import WorkspaceStore
 from packages.core.group_context_history import GroupContextArchive
 from packages.core.group_memory_store import GroupMemoryStore
 from packages.core.profile_memory import ProfileError, number
+from services.admin_web.memories import memory_view
 
 
 def install(app, settings, db, authenticated):
@@ -61,15 +62,13 @@ def install(app, settings, db, authenticated):
         return parsed
 
     @app.get("/api/workspace/groups/{gid}/memories", dependencies=[Depends(authenticated)])
-    async def group_memories(gid: str, query: str = "", category: str = "", offset: int = 0):
+    def group_memories(gid: str, query: str = "", category: str = "", offset: int = 0,
+                       member: str | None = None, member_query: str = "", member_offset: int = 0):
         if not 0 <= offset <= 100000 or len(query) > 80 or len(category) > 24:
             raise HTTPException(422, "搜索条件无效。")
-        group_id = call(_require_allowed_group, gid)
-        return {
-            "group_id": str(group_id),
-            "short": group_archive.status(group_id),
-            "long": group_memory.list_items(group_id, query=query, category=category, offset=offset, limit=30),
-        }
+        return call(memory_view, store, group_archive, group_memory, gid, member=member,
+                    member_query=member_query, member_offset=member_offset,
+                    query=query, category=category, offset=offset)
 
     @app.post("/api/workspace/groups/{gid}/memories/clear-short", dependencies=[Depends(authenticated)])
     async def clear_short_memories(gid: str):

@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libcairo2 \
     && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml uv.lock ./
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
-RUN uv sync --frozen --no-dev --extra browser --no-install-project \
+RUN uv sync --frozen --no-dev --extra browser --extra vector --no-install-project \
     && .venv/bin/playwright install --with-deps --only-shell chromium \
     && rm -rf /var/lib/apt/lists/*
 ENV PATH="/app/.venv/bin:$PATH"

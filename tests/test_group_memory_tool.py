@@ -139,7 +139,7 @@ def test_tool_limits_empty_gate_and_private_isolation(env):
     assert tool.enabled is True
     r1 = tool.call({"query": "火锅"})
     assert r1["ok"] is True and r1["total"] == 1
-    # Duplicate query hits cache without consuming quota
+    # Duplicate queries do not consume the per-turn quota
     assert tool.call({"query": "火锅"}) == r1
     assert tool.searches == 1
     assert tool.call({"query": "显卡"})["total"] == 1
@@ -507,6 +507,19 @@ async def test_ltm_associates_all_mentioned_and_evidenced_members_for_reset_me(e
     # Any human member in the compacted source batch clears derived LTM
     env.archive.reset_member(101, 203)
     assert env.store.has_memories(101) is False
+
+
+def test_repeated_search_rechecks_expiration_without_charging_again(env):
+    env.store.upsert_memories(101, [
+        {"topic": "短暂活动", "summary": "限时集合", "expires_at": env.now[0]+1},
+        {"topic": "普通聚会", "summary": "地点在江边"},
+    ])
+    tool = GroupMemoryTool(SimpleNamespace(settings=env.s, db=env.db, group_memory=env.store),
+                           ConversationScope(800, "group", 101))
+    assert tool.call({"query": "短暂活动"})["total"] == 1
+    env.now[0] += 2
+    assert tool.call({"query": "短暂活动"})["total"] == 0
+    assert tool.searches == tool.hits == 1
 
 
 def test_group_memory_tool_cache_invalidates_after_delete_while_other_memories_remain(env):

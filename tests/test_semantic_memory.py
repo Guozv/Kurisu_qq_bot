@@ -288,3 +288,45 @@ async def test_duplicate_summaries_do_not_take_other_slots(memory):
     text = await memory.recall(scope(), "烧烤", hits=hits)
     assert len(hits) == 3 and text.count("周六见") == 1
     assert "阿红带锅" in text and "在桥头集合" in text
+
+
+@pytest.mark.parametrize("use_vectors", [False, True])
+async def test_personal_fact_requires_one_unambiguous_subject(memory, use_vectors):
+    # Same nickname, different cards. Both helped discuss the other person's equipment.
+    memory.store.db.set_state("group_profiles", "101", {"enabled": True, "members": [
+        {"user_id": 201, "nickname": "小明", "card": "小明甲", "aliases": ["松鼠"]},
+        {"user_id": 202, "nickname": "小明", "aliases": ["云雀"]},
+    ]})
+    for uid, topic, card in ((201, "显卡配置", "4060"), (202, "显卡型号", "5070")):
+        add(memory, topic=topic, summary=f"小明的显卡是 {card}", category="fact", speakers=[201, 202],
+            subjects=[uid], evidence_speakers=[201, 202], direct_participants=[201, 202], speaker_names=["小明"])
+    if use_vectors:
+        memory._encoder = Encoder()
+        assert await memory.refresh() == 2
+
+    # Speaker membership, duplicate nicknames and even a perfect embedding are insufficient.
+    for query in ("小明", "小明的显卡是什么", "他的显卡", "显卡是什么型号", "松鼠"):
+        assert not await memory.recall(scope(), query, member_ids=[202])
+    for query, ids, wanted, other in (
+        ("我的显卡是哪张", [202], "5070", "4060"),
+        ("我之前用的显卡", [201, 800], "4060", "5070"),
+        ("小明的显卡", [202, 201], "4060", "5070"),
+        ("他的显卡", [201, 202], "5070", "4060"),
+        ("松鼠的显卡", [202], "4060", "5070"),
+        ("帮我看看云雀的显卡", [201], "5070", "4060"),
+    ):
+        answer = await memory.recall(scope(), query, member_ids=ids)
+        assert wanted in answer and other not in answer
+    assert not await memory.recall(scope(), "显卡", member_ids=[203, 201, 202])
+    assert not await memory.recall(scope(), "云雀的显卡", member_ids=[202, 201])
+    assert not await memory.recall(scope(), "我的显卡", member_ids=[203])
+
+
+async def test_recent_names_and_directory_do_not_bind_a_bystander(memory):
+    add(memory, topic="显卡", summary="阿明确认自己使用 4060", category="fact",
+        speakers=[201, 202], subjects=[201], evidence_speakers=[201], direct_participants=[201])
+    memory.store.db.set_state("admin_workspace", "800:members:101", {"items": [{"id": "201", "name": "阿明"}]})
+    assert "4060" in await memory.recall(scope(), "阿明的显卡", member_ids=[202])
+    assert not await memory.recall(scope(), "阿明的显卡", member_ids=[202], member_names=[(202, "阿明")])
+    assert not await memory.recall(scope(), "我的显卡是哪张", member_ids=[202])
+    assert not await memory.recall(scope(), "我的显卡是哪张")

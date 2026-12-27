@@ -17,7 +17,7 @@ from packages.core.hybrid_state import HybridStore, NS
 from packages.core.link_intent import _PRIVATE_DATA
 from packages.core.memory_privacy import redact_private_links, redact_privacy
 
-BUDGET = {"judge": 6, "sticker": 10, "url": 15, "memory": 25, "learning": 35, "history": 25}
+BUDGET = {"judge": 6, "sticker": 10, "url": 15, "memory": 18, "learning": 25, "history": 15}
 BACKGROUND = {"memory", "history", "learning"}
 # Strip contact data before truncating text. Do not send any URLs, files or raw segment objects.
 _CONTACT = re.compile(
@@ -230,6 +230,8 @@ class AuxiliaryModelRouter:
         db.execute_script(chat_runtime.SCHEMA)
         self.circuits = {}
         self.llama_mode = "default"
+        self.probe_pending = False
+        self.probe_after = 0
         self.store = HybridStore(settings, db, clock=clock)
         self.local = AuxiliaryClient(settings, transport)
         self.failures = self.active = 0
@@ -281,7 +283,7 @@ class AuxiliaryModelRouter:
             return self.blocked
         if self.clock() < self.circuits.get(task,(0,0))[1]:
             return "paused"
-        if self.active >= self.settings.local_llm_max_concurrency or (self.paused_until and self.active):
+        if self.active >= self.settings.local_llm_max_concurrency:
             return "busy"
         if task in BACKGROUND and self.mono() - self.last_foreground < 5:
             return "foreground"
@@ -291,6 +293,8 @@ class AuxiliaryModelRouter:
         """Fixed, non-chat probe. Never change provider settings."""
         if not self.settings.hybrid_enabled or not self.local.configured or "qwen" not in self.local.model.lower():
             return
+        self.probe_pending = False
+        self.probe_after = self.mono() + 300
         for mode in ("none", "template"):
             if self.active:
                 return
@@ -361,7 +365,11 @@ class AuxiliaryModelRouter:
             self.active -= 1
         elapsed = self.mono() - start
         self._outcome(task, reason, elapsed)
-        return result, reason, elapsed, usage
+        if (self.llama_mode == "default" and self.mono() >= self.probe_after
+                and task in {"judge", "sticker", "url"} and reason in {"", "invalid", "truncated", "empty"}):
+            # A healthy reply after an outage can re-enable capability discovery.
+            self.probe_pending = "qwen" in self.local.model.lower()
+        return result, reason, elapsed, usage or (trace or {}).get("usage")
 
     async def probe(self, inference=False):
         if not self.settings.hybrid_enabled or not self.local.configured:

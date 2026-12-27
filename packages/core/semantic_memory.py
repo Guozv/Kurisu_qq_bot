@@ -13,7 +13,7 @@ from pathlib import Path
 from packages.core.group_context import suspect_summary
 from packages.core.group_memory_policy import normalized
 from packages.core.group_memory_store import GroupMemoryStore, _terms, _unique_ints
-from packages.core.group_profiles import _alias_in_text
+from packages.core.group_profiles import _alias_in_text, _normalize_group
 from packages.core.memory_privacy import redact_privacy
 from scripts.fetch_embeddings import REVISION, install, vector_dir
 
@@ -109,7 +109,7 @@ def _state(conn, namespace, key, fallback):
     return json.loads(row[0]) if row else fallback
 
 
-_SELF = re.compile(r"我(?!们|俩|想问|想知道|想打听|帮|替)|本人|咱(?!们)|\b(?:my|mine|myself)\b", re.I)
+_SELF = re.compile(r"(?<!给)(?<!帮)(?<!告诉)我(?!们|俩|想问|想知道|想打听|帮|替)|本人|咱(?!们)|\b(?:my|mine|myself)\b", re.I)
 _THIRD_PARTY = re.compile(r"(?<!其)[他她](?!们)|别人|对方|这位|那位|那个人|\b(?:his|her|their)\b", re.I)
 
 
@@ -133,7 +133,7 @@ def _identity(conn, store, gid, query, members, names):
         if token == plain or _alias_in_text(token, query) or (len(token) == 1 and token + "的" in query):
             matched.setdefault(token, set()).add(int(uid))
 
-    profiles = _state(conn, "group_profiles", str(gid), {}).get("members", {})
+    profiles = _normalize_group(gid, _state(conn, "group_profiles", str(gid), {}))["members"]
     for uid, info in profiles.items():
         for field in ("nickname", "card"):
             consider(uid, info.get(field))

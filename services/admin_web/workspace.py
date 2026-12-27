@@ -8,7 +8,7 @@ from packages.core.admin_workspace import WorkspaceStore
 from packages.core.group_context_history import GroupContextArchive
 from packages.core.group_memory_store import GroupMemoryStore
 from packages.core.profile_memory import ProfileError, number
-from services.admin_web.memories import memory_view
+from services.admin_web.memories import install_memory_routes, memory_view
 
 
 def install(app, settings, db, authenticated):
@@ -61,6 +61,8 @@ def install(app, settings, db, authenticated):
             raise HTTPException(403, "此群未获准。")
         return parsed
 
+    install_memory_routes(app, authenticated, store, group_memory, call)
+
     @app.get("/api/workspace/groups/{gid}/memories", dependencies=[Depends(authenticated)])
     def group_memories(gid: str, query: str = "", category: str = "", offset: int = 0,
                        member: str | None = None, member_query: str = "", member_offset: int = 0):
@@ -73,19 +75,25 @@ def install(app, settings, db, authenticated):
     @app.post("/api/workspace/groups/{gid}/memories/clear-short", dependencies=[Depends(authenticated)])
     async def clear_short_memories(gid: str):
         group_id = call(_require_allowed_group, gid)
-        group_archive.clear_short(group_id)
+        with db.transaction() as conn:
+            call(_require_allowed_group, gid)
+            group_archive.reset_group(group_id, conn=conn, clear_long_term=False)
         return {"ok": True}
 
     @app.post("/api/workspace/groups/{gid}/memories/clear-long", dependencies=[Depends(authenticated)])
     async def clear_long_memories(gid: str):
         group_id = call(_require_allowed_group, gid)
-        group_memory.reset_group(group_id)
+        with db.transaction() as conn:
+            call(_require_allowed_group, gid)
+            group_memory.reset_group(group_id, conn=conn)
         return {"ok": True}
 
     @app.delete("/api/workspace/groups/{gid}/memories/{memory_id}", dependencies=[Depends(authenticated)])
-    async def delete_long_memory(gid: str, memory_id: int):
+    async def delete_long_memory(gid: str, memory_id: int, version: int | None = None):
         group_id = call(_require_allowed_group, gid)
-        if not group_memory.delete_item(group_id, memory_id):
+        if not group_memory.delete_item(group_id, memory_id, expected_version=version):
+            if version is not None:
+                raise HTTPException(409, "这条记忆已变更，请刷新后重新确认。")
             raise HTTPException(404, "记忆条目不存在。")
         return {"ok": True}
 

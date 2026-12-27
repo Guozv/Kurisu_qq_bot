@@ -44,7 +44,7 @@ async def test_urgent_stuck(env):
         return result()
 
     env.llm.complete.side_effect = model
-    for i in range(60):
+    for _ in range(60):
         await env.archive.tick()
         env.now[0] += 120
     assert env.archive.get_summary(101) == "正常主题", (
@@ -69,7 +69,7 @@ async def test_same_second(env):
         return result(body["messages"][0]["text"])
 
     env.llm.complete.side_effect = model
-    for i in range(5):
+    for _ in range(5):
         await env.archive.tick()
         env.now[0] += 120
     cutoff = db_values(env, "select cutoff_message_id from group_context_archives")

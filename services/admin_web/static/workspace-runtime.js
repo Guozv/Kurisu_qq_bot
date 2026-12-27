@@ -1,0 +1,212 @@
+"use strict";
+window.KurisuRuntime = (() => {
+  const U = window.KurisuUI;
+  const labels = {
+    progress:'长时间处理时发送进度提醒', topics:'识别群内讨论话题', freshness:'发送前检查讨论进展',
+    recall:'按需回忆相关内容', relations:'学习群友互动习惯', feedback:'接受并使用反馈',
+    quiet_memory:'提取低频群的长期记忆',
+  };
+  const reasons = {
+    timeout:'超时', network:'网络异常', rate_limit:'接口限流', server:'服务端异常', busy:'并发已满',
+    auth:'授权失败', model:'找不到模型', unconfigured:'服务未配置', http:'接口错误', paused:'暂时停用',
+    privacy:'脱敏或预算校验失败', foreground:'为前台任务让出资源', truncated:'输出截断', length:'输出达到上限',
+    empty:'空响应', invalid:'响应校验失败', failed:'失败', uncertain:'结果未确认', unknown:'结果未知',
+    expired:'过期', fallback:'回退', cancelled:'取消', revoked:'权限变化', stale:'内容过时',
+    skipped:'已跳过', disabled:'功能关闭', input_limit:'输入超限', invalid_json:'无效 JSON',
+    invalid_response:'响应格式错误', provider_error:'模型服务错误', blocked:'已拦截',
+    invalid_compaction_payload:'压缩结果无效', missing_compaction_fields:'缺少压缩字段',
+    invalid_compaction_field_types:'压缩字段类型错误', invalid_ignorable_flag:'忽略标记无效',
+    invalid_ltm_entry:'长期记忆格式错误', suspect_ltm_entry:'可疑记忆内容', empty_ltm_fields:'长期记忆字段为空',
+    suspect_compaction_summary:'可疑摘要', contradictory_ignorable_payload:'忽略标记冲突',
+    empty_compaction_summary:'摘要为空',
+  };
+  const percent = value => value == null ? '—' : value+'%';
+  const timing = stats => stats.samples ? stats.p50+' / '+stats.p95+' ms' : '未上报';
+  const usage = stats => stats.usage ? stats.input+' / '+stats.output : '未上报';
+
+  function metrics(items) {
+    const grid = U.node('dl', undefined, 'hybrid-metrics');
+    for (const [name,value] of items) {
+      const cell = U.node('div');
+      cell.append(U.node('dt',name),U.node('dd',String(value)));
+      grid.append(cell);
+    }
+    return grid;
+  }
+
+  function summary(node, stats, type) {
+    node.append(metrics([
+      [type === 'compression' ? '批次' : '任务',stats.events],
+      ['成功 / 成功率',stats.success+' / '+percent(stats.success_rate)], ['耗时 P50 / P95',timing(stats.latency)],
+      ['首包 P50 / P95',timing(stats.first)], ['输入 / 输出 Token',usage(stats)],
+      ['截断 / 截断率',stats.truncated+' / '+percent(stats.truncation_rate)],['超时',stats.timeouts],['回退',stats.fallbacks],
+    ]));
+    if (stats.events) {
+      node.append(U.node('p','耗时样本 '+stats.latency.samples+' · 首包样本 '+stats.first.samples+
+        ' · 用量样本 '+stats.usage,'muted'));
+      const failures = Object.entries(stats.reasons).map(([key,count]) => (reasons[key] || '其他原因')+' '+count);
+      if (failures.length) node.append(U.node('p','原因 · '+failures.join(' / '),'muted'));
+    }
+  }
+
+  function report(result) {
+    const {stats,delivery,backlog,auto,index,feedback} = result;
+    const output = U.node('section');
+    const current = U.card('当前积压','每群最近 '+backlog.window+' 条保留在近期窗口。待压缩仅统计窗口外消息。重试另含低频群提取任务。');
+    current.append(metrics([
+      ['待压缩消息',backlog.pending],['待重试批次',backlog.retry_batches],['待重试消息',backlog.retry_rows],
+      ['两小时内过期',backlog.urgent],['最长等待',backlog.oldest_seconds == null ? '—' :
+        Math.floor(backlog.oldest_seconds/60)+' 分钟'],['待学习画像消息',backlog.profiles],
+    ]));
+    const chat = U.card('聊天回复','进度提醒已确认 '+stats.progress.success+' 次。');
+    summary(chat,stats.chat,'chat');
+    const sent = U.node('details');
+    sent.append(U.node('summary','查看近期交付指标'), U.node('p',
+      '仅统计仍保留耗时记录的投递，最多回看 7 天。与上方回复样本可能重叠，不合并计数。','muted'),
+      metrics([['交付记录',delivery.events],['已确认',delivery.success],['自动接话',delivery.auto],
+        ['生成耗时 P50 / P95',timing(delivery.latency)],['排队 P50 / P95',timing(delivery.queue)],
+        ['已记录的记忆检索',delivery.searches]]));
+    chat.append(sent);
+    const memory = U.card('记忆压缩','共处理 '+stats.compression.units+' 条次，包含重试。成功批次中有 '+
+      stats.compression.ignored+' 批被判定为闲聊。低频群提取成功 '+stats.compression.quiet_saved+' 批。已过期 '+result.expired+' 条。');
+    summary(memory,stats.compression,'compression');
+    const routed = U.card('辅助模型分流','含忙时和暂停时转回原模型的任务。未发出请求的任务不计入时延。');
+    summary(routed,stats.qwen,'qwen');
+    for (const [key,name] of Object.entries(result.tasks)) {
+      const item = stats[key];
+      if (!item.events) continue;
+      const section = U.node('details');
+      section.append(U.node('summary',name+' · '+item.success+' / '+item.events+' 成功'));
+      summary(section,item,key);
+      routed.append(section);
+    }
+    const activity = U.card('主动接话与自动配图',
+      '配图率按已记录的配图任务计算。审核拦截按候选图片的落选次数计，同一张图可能多次被拦截。');
+    activity.append(metrics([
+      ['判断次数',auto.judged],['通过判断',auto.judge_pass],['实际接话',auto.sent],
+      ['补充后重答',auto.retry],['过时取消',auto.cancel],['配图任务',stats.sticker.events],
+      ['已配图 / 配图率',stats.sticker.success+' / '+percent(stats.sticker.success_rate)],
+      ['配图等待 P50 / P95',timing(stats.sticker.latency)],['审核拦截',result.sticker_blocked],
+    ]));
+    memory.append(U.node('h3','记忆召回与当前索引'),metrics([
+      ['召回尝试',stats.recall.events],['命中 / 命中率',stats.recall.success+' / '+percent(stats.recall.success_rate)],
+      ['检索 P50 / P95',timing(stats.recall.latency)],['已索引 / 当前有效记忆',index.indexed+' / '+index.active],
+      ['索引覆盖率',percent(index.coverage)],
+    ]));
+    const opinions = U.card('用户反馈','待审核为当前未处理的建议，其他数字按反馈提交时间统计。');
+    opinions.append(metrics([
+      ['当前待审核',feedback.pending],['正向反馈',feedback.positive],['负向反馈与纠正',feedback.negative],
+      ['不应接话',feedback.restrained],['图片误选',feedback.not_sticker],
+      ['旧显卡信息',feedback.gpu],['称呼纠正',feedback.no_name],
+    ]));
+    output.append(current,chat,routed,activity,memory,opinions);
+    return output;
+  }
+
+  function numeric(name, key, config, save) {
+    const [lo,hi] = config.ranges[key];
+    const section = U.node('div',undefined,'setting-row');
+    const controls = U.node('div',undefined,'control-actions');
+    const input = U.node('input',undefined,'workspace-input');
+    input.type = 'number';
+    input.min = lo;
+    input.max = hi;
+    input.step = '1';
+    input.value = config.values[key];
+    input.required = true;
+    input.setAttribute('aria-label',name);
+    const step = delta => { input.value = Math.max(lo, Math.min(hi, Number(input.value)+delta)); };
+    const amount = key.endsWith('_input') ? 100 : key.endsWith('_output') ? 8 : 1;
+    controls.append(U.button('− '+amount,()=>step(-amount)),U.button('+ '+amount,()=>step(amount)),
+      U.button('应用',()=>{
+        if (input.reportValidity()) return save({[key]:Number(input.value)});
+      }));
+    section.append(U.node('strong',name+'（'+lo+' 至 '+hi+'）'),input,controls);
+    return section;
+  }
+
+  function controls(config, gid, save, opened) {
+    const area = U.node('section');
+    const intro = U.card(gid?'本群设置':'全局默认设置',gid
+      ? '这里只修改当前群。未单独设置的项目跟随全局，切换统计范围不会改变设置目标。'
+      : '对未单独设置的群生效。私聊延迟仅影响进度提醒，统计中不包含私聊。');
+    const title = (label,key) => label+(gid && !config.overrides.includes(key)?' · 跟随全局':'');
+    const reset = key => {
+      if (config.overrides.includes(key)) {
+        const row = U.node('div',undefined,'control-actions');
+        row.append(U.button(gid?'跟随全局':'恢复默认',()=>save({[key]:null})));
+        return row;
+      }
+      return '';
+    };
+    for (const [key,label] of Object.entries(labels)) {
+      const row = U.toggle(label, config.values[key], enabled=>save({[key]:enabled}),
+        gid && !config.overrides.includes(key)?'跟随全局':'');
+      row.append(reset(key));
+      intro.append(row);
+    }
+    const delay = U.card('进度提醒延迟');
+    for (const [key,label] of [['group_delay','群聊等待秒数'],['private_delay','私聊等待秒数']]) {
+      if (key in config.values) delay.append(numeric(title(label,key),key,config,save),reset(key));
+    }
+    const aux = U.card('辅助模型参数','仅调整已启用分流的任务。实际耗时还受当前业务剩余时间限制。');
+    aux.append(U.segments(title('上下文窗口','context'),config.contexts.map(x=>[x,String(x)]),
+      config.values.context,context=>save({context})),reset('context'));
+    const modes = {auto:'自动探测',none:'关闭推理',template:'模板关闭思考',stream:'仅流式',default:'服务端默认'};
+    aux.append(U.segments(title('推理与流式输出','thinking'),config.thinking.map(k=>[k,modes[k]]),
+      config.values.thinking,thinking=>save({thinking})),reset('thinking'));
+    for (const [task,label] of [['judge','接话判断'],['sticker','表情选择'],['url','链接概括']]) {
+      const panel = U.node('details');
+      panel.open = opened.has(task);
+      panel.ontoggle = () => {
+        if (panel.isConnected) {
+          if (panel.open) opened.add(task);
+          else opened.delete(task);
+        }
+      };
+      panel.append(U.node('summary',label+' · '+config.values[task+'_seconds']+' 秒'));
+      for (const [suffix,name] of [['seconds','超时秒数'],['input','输入 Token 上限'],['output','输出 Token 上限']]) {
+        const key = task+'_'+suffix;
+        panel.append(numeric(title(label+name,key),key,config,save),reset(key));
+      }
+      aux.append(panel);
+    }
+    area.append(intro,delay,aux);
+    return area;
+  }
+
+  async function render(root, data, route, token) {
+    const gid = route.group || '';
+    const path = gid?'groups/'+gid+'/runtime':'runtime';
+    const filters = U.card('群聊运行分析','只统计当前已授权群的汇总指标。选择最近一段时间查看，积压始终显示当前值。');
+    const range = U.node('div'), message = U.node('p','','muted'), analysis = U.node('div'), config = U.node('div');
+    const opened = new Set();
+    let days = 1, scope = gid?'group':'all', generation = 0;
+    filters.append(range,message,U.button('刷新统计',()=>load()));
+    root.append(filters,analysis,config);
+
+    function showSettings(settings) {
+      config.replaceChildren(controls(settings,gid,save,opened));
+    }
+    async function save(changes) {
+      const response = await U.api(path,{changes});
+      if (!U.live(token)) return;
+      showSettings(response);
+      U.notice(gid?'本群设置已更新。':'全局默认设置已更新。');
+    }
+    async function load() {
+      const seq = ++generation;
+      const result = await U.api(path+'?days='+days+(gid?'&scope='+scope:''));
+      if (!U.live(token) || seq !== generation || result.group_id !== (gid || '0')) return;
+      range.replaceChildren(U.segments('统计时段',[[1,'1 天'],[7,'7 天'],[30,'30 天']],days,
+        next=>{days=next;return load();}));
+      if (gid) range.append(U.segments('统计范围',[['group','本群'],['all','全部授权群']],scope,
+        next=>{scope=next;return load();}));
+      message.textContent = '最近 '+days+' 天 · '+result.groups+' 个群 · 北京时间 '+U.stamp(result.start)+' 至 '+U.stamp(result.end)+'。首包时间和用量仅统计服务实际上报的样本。';
+      analysis.replaceChildren(report(result));
+      showSettings(result.settings);
+    }
+    await load();
+  }
+  return {render};
+})();

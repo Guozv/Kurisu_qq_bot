@@ -5,7 +5,7 @@ window.KurisuProfiles = (() => {
   const node=(tag,value,cls)=>{const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n;};
   const api=async(path,body)=>(await request('/api/profiles/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
   const stamp=value=>value?new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'暂无';
-  const kinds={fact:'事实',observation:'互动观察',joke:'群梗',recent:'近期状态'};
+  const kinds={fact:'事实',observation:'互动观察',joke:'群梗',recent:'近期状态',preference:'稳定偏好',temporary:'临时状态'};
   const sources={owner:'主人编辑',self:'本人纠正',auto:'自动学习'};
   function error(value){showMessage('profiles-error',value);if(value)el('profiles-message').textContent='';}
   function cleanSwitch(){return !dirty||window.confirm('当前有未保存的内容，放弃这些编辑？');}

@@ -124,3 +124,13 @@ async def test_robot_and_unconfirmed_replies_are_not_facts(tracker):
     focus = await tracker.select(group(), messages, query="是吗", sender=201, reply_id=3)
     summary = json.loads(focus.summary)
     assert summary["状态"] == "待核对" and summary["结论"] == "暂无明确结论"
+
+
+@pytest.mark.parametrize("comment", [
+    "同问", "我也不知道", "我也想知道答案", "我也不清楚", "我也是", "求解", "还没解决", "我也没找到",
+    "是不是去官网买？", "我试试再来回复？", "啊？", "呵呵",
+])
+async def test_quote_is_not_proof_of_an_answer(tracker, comment):
+    focus = await tracker.select(group(), [], query="比赛门票怎么买", sender=201, message_id=8)
+    assert tracker.review(focus, [msg(9, comment, 202, 8)]) == "keep"
+    assert tracker.review(focus, [msg(9, comment, 202, 8), msg(10, "官网有售", 203, 8)]) == "cancel"

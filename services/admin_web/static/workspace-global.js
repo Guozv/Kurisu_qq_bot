@@ -22,6 +22,7 @@ window.KurisuGlobalWorkspace = (() => {
     switch (route.tab) {
       case 'gemini': await window.KurisuGeminiMail(root); break;
       case 'settings': settings(data, root); break;
+      case 'runtime': await window.KurisuRuntime.render(root, data, route, token); break;
       case 'models': models(data, root, token); break;
       case 'reminders': await reminders(root, token); break;
       case 'tasks': await tasks('0', root, token); break;

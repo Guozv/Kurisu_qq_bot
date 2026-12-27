@@ -1,4 +1,4 @@
-"""On-demand local group long-term memory search tool (never injected into prompts)."""
+"""Explicit search of group memory, independent of automatic background recall."""
 from __future__ import annotations
 
 from packages.core.group_memory_store import CATEGORIES
@@ -58,7 +58,7 @@ class GroupMemoryTool:
         self.authorize = authorize
         self.searches = 0
         self.hits = 0
-        self._cache: dict[tuple, dict] = {}
+        self._seen: set[tuple] = set()
 
     @property
     def enabled(self) -> bool:
@@ -107,22 +107,23 @@ class GroupMemoryTool:
             return {"ok": False, "error": "limit 必须是 1-8 的整数。"}
         rev = self.chat.group_memory.get_revision(self.scope.target_id)
         key = (rev, query.strip().casefold(), days, category or "", limit)
-        if key in self._cache:
-            return self._cache[key]
-        if self.searches >= MAX_SEARCHES:
+        # Time alone can expire a record. Cache the quota debit, never the returned text.
+        repeated = key in self._seen
+        if not repeated and self.searches >= MAX_SEARCHES:
             return {"ok": False, "error": "本轮已达到三次群聊记忆检索上限，请基于现有资料作答。"}
-        self.searches += 1
+        if not repeated:
+            self.searches += 1
+            self._seen.add(key)
         items = self.chat.group_memory.search(
             self.scope.target_id,
             query.strip(),
             days=days,
             category=category,
             limit=limit,
+            record_access=not repeated,
         )
         if not self.enabled:
             return {"ok": False, "error": "权限已失效，本次记忆检索结果不再提供。"}
-        if items:
+        if items and not repeated:
             self.hits += 1
-        result = {"ok": True, "total": len(items), "items": items}
-        self._cache[key] = result
-        return result
+        return {"ok": True, "total": len(items), "items": items}

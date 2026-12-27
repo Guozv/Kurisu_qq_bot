@@ -3,8 +3,8 @@ window.KurisuUI=(()=>{
   const el=id=>document.getElementById(id);
   const node=(tag,value,cls)=>{const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n;};
   const state={generation:0,route:null,directory:null,group:null,global:null,oldHash:'',lastGroup:'',timers:new Set(),busy:new Set(),refreshing:new Set()};
-  const globalTabs=[['gemini','Gemini 邮件转发'],['settings','全局功能'],['models','模型与私聊'],['reminders','私人提醒'],['tasks','主人下载任务'],['tools','查询工具'],['daily','日报与公告'],['stickers','共享表情库'],['accounts','校园跑账户'],['blacklist','全局黑名单'],['activity','操作记录'],['status','运行状态']];
-  const groupTabs=[['settings','聊天与配图'],['members','成员与画像'],['memories','三层记忆'],['subscriptions','订阅与推送'],['tasks','本群任务'],['stickers','本群表情']];
+  const globalTabs=[['gemini','Gemini 邮件转发'],['settings','全局功能'],['runtime','运行分析'],['models','模型与私聊'],['reminders','私人提醒'],['tasks','主人下载任务'],['tools','查询工具'],['daily','日报与公告'],['stickers','共享表情库'],['accounts','校园跑账户'],['blacklist','全局黑名单'],['activity','操作记录'],['status','运行状态']];
+  const groupTabs=[['settings','聊天与配图'],['members','成员与画像'],['memories','三层记忆'],['interaction','互动与反馈'],['runtime','运行分析'],['subscriptions','订阅与推送'],['tasks','本群任务'],['stickers','本群表情']];
   const stamp=value=>value?new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'尚未读取';
   const api=async(path,body)=>(await request('/api/workspace/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
   function notice(text,error=false){showMessage(error?'workspace-error':'workspace-notice',text);if(error)showMessage('workspace-notice','');}
@@ -56,7 +56,7 @@ window.KurisuUI=(()=>{
         tabs(groupTabs,'#group/'+state.route.group+'/',state.route.tab==='member'?'members':state.route.tab);
         await window.KurisuGroupWorkspace.render(data,state.route,token);
       }else{
-        const data=await api('global');if(!live(token))return;state.global=data;
+        const data=state.route.tab==='runtime'?{}:await api('global');if(!live(token))return;state.global=data;
         heading(globalTabs.find(t=>t[0]===state.route.tab)[1],'全局设置与主人个人功能，不受当前群选择影响');
         await window.KurisuGlobalWorkspace.render(data,state.route,token);
       }
@@ -81,7 +81,7 @@ window.KurisuUI=(()=>{
   async function refreshDirectory(kind,group,force=false){const routeHash=location.hash;const params={kind,force};if(group)params.group=group;const result=await job('ui.refresh',params,{label:'刷新目录',refresh:false});if(result?.state==='done'&&authenticated&&location.hash===routeHash){state.directory=await api('groups');await render();}return result;}
   function quietRefresh(kind,group,token){const key=kind+':'+(group||'');if(state.refreshing.has(key))return;state.refreshing.add(key);const params={kind};if(group)params.group=group;job('ui.refresh',params,{label:'更新目录',refresh:false}).then(async()=>{if(live(token)){state.directory=await api('groups');await render();}}).catch(()=>{}).finally(()=>state.refreshing.delete(key));}
   async function reload(directory=false){if(directory)state.directory=await api('groups');await render();}
-  async function navigate(){if(!authenticated)return;if(state.oldHash&&location.hash!==state.oldHash){if(window.KurisuProfiles?.canLeave&&!window.KurisuProfiles.canLeave()){history.replaceState(null,'',state.oldHash);return;}if(window.KurisuStickers?.canLeave&&!window.KurisuStickers.canLeave()){history.replaceState(null,'',state.oldHash);return;}}showMessage('workspace-notice','');showMessage('workspace-error','');await render();window.scrollTo({top:0});}
+  async function navigate(){if(!authenticated)return;if(state.oldHash&&location.hash!==state.oldHash){if(window.KurisuProfiles?.canLeave&&!window.KurisuProfiles.canLeave()){history.replaceState(null,'',state.oldHash);return;}if(window.KurisuStickers?.canLeave&&!window.KurisuStickers.canLeave()){history.replaceState(null,'',state.oldHash);return;}}document.querySelectorAll('dialog.workspace-dialog[open]').forEach(d=>d.close());showMessage('workspace-notice','');showMessage('workspace-error','');await render();window.scrollTo({top:0});}
   function clear(){state.generation++;state.route=null;state.directory=null;state.group=null;state.global=null;state.oldHash='';state.busy.clear();state.refreshing.clear();for(const timer of state.timers)clearTimeout(timer);state.timers.clear();park();window.KurisuStickers?.clear();for(const id of ['workspace-sidebar','workspace-heading','workspace-tabs','workspace-content'])el(id)?.replaceChildren();showMessage('workspace-error','');showMessage('workspace-notice','');document.querySelectorAll('.workspace-dialog').forEach(d=>d.remove());}
   window.addEventListener('hashchange',navigate);
   return {el,node,api,state,live,notice,button,link,card,badge,row,field,select,toggle,segments,stepper,job,dialog,stamp,empty,render,reload,refreshDirectory,quietRefresh,mountExisting,clear,activate:navigate};

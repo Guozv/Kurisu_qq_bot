@@ -5,7 +5,7 @@ window.KurisuHybrid = (() => {
     network:'网络异常', timeout:'超时', rate_limit:'接口繁忙', busy:'并发已满',
     server:'上游服务异常', invalid:'结果校验失败', auth:'密钥或权限异常', model:'未找到模型',
     unconfigured:'服务未配置', http:'接口错误', paused:'暂时停用', privacy:'脱敏未通过',
-    foreground:'为前台请求留出资源',
+    foreground:'为前台请求留出资源', truncated:'回答被截断', empty:'没有返回正文',
   };
   const note = (parent, text) => parent.append(U.node('p', text, 'muted'));
   const latency = ms => ms == null ? '—' : ms + ' ms';
@@ -53,13 +53,14 @@ window.KurisuHybrid = (() => {
     const info = data.runtime;
     const configured = info.available && info.configured;
     const now = Date.now() / 1000;
-    const blocked = info.blocked || info.paused_until > now;
+    const paused = Object.entries(info.paused_tasks||{}).filter(([,until])=>until>now);
+    const blocked = info.blocked || (!info.paused_tasks && info.paused_until > now);
     const card = U.card(gid ? '辅助任务分流' : '混合模型 · Qwen',
       gid ? '聊天正文继续使用本群的 GPT 或 DeepSeek。混合模式只改变已启用功能的辅助模型。'
           : '仅作用于已选择混合模式的群。私聊、邮件、附件和工具调用沿用原有路径。');
     let state = !info.available ? '服务端未启用' : !configured ? '配置不完整' :
       !data.enabled ? '全局已关闭' : info.blocked ? reasons[info.blocked] :
-      blocked ? '暂停至 ' + U.stamp(info.paused_until) :
+      paused.length ? '部分任务暂停' : blocked ? '暂停至 ' + U.stamp(info.paused_until) :
       info.active ? '推理中' : info.last_error_at > info.last_success ? '上次请求失败' :
       info.last_success ? '最近连接正常' : '尚未测试';
     const head = U.node('div', undefined, 'hybrid-head');
@@ -67,6 +68,11 @@ window.KurisuHybrid = (() => {
       Boolean(configured && data.enabled && !blocked && info.last_success && info.last_success >= info.last_error_at),
       Boolean(blocked || !configured)));
     card.append(head);
+    for (const [key, until] of paused) note(card, (data.labels?.[key]||key)+' 暂停至 '+U.stamp(until)+'，期间使用原模型。');
+    if (configured && info.llama_mode) {
+      const mode = {none:'已验证 reasoning_effort',template:'已验证模板参数',default:'使用接口默认参数'};
+      note(card,'自动模式 · '+(mode[info.llama_mode]||'使用接口默认参数'));
+    }
 
     if (gid) {
       const save = (changes, confirm) => U.job('ui.group.hybrid', {group:gid, changes},

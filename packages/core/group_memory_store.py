@@ -750,10 +750,15 @@ class GroupMemoryStore:
             items.append(pub)
         return {"items": items[offset : offset + limit], "total": len(items), "max_items": self.max_items}
 
-    def delete_item(self, gid: int, item_id: int) -> bool:
+    def delete_item(self, gid: int, item_id: int, *, expected_version: int | None = None) -> bool:
         gid, item_id = int(gid), int(item_id)
         with self.db.transaction() as conn:
             row = self._lookup(conn, gid, item_id)
+            access = conn.execute("SELECT value FROM state WHERE namespace='access' AND key='groups'").fetchone()
+            if access and gid not in (json.loads(access[0]) or []):
+                return False
+            if expected_version is not None and (not row or row["version"] != expected_version):
+                return False
             cur = conn.execute(
                 "DELETE FROM group_long_term_memories WHERE bot=? AND gid=? AND id=?",
                 (self.bot, gid, item_id),

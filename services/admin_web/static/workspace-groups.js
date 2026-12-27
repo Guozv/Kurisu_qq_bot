@@ -5,6 +5,8 @@ window.KurisuGroupWorkspace=(()=>{
     const root=U.el('workspace-content');root.replaceChildren();const gid=route.group;
     if(!data.group.allowed){const c=U.card('这个群尚未授权','允许后，可以设置本群的接话、成员画像和订阅。');c.append(U.button('允许机器人使用此群',()=>U.job('ui.group.access',{group:gid,enabled:true},{label:'授权当前群'}),{primary:true}));root.append(c);return;}
     if(route.tab==='settings')settings(data,gid,root);
+    else if(route.tab==='runtime')await window.KurisuRuntime.render(root,data,route,token);
+    else if(route.tab==='interaction')await window.KurisuInteraction.render(root,data,route,token);
     else if(route.tab==='memories')await window.KurisuMemories.render(root,data,route,token);
     else if(route.tab==='members')await members(data,gid,root,token);
     else if(route.tab==='member')await profile(data,gid,route.member,root,token);
@@ -89,14 +91,14 @@ window.KurisuGroupWorkspace=(()=>{
       if(isError){d.error.textContent=text||'';msg.textContent='';msg.hidden=true;}
       else{d.error.textContent='';msg.textContent=text||'';msg.hidden=!text;}
     };
-    const catLabels={event:'事件',decision:'约定决定',meme:'群内老梗',discussion:'专题讨论',knowledge:'群内共识'};
+    const catLabels={fact:'事实',event:'事件',decision:'约定决定',meme:'群内老梗',discussion:'专题讨论',knowledge:'群内共识'};
     let query='',category='',offset=0;
     const shortBox=U.node('section',undefined,'workspace-card');
     const longBox=U.node('section',undefined,'workspace-card');
     const toolbar=U.node('div',undefined,'workspace-toolbar');
     const search=U.node('input',undefined,'workspace-input');search.type='search';search.placeholder='搜索长期记忆主题、摘要或参与者';search.setAttribute('aria-label','搜索长期记忆');
     const catSelect=U.node('select',undefined,'workspace-select');catSelect.setAttribute('aria-label','筛选记忆类别');
-    for(const [val,label] of [['','全部类别'],['event','事件'],['decision','约定决定'],['meme','群内老梗'],['discussion','专题讨论'],['knowledge','群内共识']]){
+    for(const [val,label] of [['','全部类别'],['fact','事实'],['event','事件'],['decision','约定决定'],['meme','群内老梗'],['discussion','专题讨论'],['knowledge','群内共识']]){
       const o=U.node('option',label);o.value=val;catSelect.append(o);
     }
     const listWrap=U.node('div');
@@ -108,7 +110,7 @@ window.KurisuGroupWorkspace=(()=>{
       catch(e){say(e.message,true);}
     },{danger:true});
     toolbar.append(search,catSelect,U.button('搜索',()=>{query=search.value.trim();category=catSelect.value;offset=0;load().catch(e=>say(e.message,true));}));
-    longBox.append(U.node('h3','长期记忆库（按需 Tool 检索，不自动注入）'),longMeta,toolbar,listWrap,pager,clearLongBtn);
+    longBox.append(U.node('h3','长期记忆库'),longMeta,toolbar,listWrap,pager,clearLongBtn);
     d.body.append(shortBox,longBox);
     let timer=null;
     search.oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>{query=search.value.trim();offset=0;load().catch(e=>say(e.message,true));},250);};
@@ -127,14 +129,14 @@ window.KurisuGroupWorkspace=(()=>{
         catch(e){say(e.message,true);}
       },{danger:true}));
       const l=data.long||{items:[],total:0,max_items:500};
-      longMeta.textContent='共 '+l.total+' / '+(l.max_items||500)+' 条记忆（平时 0 常驻 token，仅在需要回溯往事时由工具调用）。';
+      longMeta.textContent='共 '+l.total+' / '+(l.max_items||500)+' 条。启用自动召回时，回答最多引用 3 条相关记忆。也可由模型按需查询。';
       listWrap.replaceChildren();pager.replaceChildren();
       for(const item of l.items||[]){
         const row=U.row(item.topic,(catLabels[item.category]||item.category)+' · '+item.time_range+(item.participants?.length?' · '+item.participants.join('、'):''));
         row.main.append(U.node('p',item.summary));
         row.actions.append(U.button('删除',async()=>{
           if(!confirm('删除长期记忆「'+item.topic+'」？'))return;
-          try{await request('/api/workspace/groups/'+gid+'/memories/'+item.id,{method:'DELETE'});say('已删除该条长期记忆。');await load();}
+          try{await request('/api/workspace/groups/'+gid+'/memories/'+item.id+'?version='+item.version,{method:'DELETE'});say('已删除该条长期记忆。');await load();}
           catch(e){say(e.message,true);}
         },{danger:true}));
         listWrap.append(row.element);

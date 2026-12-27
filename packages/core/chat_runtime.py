@@ -12,7 +12,7 @@ DEFAULTS.update({"private_delay": 15, "group_delay": 30, "judge_seconds": 6, "st
                  "judge_output": 64, "sticker_output": 64, "url_output": 800,
                  "context": 16384, "thinking": "auto"})
 RANGES = {"private_delay": (5, 180), "group_delay": (5, 180), "judge_seconds": (1, 6),
-          "sticker_seconds": (1, 10), "url_seconds": (1, 30), "judge_input": (300, 3000),
+          "sticker_seconds": (1, 10), "url_seconds": (1, 15), "judge_input": (300, 3000),
           "sticker_input": (400, 2500), "url_input": (500, 16000), "judge_output": (8, 128),
           "sticker_output": (8, 128), "url_output": (128, 1000)}
 SCHEMA = """

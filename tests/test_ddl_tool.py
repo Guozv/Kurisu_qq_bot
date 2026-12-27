@@ -2333,3 +2333,36 @@ def test_partial_cancel_preserves_task_and_other_notifications(tmp_path, questio
     with env.db.transaction() as conn:
         jobs = conn.execute("SELECT offset_minutes FROM ddl_jobs WHERE reminder_id=1").fetchall()
         assert [j[0] for j in jobs] == expected
+
+
+@pytest.mark.parametrize("text", [
+    "帮我分析文件 #1 里有哪些提醒",
+    "列出文件 #1 里面所有待办事项并做图",
+    "帮我分析文件 #1 里的取消提醒 5是什么意思",
+    "帮我分析文件 #1 中的明早8点提醒我开会",
+    "查询 Gmail 里的提醒",
+    "用 Python 查看附件 #1 中的提醒",
+    "帮我查看服务状态与提醒",
+])
+def test_private_source_is_not_calendar_authority(tmp_path, text):
+    from packages.core.ddl_tool import is_private_ddl_intent, is_pure_ddl_turn
+
+    env = _make_env(tmp_path)
+    rows = [{"id": i, "title": "开会", "revision": 1} for i in (1, 5)]
+    assert not authorize_ddl_request(text, active_rows=rows).actions
+    assert not is_private_ddl_intent(text, active_rows=rows)
+    assert not is_pure_ddl_turn(text, active_rows=rows)
+    tool = DdlTool(env.router.chat, ConversationScope(800, "private", 900),
+                   user_id=900, owner_text=text, clock=lambda: NOW)
+    assert not tool.enabled and not tool.should_guard_receipt
+    assert not tool.call({"action": "list"})["ok"]
+    assert not tool.call({"action": "delete", "reminder_id": 1})["ok"]
+
+
+@pytest.mark.parametrize("title", ["提交文件", "查看 Gmail 里的邮件", "分析文件 #1", "检查服务状态"])
+def test_calendar_subject_is_not_tool_authority(title):
+    from packages.core.owner_tools import _subject
+
+    text = f"明早八点提醒我{title}"
+    assert classify_ddl_actions(text) == {"create"}
+    assert _subject(text) is None

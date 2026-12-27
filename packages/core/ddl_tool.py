@@ -1218,8 +1218,29 @@ def _extract_create_subject_text(clause: str) -> str:
     return residual
 
 
+_OTHER_PRIVATE_TARGET = re.compile(
+    r"(?:文件|文档|附件|表格|邮件|论文|Excel|CSV|PDF)\s*(?:[#＃]|编号|里|中|内|上)"
+    r"|(?:读|打开|搜索|检索|查|看|列出|查找|统计|整理|分析|处理|总结|根据|从|提取|导入|引用)"
+    r".{0,16}(?:文件|文档|附件|表格|邮件|论文|Excel|CSV|PDF)"
+    r"|知识库|邮箱|Gmail|GitHub|沙箱|(?:用|运行)\s*Python|Python\s*(?:分析|计算|统计)"
+    r"|数据分析|动态网页|动态页面|服务状态|健康检查|机器人状态|机器人健康|服务健康"
+    r"|\.(?:csv|xlsx?|pdf|docx?|txt|json)(?![a-z0-9])",
+    re.I,
+)
+
+
+def _other_private_target(text: str) -> bool:
+    """A source document's IDs and action words cannot authorize calendar access."""
+    visible, _ = _mask_quoted_spans(text or "")
+    # A reminder subject may itself mention another tool (e.g. 提醒我查看邮件).
+    anchor = _find_create_anchor(visible)
+    return bool(_OTHER_PRIVATE_TARGET.search(visible[:anchor.start()] if anchor else visible))
+
+
 def is_pure_ddl_turn(owner_text: str, *, active_rows: Sequence[dict[str, Any]] = ()) -> bool:
     """Return True when every clause is a DDL/exclusion clause and non-subject text has no external query cue."""
+    if _other_private_target(owner_text):
+        return False
     raw = (owner_text or "").strip()
     if not raw or _URL_RE.search(raw):
         return False
@@ -1562,6 +1583,8 @@ def is_private_ddl_intent(
     active_rows: Sequence[dict[str, Any]] = (),
 ) -> bool:
     """Return True when the owner message itself expresses DDL create/edit/delete/complete/list intent."""
+    if _other_private_target(owner_text):
+        return False
     cleaned = _URL_RE.sub(" ", owner_text or "").strip()
     if not cleaned:
         return False
@@ -1700,6 +1723,8 @@ def is_ddl_clarification_turn(
     active_rows: Sequence[dict[str, Any]] = (),
 ) -> bool:
     """Return True when owner_text is a direct clarification answer to a pending owner DDL question."""
+    if _other_private_target(owner_text):
+        return False
     cleaned = _URL_RE.sub(" ", owner_text or "").strip()
     return _clarification_chain(cleaned, history, active_rows=active_rows) is not None
 
@@ -1875,6 +1900,8 @@ def authorize_ddl_request(
     history: Sequence[dict[str, Any]] = (),
 ) -> DdlAuthorization:
     """Return minimal actions and per-action target ID binding authorized by owner input."""
+    if _other_private_target(owner_text):
+        return DdlAuthorization(frozenset())
     cleaned = _URL_RE.sub(" ", owner_text or "").strip()
     if not cleaned:
         return DdlAuthorization(frozenset())

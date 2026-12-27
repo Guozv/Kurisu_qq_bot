@@ -222,6 +222,11 @@ async def status(settings, db):
 
 
 def _subject(text):
+    from packages.core.ddl_tool import authorize_ddl_request
+
+    # A scheduled activity is a title, not a request to perform it immediately.
+    if authorize_ddl_request(text).actions:
+        return None
     # A private operation and a public query cannot be combined into one grant.
     if CALC.search(text):
         # The offline preference is compatible with Python. Other denials

@@ -52,6 +52,7 @@ from apps.qqbot.registry import load_plugins
 from apps.qqbot.memory import GroupResets
 from apps.qqbot.transport import send_reply
 from apps.qqbot.response_tasks import ReplyTasks
+from apps.qqbot.group_turn import GroupTurns
 from packages.core import chat_runtime
 from apps.qqbot.plugins.gpt import _active_model, _gpt_status, parse_gpt_oneshot
 from packages.core.chat_backend import label as backend_label
@@ -81,6 +82,7 @@ class Request:
     has_quoted_share_card: bool = False
     sticker_context: dict = field(default_factory=dict, repr=False)
     mentioned_user_ids: tuple[int, ...] = field(default=(), repr=False)
+    turn: object = field(default=None, repr=False)
 
 
 @dataclass
@@ -146,6 +148,7 @@ class Router:
         self.plugins = load_plugins()
         self.request_locks = {}
         self.reply_tasks = ReplyTasks(self)
+        self.turns = self.chat.group_turns = GroupTurns(self.chat)
         self.message_images = MessageImageResolver(settings)
         self.stickers = StickerService(settings, db, blacklist=self.blacklist)
         self.image_search = ImageSearchClient(settings.model_copy(update={"imagesearch_enabled": True}))
@@ -184,6 +187,7 @@ class Router:
             groups=[g for g in groups if g!=group]
             self.db.set_state("access","groups",groups)  # stop intake before clearing group data
             self.reply_tasks.advance(f"{self.settings.bot_qq}:group:{group}")
+            self.turns.clear(ConversationScope(self.settings.bot_qq, "group", group))
             self.resets.remove_group(group)
             self.chat.backends.clear_group(group)
             self.autoreply.clear_group(group)
@@ -409,7 +413,7 @@ class Router:
                 req,
                 answer,
                 send,
-                lambda: self._auto_reply_eligible(req),
+                lambda: self._auto_reply_eligible(req) and self.turns.valid(req),
                 metrics=draft.metrics if draft else None,
                 on_confirm=partial(self.chat.confirm, draft) if draft else None,
                 quote_reply=False, schedule=self.reply_tasks.scheduler(scope),
@@ -528,6 +532,7 @@ class Router:
 
     async def handle(self, req: Request, *, send=None):
         req.sticker_context = {}
+        req.turn = None
         direct = self._permitted(req)
         url_group_active = (not direct) and self._url_auto_permitted(req)
         url_eligible = (not direct) and self._url_auto_eligible(req)
@@ -645,7 +650,7 @@ class Router:
                 draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
                 draft.metrics["queue_ms"] = queue_ms
             return await send_reply(self.chat.deliveries, scope, req, answer, send,
-                                    lambda: self._permitted(req), metrics=draft.metrics if draft else None,
+                                    lambda: self._permitted(req) and self.turns.valid(req), metrics=draft.metrics if draft else None,
                                     schedule=self.reply_tasks.scheduler(scope),
                                     on_confirm=partial(self.chat.confirm, draft) if draft else None,
                                     after_text=self._after_text_sticker(req))
@@ -836,6 +841,11 @@ class Router:
                     )
                     if not check_perm():
                         return None
+                context = await self.turns.prepare(scope, req, text, kwargs.get("group_context"))
+                if not check_perm() or not self.turns.valid(req):
+                    return None
+                if context is not None:
+                    kwargs["group_context"] = context
             context = kwargs.get("group_context")
             if context is not None:
                 req.sticker_context["members"] = [(r.get("speaker_id"), r.get("speaker_name"))
@@ -860,8 +870,13 @@ class Router:
             if req.share_cards:
                 kwargs["share_cards"] = req.share_cards
             answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
-                                           authorize_tools=check_perm, **kwargs, **emotes)
+                                           authorize_tools=lambda: check_perm() and self.turns.valid(req),
+                                           **kwargs, **emotes)
+            if not self.turns.valid(req):
+                return None
             if isinstance(answer, PreparedTurn):
+                if req.turn:
+                    answer.memory_hits = tuple(req.turn.hits)
                 if answer.metrics.get("ddl_calls"):
                     req.sticker_context = {}
                 answer.answer = self._decorate_chat(req, answer.answer) or answer.assistant["content"]

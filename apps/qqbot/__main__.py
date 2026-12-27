@@ -83,6 +83,7 @@ def main():
                 except Exception as exc:
                     logger.warning("URL auto-summary stats flush error: {}", type(exc).__name__)
 
+        tasks.append(asyncio.create_task(router.turns.maintain()))
         tasks.append(asyncio.create_task(router.hybrid.detect_llama()))
         tasks.append(asyncio.create_task(background()))
         tasks.append(asyncio.create_task(heartbeat()))
@@ -108,6 +109,7 @@ def main():
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await router.reply_tasks.close()
+        router.turns.semantic.close()
         try:
             try:
                 await dispatcher.close()

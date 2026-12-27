@@ -150,6 +150,8 @@ def test_tool_limits_empty_gate_and_private_isolation(env):
 
 
 async def test_gpt_and_deepseek_do_not_inject_ltm_and_call_tool_on_demand(env):
+    # Exercise the original tool-only mode for both groups. Default automatic recall is covered in test_group_turn.
+    env.db.set_state("chat_controls", "800", {"recall": False})
     env.store.upsert_memories(
         101,
         [

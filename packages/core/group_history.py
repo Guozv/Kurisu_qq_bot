@@ -36,6 +36,7 @@ class GroupContext:
     verify_earlier: Callable | None = field(default=None, repr=False, compare=False)
     recent_images: tuple[dict, ...] = field(default=(), repr=False)
     earlier_summary: str = ""
+    background: str = field(default="", repr=False, compare=False)
 
     def validate(self, scope):
         if scope.kind != "group" or self.scope_key != scope.key:

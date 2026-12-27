@@ -458,7 +458,8 @@ async def run_gpt_chat(
             if (not image_only and group_context and getattr(group_context, "earlier_summary", ""))
             else ""
         )
-        for ctx in (short_archive, earlier_block, timeline_block, quoted_block, archived, attachment):
+        background = getattr(group_context, "background", "") if not image_only else ""
+        for ctx in (background, short_archive, earlier_block, timeline_block, quoted_block, archived, attachment):
             if ctx:
                 request_messages.append({"role": "user", "content": ctx})
         if direct_bot_reply:

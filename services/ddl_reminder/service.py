@@ -4,6 +4,7 @@ import json
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -281,11 +282,12 @@ class ReminderService:
         require_feature: bool = False,
         idempotency: tuple[str, ...] | None = None,
         format_result: Any = None,
+        connection: Any = None,
     ) -> tuple[dict[str, Any], bool]:
         self._check_owner(owner_id, scope)
         current = time.time() if now is None else now
         data = self._validate(title, due_at, offsets, current)
-        with self.db.transaction() as conn:
+        with (self.db.transaction() if connection is None else nullcontext(connection)) as conn:
             if require_feature:
                 self._require_feature_enabled(conn)
             self._prune_idempotency(conn, current)
@@ -351,11 +353,12 @@ class ReminderService:
         require_feature: bool = False,
         idempotency: tuple[str, ...] | None = None,
         format_result: Any = None,
+        connection: Any = None,
     ) -> tuple[dict[str, Any], bool]:
         self._check_owner(owner_id, scope)
         current = time.time() if now is None else now
         data = self._validate(title, due_at, offsets, current)
-        with self.db.transaction() as conn:
+        with (self.db.transaction() if connection is None else nullcontext(connection)) as conn:
             if require_feature:
                 self._require_feature_enabled(conn)
             self._prune_idempotency(conn, current)
@@ -520,20 +523,41 @@ class ReminderService:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    def apply_mail_draft(self, conn: Any, draft: Any) -> tuple[int,int]:
+        """Apply and consume approval under the same owner-bound transaction."""
+        owner = self.settings.owner_qq
+        if draft["reminder"]:
+            old = conn.execute("SELECT remind_minutes FROM ddl_reminders "
+                               "WHERE id=? AND owner_id=? AND revision=? AND status='active'",
+                               (draft["reminder"],owner,draft["revision"])).fetchone()
+            if not old:
+                raise ValueError("原提醒已修改或删除，请重新核对。")
+            item, _ = self.edit_with_snapshot(
+                owner, draft["reminder"], draft["title"], draft["due"], json.loads(old[0]),
+                expected_revision=draft["revision"], require_feature=True, connection=conn)
+        else:
+            item, _ = self.create_with_snapshot(owner,draft["title"],draft["due"],
+                                                require_feature=True, connection=conn)
+        return item["id"], item["revision"]
+
     async def tick(self, now: float | None = None) -> str:
         if not self.settings.owner_qq:
             return "awaiting_configuration"
-        if not self.db.get_state("features", "ddl", self.settings.ddl_enabled):
-            return "disabled"
+        from packages.core.personal_briefing import assemble
+        from packages.core.personal_delivery import state
         current = time.time() if now is None else now
         with self.db.transaction() as conn:
+            if not state(conn,"features","ddl",self.settings.ddl_enabled):
+                assemble(conn,self.settings,self.db,current,[])
+                return "disabled"
             rows = conn.execute(
-                "SELECT r.id,r.title,r.due_at,r.owner_id,r.revision,j.id AS job_id,j.offset_minutes "
+                "SELECT r.id,r.title,r.due_at,r.owner_id,r.revision,j.id AS job_id,j.offset_minutes,j.scheduled_at "
                 "FROM ddl_reminders r JOIN ddl_jobs j ON j.reminder_id=r.id AND j.revision=r.revision "
                 "WHERE r.status='active' AND r.owner_id=? AND j.queued_at IS NULL AND j.scheduled_at<=? "
                 "ORDER BY r.id,j.scheduled_at",
                 (self.settings.owner_qq, current),
             ).fetchall()
+            rows = assemble(conn,self.settings,self.db,current,rows)
             grouped: dict[int, list[Any]] = {}
             for row in rows:
                 grouped.setdefault(row["id"], []).append(row)

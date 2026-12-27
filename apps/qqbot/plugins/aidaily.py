@@ -7,7 +7,7 @@ GUIDE = """AI 日报 · 仅限主人私聊
 #AI日报 查看最近一期速览
 #AI日报 详细 重新获取同一期合并转发
 #AI日报 状态 查看更新与投递状态
-#feature aidaily on 开启每天上午推送，off 关闭。"""
+#feature aidaily on 开启每日 08:00 个人早报，off 关闭。"""
 
 
 def _daily_llm(app):
@@ -55,7 +55,31 @@ async def handle(ctx, command, argument):
 
 
 async def collect(app):
-    await _digest(app).tick()
+    if getattr(app,"personal",None) is not None:
+        with app.personal.metrics.track("briefing"):
+            return await _collect(app)
+    return await _collect(app)
+
+
+async def _collect(app):
+    import asyncio
+    from contextlib import closing
+    from packages.core.personal_delivery import route
+    digest = _digest(app)
+    with closing(app.db.connect()) as conn:
+        active = route(conn,app.settings)
+    if active:
+        now=digest._now()
+        deadline=now.replace(hour=7,minute=55,second=0,microsecond=0)
+        if not (now.hour==7 and 30<=now.minute<55):
+            return
+        try:
+            async with asyncio.timeout((deadline-now).total_seconds()):
+                await digest.tick()
+        except TimeoutError:
+            return
+    else:
+        await digest.tick()
 
 
 PLUGIN = PluginSpec(FEATURE, "AI 日报", {"AI日报": "查看速览、详细版和状态"}, handle,

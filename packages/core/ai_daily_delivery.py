@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 from packages.core.ai_daily import InvalidIssue, Issue, NoImportantNews, generate
 from packages.core.ai_daily_sources import FeedUnavailable, WEEK, collect
 from packages.core.search_evidence import canonical_url
+from packages.core.personal_delivery import route, state
+from packages.core import personal_briefing
 
 FEATURE = "aidaily"
 RETRY = 15 * 60
@@ -106,7 +108,7 @@ class DailyDigest:
             with closing(self.db.connect()) as conn:
                 for tag, name in (("brief", "速览"), ("detail", "详细版")):
                     row = conn.execute("SELECT status FROM outbox WHERE dedupe_key=?",
-                                       (issue["key"] + ":" + tag,)).fetchone()
+                                       (issue.get("delivery",issue["key"]) + ":" + tag,)).fetchone()
                     status = states.get(row[0], "未知") if row else "未排队"
                     lines.append(f"{name} · {status}")
         else:
@@ -143,6 +145,14 @@ class DailyDigest:
             if (not _enabled(self.settings, conn) or previous.get("date") == stamp
                     or previous.get("day", "") >= issue.day or (initial and previous)):
                 return False
+            cfg = route(conn,self.settings)
+            if cfg:
+                if (not personal_briefing.enabled(conn,cfg) or issue.day!=stamp or now.hour>=8
+                        or state(conn,"morning_news",self.key,{}).get("day")==stamp):
+                    return False
+                personal_briefing.stage(conn,self.key,issue,previous)
+                _save(conn,self.job,{**_get(conn,self.job,{}),"date":stamp,"status":"新闻已就绪，08:00 生成个人早报"})
+                return True
             history = [h for h in previous.get("history", []) if h["day"] >= (day - WEEK).isoformat()]
             history.append({"day": issue.day, "urls": [canonical_url(i.url) for i in issue.items],
                             "titles": [i.title for i in issue.items]})
@@ -169,6 +179,14 @@ class DailyDigest:
         with self.db.transaction() as conn:
             if not _enabled(self.settings, conn):
                 return "disabled"
+            cfg=route(conn,self.settings)
+            if cfg:
+                if not personal_briefing.enabled(conn,cfg):
+                    return "disabled"
+                if state(conn,"morning_news",self.key,{}).get("day")==stamp:
+                    return "done"
+                if now.hour!=7 or now.minute<30 or now.minute>=55:
+                    return "outside"
             previous = _get(conn, self.key, {})
             if previous.get("date") == stamp:
                 return "done"
@@ -189,9 +207,9 @@ class DailyDigest:
         titles = [title for h in history for title in h["titles"]]
         try:
             async with asyncio.timeout(300):
-                source_options = {"partial":now.hour >= 10,"previous_titles":titles}
+                source_options = {"partial":bool(cfg) or now.hour >= 10,"previous_titles":titles}
                 if isinstance(research_ready,bool):
-                    source_options["allow_research"] = allow_research
+                    source_options["allow_research"] = allow_research and (not cfg or now.minute < 45)
                 edition = await self.source(day, urls, **source_options)
             if edition.day != day:
                 raise FeedUnavailable
@@ -200,6 +218,8 @@ class DailyDigest:
             with closing(self.db.connect()) as conn:
                 if not _enabled(self.settings, conn):
                     return "disabled"
+            if cfg and self._now().hour >= 8:
+                return "outside"
             writer = self.llm_getter() if self.llm_getter else self.llm
             stats = getattr(self.source,"stats",{})
             fallback_ready = self.fallback_llm is not None and getattr(self.fallback_llm,"configured",True)

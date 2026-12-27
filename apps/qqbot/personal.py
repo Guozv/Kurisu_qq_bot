@@ -34,6 +34,8 @@ class PersonalAgent:
         self.dialogue = Dialogue(self)
         self.mail = MailQueue(s, db)
         install(s, db)
+        from packages.core import owner_tools
+        owner_tools.install(db)
 
     def enabled(self):
         return self.store.scope == (self.settings.bot_qq, self.settings.owner_qq) and self.db.get_state(
@@ -342,6 +344,8 @@ class PersonalAgent:
         with self.db.transaction() as c:
             now = time.time()
             self.dialogue.purge(c)
+            from packages.core import owner_tools
+            owner_tools.cleanup(c,now)
             c.execute(
                 "DELETE FROM agent_samples WHERE bot=? AND owner=? AND at<?",
                 (*self.store.scope, now - 30 * 86400),

@@ -2,7 +2,7 @@
 window.KurisuAgent = (() => {
   const U=window.KurisuUI, stamp=U.stamp;
   const labels={research:'深度研究',read:'网页与 PDF',watch:'变化监控',github:'GitHub 项目',schedule:'定时研究'};
-  const links={home:'今日概览',jobs:'任务中心',pending:'待我确认',monitor:'定时与监控',reports:'研究报告',usage:'模型用量',perf:'性能分析'};
+  const links={home:'今日概览',jobs:'任务中心',pending:'待我确认',monitor:'定时与监控',reports:'研究报告',usage:'模型用量',perf:'性能分析',tools:'工具与权限'};
   const sourceLabels={direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
   const stages={turn:'收信至处理结束',send:'QQ 投递',judge:'接话判断',gpt:'GPT',gpt_attempt:'GPT 请求次数',
     deepseek:'DeepSeek',qwen:'Qwen',prepare:'准备上下文',query:'候选读取与脱敏',encode:'向量编码',rank:'结果排序',recall:'记忆召回',
@@ -221,6 +221,7 @@ window.KurisuAgent = (() => {
     }
     async function refresh(){
       const generation=++seq;
+      if(page==='tools')return window.KurisuOwnerTools.render(content,live);
       if(page==='usage'||page==='perf'){
         const stats=await api('metrics?days='+days);
         if(!live()||seq!==generation)return;

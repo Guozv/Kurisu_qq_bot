@@ -846,6 +846,12 @@ async def run_gpt_chat(
             raise LLMUnavailable("模型未返回有效正文。")
     elif ddl_tool is not None and ddl_tool.should_guard_receipt:
         answer = ensure_ddl_receipt(answer, ddl_tool.history)
+    extra = getattr(personal, "extra", None)
+    if extra and extra.used:
+        if not extra.valid():
+            raise LLMUnavailable("工具授权已变化，请重试。")
+        if extra.footer:
+            answer += "\n\n" + extra.footer
     if image_tool and image_tool.warning:
         answer += "\n\n" + image_tool.warning
     if prepared and prepared.notes:

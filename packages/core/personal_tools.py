@@ -111,6 +111,9 @@ class PersonalTools:
         self.app, self.req, self.allowed = app, req, allowed
         self.specs = []
         self.action = None
+        from packages.core.owner_tools import OwnerTools
+
+        self.extra = OwnerTools(app, req, allowed)
         if (
             not req.attachments
             and not req.forward_ids
@@ -148,11 +151,16 @@ class PersonalTools:
                     )
                 ]
 
+        if not self.action:
+            self.specs.extend(self.extra.specs)
+
     def prompt(self):
-        return (self.req.personal or {}).get("text", "")
+        return "\n".join(filter(None, ((self.req.personal or {}).get("text", ""), self.extra.prompt())))
 
     async def public_context(self, llm):
         """A standalone search sees only a validated public query from this turn."""
+        if self.extra.specs or self.extra.blocked:
+            return ""
         from packages.core.agent_dialogue import private_search
         from packages.core.private_hybrid import clean
 
@@ -213,6 +221,8 @@ class PersonalTools:
         return "\n公开检索未取得可靠结果，请告知用户，勿虚构实时信息。"
 
     async def call(self, name, args, call_id):
+        if name in self.extra.names and not self.action:
+            return await self.extra.call(name, args, call_id)
         if (
             name != self.action
             or args != {}

@@ -28,7 +28,15 @@ _DETAIL = re.compile(r"补充|更正|纠正|说错|打错|忘了说|还有一点
 _QUESTION = re.compile(r"[?？]|吗[。！! ]*$|怎么|为什么|多少|几点|什么|哪[个里儿天]|能不能|是不是")
 _CONFIRMED = re.compile(r"确认(?:了|为|是|在|过|[，,：:])|决定|最终|结论|就定|定在|达成一致|已通过|改为")
 _DISPUTED = re.compile(r"待核对|不确定|还没定|未确认|尚未|有分歧|说错|没确认|没解决|不对")
-_ANSWER = re.compile(r"答案|结论|结果是|应当|可以用|试试|你要|你得|你可以|只需|方法是|在.{1,16}[里处]|是.{1,24}$")
+_UNANSWERED = re.compile(
+    r"同问|蹲(?:一个|答案|回复)?$|求(?:解|答案|助)|等(?:答案|回复)|想知道|也想问|不(?:知道|懂|清楚|晓得|确定|明白)|"
+    r"没(?:有)?(?:答案|解决|搞定|找到|弄好|看懂|听说)|忘了|问我也|别问我|我也是|不了解|不太懂|不太清楚"
+)
+_ANSWER = re.compile(
+    r"答案[是为]|结论[是为]|结果是|应当|可以用|试试|你要|你得|你可以|只需|方法是|在.{1,16}[里处]|是.{1,24}$|"
+    r"有售|开售|购买|下单|扫码|点开|打开|输入|搜索|https?://|[一二三四五六七八九十0-9]+[点时元块日号]|"
+    r"^\d+(?:[.:：]\d+)?[。！! ]*$"
+)
 _FILLER = re.compile(r"^(?:哈哈+|嗯+|啊+|哦+|[6]+|\+1|好[的吧]?|对|收到|谢谢|\[图片\])[！。!?？ ]*$")
 
 
@@ -224,8 +232,9 @@ class TopicTracker:
             if edge and edge not in chain:
                 continue
             own = row.get("speaker_id") == focus.sender
-            responds = bool(edge and edge == focus.message_id)
             relevant = bool(edge or words & _keywords(text) or row.get("reply_to_speaker_id") == focus.sender)
+            if _UNANSWERED.search(text) and not _DETAIL.search(text):
+                continue
             if (own or relevant) and (_RESOLVED.search(text) or _SWITCH.search(text)):
                 if not direct:
                     return "cancel"
@@ -238,7 +247,7 @@ class TopicTracker:
                 if own and not _QUESTION.search(text):
                     extra = True
                 elif not direct and not own and not _QUESTION.search(text) and (
-                    responds or row.get("role") == "assistant" or _ANSWER.search(text)
+                    row.get("role") == "assistant" or _ANSWER.search(text)
                 ):
                     return "cancel"
             elif not direct:

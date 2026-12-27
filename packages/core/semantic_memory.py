@@ -11,7 +11,9 @@ from contextlib import closing
 from pathlib import Path
 
 from packages.core.group_context import suspect_summary
-from packages.core.group_memory_store import GroupMemoryStore, _terms
+from packages.core.group_memory_policy import normalized
+from packages.core.group_memory_store import GroupMemoryStore, _terms, _unique_ints
+from packages.core.group_profiles import _alias_in_text
 from packages.core.memory_privacy import redact_privacy
 from scripts.fetch_embeddings import REVISION, install, vector_dir
 
@@ -20,7 +22,7 @@ MODEL = f"bge-small-zh-v1.5:int8:{REVISION}:cls-v1"
 DIM = 512
 BATCH = 8
 TIMEOUT = 0.300
-ACTIVE = "m.status='active' AND (m.expires_at IS NULL OR m.expires_at>?)"
+ACTIVE = "m.status='active' AND m.start_at<=? AND (m.expires_at IS NULL OR m.expires_at>?)"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS group_memory_vectors (
  bot INTEGER NOT NULL, gid INTEGER NOT NULL, memory_id INTEGER NOT NULL,
@@ -32,7 +34,7 @@ BEGIN
  DELETE FROM group_memory_vectors WHERE bot=OLD.bot AND gid=OLD.gid AND memory_id=OLD.id;
 END;
 CREATE TRIGGER IF NOT EXISTS group_vector_change AFTER UPDATE OF version, status, topic, summary,
- keywords_json, expires_at, gid, bot ON group_long_term_memories
+ keywords_json, start_at, expires_at, gid, bot ON group_long_term_memories
 BEGIN
  DELETE FROM group_memory_vectors WHERE bot=OLD.bot AND gid=OLD.gid AND memory_id=OLD.id;
 END;
@@ -107,6 +109,78 @@ def _state(conn, namespace, key, fallback):
     return json.loads(row[0]) if row else fallback
 
 
+_SELF = re.compile(r"我(?!们|俩|想问|想知道|想打听|帮|替)|本人|咱(?!们)|\b(?:my|mine|myself)\b", re.I)
+_THIRD_PARTY = re.compile(r"(?<!其)[他她](?!们)|别人|对方|这位|那位|那个人|\b(?:his|her|their)\b", re.I)
+
+
+def _identity(conn, store, gid, query, members, names):
+    """Return a unique person, None for a general question, or zero if identity is ambiguous.
+
+    The first ID is the sender. Only following IDs come from real @ segments. Never map a
+    display-name list back to speakers by position: archive batches include bystanders.
+    """
+    sender = members[0] if members else 0
+    mentioned = set(members[1:]) - {store.bot}
+    matched = {}
+    plain = query.strip(" @？?!！。，,~～").casefold()
+
+    def consider(uid, name):
+        if not isinstance(name, str) or not name.strip() or not str(uid).isdecimal():
+            return
+        token = name.strip().casefold()
+        if not int(uid) or int(uid) == store.bot or token.isdecimal() or token not in query.casefold():
+            return
+        if token == plain or _alias_in_text(token, query) or (len(token) == 1 and token + "的" in query):
+            matched.setdefault(token, set()).add(int(uid))
+
+    profiles = _state(conn, "group_profiles", str(gid), {}).get("members", {})
+    for uid, info in profiles.items():
+        for field in ("nickname", "card"):
+            consider(uid, info.get(field))
+        for name in info.get("aliases") or ():
+            consider(uid, name)
+    cached = _state(conn, "admin_workspace", f"{store.bot}:members:{gid}", {})
+    for item in cached.get("items", ()):
+        for field in ("name", "nickname", "card"):
+            consider(item.get("id"), item.get(field))
+    for uid, name in names:
+        consider(uid, name)
+
+    # A bare nickname is not a request for personal information. A real mention
+    # can disambiguate two identical names but not a contradictory named target.
+    if plain in matched or len(mentioned) > 1:
+        return 0
+    if mentioned:
+        target = next(iter(mentioned))
+        if _SELF.search(query) and target != sender:
+            return 0
+        return target if all(target in ids for ids in matched.values()) else 0
+    if matched:
+        ids = set().union(*matched.values())
+        if len(ids) != 1 or (_SELF.search(query) and sender not in ids):
+            return 0
+        return next(iter(ids))
+    if _THIRD_PARTY.search(query):
+        return 0
+    if _SELF.search(query):
+        return sender
+    return None
+
+
+def _matches_person(row, target):
+    # Explicit subjects outrank the speaker who reported a fact about somebody else.
+    subjects = set(_unique_ints(json.loads(row["subjects_json"])))
+    if row["category"] == "fact":
+        owners = subjects or set(_unique_ints(json.loads(row["direct_participants_json"])))
+        if owners or target:
+            return owners == {target}
+    if target:
+        if subjects:
+            return target in subjects
+        return GroupMemoryStore.is_related(row, target)
+    return True
+
+
 class SemanticMemory:
     def __init__(self, store: GroupMemoryStore, *, directory=None):
         self.store = store
@@ -153,11 +227,12 @@ class SemanticMemory:
         if conn is None:
             with closing(self.store.db.connect()) as conn:
                 return self.valid(gid, hits, conn=conn)
+        now = self.store.clock()
         return bool(self._allowed(conn, gid)) and all(
             conn.execute(
                 f"SELECT 1 FROM group_long_term_memories m WHERE m.bot=? AND m.gid=? AND m.id=? "
                 f"AND m.version=? AND {ACTIVE}",
-                (self.store.bot, gid, mid, version, self.store.clock()),
+                (self.store.bot, gid, mid, version, now, now),
             ).fetchone()
             for mid, version in hits
         )
@@ -165,12 +240,13 @@ class SemanticMemory:
     def _missing(self, gid):
         # Clean old model revisions and expired entries even if there is nothing to embed.
         store = self.store
+        now = store.clock()
         with store.db.transaction() as conn:
             conn.execute(
                 "DELETE FROM group_memory_vectors AS v WHERE bot=? AND (model<>? OR length(vector)<>? OR NOT EXISTS "
                 "(SELECT 1 FROM group_long_term_memories m WHERE m.bot=v.bot AND m.gid=v.gid "
                 f"AND m.id=v.memory_id AND m.version=v.version AND {ACTIVE}))",
-                (store.bot, MODEL, DIM * 4, store.clock()),
+                (store.bot, MODEL, DIM * 4, now, now),
             )
             groups = [gid] if gid is not None else [r[0] for r in conn.execute(
                 "SELECT DISTINCT gid FROM group_long_term_memories WHERE bot=?", (store.bot,)
@@ -183,7 +259,7 @@ class SemanticMemory:
                     f"SELECT m.* FROM group_long_term_memories m WHERE m.bot=? AND m.gid=? AND {ACTIVE} "
                     "AND NOT EXISTS (SELECT 1 FROM group_memory_vectors v WHERE v.bot=m.bot AND v.gid=m.gid "
                     "AND v.memory_id=m.id AND v.model=? AND v.version=m.version) ORDER BY m.updated_at DESC",
-                    (store.bot, group, store.clock(), MODEL),
+                    (store.bot, group, now, now, MODEL),
                 )
                 if (pub := _public(store, row))
             ]
@@ -194,10 +270,11 @@ class SemanticMemory:
             for (gid, mid, version, text), vector in zip(batch, vectors, strict=True):
                 if not self._allowed(conn, gid):
                     continue
+                now = self.store.clock()
                 row = conn.execute(
                     f"SELECT m.* FROM group_long_term_memories m WHERE bot=? AND gid=? AND id=? "
                     f"AND version=? AND {ACTIVE}",
-                    (self.store.bot, gid, mid, version, self.store.clock()),
+                    (self.store.bot, gid, mid, version, now, now),
                 ).fetchone()
                 if not row or not (pub := _public(self.store, row)) or _document(pub) != text:
                     continue
@@ -245,29 +322,35 @@ class SemanticMemory:
             return [0.0] * len(candidates)
         return (vectors[1:] * vectors[0]).sum(axis=1).tolist()
 
-    def _load(self, gid, query, topic, members):
+    def _load(self, gid, query, topic, members, member_names):
         q, t = terms(query), terms(topic)
         candidates = []
         with closing(self.store.db.connect()) as conn:
             if not self._allowed(conn, gid):
                 return []
+            target = _identity(conn, self.store, gid, query, members, member_names)
+            if target == 0:
+                return []
+            boost = (target,) if target else members
             now = self.store.clock()
             rows = conn.execute(
                 "SELECT m.*, v.vector FROM group_long_term_memories m LEFT JOIN group_memory_vectors v "
                 "ON v.bot=m.bot AND v.gid=m.gid AND v.memory_id=m.id AND v.model=? AND v.version=m.version "
                 f"WHERE m.bot=? AND m.gid=? AND {ACTIVE}",
-                (MODEL, self.store.bot, gid, now),
+                (MODEL, self.store.bot, gid, now, now),
             )
             for row in rows:
+                if not _matches_person(row, target):
+                    continue
                 pub = _public(self.store, row)
-                if not pub:
+                if not pub or any(query.strip(" @？?!！。，,~～").casefold() == n.casefold() for n in pub["participants"]):
                     continue
                 doc = _document(pub)
                 tokens = terms(doc)
                 exact = any(k.casefold() in query.casefold() for k in (pub["topic"], *pub["keywords"]) if len(k) >= 2)
                 keyword = 1.0 if exact else len(q & tokens) / max(1, min(len(q), 4))
                 topical = len(t & tokens) / max(1, min(len(t), 4))
-                related = any(self.store.is_related(row, uid) for uid in members)
+                related = any(self.store.is_related(row, uid) for uid in boost)
                 age = max(0, now - (row["confirmed_at"] or row["end_at"])) / (90 * 86400)
                 trust = float(row["confidence"]) / (1 + age)
                 base = .2 * min(1, keyword) + .1 * min(1, topical) + .1 * related + .1 * trust
@@ -291,10 +374,14 @@ class SemanticMemory:
         scored.sort(key=lambda item: (-item[0], -item[1]["end_at"], -item[1]["id"]))
         if not scored:
             return "", []
-        text, hits = _PREFIX, []
-        for score, pub in scored[:3]:
-            if score < scored[0][0] - .13:
+        text, hits, seen = _PREFIX, [], set()
+        for score, pub in scored:
+            if len(hits) == 3 or score < scored[0][0] - .13:
                 break
+            key = normalized(pub["summary"])
+            if not key or key in seen:
+                continue
+            seen.add(key)
             marker = "待核对，存在分歧" if pub.get("conflict") else "历史记录"
             line = f"\n【{marker}】{pub['time_range']} {pub['topic']}｜{pub['summary']}"
             if len(text) + len(line) > 600 and hits:
@@ -303,12 +390,12 @@ class SemanticMemory:
             hits.append((pub["id"], pub["version"]))
         return (text, hits) if self.valid(gid, hits) else ("", [])
 
-    async def recall(self, scope, query, *, topic="", member_ids=(), hits=None, diagnostics=None) -> str:
+    async def recall(self, scope, query, *, topic="", member_ids=(), member_names=(), hits=None, diagnostics=None) -> str:
         """Expose only the version-checked, bounded prompt. Optional hits are for commit validation."""
         if scope.kind != "group" or scope.bot_id != self.store.bot or scope.target_id <= 0:
             return ""
         gid = scope.target_id
-        members = {uid for uid in member_ids if type(uid) is int and uid > 0}
+        members = tuple(uid for uid in member_ids if type(uid) is int and uid > 0 and uid != self.store.bot)
         known_ids = self.store._base_known_ids(gid, list(members))
         query = redact_privacy(query, known_ids=known_ids, limit=256)
         topic = redact_privacy(topic, known_ids=known_ids, limit=96)
@@ -318,7 +405,7 @@ class SemanticMemory:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + TIMEOUT
             async with asyncio.timeout_at(deadline):
-                candidates = await asyncio.to_thread(self._load, gid, query, topic, members)
+                candidates = await asyncio.to_thread(self._load, gid, query, topic, members, member_names)
                 if not candidates:
                     return ""
                 # Reserve time for keyword ranking and a second authorization/version check.

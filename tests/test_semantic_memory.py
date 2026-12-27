@@ -132,8 +132,8 @@ async def test_fallback_eligibility_and_budget(memory):
 
 
 async def test_only_explicit_relations_and_current_model(memory):
-    add(memory, topic="山顶露营", speakers=[201], direct_participants=[201])
-    add(memory, topic="山谷露营", speakers=[201, 202], subjects=[202])
+    add(memory, topic="山顶露营", summary="山顶集合", speakers=[201], direct_participants=[201])
+    add(memory, topic="山谷露营", summary="山谷集合", speakers=[201, 202], subjects=[202])
     memory._encoder = Encoder()
     assert await memory.refresh() == 2
     for uid, first in ((201, "山顶"), (202, "山谷")):
@@ -249,3 +249,42 @@ async def test_real_encoder_500_memories(memory):
     assert len(times) >= 100 and len(failures) / len(times) <= .15, failures
     assert len(false_positives) / len(NEGATIVES) < .05, false_positives
     assert p95 < .300
+
+
+async def test_future_activation_expiry_and_index_cleanup(memory):
+    now = [2_000_000_000.]
+    memory.store.clock = lambda: now[0]
+    add(memory, start_at=now[0] + 60, expires_at=now[0] + 120)
+    item = memory.store.list_items(101)["items"][0]
+    hit = [(item["id"], item["version"])]
+    assert not memory.valid(101, hit)
+    assert not await memory.recall(scope(), "烧烤")
+    memory._encoder = Encoder()
+    assert not await memory.refresh() and not memory._encoder.inputs
+    now[0] += 60
+    batch = memory._missing(101)
+    assert memory.valid(101, hit) and len(batch) == 1
+    now[0] -= 1
+    assert memory._save(batch, memory._encoder.encode([batch[0][-1]])) == 0
+    now[0] += 1
+    assert await memory.refresh() == 1
+    assert "江边" in await memory.recall(scope(), "烧烤")
+    now[0] -= 1
+    assert not await memory.recall(scope(), "烧烤")
+    assert not await memory.refresh() and not vectors(memory)
+    now[0] += 1
+    assert await memory.refresh() == 1
+    now[0] += 60
+    assert not memory.valid(101, hit)
+    assert not await memory.recall(scope(), "烧烤")
+    assert not await memory.refresh() and not vectors(memory)
+
+
+async def test_duplicate_summaries_do_not_take_other_slots(memory):
+    for name, summary in (("炊具", "阿红带锅"), ("路线", "在桥头集合"),
+                          ("时间", "周六见。"), ("约定", "周六见")):
+        add(memory, topic="烧烤" + name, summary=summary)
+    hits = []
+    text = await memory.recall(scope(), "烧烤", hits=hits)
+    assert len(hits) == 3 and text.count("周六见") == 1
+    assert "阿红带锅" in text and "在桥头集合" in text

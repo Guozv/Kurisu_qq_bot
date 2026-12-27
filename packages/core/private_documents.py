@@ -9,6 +9,7 @@ import re
 import secrets
 import unicodedata
 from contextlib import closing
+from statistics import median
 
 from packages.core.document_text import MAX_SIZE, SUPPORTED, ExtractionError, parse
 from packages.core.private_hybrid import owner, options
@@ -64,6 +65,39 @@ def safe_name(name):
 
 def _tokens(s):
     return sorted({t for t in terms(s) if t.isalnum() and len(t) <= 64})
+
+
+# Keep stored bigrams compatible with existing FTS5 rows. Avoid treating ordinary
+# question words ("需要", "多少"...) as evidence for a topic in a longer query.
+_QUESTION = re.compile(
+    r"(?:知识库|资料|文档|文件)(?:里|中)(?:的|说|提到)?|"
+    r"需要|应该|怎么|如何|哪[个些里儿]|什么|多少|多久|知道|请问|时候|是否|能否|可以|一下|帮我|请帮|在[哪何]"
+)
+
+
+def _keywords(query):
+    words = _tokens(_QUESTION.sub(" ", query))
+    return (words or _tokens(query))[:50]
+
+
+def _trigrams(text):
+    return {run[i : i + 3] for run in re.findall(r"[\u3400-\u9fff]{3,}", text) for i in range(len(run) - 2)}
+
+
+def _semantic_matches(scores):
+    """Retain strong evidence, plus distinctive neighbors inside the selected project."""
+    if not scores:
+        return []
+    ordered = sorted(scores, key=scores.get, reverse=True)
+    peak = scores[ordered[0]]
+    # A tiny set cannot establish a background similarity. Never force a nearest
+    # neighbor for an unrelated question. Limit softer matches to a tight cluster.
+    cutoff = 0.58
+    if len(scores) >= 8 and peak >= 0.52:
+        cutoff = min(cutoff, max(0.50, peak - 0.07, median(scores.values()) + 0.10))
+    return [
+        pid for i, pid in enumerate(ordered[:60]) if scores[pid] >= 0.58 or (i < 3 and scores[pid] >= cutoff)
+    ]
 
 
 class Library:
@@ -419,7 +453,7 @@ class Library:
             else:
                 where += " AND d.project=?"
                 args.append(self.memory._project(c, project))
-            tokens = _tokens(query)[:50]
+            tokens = _keywords(query)
             base = " FROM private_passages p JOIN private_documents d ON d.id=p.doc "
             candidates = {}
             if tokens:
@@ -431,19 +465,17 @@ class Library:
                 )
                 for i, r in enumerate(rows):
                     candidates[r[0]] = 1 / (10 + i)
+            cosines = {}
             if vector is not None:
                 import numpy as np
 
-                matches = []
                 rows = c.execute(
                     f"SELECT p.id,p.vector{base}WHERE {where} AND p.model=? ORDER BY p.id DESC LIMIT 10000",
                     (*args, MODEL),
                 )
                 for row in rows:
-                    score = float(np.frombuffer(row[1], dtype="<f4") @ vector)
-                    if score >= 0.58:
-                        matches.append((score, row[0]))
-                for i, (_, pid) in enumerate(sorted(matches, reverse=True)[:60]):
+                    cosines[row[0]] = float(np.frombuffer(row[1], dtype="<f4") @ vector)
+                for i, pid in enumerate(_semantic_matches(cosines)):
                     candidates[pid] = candidates.get(pid, 0) + 1 / (10 + i)
             for item in docs:
                 for i, r in enumerate(
@@ -460,16 +492,35 @@ class Library:
                 (*args, json.dumps(list(candidates))),
             )
 
-            def score(r):
-                kw = set(tokens)
+            kw = set(tokens)
+            triples = _trigrams(query)
+            ranked = []
+            for r in rows:
                 text = r["location"] + " " + r["body"]
-                return (
+                exact = query.casefold() in text.casefold()
+                shared = kw & terms(text)
+                cosine = cosines.get(r["chunk"])
+                # A single incidental Chinese bigram in a longer question is weak
+                # evidence when the actual embedding also disagrees.
+                if (
+                    not docs
+                    and not exact
+                    and cosine is not None
+                    and cosine < 0.42
+                    and len(kw) >= 3
+                    and len(shared) == 1
+                    and re.fullmatch(r"[\u3400-\u9fff]{2}", next(iter(shared)))
+                ):
+                    continue
+                score = (
                     candidates[r["chunk"]]
-                    + 0.08 * len(kw & terms(text)) / max(1, len(kw))
-                    + 0.1 * (query.casefold() in text.casefold())
+                    + 0.08 * len(shared) / max(1, len(kw))
+                    + 0.06 * len(triples & _trigrams(text)) / max(1, len(triples))
+                    + 0.15 * max(0.0, (cosine or 0.0) - 0.45)
+                    + 0.1 * exact
                 )
-
-            ordered = sorted(rows, key=score, reverse=True)
+                ranked.append((score, r))
+            ordered = [row for _, row in sorted(ranked, key=lambda item: item[0], reverse=True)]
             picked = []
             if docs:
                 for d in docs:

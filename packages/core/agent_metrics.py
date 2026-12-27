@@ -190,7 +190,9 @@ class Metrics:
                     (self.bot, self.owner, job["id"], job["run"]),
                 ).fetchone()
                 used = count[0] if count else 0
-                if config.get("per_run", 0) and used >= config["per_run"]:
+                if (config.get("per_run", 0) and used >= config["per_run"]) or (
+                    job.get("research_cap") and used >= job["research_cap"]
+                ):
                     raise RunLimitExceeded
                 c.execute(
                     "INSERT OR REPLACE INTO agent_run_usage VALUES(?,?,?,?,?)",

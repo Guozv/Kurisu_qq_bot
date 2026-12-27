@@ -19,8 +19,12 @@ window.KurisuAgent = (() => {
   }
   const link=(name,key)=>U.link(name,'#global/agent/'+key);
   function steps(d,result){
-    const names={document:'读取公开原文',github:'核对仓库更新',evaluate:'判断变化',report:'核验并生成报告',
+    const names={analyse:'技术分析',counter:'反方核查',draft:'撰写待核验结论',review:'独立证据核验',document:'读取公开原文',github:'核对仓库更新',evaluate:'判断变化',report:'核验并生成报告',
       'report-check':'复查引用格式',search:'检索来源',source:'核验原文',notes:'整理材料'};
+    if(result.branches?.length){
+      const states={running:'执行中',done:'已完成',stopped:'已停止',unavailable:'未取得材料'};
+      for(const b of result.branches)d.body.append(U.row(names[b.step.split('-')[0]]||b.step,'第 '+b.run+' 轮 · '+states[b.state]));
+    }
     if(!result.steps.length) U.empty(d.body,'还没有已完成的步骤。');
     for(const item of result.steps) {
       const label=names[item.step]||names[item.step.split('-')[0]]||'处理材料';
@@ -115,6 +119,7 @@ window.KurisuAgent = (() => {
         const d=U.dialog(item.title);
         txt(d.body,describeJob(item));
         txt(d.body,'当前轮耗时 '+Math.floor(item.work)+' 秒 · 工具 '+item.tools+' 次 · 重试 '+item.attempts+' 次');
+        txt(d.body,'最近执行轮 GPT 请求 '+item.requests+' 次（含重试）');
         steps(d,item);
       }));
       const buttons={awaiting:['approve','edit','cancel'],queued:['pause','edit','cancel'],running:['pause','edit','cancel'],
@@ -198,6 +203,10 @@ window.KurisuAgent = (() => {
       if(page==='usage'){
         txt(top,'今日后台请求 '+info.requests+' 次 · 服务商未上报的 Token 用量显示为 —');
         const f=node('div',undefined,'workspace-form');
+        const chosen=U.select(f,'复杂研究协作','team',[['on','自动并行'],['off','单模型']],info.team?.enabled?'on':'off');
+        const maximum=U.field(f,'复杂研究每轮 GPT 请求上限（1–6）','team_limit',info.team?.limit||6,'number');
+        maximum.min='1';maximum.max='6';
+        f.append(U.button('保存研究设置',async()=>{await api('team',{enabled:chosen.value==='on',limit:Number(maximum.value)});U.notice('研究设置已保存。');await refresh();}));
         const warn=U.field(f,'每日提醒阈值','warn',info.limits.warn,'number');
         const cap=U.field(f,'后台请求硬上限（0 表示关闭）','limit',info.limits.limit,'number');
         const perRun=U.field(f,'每轮任务 GPT 请求上限（0 表示关闭）','per_run',info.limits.per_run||0,'number');

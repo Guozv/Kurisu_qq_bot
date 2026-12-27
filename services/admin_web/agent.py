@@ -165,7 +165,28 @@ def install(app, settings, db, authenticated):
                     "SELECT step,at,run FROM agent_steps WHERE job=? ORDER BY at DESC LIMIT 30", (task,)
                 )
             ]
-            return dict(public(row), steps=steps, definition=json.loads(row["spec"]))
+            usage = c.execute(
+                "SELECT requests FROM agent_run_usage WHERE bot=? AND owner=? AND job=? AND run IN (?,?) ORDER BY run DESC LIMIT 1",
+                (*store.scope, task, row["run"], row["run"] - 1),
+            ).fetchone()
+            branches = [
+                dict(r)
+                for r in c.execute(
+                    """SELECT step,state,run,updated FROM agent_branches
+                          WHERE job=? AND version=? AND run IN (?,?) ORDER BY updated DESC LIMIT 30""",
+                    (task, row["version"], row["run"], row["run"] - 1),
+                )
+            ]
+            for b in branches:
+                if b["state"] == "running" and (row["state"] != "running" or b["run"] != row["run"]):
+                    b["state"] = "stopped"
+            return dict(
+                public(row),
+                requests=usage[0] if usage else 0,
+                branches=branches,
+                steps=steps,
+                definition=json.loads(row["spec"]),
+            )
 
     @app.post(base + "/jobs/{task}", dependencies=auth)
     def control(task: str, body: dict):
@@ -221,6 +242,7 @@ def install(app, settings, db, authenticated):
         if days not in (1, 7, 30):
             raise HTTPException(422, "时间范围无效。")
         data = metrics.summary(days)
+        data["team"] = {"enabled": True, "limit": 6, **db.get_state("agent_team", metrics.key, {})}
         data["runtime"] = db.get_state("agent_performance", metrics.key, {})
         with closing(db.connect()) as c:
             data["tasks"] = {
@@ -231,6 +253,18 @@ def install(app, settings, db, authenticated):
                 )
             }
         return data
+
+    @app.post(base + "/team", dependencies=auth)
+    def team(body: dict):
+        if (
+            set(body) != {"enabled", "limit"}
+            or type(body["enabled"]) is not bool
+            or type(body["limit"]) is not int
+            or not 1 <= body["limit"] <= 6
+        ):
+            raise HTTPException(422, "每轮复杂研究允许 1 至 6 次 GPT 请求。")
+        db.set_state("agent_team", metrics.key, body)
+        return {"ok": True}
 
     @app.post(base + "/config", dependencies=auth)
     def configure(body: dict):

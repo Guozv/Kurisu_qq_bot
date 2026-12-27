@@ -34,6 +34,10 @@ CREATE INDEX IF NOT EXISTS agent_due ON agent_jobs(bot,owner,state,next_at);
 CREATE TABLE IF NOT EXISTS agent_steps(
  job TEXT,version INTEGER,run INTEGER,step TEXT,at REAL,result TEXT,
  PRIMARY KEY(job,version,run,step));
+CREATE TABLE IF NOT EXISTS agent_branches(
+ job TEXT NOT NULL REFERENCES agent_jobs(id) ON DELETE CASCADE,version INTEGER,run INTEGER,
+ step TEXT,lease TEXT,state TEXT,updated REAL,
+ PRIMARY KEY(job,version,run,step));
 CREATE TABLE IF NOT EXISTS agent_commands(
  bot INTEGER,owner INTEGER,mid TEXT,task TEXT,receipt TEXT,created REAL,
  PRIMARY KEY(bot,owner,mid));
@@ -433,6 +437,14 @@ class JobStore:
                 (job["id"], job["version"], job["run"], key),
             ).fetchone()
             return json.loads(row[0]) if row else None
+
+    def branch(self, job, name, status):
+        with self.db.transaction() as c:
+            self.require(job, c)
+            c.execute(
+                """INSERT OR REPLACE INTO agent_branches VALUES(?,?,?,?,?,?,?)""",
+                (job["id"], job["version"], job["run"], name, job["lease"], status, self.clock()),
+            )
 
     def start_step(self, job, *, replan=False):
         with self.db.transaction() as c:

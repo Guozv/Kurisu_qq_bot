@@ -33,6 +33,7 @@ def main():
     driver = nonebot.get_driver()
     driver.register_adapter(Adapter)
     router = Router(settings, db)
+    router.reply_tasks.live = True
     dispatcher = Dispatcher(settings, db, NapCatClient(settings), cs_results=router.cs)
     tasks = []
 
@@ -82,6 +83,7 @@ def main():
                 except Exception as exc:
                     logger.warning("URL auto-summary stats flush error: {}", type(exc).__name__)
 
+        tasks.append(asyncio.create_task(router.hybrid.detect_llama()))
         tasks.append(asyncio.create_task(background()))
         tasks.append(asyncio.create_task(heartbeat()))
         tasks.append(asyncio.create_task(compact_group_context()))
@@ -105,6 +107,7 @@ def main():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await router.reply_tasks.close()
         try:
             try:
                 await dispatcher.close()
@@ -209,6 +212,12 @@ def main():
                 return
             owner_phase(db, settings, event, "send_failed" if result.error else "sent",
                         error_type=result.error or None, parts_sent=result.parts_sent, parts_total=result.parts_total)
+            if getattr(result, "decoration", None) and is_owner(settings, event):
+                # The session lock has been released. A later user message wins.
+                marker = db.get_state("diagnostics", "last_owner_message")
+                await result.decoration
+                if result.optional_state == "sent" and marker == db.get_state("diagnostics", "last_owner_message"):
+                    owner_phase(db, settings, event, "sent", parts_sent=result.parts_sent, parts_total=result.parts_total)
         except Exception as exc:
             error = type(exc).__name__
             logger.warning("Message handler error: {}", error)

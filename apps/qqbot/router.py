@@ -51,6 +51,8 @@ from services.steam_notifier import SteamService
 from apps.qqbot.registry import load_plugins
 from apps.qqbot.memory import GroupResets
 from apps.qqbot.transport import send_reply
+from apps.qqbot.response_tasks import ReplyTasks
+from packages.core import chat_runtime
 from apps.qqbot.plugins.gpt import _active_model, _gpt_status, parse_gpt_oneshot
 from packages.core.chat_backend import label as backend_label
 from packages.core.qq_commands import retired_search_command, split_command
@@ -143,6 +145,7 @@ class Router:
         self.hustrun = HustStore(settings, db)
         self.plugins = load_plugins()
         self.request_locks = {}
+        self.reply_tasks = ReplyTasks(self)
         self.message_images = MessageImageResolver(settings)
         self.stickers = StickerService(settings, db, blacklist=self.blacklist)
         self.image_search = ImageSearchClient(settings.model_copy(update={"imagesearch_enabled": True}))
@@ -179,6 +182,8 @@ class Router:
             groups=sorted(set(groups+[group]))
         else:
             groups=[g for g in groups if g!=group]
+            self.db.set_state("access","groups",groups)  # stop intake before clearing group data
+            self.reply_tasks.advance(f"{self.settings.bot_qq}:group:{group}")
             self.resets.remove_group(group)
             self.chat.backends.clear_group(group)
             self.autoreply.clear_group(group)
@@ -193,8 +198,12 @@ class Router:
                 conn.execute("DELETE FROM state WHERE namespace='group_image_stats' AND key=?",
                              (f"{self.settings.bot_qq}:group:{group}",))
                 conn.execute("UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? AND status='pending'",(group,))
+                conn.execute("DELETE FROM chat_events WHERE bot=? AND gid=?", (self.settings.bot_qq, group))
+                conn.execute("DELETE FROM chat_progress WHERE bot=? AND scope=?", (self.settings.bot_qq, f"{self.settings.bot_qq}:group:{group}"))
+                conn.execute("DELETE FROM state WHERE namespace='chat_controls' AND key=?", (f"{self.settings.bot_qq}:group:{group}",))
                 conn.execute("DELETE FROM state WHERE namespace='admin_workspace' AND key=?",(f"{self.settings.bot_qq}:members:{group}",))
-        self.db.set_state("access","groups",groups)
+        if enabled:
+            self.db.set_state("access","groups",groups)
 
     def _permitted(self, req):
         if req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id:
@@ -403,7 +412,7 @@ class Router:
                 lambda: self._auto_reply_eligible(req),
                 metrics=draft.metrics if draft else None,
                 on_confirm=partial(self.chat.confirm, draft) if draft else None,
-                quote_reply=False,
+                quote_reply=False, schedule=self.reply_tasks.scheduler(scope),
                 after_text=self._after_text_sticker(req),
             )
             if report is not None and (report.parts_sent > 0 or report.state == "sent"):
@@ -594,7 +603,11 @@ class Router:
                         after_text=self._after_text_sticker(req),
                     )
             kwargs = {"defer_commit": True} if send else {}
+            queue_ms = round((time.monotonic() - started) * 1000)
+            progress = None
             if timed:
+                if send:
+                    progress = asyncio.create_task(self.reply_tasks.progress(req, scope, send, started))
                 # An independent speaker gets a full research window after queueing.
                 budget = seconds if research else max(.001, seconds - (time.monotonic() - started))
                 try:
@@ -616,6 +629,9 @@ class Router:
                             answer = format_ddl_receipt(saved)
                     req.sticker_context = {}
                 finally:
+                    if progress:
+                        progress.cancel()
+                        await asyncio.gather(progress, return_exceptions=True)
                     observe("turn", time.monotonic() - started)
             else:
                 answer = await self._handle_authorized(req, **kwargs)
@@ -627,8 +643,10 @@ class Router:
             if draft:
                 answer = draft.answer
                 draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+                draft.metrics["queue_ms"] = queue_ms
             return await send_reply(self.chat.deliveries, scope, req, answer, send,
                                     lambda: self._permitted(req), metrics=draft.metrics if draft else None,
+                                    schedule=self.reply_tasks.scheduler(scope),
                                     on_confirm=partial(self.chat.confirm, draft) if draft else None,
                                     after_text=self._after_text_sticker(req))
         finally:
@@ -820,6 +838,8 @@ class Router:
                         return None
             context = kwargs.get("group_context")
             if context is not None:
+                req.sticker_context["members"] = [(r.get("speaker_id"), r.get("speaker_name"))
+                                                   for r in context.messages[-40:]]
                 req.sticker_context["recent"] = [str(item.get("text", ""))[:200] for item in context.messages[-3:]]
             if prepared is not None:
                 kwargs["prepared_media"] = prepared

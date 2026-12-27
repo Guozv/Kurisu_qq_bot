@@ -235,6 +235,9 @@ class GroupHistoryClient:
             seen.add(identifier)
             raw_segments = _segments(message.get("message"))
             text, mentioned, reply_id = _text(raw_segments)
+            from packages.core.chat_runtime import PROGRESS_TEXT
+            if speaker_id == scope.bot_id and text.strip() == PROGRESS_TEXT:
+                continue
             image_refs = tuple(
                 ref for ref in extract_media(raw_segments, include_market=True) if ref.kind == "image"
             )

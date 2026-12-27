@@ -12,11 +12,12 @@ from typing import Any
 
 import httpx
 
+from packages.core import chat_runtime, llama_tasks
 from packages.core.hybrid_state import HybridStore, NS
 from packages.core.link_intent import _PRIVATE_DATA
 from packages.core.memory_privacy import redact_private_links, redact_privacy
 
-BUDGET = {"judge": 4, "sticker": 2, "url": 12, "memory": 18, "learning": 25, "history": 15}
+BUDGET = {"judge": 6, "sticker": 10, "url": 15, "memory": 25, "learning": 35, "history": 25}
 BACKGROUND = {"memory", "history", "learning"}
 # Strip contact data before truncating text. Do not send any URLs, files or raw segment objects.
 _CONTACT = re.compile(
@@ -140,7 +141,7 @@ class AuxiliaryClient:
             await self.client.aclose()
             self.client = None
 
-    async def request(self, messages=None, *, max_tokens=16, temperature=0.1):
+    async def request(self, messages=None, *, max_tokens=16, temperature=0.1, trace=None, mode="default"):
         if not self.configured:
             raise RemoteError("unconfigured")
         if self.client is None:
@@ -163,6 +164,13 @@ class AuxiliaryClient:
                 "temperature": temperature,
             }
         )
+        trace = trace if trace is not None else {}
+        if body and mode in ("none", "template", "stream"):
+            body["stream"] = True
+            if mode == "none":
+                body["reasoning_effort"] = "none"
+            elif mode == "template":
+                body["chat_template_kwargs"] = {"enable_thinking": False}
         headers = {"Authorization": "Bearer " + self.key.get_secret_value().strip()}
         async with self.client.stream(
             "POST" if body else "GET", "chat/completions" if body else "models", json=body, headers=headers
@@ -176,26 +184,35 @@ class AuxiliaryClient:
                 raise RemoteError("model")
             if status >= 500:
                 raise RemoteError("server")
-            raw = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(raw) + len(chunk) > 512 * 1024:
-                    raise RemoteError("invalid")
-                raw.extend(chunk)
-            if status != 200:
-                if (
-                    b"model_not_found" in raw
-                    or b"model_not_loaded" in raw
-                    or b"model not found" in raw.lower()
-                ):
-                    raise RemoteError("model")
-                raise RemoteError("http")
-            data = json.loads(raw)
+            if status == 200 and "text/event-stream" in response.headers.get("content-type", ""):
+                data = await llama_tasks.stream_result(response, trace)
+            else:
+                raw = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(raw) + len(chunk) > 512 * 1024:
+                        raise RemoteError("invalid")
+                    raw.extend(chunk)
+                if status != 200:
+                    if b"model_not_found" in raw or b"model_not_loaded" in raw or b"model not found" in raw.lower():
+                        raise RemoteError("model")
+                    raise RemoteError("http")
+                data = json.loads(raw)
         if not body:
             if not any(m.get("id") == self.model for m in data["data"]):
                 raise RemoteError("model")
             return "", None
         choice = data["choices"][0]
-        content = choice["message"]["content"]
+        if choice["message"].get("reasoning_content") or choice["message"].get("reasoning"):
+            trace["thinking"] = True
+        usage = data.get("usage") or {}
+        pair = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if all(type(n) is int and n >= 0 for n in pair):
+            trace["usage"] = pair
+        if choice.get("finish_reason") == "length":
+            raise RemoteError("truncated")
+        content = choice["message"].get("content")
+        if not content:
+            raise RemoteError("empty")
         if (
             choice.get("finish_reason") not in ("stop", None)
             or choice["message"].get("tool_calls")
@@ -204,14 +221,15 @@ class AuxiliaryClient:
             or len(content) > 32000
         ):
             raise RemoteError("invalid")
-        usage = data.get("usage") or {}
-        values = usage.get("prompt_tokens"), usage.get("completion_tokens")
-        return content.strip(), values if all(type(n) is int and n >= 0 for n in values) else None
+        return content.strip(), trace.get("usage")
 
 
 class AuxiliaryModelRouter:
     def __init__(self, settings, db, *, transport=None, clock=time.time, mono=time.monotonic):
         self.settings, self.db, self.clock, self.mono = settings, db, clock, mono
+        db.execute_script(chat_runtime.SCHEMA)
+        self.circuits = {}
+        self.llama_mode = "default"
         self.store = HybridStore(settings, db, clock=clock)
         self.local = AuxiliaryClient(settings, transport)
         self.failures = self.active = 0
@@ -229,6 +247,8 @@ class AuxiliaryModelRouter:
             "key_present": bool(self.local.key and self.local.key.get_secret_value().strip()),
             "active": self.active,
             "last_ms": self.last_ms,
+            "llama_mode": self.llama_mode,
+            "paused_tasks": {k: until for k, (_, until) in self.circuits.items() if until > self.clock()},
             "last_success": self.last_success,
             "last_error": self.last_error,
             "last_error_at": self.last_error_at,
@@ -250,6 +270,7 @@ class AuxiliaryModelRouter:
             await self.local.close()
 
     def resume(self):
+        self.circuits.clear()
         self.blocked, self.failures, self.paused_until = "", 0, 0
         self.flush()
 
@@ -258,7 +279,7 @@ class AuxiliaryModelRouter:
             return "unconfigured"
         if self.blocked:
             return self.blocked
-        if self.clock() < self.paused_until:
+        if self.clock() < self.circuits.get(task,(0,0))[1]:
             return "paused"
         if self.active >= self.settings.local_llm_max_concurrency or (self.paused_until and self.active):
             return "busy"
@@ -266,34 +287,58 @@ class AuxiliaryModelRouter:
             return "foreground"
         return ""
 
-    def _outcome(self, reason, elapsed):
+    async def detect_llama(self):
+        """Fixed, non-chat probe. Never change provider settings."""
+        if not self.settings.hybrid_enabled or not self.local.configured or "qwen" not in self.local.model.lower():
+            return
+        for mode in ("none", "template"):
+            if self.active:
+                return
+            self.active += 1
+            try:
+                trace = {}
+                async with asyncio.timeout(8):
+                    raw, _ = await self.local.request([{"role":"user","content":"Reply with just OK."}],
+                                                      max_tokens=64, mode=mode, trace=trace)
+                if raw == "OK" and not trace.get("thinking"):
+                    self.llama_mode = mode
+                    return
+            except Exception:
+                continue
+            finally:
+                self.active -= 1
+
+    def _outcome(self, task, reason, elapsed):
         self.last_ms = round(elapsed * 1000)
         now = self.clock()
+        failures, _ = self.circuits.get(task, (0,0))
         if not reason:
             self.last_success = now
-            self.failures = self.paused_until = 0
-            return
-        self.last_error, self.last_error_at = reason, now
-        if reason in {"auth", "model"}:
-            self.blocked = reason
-        if reason in {"network", "timeout", "server"}:
-            self.failures += 1
-            if self.failures >= 3:
-                self.paused_until = now + 60
+            failures, pause = 0, 0
         else:
-            self.failures = 0
-            self.paused_until = now + 5 if reason == "rate_limit" else 0
+            self.last_error, self.last_error_at = reason, now
+            if reason in {"auth","model"}:
+                self.blocked = reason
+            failures += 1
+            pause = now + 60 if failures >= 3 else (now + 5 if reason == "rate_limit" else 0)
+        self.circuits[task] = (failures, pause)
+        self.paused_until = max(p for _,p in self.circuits.values())
 
-    async def _request(self, task, call, messages):
-        # No wait queue. The check and reservation happen on the qqbot loop without yielding.
+    async def _request(self, task, call, messages, *, config=None, trace=None):
         self.active += 1
         start = self.mono()
         reason, result, usage = "", None, None
+        config = config or {}
+        seconds = min(BUDGET.get(task, 12), config.get(task+"_seconds", 60))
+        mode = config.get("thinking", "auto")
+        if mode == "auto":
+            mode = self.llama_mode
+        if task not in {"judge","url","sticker"}:
+            mode = "default"
         try:
-            async with asyncio.timeout(BUDGET.get(task, 12)):
+            async with asyncio.timeout(seconds):
                 raw, usage = await self.local.request(
-                    messages, max_tokens=call.max_tokens, temperature=call.temperature
-                )
+                    messages, max_tokens=call.max_tokens, temperature=call.temperature, trace=trace, mode=mode)
                 if (
                     _PRIVATE_DATA.search(raw)
                     or _CREDENTIAL.search(raw)
@@ -315,7 +360,7 @@ class AuxiliaryModelRouter:
         finally:
             self.active -= 1
         elapsed = self.mono() - start
-        self._outcome(reason, elapsed)
+        self._outcome(task, reason, elapsed)
         return result, reason, elapsed, usage
 
     async def probe(self, inference=False):
@@ -346,18 +391,25 @@ class AuxiliaryModelRouter:
             self.last_foreground = self.mono()
         reason = self._bypass(task)
         elapsed = usage = None
+        config = chat_runtime.controls(self.db, self.settings.bot_qq, gid)
+        trace = {}
         if not reason:
             try:
                 call = prepare(Privacy(self.db, self.settings, gid))
+                llama_tasks.fit(call, task, config)
                 messages = call.messages()
             except Exception:
                 reason = "privacy"
         if not reason:
             if not current():
                 raise Revoked()
-            result, reason, elapsed, usage = await self._request(task, call, messages)
+            trace["start"] = time.monotonic()
+            result, reason, elapsed, usage = await self._request(task, call, messages, config=config, trace=trace)
         if not current():
             raise Revoked()
+        chat_runtime.event(self.db, self.settings.bot_qq, gid, "qwen_"+task, reason or "success",
+                           ms=(elapsed or 0)*1000, usage=usage or trace.get("usage"),
+                           first_ms=round((trace["first"]-trace["start"])*1000) if trace.get("first") else None)
         self.store.record(
             gid, task, elapsed=elapsed, reason=reason, usage=usage, fallback=backend if reason else ""
         )

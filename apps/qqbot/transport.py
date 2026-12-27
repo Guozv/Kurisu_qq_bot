@@ -18,7 +18,7 @@ def _failure(exc):
     return "failed" if rejected else "uncertain"
 
 
-async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None, quote_reply: bool = True, after_text=None):
+async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None, quote_reply: bool = True, after_text=None, schedule=None):
     parts = outbound_plan(answer)
     allow_after_text = bool(after_text and parts and all(p.body and not p.media and all(s.type=="text" for s in p.message) for p in parts))
     report = log.begin(scope, req, parts, metrics)
@@ -79,34 +79,8 @@ async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, 
                     report.state = "sent"
                 # Retain an acknowledged prefix even if the next part is interrupted.
                 log.record(report)
-        if allow_after_text and report.state=="sent" and permitted():
-            choice=None
-            try:
-                choice=await after_text.choose(report.text,report.id)
-                if choice is not None:
-                    if not permitted() or not after_text.current(choice):
-                        after_text.finish(choice,"skipped")
-                        report.optional_state="skipped"
-                    else:
-                        optional=outbound_plan(choice.reply())
-                        if len(optional)!=1 or not optional[0].media or optional[0].body:
-                            raise ValueError("Invalid optional sticker")
-                        report.parts_total+=1
-                        async with asyncio.timeout(30):
-                            receipt=await send(optional[0].message,reply_message=False,at_sender=False)
-                        mid=_message_id(receipt.get("message_id")) if isinstance(receipt,dict) else None
-                        if not mid:
-                            raise SendUncertain("Missing sticker receipt")
-                        report.optional_state="sent"
-                        report.parts_sent+=1
-                        after_text.finish(choice,"sent",mid)
-            except (Exception,asyncio.CancelledError) as exc:
-                report.optional_state=_failure(exc) if choice is not None else "skipped"
-                if choice is not None:
-                    after_text.finish(choice,report.optional_state)
-                logger.warning("Optional sticker unavailable: %s",type(exc).__name__)
-                if isinstance(exc,asyncio.CancelledError):
-                    raise
+        if not schedule and allow_after_text and report.state == "sent" and permitted():
+            await _sticker(after_text, report, send, permitted, lambda: True)
     finally:
         if report.state == "generated":
             report.state = "failed"
@@ -115,4 +89,43 @@ async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, 
         log.record(report)
         if report.text and on_confirm:
             await on_confirm(report)
+    if schedule and allow_after_text and report.state == "sent" and permitted():
+        async def deliver(current):
+            if not current() or not permitted():
+                return
+            try:
+                await _sticker(after_text, report, send, permitted, current)
+            finally:
+                log.record(report)
+        report.decoration = schedule(deliver)
     return report
+
+
+async def _sticker(after_text, report, send, permitted, current):
+    choice=None
+    try:
+        choice=await after_text.choose(report.text,report.id)
+        if choice is not None:
+            if not current() or not permitted() or not after_text.current(choice):
+                after_text.finish(choice,"skipped")
+                report.optional_state="skipped"
+            else:
+                optional=outbound_plan(choice.reply())
+                if len(optional)!=1 or not optional[0].media or optional[0].body:
+                    raise ValueError("Invalid optional sticker")
+                report.parts_total+=1
+                async with asyncio.timeout(30):
+                    receipt=await send(optional[0].message,reply_message=False,at_sender=False)
+                mid=_message_id(receipt.get("message_id")) if isinstance(receipt,dict) else None
+                if not mid:
+                    raise SendUncertain("Missing sticker receipt")
+                report.optional_state="sent"
+                report.parts_sent+=1
+                after_text.finish(choice,"sent",mid)
+    except (Exception,asyncio.CancelledError) as exc:
+        report.optional_state=_failure(exc) if choice is not None else "skipped"
+        if choice is not None:
+            after_text.finish(choice,report.optional_state)
+        logger.warning("Optional sticker unavailable: %s",type(exc).__name__)
+        if isinstance(exc,asyncio.CancelledError):
+            raise

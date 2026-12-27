@@ -599,9 +599,10 @@ async def summarize_url_with_deepseek(llm, settings, page: Page, *, known_ids=()
 
     def prepare(privacy):
         clean = {**payload, "page_title": privacy.text(payload["page_title"], 200),
-                 "page_text": privacy.required(payload["page_text"], MAX_PAGE_CHARS_FOR_DS),
+                 "page_text": privacy.required(_clean_plain(page.text or "", known_ids=known_ids, limit=24000), 24000),
                  "published_at": privacy.text(payload["published_at"], 40)}
-        return LocalCall(SUMMARIZE_PROMPT, clean, 450, parse, .2)
+        clean["truncated"] = bool(page.truncated or len(page.text or "") > 24000)
+        return LocalCall(SUMMARIZE_PROMPT + " 简短概括，正文优先控制在150到250个token。", clean, 800, parse, .2)
 
     def parse(raw):
         if not isinstance(raw, str) or not raw.strip():

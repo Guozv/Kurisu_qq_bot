@@ -54,7 +54,7 @@ from apps.qqbot.transport import send_reply
 from apps.qqbot.response_tasks import ReplyTasks
 from apps.qqbot.group_turn import GroupTurns
 from packages.core import chat_runtime, reasoning_turn
-from packages.core.agent_metrics import span
+from packages.core.agent_metrics import BudgetExceeded, span
 from packages.core.reasoning_policy import NS as TIER_NS, tiering
 from apps.qqbot.plugins.gpt import _active_model, _gpt_status, parse_gpt_oneshot
 from packages.core.chat_backend import label as backend_label
@@ -971,6 +971,10 @@ class Router:
                 answer.answer = self._decorate_chat(req, answer.answer) or answer.assistant["content"]
                 return answer
             return self._decorate_chat(req, answer)
+        except BudgetExceeded:
+            # A revoked background reservation must reach its scheduler, never
+            # become a chat reply or trigger a provider fallback in this route.
+            raise
         except (LLMUnavailable, MediaUnavailable, SearchUnavailable) as exc:
             req.sticker_context = {}
             if auto_reply:

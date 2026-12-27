@@ -362,7 +362,7 @@ class GroupProfileStore:
         """Render active, alias-mentioned, and compact background group member profiles."""
         if not self.feature_enabled():
             return ""
-        group = self.memory.rendered_group(self.get_group(group_id))
+        group = self.memory.rendered_group(self.get_group(group_id), query=text, compact=compact)
         if not group["enabled"] or not group["members"]:
             return ""
 

@@ -7,17 +7,19 @@ import time
 import uuid
 from contextlib import closing
 
+from packages.core import profile_policy as policy
 from packages.core.group_context import suspect_summary
 from packages.core.memory_privacy import redact_privacy
 
-KINDS = {"fact", "observation", "joke", "recent"}
-LABELS = {"fact":"事实", "observation":"互动观察", "joke":"群梗", "recent":"近期状态"}
+LABELS = {"fact":"事实", "preference":"偏好", "observation":"互动观察", "joke":"群梗",
+          "recent":"近期状态", "temporary":"临时状态"}
+KINDS = frozenset(LABELS)
 MAX_DYNAMIC_FACTS = 60
 MAX_HISTORY_ITEMS = 40
 MAX_HISTORY_PENDING = 60
 MAX_HISTORY_SUMMARY_LEN = 500
 CANDIDATE_STALE_DAYS = 30
-_EVICT_PRIORITY = {"recent": 0, "observation": 1, "joke": 1, "fact": 2}
+_EVICT_PRIORITY = {"temporary": -1, "recent": 0, "observation": 1, "joke": 1, "preference": 2, "fact": 2}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS profile_documents (
  bot INTEGER NOT NULL, gid INTEGER NOT NULL, uid INTEGER NOT NULL, value TEXT NOT NULL,
@@ -151,9 +153,11 @@ class ProfileMemory:
         topic_key = str(entry["topic"]).casefold()
         history["items"] = [i for i in history["items"] if str(i.get("topic","")).casefold()!=topic_key]+[entry]
         history["items"] = history["items"][-MAX_HISTORY_ITEMS:]
-        history["pending"] = [i for i in history["pending"] if str(i.get("topic","")).casefold()!=topic_key]+[entry]
-        history["pending"] = history["pending"][-MAX_HISTORY_PENDING:]
-        history["needs_compact"] = True
+        # A temporary status stays in the admin history but never becomes a long-lived prompt summary.
+        history["pending"] = [i for i in history["pending"] if str(i.get("topic","")).casefold()!=topic_key]
+        if entry["kind"] != "temporary":
+            history["pending"] = [*history["pending"], entry][-MAX_HISTORY_PENDING:]
+        history["needs_compact"] = bool(history["pending"])
         history["archived_total"] = int(history.get("archived_total",0))+1
         doc["history"] = history
 
@@ -175,12 +179,24 @@ class ProfileMemory:
                 if fact.get("status") == "candidate" and (fact.get("updated_at") or 0) <= stale_cutoff:
                     changed = True
                     continue
-                expires_at = fact.get("expires_at")
+                expires_at = policy.expires_at(fact)
                 if fact.get("status") == "active" and expires_at and expires_at <= at:
                     self._append_history(doc, fact, "expired", at)
                     changed = True
                     continue
             kept.append(fact)
+
+        # Short-lived observations share at most a third of the available automatic slots.
+        capacity = MAX_DYNAMIC_FACTS - sum(bool(policy.protected(f)) for f in kept)
+        short = [f for f in kept if f["kind"] in policy.SHORT_LIVED and not policy.protected(f)]
+        excess = len(short) - max(0, capacity // 3)
+        if excess > 0:
+            short.sort(key=lambda f: (f["status"] != "candidate", _EVICT_PRIORITY[f["kind"]], f["updated_at"]))
+            for victim in short[:excess]:
+                kept.remove(victim)
+                if victim["status"] == "active":
+                    self._append_history(doc, victim, "overflow", at)
+            changed = True
 
         while len(kept) > MAX_DYNAMIC_FACTS:
             # Priority 1: unpinned auto candidates (drop without polluting history)
@@ -267,9 +283,10 @@ class ProfileMemory:
 
     def _visible(self,doc):
         now = self.clock()
-        return [f for f in doc["facts"] if f.get("status")=="active" and (not f.get("expires_at") or f["expires_at"]>now)]
+        return [f for f in doc["facts"] if f.get("status")=="active" and
+                ((expiry := policy.expires_at(f)) is None or expiry > now)]
 
-    def effective(self,base,doc,*,gid=0):
+    def effective(self,base,doc,*,gid=0,query="",compact=False):
         from packages.core.group_profiles import MAX_ALIASES, MAX_BIO_LEN
         result = dict(base)
         facts = self._visible(doc)
@@ -281,9 +298,7 @@ class ProfileMemory:
         for f in facts:
             if f.get("alias") and f["alias"] not in aliases:
                 aliases.append(f["alias"])
-        details = [f"{LABELS[f['kind']]}：{f['text']}" for f in sorted(facts,key=lambda f:(not f['pinned'],-f['updated_at']))]
-        dynamic = "；".join(details)[:240 if bio else MAX_BIO_LEN]
-        result["bio"] = (dynamic + ("；人工参考："+bio if bio else "") if dynamic else bio)[:MAX_BIO_LEN]
+        result["bio"] = policy.render(facts, LABELS, bio, query=query, limit=90 if compact else MAX_BIO_LEN)
         result["aliases"] = aliases[:MAX_ALIASES]
         history = _normalize_history(doc.get("history"))
         known_ids = self._history_known_ids(gid, base.get("user_id", 0))
@@ -294,7 +309,7 @@ class ProfileMemory:
                 hist_out = cleaned
         elif history["items"]:
             parts = []
-            for item in history["items"][-2:]:
+            for item in [i for i in history["items"] if i.get("kind") != "temporary"][-2:]:
                 item_text = redact_privacy(item.get("text", ""), known_ids=known_ids, limit=120)
                 if item_text and not suspect_summary(item_text):
                     parts.append(f"{LABELS.get(item.get('kind'),'信息')}：{item_text}")
@@ -379,11 +394,13 @@ class ProfileMemory:
         pinned=payload.get("pinned",source!="auto")
         if type(pinned) is not bool:
             raise ProfileError("固定选项无效。")
-        days=30 if kind=="recent" else 90 if kind in {"observation","joke"} else 0
+        if source == "auto":
+            kind = policy.classify(kind, value)
+        lifetime = policy.lifetime(kind, payload.get("ttl_days")) if source == "auto" and not pinned else 0
         return {"id":(existing or {}).get("id") or uuid.uuid4().hex,"topic":topic,"kind":kind,"text":value,
                 "alias":alias,"replaces":replaces,"source":source,"pinned":pinned,"status":"active",
                 "evidence":(existing or {}).get("evidence",[]),"updated_at":self.clock(),
-                "expires_at":self.clock()+days*86400 if days and not pinned else None}
+                "expires_at":self.clock()+lifetime if lifetime else None}
 
     def mutate(self,gid,uid,operation,payload,*,actor,expected_revision,operation_id):
         gid,uid,actor=number(gid),number(uid,zero=True),number(actor)
@@ -563,10 +580,10 @@ class ProfileMemory:
             self._version(conn,gid,uid,doc,"owner:"+str(self.settings.owner_qq),"edit_base")
             return dict(base)
 
-    def rendered_group(self,group):
+    def rendered_group(self,group,*,query="",compact=False):
         gid = group["group_id"]
         with closing(self.db.connect()) as conn:
-            return {**group,"members":{uid:self.effective(base,self._doc(conn,gid,int(uid)),gid=gid)
+            return {**group,"members":{uid:self.effective(base,self._doc(conn,gid,int(uid)),gid=gid,query=query,compact=compact)
                                         for uid,base in group["members"].items()}}
 
     def invalidate_pending(self):

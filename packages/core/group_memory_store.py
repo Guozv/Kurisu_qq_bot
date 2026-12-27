@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from packages.core import group_memory_policy as policy
 from packages.core.group_context import suspect_summary
 from packages.core.memory_privacy import redact_list, redact_privacy, safe_display_name
 
@@ -46,7 +47,36 @@ CREATE TABLE IF NOT EXISTS group_long_term_meta (
  revision INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(bot, gid)
 );
+CREATE TABLE IF NOT EXISTS group_long_term_versions (
+ bot INTEGER NOT NULL, gid INTEGER NOT NULL,
+ item_id INTEGER NOT NULL REFERENCES group_long_term_memories(id) ON DELETE CASCADE,
+ version INTEGER NOT NULL, snapshot TEXT NOT NULL,
+ PRIMARY KEY(bot, gid, item_id, version)
+);
 """
+# Apply the same incremental migration to empty databases and existing v1 stores.
+_COLUMNS = {
+    "status": "TEXT NOT NULL DEFAULT 'active'",
+    "version": "INTEGER NOT NULL DEFAULT 1",
+    "importance": "REAL NOT NULL DEFAULT 0.5",
+    "confidence": "REAL NOT NULL DEFAULT 0.5",
+    "expires_at": "REAL",
+    "pinned": "INTEGER NOT NULL DEFAULT 0",
+    "confirmed_at": "REAL NOT NULL DEFAULT 0",
+    "last_accessed_at": "REAL",
+    "access_count": "INTEGER NOT NULL DEFAULT 0",
+    "support_count": "INTEGER NOT NULL DEFAULT 0",
+    "evidence_speakers_json": "TEXT NOT NULL DEFAULT '[]'",
+    "subjects_json": "TEXT NOT NULL DEFAULT '[]'",
+    "direct_participants_json": "TEXT NOT NULL DEFAULT '[]'",
+    "publisher": "INTEGER",
+    "event_key": "TEXT NOT NULL DEFAULT ''",
+    "conflict": "INTEGER NOT NULL DEFAULT 0",
+    "parent_id": "INTEGER REFERENCES group_long_term_memories(id) ON DELETE CASCADE",
+}
+_RELATIONS = ("evidence_speakers", "subjects", "direct_participants")
+_ACTIVE = "status='active' AND (expires_at IS NULL OR expires_at>?)"
+
 _CJK_RE = re.compile(r"[\u3400-\u9fff]+")
 _ALNUM_RE = re.compile(r"[a-z0-9][a-z0-9._+-]*")
 _CLAUSE_SPLIT_RE = re.compile(r"[。；;]+")
@@ -178,6 +208,17 @@ class GroupMemoryStore:
             if "revision" not in cols:
                 conn.execute("ALTER TABLE group_long_term_meta ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
 
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(group_long_term_memories)")}
+            for name, definition in _COLUMNS.items():
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE group_long_term_memories ADD COLUMN {name} {definition}")
+            if "confirmed_at" not in columns:
+                conn.execute("UPDATE group_long_term_memories SET confirmed_at=end_at")
+            if "importance" not in columns:
+                conn.executemany("UPDATE group_long_term_memories SET importance=? WHERE category=?",
+                                 [(score, cat) for cat, score in policy.IMPORTANCE.items()])
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_group_ltm_parent ON group_long_term_memories(parent_id)")
+
     @property
     def max_items(self) -> int:
         return int(getattr(self.settings, "group_long_term_memory_max_items", 500))
@@ -223,10 +264,15 @@ class GroupMemoryStore:
     def has_memories(self, gid: int) -> bool:
         with closing(self.db.connect()) as conn:
             row = conn.execute(
-                "SELECT 1 FROM group_long_term_memories WHERE bot=? AND gid=? LIMIT 1",
-                (self.bot, int(gid)),
+                f"SELECT 1 FROM group_long_term_memories WHERE bot=? AND gid=? AND {_ACTIVE} LIMIT 1",
+                (self.bot, int(gid), self.clock()),
             ).fetchone()
             return row is not None
+
+    @staticmethod
+    def is_related(row, uid: int) -> bool:
+        # speakers_json intentionally includes bystanders for conservative erasure.
+        return any(uid in _unique_ints(json.loads(row[field + "_json"])) for field in _RELATIONS)
 
     def _public_row(self, row) -> dict:
         speakers = _unique_ints(json.loads(row["speakers_json"] or "[]"))
@@ -236,8 +282,24 @@ class GroupMemoryStore:
         keywords = redact_list(json.loads(row["keywords_json"] or "[]"), known_ids=known_ids, limit=_MAX_KEYWORDS, item_len=32)
         names = _safe_names(json.loads(row["speaker_names_json"] or "[]"), known_ids=known_ids, limit=6, item_len=40)
         cat = row["category"] if row["category"] in CATEGORY_SET else "discussion"
+        status = row["status"]
+        if status != "invalid" and row["expires_at"] is not None and row["expires_at"] <= self.clock():
+            status = "expired"
         return {
             "id": int(row["id"]),
+            "status": status,
+            "version": row["version"],
+            "pinned": bool(row["pinned"]),
+            "conflict": bool(row["conflict"]),
+            "conflict_note": "待核对，存在分歧" if row["conflict"] else "",
+            "parent_id": row["parent_id"],
+            "importance": row["importance"],
+            "confidence": row["confidence"],
+            "expires_at": row["expires_at"],
+            "confirmed_at": row["confirmed_at"],
+            "access_count": row["access_count"],
+            "last_accessed_at": row["last_accessed_at"],
+            "support_count": row["support_count"],
             "topic": topic,
             "category": cat,
             "category_label": CATEGORY_LABELS[cat],
@@ -281,102 +343,222 @@ class GroupMemoryStore:
                 cat = "discussion"
             keywords = redact_list(raw.get("keywords"), known_ids=known_ids, limit=_MAX_KEYWORDS, item_len=32)
             speaker_names = _safe_names(raw.get("speaker_names"), known_ids=known_ids, limit=_MAX_NAMES, item_len=40)
-            start_at = raw.get("start_at")
-            end_at = raw.get("end_at")
-            start_at = float(start_at) if isinstance(start_at, (int, float)) and not isinstance(start_at, bool) and start_at > 0 else now
-            end_at = float(end_at) if isinstance(end_at, (int, float)) and not isinstance(end_at, bool) and end_at > 0 else start_at
+            start_at = policy.number(raw.get("start_at"), now)
+            end_at = policy.number(raw.get("end_at"), start_at)
+            if not 0 < start_at < 253402214400:
+                start_at = now
+            if not 0 < end_at < 253402214400:
+                end_at = start_at
             if end_at < start_at:
                 start_at, end_at = end_at, start_at
 
-            # Merge into an existing exact-topic entry within the last 7 days.
-            recent_rows = conn.execute(
-                "SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND end_at>=? ORDER BY updated_at DESC",
-                (self.bot, gid, now - _MERGE_WINDOW_SECONDS),
-            ).fetchall()
-            t_key = topic.casefold()
-            existing = next((r for r in recent_rows if r["topic"].casefold() == t_key), None)
-            if existing is not None:
-                merged_speakers = _unique_ints(
-                    [*json.loads(existing["speakers_json"] or "[]"), *speakers],
-                    limit=None,
-                )
-                merged_known = self._base_known_ids(gid, merged_speakers)
-                merged_keywords = redact_list(
-                    [*json.loads(existing["keywords_json"] or "[]"), *keywords],
-                    known_ids=merged_known,
-                    limit=_MAX_KEYWORDS,
-                    item_len=32,
-                )
-                merged_names = _safe_names(
-                    [*json.loads(existing["speaker_names_json"] or "[]"), *speaker_names],
-                    known_ids=merged_known,
-                    limit=_MAX_NAMES,
-                    item_len=40,
-                )
-                old_summary = redact_privacy(existing["summary"], known_ids=merged_known, limit=_MAX_SUMMARY_LEN)
-                merged_summary = _merge_summaries(old_summary, summary, limit=_MAX_SUMMARY_LEN)
-                conn.execute(
-                    "UPDATE group_long_term_memories SET category=?,summary=?,keywords_json=?,speakers_json=?,"
-                    "speaker_names_json=?,start_at=?,end_at=?,updated_at=?,epoch=? WHERE id=? AND bot=? AND gid=?",
-                    (
-                        existing["category"] if cat == "discussion" and existing["category"] != "discussion" else cat,
-                        merged_summary,
-                        json.dumps(merged_keywords, ensure_ascii=False),
-                        json.dumps(merged_speakers),
-                        json.dumps(merged_names, ensure_ascii=False),
-                        min(float(existing["start_at"]), start_at),
-                        max(float(existing["end_at"]), end_at),
-                        now,
-                        int(epoch),
-                        int(existing["id"]),
-                        self.bot,
-                        gid,
-                    ),
-                )
+            source_set = set(speakers)
+            relations = {name: [uid for uid in _unique_ints(raw.get(name)) if uid in source_set and uid != self.bot]
+                         for name in _RELATIONS}
+            publisher = raw.get("publisher")
+            if type(publisher) is not int or publisher not in relations["evidence_speakers"]:
+                publisher = None
+            key = redact_privacy(raw.get("event_key"), known_ids=known_ids, limit=80)
+            correction = raw.get("correction") is True
+            joke = raw.get("joke") is True or policy.is_joke(summary)
+            if joke and cat != "meme":
+                continue
+
+            expiry = policy.number(raw.get("expires_at"), 0)
+            values = {
+                "category": cat, "topic": topic, "summary": summary, "event_key": key,
+                "keywords_json": json.dumps(keywords, ensure_ascii=False),
+                "speaker_names_json": json.dumps(speaker_names, ensure_ascii=False),
+                "speakers_json": json.dumps(speakers), "publisher": publisher,
+                **{field + "_json": json.dumps(ids) for field, ids in relations.items()},
+                "start_at": start_at, "end_at": end_at, "confirmed_at": min(now, end_at),
+                "updated_at": now, "epoch": int(epoch), "expires_at": expiry if expiry > 0 else None,
+                "confidence": policy.fraction(raw.get("confidence"), .75 if publisher else .55),
+                "importance": policy.fraction(raw.get("importance"), policy.IMPORTANCE[cat]),
+                "support_count": len(relations["evidence_speakers"]),
+            }
+            rows = conn.execute(
+                "SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND parent_id IS NULL "
+                "AND (end_at>=? OR ?) ORDER BY end_at DESC, id DESC",
+                (self.bot, gid, start_at - _MERGE_WINDOW_SECONDS, correction),
+            )
+            previous = next((r for r in rows if policy.same_event(
+                r, topic=topic, key=key, recent=abs(r["end_at"] - start_at) <= _MERGE_WINDOW_SECONDS,
+                correction=correction)), None)
+            disputed = raw.get("conflict") is True
+            if previous is None:
+                if disputed or correction and not publisher:
+                    values.update(status="pending", conflict=1)
+                self._insert(conn, gid, values)
+            elif previous["status"] == "invalid" or previous["end_at"] > end_at:
+                # A late batch must never resurrect a superseded or invalidated decision.
+                continue
+            elif previous["category"] != "meme" and cat == "meme":
+                continue
             else:
-                conn.execute(
-                    "INSERT INTO group_long_term_memories"
-                    "(bot,gid,topic,category,summary,keywords_json,speakers_json,speaker_names_json,"
-                    "start_at,end_at,created_at,updated_at,epoch) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        self.bot,
-                        gid,
-                        topic,
-                        cat,
-                        summary,
-                        json.dumps(keywords, ensure_ascii=False),
-                        json.dumps(speakers),
-                        json.dumps(speaker_names, ensure_ascii=False),
-                        start_at,
-                        end_at,
-                        now,
-                        now,
-                        int(epoch),
-                    ),
-                )
+                owner = getattr(self.settings, "owner_qq", 0)
+                authorized = publisher and publisher in (previous["publisher"], owner)
+                replace = correction and authorized and not (joke or disputed or cat == "meme")
+                conflict = (correction or disputed or previous["status"] == "pending" or
+                            policy.possible_conflict(previous["summary"], summary))
+                combined = _unique_ints([*json.loads(previous["speakers_json"]), *speakers])
+                values["speakers_json"] = json.dumps(combined)
+                known = self._base_known_ids(gid, combined)
+                values["summary"] = redact_privacy(summary, known_ids=known, limit=_MAX_SUMMARY_LEN)
+                values["event_key"] = previous["event_key"] or key
+                if replace:
+                    self._close_pending(conn, previous)
+                    values.update(status="active", conflict=0, publisher=previous["publisher"] or publisher)
+                    self._change(conn, previous, values)
+                elif conflict and previous["summary"] != summary:
+                    values.update(status="pending", conflict=1, parent_id=previous["id"])
+                    # Never mix disputed evidence into confirmed identity or text fields.
+                    self._change(conn, previous, {"conflict": 1, "speakers_json": values["speakers_json"]})
+                    pending = conn.execute(
+                        "SELECT * FROM group_long_term_memories WHERE parent_id=? AND status='pending' AND summary=?",
+                        (previous["id"], summary),
+                    ).fetchone()
+                    if pending:
+                        self._change(conn, pending, values)
+                    else:
+                        self._insert(conn, gid, values)
+                else:
+                    for field, ids in relations.items():
+                        column = field + "_json"
+                        values[column] = json.dumps(_unique_ints([*json.loads(previous[column]), *ids]))
+                    values.update(
+                        topic=previous["topic"], publisher=previous["publisher"],
+                        category=previous["category"] if cat == "discussion" else cat,
+                        start_at=min(previous["start_at"], start_at),
+                        summary=_merge_summaries(redact_privacy(previous["summary"], known_ids=known),
+                                                 values["summary"]),
+                        keywords_json=json.dumps(redact_list([*json.loads(previous["keywords_json"]), *keywords],
+                                               known_ids=known, limit=_MAX_KEYWORDS, item_len=32), ensure_ascii=False),
+                        speaker_names_json=json.dumps(_safe_names(
+                            [*json.loads(previous["speaker_names_json"]), *speaker_names], known_ids=known),
+                            ensure_ascii=False),
+                        expires_at=previous["expires_at"] or values["expires_at"],
+                        importance=max(previous["importance"], values["importance"]),
+                        support_count=len(json.loads(values["evidence_speakers_json"])),
+                    )
+                    self._change(conn, previous, values)
             saved += 1
 
-        self._enforce_cap(gid, conn)
-        if saved > 0:
+        evicted = self._enforce_cap(gid, conn)
+        if saved or evicted:
             self._bump_revision(gid, conn)
         return saved
 
-    def _enforce_cap(self, gid: int, conn) -> None:
-        cap = self.max_items
-        total = conn.execute(
-            "SELECT COUNT(*) FROM group_long_term_memories WHERE bot=? AND gid=?",
-            (self.bot, gid),
-        ).fetchone()[0]
-        if total <= cap:
+    def _insert(self, conn, gid, values):
+        data = {"bot": self.bot, "gid": gid, "created_at": self.clock(), **values}
+        conn.execute(
+            f"INSERT INTO group_long_term_memories ({','.join(data)}) VALUES({','.join('?' for _ in data)})",
+            tuple(data.values()),
+        )
+
+    def _change(self, conn, row, values):
+        """Snapshot the public version before any change that invalidates its derived index."""
+        conn.execute(
+            "INSERT INTO group_long_term_versions(bot,gid,item_id,version,snapshot) VALUES(?,?,?,?,?)",
+            (self.bot, row["gid"], row["id"], row["version"], json.dumps(self._public_row(row), ensure_ascii=False)),
+        )
+        data = {**values, "updated_at": self.clock(), "version": row["version"] + 1}
+        assignments = ",".join(f"{column}=?" for column in data)
+        conn.execute(f"UPDATE group_long_term_memories SET {assignments} WHERE bot=? AND gid=? AND id=?",
+                     (*data.values(), self.bot, row["gid"], row["id"]))
+
+    def _close_pending(self, conn, row):
+        conn.execute("DELETE FROM group_long_term_memories WHERE bot=? AND gid=? AND parent_id=?",
+                     (self.bot, row["gid"], row["id"]))
+
+    def _lookup(self, conn, gid, item_id):
+        return conn.execute("SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND id=?",
+                            (self.bot, gid, item_id)).fetchone()
+
+    def _refresh_conflict(self, conn, row):
+        if row["parent_id"] is None:
             return
-        excess = total - cap
-        victims = conn.execute(
-            "SELECT id FROM group_long_term_memories WHERE bot=? AND gid=? "
-            "ORDER BY CASE WHEN category='discussion' THEN 0 ELSE 1 END, updated_at ASC, id ASC LIMIT ?",
-            (self.bot, gid, excess),
-        ).fetchall()
+        parent = self._lookup(conn, row["gid"], row["parent_id"])
+        pending = conn.execute(
+            "SELECT 1 FROM group_long_term_memories WHERE parent_id=? AND status='pending' LIMIT 1",
+            (row["parent_id"],),
+        ).fetchone()
+        if parent and not pending and parent["conflict"] and parent["status"] == "active":
+            self._change(conn, parent, {"conflict": 0})
+
+    def history(self, gid: int, item_id: int) -> list[dict]:
+        """Newest first, including current state. Never expose raw identity or evidence."""
+        with closing(self.db.connect()) as conn:
+            row = self._lookup(conn, gid, item_id)
+            if not row:
+                return []
+            snapshots = conn.execute(
+                "SELECT snapshot FROM group_long_term_versions WHERE bot=? AND gid=? AND item_id=? ORDER BY version DESC",
+                (self.bot, gid, item_id),
+            )
+            return [self._public_row(row), *(json.loads(s[0]) for s in snapshots)]
+
+    def manage_item(self, gid: int, item_id: int, action: str, *, expected_version: int | None = None) -> bool:
+        if action not in ("confirm", "invalidate", "pin", "unpin"):
+            raise ValueError("未知的长期记忆操作")
+        with self.db.transaction() as conn:
+            row = self._lookup(conn, gid, item_id)
+            if not row:
+                return False
+            if expected_version is not None:
+                if type(expected_version) is not int or row["version"] != expected_version:
+                    return False
+                access = conn.execute("SELECT value FROM state WHERE namespace='access' AND key='groups'").fetchone()
+                allowed = json.loads(access[0]) if access else getattr(self.settings, "group_ids", [])
+                if gid not in (allowed or []):
+                    return False
+            if action in ("pin", "unpin"):
+                self._change(conn, row, {"pinned": int(action == "pin")})
+            elif action == "invalidate":
+                self._close_pending(conn, row)
+                self._change(conn, row, {"status": "invalid", "conflict": 0})
+                self._refresh_conflict(conn, row)
+            else:
+                values = {"status": "active", "conflict": 0, "confidence": 1., "confirmed_at": self.clock()}
+                if row["expires_at"] and row["expires_at"] <= self.clock():
+                    values["expires_at"] = None
+                if row["parent_id"]:
+                    # Accept the reviewed alternative on the stable original id.
+                    parent = self._lookup(conn, gid, row["parent_id"])
+                    values.update({key: row[key] for key in (
+                        "topic", "category", "summary", "keywords_json", "speaker_names_json",
+                        "evidence_speakers_json", "subjects_json", "direct_participants_json",
+                        "start_at", "end_at", "importance", "support_count",
+                    )})
+                    values["expires_at"] = row["expires_at"] if (row["expires_at"] or 0) > self.clock() else None
+                    row = parent
+                self._close_pending(conn, row)
+                self._change(conn, row, values)
+            self._bump_revision(gid, conn)
+            return True
+
+    def _enforce_cap(self, gid: int, conn) -> int:
+        rows = conn.execute("SELECT * FROM group_long_term_memories WHERE bot=? AND gid=?",
+                            (self.bot, gid)).fetchall()
+        excess = len(rows) - self.max_items
+        if excess <= 0:
+            return 0
+        now = self.clock()
+        pinned = {r["parent_id"] for r in rows if r["pinned"]}
+        victims = sorted((r for r in rows if not r["pinned"] and r["id"] not in pinned),
+                         key=lambda r: policy.retention(r, now))
+        removed = 0
         for row in victims:
-            conn.execute("DELETE FROM group_long_term_memories WHERE id=? AND bot=? AND gid=?", (row[0], self.bot, gid))
+            if removed >= excess:
+                break
+            count = conn.execute("SELECT COUNT(*) FROM group_long_term_memories WHERE parent_id=?",
+                                 (row["id"],)).fetchone()[0]
+            cur = conn.execute("DELETE FROM group_long_term_memories WHERE id=? AND bot=? AND gid=?",
+                               (row["id"], self.bot, gid))
+            if cur.rowcount:
+                removed += 1 + count
+                self._refresh_conflict(conn, row)
+        return removed
 
     def search(
         self,
@@ -386,6 +568,7 @@ class GroupMemoryStore:
         days: int | None = None,
         category: str | None = None,
         limit: int = 5,
+        record_access: bool = True,
     ) -> list[dict]:
         gid = int(gid)
         q = _clean_text(query, 120)
@@ -396,8 +579,8 @@ class GroupMemoryStore:
         if cat and cat not in CATEGORY_SET:
             cat = ""
         now = self.clock()
-        sql = "SELECT * FROM group_long_term_memories WHERE bot=? AND gid=?"
-        params: list = [self.bot, gid]
+        sql = f"SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND {_ACTIVE}"
+        params: list = [self.bot, gid, now]
         if days is not None:
             safe_days = max(1, min(365, int(days)))
             sql += " AND end_at>=?"
@@ -450,18 +633,34 @@ class GroupMemoryStore:
             scored.append((final_score, pub))
 
         scored.sort(key=lambda item: (-item[0], -item[1]["end_at"], -item[1]["id"]))
-        return [
-            {
-                "id": item["id"],
-                "topic": item["topic"],
-                "category": item["category"],
-                "category_label": item["category_label"],
-                "time_range": item["time_range"],
-                "summary": item["summary"],
-                "participants": item["participants"],
-            }
-            for _, item in scored[:limit]
-        ]
+        selected = [item for _, item in scored[:limit]]
+        if record_access and selected:
+            self.record_access(gid, [(item["id"], item["version"]) for item in selected])
+        return [self._search_result(item) for item in selected]
+
+    @staticmethod
+    def _search_result(pub: dict) -> dict:
+        return {k: pub[k] for k in ("id", "topic", "category", "category_label", "time_range", "summary",
+                                     "participants", "conflict", "conflict_note")}
+
+    def record_access(self, gid: int, item_ids, *, conn=None) -> None:
+        """Count a delivered item at most once and ignore stale versions."""
+        if conn is None:
+            with self.db.transaction() as tx:
+                return self.record_access(gid, item_ids, conn=tx)
+        now = self.clock()
+        seen = set()
+        for item in item_ids:
+            item_id, version = item if isinstance(item, (list, tuple)) else (item, None)
+            if item_id in seen:
+                continue
+            changed = conn.execute(
+                "UPDATE group_long_term_memories SET access_count=access_count+1,last_accessed_at=? "
+                f"WHERE bot=? AND gid=? AND id=? AND {_ACTIVE} AND (? IS NULL OR version=?)",
+                (now, self.bot, int(gid), item_id, now, version, version),
+            )
+            if changed.rowcount:
+                seen.add(item_id)
 
     def source_counts(self, gid: int) -> Counter[int]:
         """Count distinct shared entries per source member, never by display name."""
@@ -509,11 +708,13 @@ class GroupMemoryStore:
     def delete_item(self, gid: int, item_id: int) -> bool:
         gid, item_id = int(gid), int(item_id)
         with self.db.transaction() as conn:
+            row = self._lookup(conn, gid, item_id)
             cur = conn.execute(
                 "DELETE FROM group_long_term_memories WHERE bot=? AND gid=? AND id=?",
                 (self.bot, gid, item_id),
             )
             if cur.rowcount > 0:
+                self._refresh_conflict(conn, row)
                 self._bump_revision(gid, conn)
                 return True
             return False

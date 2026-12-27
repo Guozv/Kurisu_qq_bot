@@ -294,31 +294,82 @@ def test_reasoning_dashboard_browser(env, width, monkeypatch, tmp_path):
             route.fulfill(status=r.status_code, body=r.content, headers=dict(r.headers))
 
         page.route("**/*", respond)
-        page.goto(ORIGIN + "/#global/reasoning")
+        page.goto(ORIGIN + "/#global/reasoning/review")
         page.locator("#password").fill(PASSWORD)
         page.locator("#login-form button").click()
-        page.evaluate("window.location.hash='#global/reasoning'")
+        playwright.expect(page.get_by_text("小样本评测", exact=True)).to_be_visible()
         page.get_by_role("button", name="主人私聊", exact=True).click()
         page.get_by_label("推理模式").select_option("fixed")
         page.get_by_label("固定推理档位").select_option("xhigh")
         page.get_by_role("button", name="保存推理设置").click()
         playwright.expect(page.get_by_text("推理策略已保存。", exact=True)).to_be_visible()
         assert env.db.get_state(NS, "800:private:900")["fixed"] == "xhigh"
-        page.get_by_role("button", name="人工盲标").click()
+        from services.admin_web import reasoning
+        from scripts.replay_reasoning import publish
+
+        with track(env.s, env.db, ConversationScope(800, "private", 900)) as turn:
+            turn.choose(
+                env.s, env.db, "你好", images=False, previous=False, replying_to_bot=False, reminder=False
+            )
+            turn.completed = True
+
+        review = page.get_by_role("button", name="分类评测与纠错")
+        review.click()
         pw = playwright.expect
-        pw(page.get_by_text("已标注 0 / 200", exact=True)).to_be_visible()
+        pw(page.get_by_text("已保存 0 条人工标注", exact=True)).to_be_visible()
+        pw(page.get_by_role("button", name="导出 labels.json")).to_have_count(0)
+        pw(page.get_by_text("第 1 条", exact=False)).to_be_hidden()
+        page.get_by_role("button", name="应当深度思考").click()
+        pw(page.get_by_text("闲聊 → 求问 1 次", exact=True)).to_be_visible()
+        page.get_by_role("button", name="这是操作指令").click()
+        pw(page.get_by_text("闲聊 → 操作 1 次", exact=True)).to_be_visible()
+        pw(page.get_by_role("button", name="普通闲聊即可")).to_have_count(0)
+        review.click()
+        pw(page.get_by_text("已保存的纠正（1）", exact=True)).to_be_visible()
+        page.get_by_role("button", name="撤销纠正", exact=True).click()
+        pw(page.get_by_text("已保存的纠正（0）", exact=True)).to_be_visible()
+        page.get_by_text("查看标注与备用题库（可选）", exact=True).click()
         page.get_by_role("button", name="操作", exact=True).click()
-        pw(page.get_by_text("已标注 1 / 200", exact=True)).to_be_visible()
+        pw(page.get_by_text("已保存 1 条人工标注", exact=True)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
-        page.get_by_role("button", name="重新加载进度").click()
+        page.get_by_role("button", name="下一条", exact=True).click()
         pw(page.get_by_text("第 2 条", exact=False)).to_be_visible()
         page.get_by_role("button", name="上一条", exact=True).click()
+        page.get_by_role("button", name="重新加载进度").click()
         pw(page.get_by_role("button", name="操作", exact=True)).to_have_attribute("aria-pressed", "true")
+        version, key, items = reasoning._blind_set(env.s)
+        with page.expect_download() as download:
+            page.get_by_role("button", name="导出 labels.json").click()
+        assert json.loads(download.value.path().read_text()) == {items[0][0]: "operation"}
         page.get_by_role("button", name="撤销本条", exact=True).click()
-        pw(page.get_by_text("已标注 0 / 200", exact=True)).to_be_visible()
-        # A one-row test deck exercises the download without 200 browser clicks.
-        from services.admin_web import reasoning
+        pw(page.get_by_text("已保存 0 条人工标注", exact=True)).to_be_visible()
 
+        # A saved partial report is independent of the unlabelled deck and daily corrections.
+        expected = {items[0][0]: "operation", items[1][0]: "casual", items[2][0]: "question"}
+        decisions = {
+            items[n][0]: dict(predicted=prediction, route=route, ms=ms, reason="回放说明 <b>文本</b>")
+            for n, (prediction, route, ms) in enumerate(
+                [("question", "tool", 120), ("failed", "failed", 300), ("skipped", "skipped", None)]
+            )
+        }
+        env.db.set_state(reasoning._REVIEW_NS, key, {"revision": 5, "choices": expected})
+        publish(env.s, env.db, version, 5, decisions, model="example-model", at=12345678)
+        review.click()
+        pw(page.get_by_text("已保存 3 条人工标注", exact=True)).to_be_visible()
+        pw(page.get_by_text("失败 1 条 · 跳过 1 条", exact=False)).to_be_visible()
+        pw(page.get_by_text("求问召回率", exact=True)).to_be_visible()
+        page.get_by_text("查看误判与未完成项（3）", exact=True).click()
+        pw(page.get_by_text("你的标注「操作」 · 回放结果「求问」", exact=True)).to_be_visible()
+        pw(page.get_by_text("回放说明 <b>文本</b>", exact=True)).to_have_count(3)
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        page.get_by_text("查看标注与备用题库（可选）", exact=True).click()
+        page.get_by_role("button", name="下一条已标", exact=True).click()
+        pw(page.get_by_role("button", name="闲聊", exact=True)).to_have_attribute("aria-pressed", "true")
+        page.get_by_role("button", name="操作", exact=True).click()
+        pw(page.get_by_text("当前标注尚无对应的模型回放结果。", exact=True)).to_be_visible()
+        pw(page.get_by_text("求问召回率", exact=True)).to_have_count(0)
+
+        # A one-row test deck still exercises the complete download.
         deck = tmp_path / "fixture.tsv"
         deck.write_text(
             "scope\tcontext\tlabel\ttext\nprivate\tplain\tquestion\t人造标签样例\n", encoding="utf8"
@@ -331,8 +382,20 @@ def test_reasoning_dashboard_browser(env, width, monkeypatch, tmp_path):
             page.get_by_role("button", name="导出 labels.json").click()
         assert download.value.suggested_filename == "labels.json"
         assert json.loads(download.value.path().read_text()) == {"1": "casual"}
+        with track(env.s, env.db, ConversationScope(800, "group", 101)) as turn:
+            turn.choose(
+                env.s, env.db, "你好", images=False, previous=False, replying_to_bot=False, reminder=True
+            )
+            turn.completed = True
         page.evaluate("window.location.hash='#group/101/reasoning'")
-        playwright.expect(page.get_by_label("推理模式")).to_have_value("smart")
+        pw(page.get_by_label("推理模式")).to_have_value("smart")
+        page.get_by_text("查看最近分类与纠正记录", exact=True).click()
+        page.get_by_role("button", name="普通闲聊即可").click()
+        pw(page.get_by_text("群 101 · 操作 → 闲聊", exact=True)).to_be_visible()
+        page.evaluate("window.location.hash='#global/reasoning/review'")
+        pw(page.get_by_text("操作 → 闲聊 1 次", exact=True)).to_be_visible()
+        page.get_by_role("button", name="撤销纠正", exact=True).click()
+        pw(page.get_by_text("已保存的纠正（0）", exact=True)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
         assert not errors
         browser.close()
@@ -496,7 +559,8 @@ async def test_blind_review_is_owner_bound_persistent_and_does_not_seed_labels(e
         headers = await login(c)
         info = (await c.get(path + "items")).json()
         assert info["done"] == 0 and len(info["items"]) == 200
-        assert set(info) == {"version", "revision", "done", "items"}
+        assert set(info) == {"version", "revision", "done", "items", "report"}
+        assert info["report"] is None
         assert all(
             set(r) == {"scope", "text", "context", "choice"} and r["choice"] is None for r in info["items"]
         )

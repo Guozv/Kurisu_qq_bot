@@ -22,6 +22,13 @@ CREATE TABLE IF NOT EXISTS gpt_tier_turns (
  requests INTEGER NOT NULL, attempts TEXT NOT NULL, correction TEXT
 );
 CREATE INDEX IF NOT EXISTS gpt_tier_scope ON gpt_tier_turns(bot,scope,at);
+-- Independent of the seven-day transport sample. Never store a prompt or model response here.
+CREATE TABLE IF NOT EXISTS gpt_tier_corrections (
+ bot INTEGER NOT NULL, owner INTEGER NOT NULL, scope TEXT NOT NULL, id INTEGER NOT NULL,
+ at REAL NOT NULL, automatic INTEGER NOT NULL, intent TEXT NOT NULL, correction TEXT NOT NULL,
+ route TEXT NOT NULL, effort TEXT NOT NULL, PRIMARY KEY(bot,owner,scope,id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS gpt_corrections_time ON gpt_tier_corrections(bot,owner,at DESC,id DESC);
 """
 DEEP_NAME = "request_deep_reasoning"
 DEEP_TOOL = {

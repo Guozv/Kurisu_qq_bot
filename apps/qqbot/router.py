@@ -215,6 +215,7 @@ class Router:
                 scope_key = f"{self.settings.bot_qq}:group:{group}"
                 conn.execute("DELETE FROM state WHERE namespace=? AND key=?", (TIER_NS, scope_key))
                 conn.execute("DELETE FROM gpt_tier_turns WHERE bot=? AND scope=?", (self.settings.bot_qq, scope_key))
+                conn.execute("DELETE FROM gpt_tier_corrections WHERE bot=? AND scope=?", (self.settings.bot_qq, scope_key))
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=?", (f"{self.settings.bot_qq}:group:{group}",))
                 conn.execute("DELETE FROM chat_progress WHERE bot=? AND scope=?", (self.settings.bot_qq, f"{self.settings.bot_qq}:group:{group}"))
                 conn.execute("DELETE FROM state WHERE namespace='chat_controls' AND key=?", (f"{self.settings.bot_qq}:group:{group}",))

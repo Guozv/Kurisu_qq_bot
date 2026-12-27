@@ -344,15 +344,15 @@ def feedback(app, req):
             category, choice, target = "depth", "deep", str(turn)
         else:
             category, choice = "reply", style
-            existing = c.execute(
-                """SELECT 1 FROM private_memories WHERE scope=? AND project=0 AND kind='procedure'
-                AND status='active' AND text=?""",
-                (app.memory.scope, LABELS[style]),
-            ).fetchone()
-            if existing:
-                return "私人记忆中已保留这条偏好。"
-            identifier = app.memory._record(c, "create", kind="procedure", text=LABELS[style])
-            target = f"{identifier}:1"
+            identifier = app.memory._record(
+                c, "create", kind="procedure", text=LABELS[style], insert_only=True
+            )
+            if identifier is None:
+                return "私人记忆中已保留相同偏好或候选，本次未改动。"
+            version = c.execute(
+                "SELECT version FROM private_memories WHERE scope=? AND id=?", (app.memory.scope, identifier)
+            ).fetchone()[0]
+            target = f"{identifier}:{version}"
         c.execute(
             "INSERT INTO agent_feedback(bot,owner,at,category,choice,target,nonce,removed) VALUES(?,?,?,?,?,?,?,?)",
             (*_scope(s), time.time(), category, choice, target, nonce, int(revert)),

@@ -231,3 +231,30 @@ def test_manual_memory_forget_retires_feedback_entry(env, agent):
     agent.memory.record("forget", item=memory["id"], version=memory["version"])
     with closing(env.db.connect()) as c:
         assert not quality.dashboard(c, env.s)["votes"]
+
+
+@pytest.mark.parametrize(
+    "origin,text",
+    [
+        ("owner", quality.LABELS["concise"]),
+        ("owner", "回答简短, 保留必要细节"),
+        ("auto", "回答简短，保留必要细节！"),
+    ],
+)
+async def test_style_feedback_must_not_adopt_an_existing_preference(agent, env, origin, text):
+    with env.db.transaction() as c:
+        agent.memory._save(c, 0, "procedure", text, origin)
+    before = query(env, "SELECT * FROM private_memories")
+    assert len(before) == 1
+    await agent.execute(q("以后回答短一点", 81))
+    await agent.execute(q("撤销上一条反馈", 82))
+    assert query(env, "SELECT * FROM private_memories") == before
+    assert not query(env, "SELECT * FROM agent_feedback")
+
+
+async def test_same_style_two_messages_create_only_one_undo_target(agent, env):
+    assert "已记录" in await agent.execute(q("以后回答短一点", 91))
+    assert "已保留" in await agent.execute(q("以后回答简短一点", 92))
+    assert len(query(env, "SELECT * FROM agent_feedback")) == 1
+    assert "已撤销" in await agent.execute(q("撤销上一条反馈", 93))
+    assert not query(env, "SELECT * FROM private_memories")

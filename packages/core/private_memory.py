@@ -378,7 +378,9 @@ class PrivateMemory:
             ).rowcount
         )
 
-    def _save(self, c, pid, kind, text, origin, *, source=None, evidence="", ambiguous=False):
+    def _save(
+        self, c, pid, kind, text, origin, *, source=None, evidence="", ambiguous=False, insert_only=False
+    ):
         if kind not in KINDS or origin not in {"owner", "auto", "report"}:
             raise ProfileError("记忆分类无效。")
         pid = self._project(c, pid)
@@ -400,6 +402,10 @@ class PrivateMemory:
                 "ORDER BY origin='owner' DESC LIMIT 1",
                 (self.scope, pid, kind, fingerprint, now),
             ).fetchone()
+        # A reversible feedback action must not adopt or promote a pre-existing
+        # record, even if it differs only by normalization or punctuation.
+        if item and insert_only:
+            return None
         desired = "pending" if ambiguous else ("candidate" if origin == "auto" else "active")
         if item:
             identifier = item["id"]
@@ -484,6 +490,7 @@ class PrivateMemory:
         project=None,
         confirmed=False,
         source=None,
+        insert_only=False,
     ):
         cfg = self._options(c)
         if action == "clear":
@@ -495,7 +502,7 @@ class PrivateMemory:
         if action == "create":
             if not cfg["memory"]:
                 raise ProfileError("私人记忆已暂停。")
-            return self._save(c, project or 0, kind, text, "owner", source=source)
+            return self._save(c, project or 0, kind, text, "owner", source=source, insert_only=insert_only)
         row = c.execute(
             "SELECT * FROM private_memories WHERE scope=? AND id=?", (self.scope, number(item))
         ).fetchone()

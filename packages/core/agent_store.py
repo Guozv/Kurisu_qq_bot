@@ -1,0 +1,557 @@
+"""Owner-only durable jobs. A task version authorizes one exact definition."""
+
+from __future__ import annotations
+import json
+import secrets
+import re
+import time
+from contextlib import closing
+from datetime import datetime, timedelta
+from packages.core.agent_metrics import ZONE
+from packages.core.private_hybrid import clean
+from packages.core.link_intent import normalize_link_url
+from packages.core.search_evidence import network_forbidden
+
+
+def offline(text):
+    return network_forbidden(text) or bool(
+        re.search(
+            r"(?:别|不要|禁止|不允许|无需|不许|不能|请勿|不得|不可)\s*(?:上网|联网|搜索|访问外网)", text
+        )
+    )
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_jobs(
+ id TEXT PRIMARY KEY, bot INTEGER NOT NULL, owner INTEGER NOT NULL, kind TEXT NOT NULL,
+ title TEXT NOT NULL, spec TEXT NOT NULL, project_id INTEGER NOT NULL,
+ memory_epoch INTEGER NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+ created REAL NOT NULL, updated REAL NOT NULL, next_at REAL NOT NULL,
+ run INTEGER NOT NULL DEFAULT 1, lease TEXT DEFAULT '', until_at REAL DEFAULT 0,
+ attempts INTEGER DEFAULT 0, tools INTEGER DEFAULT 0, replans INTEGER DEFAULT 0,
+ elapsed REAL DEFAULT 0, started REAL DEFAULT 0, baseline TEXT DEFAULT '',
+ reason TEXT DEFAULT '', notified INTEGER DEFAULT 0, resume_state TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS agent_due ON agent_jobs(bot,owner,state,next_at);
+CREATE TABLE IF NOT EXISTS agent_steps(
+ job TEXT,version INTEGER,run INTEGER,step TEXT,at REAL,result TEXT,
+ PRIMARY KEY(job,version,run,step));
+CREATE TABLE IF NOT EXISTS agent_commands(
+ bot INTEGER,owner INTEGER,mid TEXT,task TEXT,receipt TEXT,created REAL,
+ PRIMARY KEY(bot,owner,mid));
+CREATE TABLE IF NOT EXISTS agent_reports(
+ id TEXT PRIMARY KEY,bot INTEGER,owner INTEGER,job TEXT,version INTEGER,run INTEGER,
+ created REAL,title TEXT,summary TEXT,body TEXT,sources TEXT,source_key TEXT,project_id INTEGER,
+ remembered INTEGER DEFAULT 0,UNIQUE(job,version,run));
+"""
+REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$")
+KINDS = {"research", "read", "watch", "github", "schedule"}
+LABELS = {
+    "queued": "已排队",
+    "running": "执行中",
+    "paused": "已暂停",
+    "done": "已完成",
+    "failed": "执行失败",
+    "cancelled": "已取消",
+    "awaiting": "待确认",
+}
+
+
+def packed(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def next_time(spec, now, *, initial=False):
+    date = datetime.fromtimestamp(now, ZONE)
+    if spec.get("daily"):
+        h, m = map(int, spec["daily"].split(":"))
+        target = date.replace(hour=h, minute=m, second=0, microsecond=0)
+        return (target if target > date else target + timedelta(days=1)).timestamp()
+    if not initial and spec["minutes"]:
+        return now + spec["minutes"] * 60
+    return now
+
+
+def definition(s, data):
+    keys = {
+        "title",
+        "kind",
+        "url",
+        "additional",
+        "repo",
+        "event",
+        "path",
+        "keyword",
+        "daily",
+        "minutes",
+        "query",
+        "project_id",
+    }
+    if not isinstance(data, dict) or set(data) - keys:
+        raise ValueError("任务字段无效")
+
+    def field(k, n=180):
+        v = data.get(k, "")
+        if not isinstance(v, str) or len(v) > n or (v.strip() and not clean(v, s, limit=n, for_model=True)):
+            raise ValueError("内容过长或含私密信息，请移除凭据后重试。")
+        return v.strip()
+
+    kind = field("kind", 15)
+    title = field("title", 800)
+    if kind not in KINDS or not title:
+        raise ValueError("请提供任务类型和明确目标。")
+    if offline(title) or offline(field("query", 300)):
+        raise ValueError("任务要求禁止联网，无法创建公开检索任务。")
+    recurring = kind in {"watch", "github", "schedule"}
+    minutes = data.get("minutes", 0)
+    daily = field("daily", 5)
+    if type(minutes) is not int or (minutes != 0 and not 5 <= minutes <= 43200):
+        raise ValueError("检查间隔应为 5 到 43200 分钟。")
+    if daily and (minutes or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", daily)):
+        raise ValueError("请指定单一北京时间，例如 08:30。")
+    if not recurring and (minutes or daily):
+        raise ValueError("请使用定时任务设置重复执行。")
+    if recurring and not daily and not minutes:
+        minutes = 30
+    url = field("url", 2048)
+    if url:
+        try:
+            url = normalize_link_url(url)
+        except ValueError:
+            raise ValueError("只支持不带私人凭据的公开网址。") from None
+    other = data.get("additional", [])
+    if not isinstance(other, list) or len(other) > 4 or (other and kind != "read"):
+        raise ValueError("一次最多整理五份原文，仅限单次阅读任务。")
+    additional = []
+    for address in other:
+        if (
+            not isinstance(address, str)
+            or len(address) > 2048
+            or not clean(address, s, limit=2048, for_model=True)
+        ):
+            raise ValueError("请检查附加来源网址。")
+        value = normalize_link_url(address)
+        if value != url and value not in additional:
+            additional.append(value)
+    repo = field("repo", 200)
+    event = field("event", 25) or "release"
+    path = field("path", 300)
+    query = field("query", 300)
+    if re.search(r"(?i)群号|微信号?|QQ号|手机号|邮箱|身份证|住址|联系人|@|(?:\d[ ().-]*){7,}", query):
+        raise ValueError("请移除公开检索词中的私人联系方式。")
+    if kind == "github":
+        if url or query:
+            raise ValueError("GitHub 监控只接受仓库目标。")
+        if (
+            not REPO.fullmatch(repo)
+            or ".." in repo
+            or event not in {"release", "tag", "file", "breaking", "major", "keyword"}
+        ):
+            raise ValueError("请确认 GitHub 公开仓库和监控类型。")
+        if event == "file" and (not path or path.startswith("/") or ".." in path.split("/")):
+            raise ValueError("请提供仓库内文件路径。")
+        if event == "keyword" and not field("keyword", 80):
+            raise ValueError("请提供关键词。")
+    elif repo or path or (url and query):
+        raise ValueError("请只指定一种来源，网址或公开搜索词。")
+    elif kind == "read" and not url:
+        raise ValueError("阅读任务需要网址。")
+    elif not url and not query:
+        raise ValueError("请提供可公开搜索的关键词或网址。")
+    return {
+        "title": title,
+        "kind": kind,
+        "minutes": minutes,
+        "daily": daily,
+        "url": url,
+        "additional": additional,
+        "repo": repo,
+        "event": event,
+        "path": path,
+        "keyword": field("keyword", 80),
+        "query": query,
+    }
+
+
+def describe(spec):
+    if not spec["daily"] and not spec["minutes"]:
+        return "单次 · " + "、".join([spec["url"] or spec["query"], *spec.get("additional", [])])
+    interval = spec["daily"] and "每天 " + spec["daily"] + "（北京时间）" or f"每 {spec['minutes']} 分钟"
+    target = spec["repo"] if spec["kind"] == "github" else (spec["url"] or spec["query"])
+    extra = " ".join(filter(None, [spec["event"] if spec["repo"] else "", spec["path"], spec["keyword"]]))
+    return f"{interval} · {target} {extra}".strip()
+
+
+class Stale(Exception):
+    pass
+
+
+class JobStore:
+    def __init__(self, settings, db, *, clock=time.time):
+        self.s, self.db, self.clock = settings, db, clock
+        self.scope = (settings.bot_qq, settings.owner_qq)
+        if not all(self.scope) or self.scope[0] == self.scope[1]:
+            raise ValueError("需配置独立的机器人和主人账号。")
+        db.execute_script(SCHEMA)
+
+    def _job(self, c, identifier):
+        row = c.execute(
+            "SELECT * FROM agent_jobs WHERE bot=? AND owner=? AND id=?", (*self.scope, identifier)
+        ).fetchone()
+        if not row:
+            raise ValueError("任务不存在。")
+        return dict(row)
+
+    def get(self, identifier):
+        with closing(self.db.connect()) as c:
+            return self._job(c, identifier)
+
+    def receipt(self, mid):
+        if not mid:
+            return None
+        with closing(self.db.connect()) as c:
+            row = c.execute(
+                "SELECT receipt FROM agent_commands WHERE bot=? AND owner=? AND mid=?",
+                (*self.scope, str(mid)),
+            ).fetchone()
+            return row[0] if row else None
+
+    def create(self, params, *, epoch, mid, project=0):
+        spec = definition(self.s, params)
+        if not mid or type(project) is not int or project < 0:
+            raise ValueError("请明确项目或重新发送委托。")
+        now = self.clock()
+        identifier = secrets.token_hex(5)
+        state = "awaiting" if spec["minutes"] or spec["daily"] else "queued"
+        text = f"任务 #{identifier} · {spec['title'][:110]}"
+        if state == "awaiting":
+            text += f"\n{describe(spec)}\n回复「确认任务 {identifier} 1」后启动。"
+        else:
+            text += "\n已加入后台队列，完成后通知你。"
+        with self.db.transaction() as c:
+            if previous := self.receipt(mid):
+                return previous
+            c.execute(
+                "INSERT INTO agent_jobs(id,bot,owner,kind,title,spec,project_id,memory_epoch,state,created,updated,next_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    identifier,
+                    *self.scope,
+                    spec["kind"],
+                    spec["title"],
+                    packed(spec),
+                    project,
+                    epoch,
+                    state,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            c.execute(
+                "INSERT INTO agent_commands VALUES(?,?,?,?,?,?)",
+                (*self.scope, str(mid), identifier, text, now),
+            )
+        return text
+
+    def control(self, identifier, action, version, *, mid=None, changes=None):
+        now = self.clock()
+        with self.db.transaction() as c:
+            if mid and (prev := self.receipt(mid)):
+                return prev
+            job = self._job(c, identifier)
+            if type(version) is not int or version != job["version"]:
+                raise ValueError("任务已更新，请重新查看当前规则。")
+            state = job["state"]
+            spec = json.loads(job["spec"])
+            reset = False
+            due = now
+            if action == "approve" and state == "awaiting":
+                if now - job["updated"] > 86400:
+                    raise ValueError("审批已过期，请重新编辑规则。")
+                dest = "queued"
+                due = next_time(spec, now, initial=True)
+            elif action == "pause" and state in ("queued", "running"):
+                dest = "paused"
+            elif action == "resume" and state == "paused":
+                dest = "queued"
+            elif action == "cancel" and state in {"queued", "running", "paused", "awaiting", "failed"}:
+                dest = "cancelled"
+            elif action == "retry" and state == "failed":
+                dest = "queued"
+                reset = True
+            elif (
+                action == "edit"
+                and state not in {"done", "cancelled"}
+                and isinstance(changes, dict)
+                and changes
+            ):
+                if set(changes) - {
+                    "title",
+                    "minutes",
+                    "daily",
+                    "keyword",
+                    "query",
+                    "url",
+                    "additional",
+                    "repo",
+                    "path",
+                    "event",
+                }:
+                    raise ValueError("不支持修改该字段。")
+                spec = definition(self.s, {**spec, **changes})
+                dest = "awaiting"
+                reset = True
+            else:
+                raise ValueError("当前状态不支持此操作。")
+            version += 1
+            elapsed = job["elapsed"] + max(0, now - job["started"]) if state == "running" else job["elapsed"]
+            if reset or dest == "cancelled":
+                c.execute("DELETE FROM agent_steps WHERE job=?", (identifier,))
+            else:
+                c.execute(
+                    "UPDATE agent_steps SET version=? WHERE job=? AND version=? AND run=?",
+                    (version, identifier, version - 1, job["run"]),
+                )
+            c.execute(
+                """UPDATE agent_jobs SET version=?,state=?,updated=?,next_at=?,lease='',until_at=0,
+                         title=?,spec=?,attempts=0,elapsed=?,started=0,tools=?,replans=?,baseline=?,reason=''
+                         WHERE id=?""",
+                (
+                    version,
+                    dest,
+                    now,
+                    due,
+                    spec["title"],
+                    packed(spec),
+                    0 if reset else elapsed,
+                    0 if reset else job["tools"],
+                    0 if reset else job["replans"],
+                    "" if reset else job["baseline"],
+                    identifier,
+                ),
+            )
+            text = f"任务 #{identifier} {LABELS[dest]}。"
+            if dest == "awaiting":
+                text += f"\n{describe(spec)}\n回复「确认任务 {identifier} {version}」后启动。"
+            if mid:
+                c.execute(
+                    "INSERT INTO agent_commands VALUES(?,?,?,?,?,?)",
+                    (*self.scope, str(mid), identifier, text, now),
+                )
+            return text
+
+    def claim(self):
+        now = self.clock()
+        with closing(self.db.connect()) as c:
+            if not c.execute(
+                "SELECT 1 FROM agent_jobs WHERE bot=? AND owner=? AND ((state='queued' AND next_at<=?) OR (state='running' AND until_at<=?)) LIMIT 1",
+                (*self.scope, now, now),
+            ).fetchone():
+                return
+        with self.db.transaction() as c:
+            row = c.execute(
+                """SELECT id FROM agent_jobs WHERE bot=? AND owner=? AND ((state='queued' AND next_at<=?)
+                OR (state='running' AND until_at<=?)) ORDER BY CASE
+                  WHEN next_at<=? THEN -1 WHEN kind='research' THEN 0 WHEN kind='read' THEN 1 ELSE 2 END,
+                  next_at,created,id LIMIT 1""",
+                (*self.scope, now, now, now - 300),
+            ).fetchone()
+            if not row:
+                return
+            job = self._job(c, row[0])
+            token = secrets.token_hex(16)
+            if job["state"] == "running":
+                job["elapsed"] += max(0, min(job["until_at"], now) - job["started"])
+            c.execute(
+                "UPDATE agent_jobs SET lease=?,until_at=?,updated=?,started=?,state='running',elapsed=? WHERE id=?",
+                (token, now + 90, now, now, job["elapsed"], job["id"]),
+            )
+            return self._job(c, job["id"])
+
+    def current(self, job, conn=None):
+        if conn is None:
+            with closing(self.db.connect()) as c:
+                return self.current(job, c)
+        return bool(
+            conn.execute(
+                """SELECT 1 FROM agent_jobs WHERE bot=? AND owner=? AND id=? AND version=?
+            AND lease=? AND state='running' AND until_at>?""",
+                (*self.scope, job["id"], job["version"], job["lease"], self.clock()),
+            ).fetchone()
+        )
+
+    def require(self, job, c):
+        if not self.current(job, c):
+            raise Stale
+
+    def renew(self, job):
+        now = self.clock()
+        with self.db.transaction() as c:
+            self.require(job, c)
+            c.execute("UPDATE agent_jobs SET until_at=? WHERE id=?", (now + 90, job["id"]))
+            if not job["notified"] and now - job["started"] + job["elapsed"] >= 600:
+                count = c.execute(
+                    "SELECT count(*) FROM agent_steps WHERE job=? AND version=? AND run=?",
+                    (job["id"], job["version"], job["run"]),
+                ).fetchone()[0]
+                if count:
+                    self.db.enqueue(
+                        f"agentprogress:{job['id']}:{job['version']}:{job['run']}",
+                        "private",
+                        self.scope[1],
+                        f"任务 #{job['id']} 已完成 {count} 步，正在继续核对资料。",
+                        now + 300,
+                        c,
+                    )
+                    c.execute("UPDATE agent_jobs SET notified=1 WHERE id=?", (job["id"],))
+                    job["notified"] = 1
+
+    def step(self, job, key):
+        with closing(self.db.connect()) as c:
+            self.require(job, c)
+            row = c.execute(
+                "SELECT result FROM agent_steps WHERE job=? AND version=? AND run=? AND step=?",
+                (job["id"], job["version"], job["run"], key),
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def start_step(self, job, *, replan=False):
+        with self.db.transaction() as c:
+            self.require(job, c)
+            if not c.execute(
+                """UPDATE agent_jobs SET tools=tools+1,replans=replans+? WHERE id=? AND tools<20
+                AND replans+?<=3""",
+                (int(replan), job["id"], int(replan)),
+            ).rowcount:
+                raise ValueError("已达到任务执行上限")
+
+    def checkpoint(self, job, key, result):
+        with self.db.transaction() as c:
+            self.require(job, c)
+            c.execute(
+                "INSERT OR IGNORE INTO agent_steps VALUES(?,?,?,?,?,?)",
+                (job["id"], job["version"], job["run"], key, self.clock(), packed(result)),
+            )
+
+    def finish(self, job, report=None, *, baseline=None, reason="", budget=False):
+        from packages.core.personal_delivery import queue_report
+
+        now = self.clock()
+        spec = json.loads(job["spec"])
+        elapsed = job["elapsed"] + now - job["started"]
+        repeated = bool(spec["daily"] or spec["minutes"])
+        retry = bool(
+            reason and job["attempts"] < 2 and elapsed < 1800 and job["tools"] < 20 and reason != "invalid"
+        )
+        with self.db.transaction() as c:
+            self.require(job, c)
+            key = f"{job['id']}:{job['version']}:{job['run']}"
+            if reason == "run_limit":
+                c.execute(
+                    """UPDATE agent_jobs SET state='paused',lease='',until_at=0,
+                          elapsed=?,updated=?,reason=? WHERE id=?""",
+                    (elapsed, now, reason, job["id"]),
+                )
+                return
+            if budget or retry:
+                wait = next_time({"daily": "00:00"}, now) if budget else now + 60 * (1 + job["attempts"])
+                c.execute(
+                    """UPDATE agent_jobs SET state='queued',lease='',until_at=0,elapsed=?,attempts=attempts+?,
+                          next_at=?,updated=?,reason=? WHERE id=?""",
+                    (elapsed, int(not budget), wait, now, reason, job["id"]),
+                )
+                return
+            if report:
+                rid = secrets.token_hex(10)
+                c.execute(
+                    """INSERT INTO agent_reports(id,bot,owner,job,version,run,created,title,summary,body,sources,source_key,project_id)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        rid,
+                        *self.scope,
+                        job["id"],
+                        job["version"],
+                        job["run"],
+                        now,
+                        job["title"],
+                        report["summary"],
+                        report["body"],
+                        packed(report["sources"]),
+                        key,
+                        job["project_id"],
+                    ),
+                )
+                queue_report(
+                    self.s,
+                    self.db,
+                    c,
+                    key=key,
+                    title=job["title"][:80],
+                    summary=report["summary"],
+                    body=report["body"],
+                    job_id=job["id"],
+                    version=job["version"],
+                    link=f"管理网页 → 个人助手 → 研究报告 #{rid}",
+                )
+            elif reason and (
+                not repeated
+                or not c.execute(
+                    "SELECT 1 FROM outbox WHERE dedupe_key LIKE ? AND created_at>?",
+                    (f"agentfailure:{job['id']}:{job['version']}:%", now - 86400),
+                ).fetchone()
+            ):
+                self.db.enqueue(
+                    "agentfailure:" + key,
+                    "private",
+                    self.scope[1],
+                    f"任务 #{job['id']} 未完成，{reason_text(reason)}。请在任务中心查看。",
+                    now + 86400,
+                    c,
+                )
+            dest = "queued" if repeated else ("failed" if reason else "done")
+            c.execute(
+                """UPDATE agent_jobs SET state=?,lease='',until_at=0,run=run+1,next_at=?,updated=?,
+                tools=0,attempts=0,replans=0,notified=0,elapsed=0,reason=?,baseline=? WHERE id=?""",
+                (
+                    dest,
+                    next_time(spec, now),
+                    now,
+                    reason,
+                    job["baseline"] if baseline is None or reason else baseline,
+                    job["id"],
+                ),
+            )
+
+
+def reason_text(reason):
+    return {
+        "budget": "已达到后台请求上限",
+        "run_limit": "已达单任务 GPT 请求上限，请调整限额后恢复",
+        "timeout": "执行超时",
+        "invalid": "请检查任务参数或内容格式",
+        "service": "模型或数据源暂不可用",
+        "source": "未能核验公开来源",
+    }.get(reason, "请重试或检查数据源")
+
+
+def allowed_notice(settings, db, row):
+    if row["target_kind"] != "private" or row["target_id"] != settings.owner_qq:
+        return False
+    try:
+        kind, task, version, run = row["dedupe_key"].split(":")
+        with closing(db.connect()) as c:
+            job = c.execute(
+                "SELECT state,version,run,reason FROM agent_jobs WHERE id=? AND bot=? AND owner=?",
+                (task, settings.bot_qq, settings.owner_qq),
+            ).fetchone()
+            if not job or int(version) != job["version"]:
+                return False
+            if kind == "agentprogress":
+                return job["state"] == "running" and job["run"] == int(run)
+            return (
+                kind == "agentfailure"
+                and job["state"] in {"queued", "failed"}
+                and bool(job["reason"])
+                and job["run"] == int(run) + 1
+            )
+    except (ValueError, TypeError):
+        return False

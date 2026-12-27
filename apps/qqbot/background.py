@@ -18,7 +18,12 @@ async def run_plugin_task(app, plugin, task):
         error = None
         if enabled or task.run_when_disabled:
             try:
-                await task.callback(app)
+                agent = getattr(app, "personal", None)
+                if agent and plugin.name in {"cs", "tibo"}:
+                    with agent.metrics.track("monitor"):
+                        await task.callback(app)
+                else:
+                    await task.callback(app)
                 if enabled:
                     status = "ok"
             except Exception as exc:

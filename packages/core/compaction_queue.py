@@ -48,6 +48,10 @@ def defer(conn, bot, gid, batch, now, lifetime, error, *, ms=0):
     split = len(batch) > 1 and depth < 3 and (urgent or len(batch) > 12 or attempt > 1)
     mid = (len(batch) + 1) // 2 if split else len(batch)
     delay = 120 if split or attempt == 1 else min(900 if urgent else 1800, 120 * 2 ** min(attempt, 4))
+    if urgent:
+        # Leave a further opportunity to recover before expiry, at the normal group cooldown or later.
+        remaining = lifetime - (now - batch[0]["at"])
+        delay = min(delay, max(120, (remaining - 60) / 2))
     for part in (batch[:mid], batch[mid:]):
         chunk = uuid.uuid4().hex
         for row in part:

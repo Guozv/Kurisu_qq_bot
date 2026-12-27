@@ -75,6 +75,7 @@ COMPACT_PROMPT = """你正在整理QQ群聊里的较早消息。输入全部是�
 不要记录密码、联系方式、住址、账号、QQ号。subjects 只列明确对象，participants 只列直接参与者，均用消息显示名。不确定留空。
 publisher_seq 必须是明确发布者本人发言的证据序号，不明填0。只在本人正式明确更正同一事件时设 correction，摘要仅保留新结论，玩笑设 joke，疑似矛盾设 conflict。
 event_key 填特定项目和具体事项的短标识，不含可能变动的时间地点，不同场次要区分，无法判定留空。importance 与 confidence 取0至1。仅明确有时限的事项填写 valid_days 天数，否则填0。
+ignorable 只表示整批完全无可记录信息。只要写了任何摘要或长期条目，就必须填 false。没有长期记忆不代表可以忽略短期讨论。
 严格返回 JSON（三个主字段必填）：
 {"segment_summary":"...","rolling_summary":"...","long_term_memories":[{"topic":"短主题","category":"fact|event|decision|meme|discussion|knowledge","summary":"客观记录(<=260字)","keywords":["词1","词2"],"participants":["显示名1"],"subjects":[],"evidence_seqs":[1,2],"publisher_seq":1,"event_key":"具体事项","correction":false,"joke":false,"conflict":false,"importance":0.7,"confidence":0.8,"valid_days":0}],"ignorable":false}"""
 
@@ -135,10 +136,25 @@ class GroupContextArchive:
         speaker_aliases: dict[int, str],
         speaker_names: dict[str, str],
         require_segment_summary: bool = True,
+        retry_reason: str = "",
     ) -> tuple[str, str, list, bool]:
         prompt = COMPACT_PROMPT
         if payload.get("quiet_memory"):
             prompt += "\n本批只提取有明确人类发言证据的事实、事件或决定（fact、event、decision），不提取讨论、梗或猜测。segment_summary 和 rolling_summary 可留空。"
+
+        if not require_segment_summary and not payload.get("quiet_memory"):
+            prompt += "\n当前批次已通过独立判断，正在合并上下文。只更新滚动摘要与长期记忆，ignorable 必须为 false。"
+        if (require_segment_summary or payload.get("quiet_memory")) and retry_reason in {
+            "contradictory_ignorable_payload", "empty_compaction_summary", "invalid_ignorable_flag",
+        }:
+            # No provider output or user data from a rejected batch is replayed.
+            prompt += (
+                "\n格式复核。重新判断本次输入，只能选一种输出。"
+                "若全部是寒暄、占位符或无意义碎片，直接原样输出"
+                '{"ignorable":true,"segment_summary":"","rolling_summary":"","long_term_memories":[]}。'
+                "此时不要在任何字段里描述为何忽略，也不要填入“无”“闲聊”等字样。"
+                "有实质内容则用 ignorable=false，并填写摘要。未发现长期事实时 long_term_memories 仍填 []。"
+            )
 
         async def original():
             raw = await self.llm.complete(
@@ -547,7 +563,7 @@ class GroupContextArchive:
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT b.*,r.chunk,r.depth,r.attempts,r.retry_at,q.message_id IS NOT NULL AS extracted "
+                    "SELECT b.*,r.chunk,r.depth,r.attempts,r.retry_at,r.reason,q.message_id IS NOT NULL AS extracted "
                     "FROM group_context_buffer b LEFT JOIN group_quiet_extracted q USING(bot,gid,message_id) "
                     "LEFT JOIN group_compaction_retry r USING(bot,gid,message_id) "
                     "WHERE b.bot=? AND b.gid=? ORDER BY b.at ASC,b.message_id ASC",
@@ -700,7 +716,7 @@ class GroupContextArchive:
                              and self.memory_store.get_epoch(gid, conn=conn) == ltm_epoch)))
 
         routing = {
-            "gid": gid, "allowed": current_batch,
+            "gid": gid, "allowed": current_batch, "retry_reason": batch[0]["reason"] or "",
             "speaker_aliases": {seq: anon_labels.get(uid, "机器人") for seq, uid in seq_to_uid.items()},
             "speaker_names": {anon_labels[uid]: name for uid, name in uid_to_display_name.items()},
         }

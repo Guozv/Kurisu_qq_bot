@@ -5,6 +5,7 @@ import pytest
 from contextlib import closing
 from packages.core import chat_runtime
 from apps.qqbot.router import Router
+
 env = base.env
 
 
@@ -130,3 +131,30 @@ async def test_delete_before_revoke(env):
     router.set_group_access(101, False)
     router.set_group_access(101, True)
     assert env.archive.status(101)["buffered_count"] == 0
+
+
+async def test_urgent_retry_repairs_contradiction_without_replaying_bad_text(env):
+    add(env, 100, 1, "需要复核", age=24 * 3600 - 620)
+    add(env, 101, 40, "留在窗口", age=60)
+    invalid = json.dumps(
+        dict(ignorable=True, segment_summary="旧模型不应回放", rolling_summary="", long_term_memories=[])
+    )
+    env.llm.complete.side_effect = [
+        invalid,
+        invalid,
+        json.dumps(dict(ignorable=True, segment_summary="", rolling_summary="", long_term_memories=[])),
+    ]
+    await env.archive.tick()
+    assert env.archive.status(101)["error"] == "contradictory_ignorable_payload"
+    env.now[0] += 125
+    await env.archive.tick()
+    assert env.archive.status(101)["buffered_count"] == 41
+    request = env.llm.complete.await_args.args[0]
+    assert "格式复核" in request[0]["content"] and "旧模型不应回放" not in str(request)
+    (retry_at,) = db_values(env, "SELECT retry_at FROM group_compaction_retry")[0]
+    assert env.now[0] + 120 <= retry_at <= env.now[0] + 250
+    env.now[0] = retry_at + 1
+    await env.archive.tick()
+    assert env.archive.status(101)["buffered_count"] == 40
+    assert env.archive.get_summary(101) == ""
+    assert not db_values(env, "SELECT * FROM group_compaction_retry")

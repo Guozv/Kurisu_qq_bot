@@ -5,7 +5,10 @@ import logging
 from nonebot.adapters.onebot.v11.exception import ActionFailed
 
 from packages.core.message_images import _message_id
-from packages.core.napcat import SendRejected, SendUncertain
+from apps.qqbot.help import parse_help
+from packages.core.qq_commands import split_command
+from packages.core.napcat import SendRejected, SendUncertain, rejected_forward
+from packages.core.personal_delivery import excerpt, nodes
 from packages.core.outbound_media import outbound_plan, rejected_image_fallback
 
 logger = logging.getLogger(__name__)
@@ -20,8 +23,25 @@ def _failure(exc):
 
 async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None, quote_reply: bool = True, after_text=None, schedule=None):
     parts = outbound_plan(answer)
-    allow_after_text = bool(after_text and parts and all(p.body and not p.media and all(s.type=="text" for s in p.message) for p in parts))
-    report = log.begin(scope, req, parts, metrics)
+    forward = vars(send).get("forward") if hasattr(send, "__dict__") else None
+    article = ""
+    # A command response can contain literal syntax, IDs, or links needed for the next action.
+    # One-shot #gpt answers, like other prepared chat turns, have a history confirmation hook.
+    question = getattr(req, "text", "")
+    if (callable(forward) and isinstance(answer, str) and len(answer) > 800
+            and (on_confirm is not None or (not split_command(question)[0] and parse_help(question) is None))
+            and all(
+                p.body and not p.media and all(s.type == "text" for s in p.message) for p in parts)):
+        article = "".join(p.message.extract_plain_text() for p in parts)
+        pieces = nodes(article)
+        if len(pieces) > 49:
+            pieces = nodes(article, size=3400)
+        if len(pieces) <= 49:
+            parts = outbound_plan(excerpt(article) + "\n\n完整内容见下一条。")
+        else:
+            article = ""
+    allow_after_text = bool(not article and after_text and parts and all(p.body and not p.media and all(s.type=="text" for s in p.message) for p in parts))
+    report = log.begin(scope, req, [*parts, *parts] if article else parts, metrics)
     if report is None:
         return  # Another handler already claimed the same incoming message.
     quoted = False
@@ -79,6 +99,8 @@ async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, 
                     report.state = "sent"
                 # Retain an acknowledged prefix even if the next part is interrupted.
                 log.record(report)
+        if article and report.parts_sent == 1:
+            await _article(log, scope, article, pieces, forward, send, permitted, report)
         if not schedule and allow_after_text and report.state == "sent" and permitted():
             await _sticker(after_text, report, send, permitted, lambda: True)
     finally:
@@ -100,6 +122,50 @@ async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, 
             return report
         report.decoration = schedule(deliver)
     return report
+
+
+async def _article(log, scope, article, pieces, forward, send, permitted, report):
+    # Only an acknowledged detail replaces the brief in history. An explicit
+    # rejection can safely fall back to literal text, a lost receipt cannot.
+    target = "user_id" if scope.kind == "private" else "group_id"
+    payload = [{"type": "node", "data": {"name": "Kurisu", "uin": str(scope.bot_id),
+                                          "content": [{"type": "text", "data": {"text": item}}]}}
+               for item in ["Kurisu · 完整回复", *pieces]]
+    if not permitted():
+        report.state, report.error = "failed", "AccessRevoked"
+        return
+    try:
+        try:
+            async with asyncio.timeout(30):
+                ack = await forward("send_"+scope.kind+"_forward_msg", **{target: scope.target_id}, messages=payload)
+        except (ActionFailed, SendRejected) as exc:
+            if isinstance(exc, ActionFailed) and not rejected_forward(exc.info):
+                raise SendUncertain("Unconfirmed article receipt") from None
+            fallback = outbound_plan(article)
+            report.total = report.parts_total = 1 + len(fallback)
+            for part in fallback:
+                if not permitted():
+                    report.state, report.error = "failed", "AccessRevoked"
+                    return
+                async with asyncio.timeout(30):
+                    ack = await send(part.message, reply_message=False, at_sender=False)
+                mid = _message_id(ack.get("message_id")) if isinstance(ack, dict) else None
+                if not mid:
+                    raise SendUncertain("Missing article receipt") from None
+                report.receipts.append(mid)
+                report.parts_sent += 1
+                log.record(report)
+        else:
+            mid = _message_id(ack.get("message_id")) if isinstance(ack, dict) else None
+            if not mid:
+                raise SendUncertain("Missing article receipt")
+            report.receipts.append(mid)
+            report.parts_sent += 1
+        report.state, report.text = "sent", article
+    except (Exception, asyncio.CancelledError) as exc:
+        report.state, report.error = _failure(exc), type(exc).__name__
+        if isinstance(exc, asyncio.CancelledError):
+            raise
 
 
 async def _sticker(after_text, report, send, permitted, current):

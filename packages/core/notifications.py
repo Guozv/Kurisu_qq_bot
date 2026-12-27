@@ -4,7 +4,7 @@ import re
 import time
 from contextlib import closing
 
-from packages.core import ai_daily_delivery
+from packages.core import ai_daily_delivery, personal_delivery
 from packages.core.bilibili import BILI_STAGING, BiliError, BiliJobs
 from packages.core.cs_screenshots import original_cs_package
 from packages.core.napcat import SendRejected, SendUncertain, TempSessionUnavailable
@@ -42,6 +42,7 @@ class Dispatcher:
         self.hustrun = HustStore(settings, db)
         self.rate_lock = asyncio.Lock()
         self.next_send = 0
+        db.execute_script(personal_delivery.SCHEMA)
         with db.transaction() as conn:
             self._recover_sending(conn)
 
@@ -57,6 +58,12 @@ class Dispatcher:
 
     def permitted(self, row):
         feature = row["dedupe_key"].split(":", 1)[0]
+        if feature in {"agentprogress", "agentfailure"}:
+            from packages.core.agent_store import allowed_notice
+            return (self.db.get_state("features", "personal_agent", True)
+                    and allowed_notice(self.settings, self.db, row))
+        if feature == "personal":
+            return personal_delivery.allowed(self.settings, self.db, row)
         if feature == "geminimail":
             from packages.core.gemini_mail import allowed
             return allowed(self.settings,self.db,row)
@@ -76,6 +83,17 @@ class Dispatcher:
             return False
         return row["target_kind"] != "group" or self.blacklist.notification_allowed(row["dedupe_key"], row["target_id"])
 
+    def _expire(self, conn, now):
+        expired = conn.execute(
+            "SELECT body FROM outbox WHERE status='pending' AND expires_at<=? "
+            "AND dedupe_key LIKE 'personal:%:brief'", (now,)
+        ).fetchall()
+        conn.execute("UPDATE outbox SET status='expired' WHERE status='pending' AND expires_at<=?", (now,))
+        if expired:
+            from packages.core.personal_briefing import recover_reminders
+            for row in expired:
+                recover_reminders(self.settings,self.db,conn,row)
+
     async def tick(self):
         if self.media_task and self.media_task.done():
             await self.media_task
@@ -92,7 +110,7 @@ class Dispatcher:
         condition = (" AND message_format='text' AND NOT (target_kind='group' AND dedupe_key LIKE 'steam:%')"
                      if self.media_task else "")
         with self.db.transaction() as conn:
-            conn.execute("UPDATE outbox SET status='expired' WHERE status='pending' AND expires_at<=?", (now,))
+            self._expire(conn, now)
             has_sendable = conn.execute(
                 "SELECT 1 FROM outbox WHERE status='pending' AND next_attempt<=?" + condition + " LIMIT 1",
                 (now,),
@@ -103,8 +121,11 @@ class Dispatcher:
             return "waiting_for_qq_login"
         now = time.time()
         with self.db.transaction() as conn:
-            conn.execute("UPDATE outbox SET status='expired' WHERE status='pending' AND expires_at<=?", (now,))
-            row = conn.execute("SELECT * FROM outbox WHERE status='pending' AND next_attempt<=?" + condition + " ORDER BY id LIMIT 1", (now,)).fetchone()
+            self._expire(conn, now)
+            row = conn.execute("SELECT * FROM outbox WHERE status='pending' AND next_attempt<=?" + condition +
+                               " ORDER BY CASE WHEN dedupe_key LIKE 'ddl:%' OR (dedupe_key LIKE 'personal:%:brief' "
+                               "AND EXISTS (SELECT 1 FROM personal_packages p WHERE p.token=outbox.body AND p.kind IN ('ddl','briefing'))) "
+                               "THEN 0 ELSE 1 END,id LIMIT 1", (now,)).fetchone()
             if not row:
                 return "media_uploading" if self.media_task else "ok"
             if not self.permitted(row):
@@ -115,7 +136,7 @@ class Dispatcher:
             conn.execute("UPDATE outbox SET status='sending',attempts=attempts+1,last_error=? WHERE id=?",
                          (BILI_STAGING if staging else None, row["id"]))
         if row["message_format"] in MEDIA_FORMATS or (
-            row["message_format"] == "forward" and row["dedupe_key"].startswith("aidaily:")
+            row["message_format"] == "forward" and row["dedupe_key"].startswith(("aidaily:", "personal:"))
         ):
             self.media_task = asyncio.create_task(self._send(dict(row)))
             return "media_uploading"
@@ -212,11 +233,20 @@ class Dispatcher:
                     return
                 if current["expires_at"] is not None and current["expires_at"] <= time.time():
                     conn.execute("UPDATE outbox SET status='expired' WHERE id=?", (row["id"],))
+                    if feature=="personal" and row["dedupe_key"].endswith(":brief"):
+                        from packages.core.personal_briefing import recover_reminders
+                        recover_reminders(self.settings,self.db,conn,row)
                     return
                 if not self.permitted(row):
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
-            if poster:
+            if feature == "personal":
+                message_id = await personal_delivery.transmit(self.settings, self.db, self.client, row)
+                if message_id is None:
+                    with self.db.transaction() as conn:
+                        conn.execute("UPDATE outbox SET status='cancelled' WHERE id=? AND status='sending'", (row["id"],))
+                    return
+            elif poster:
                 import base64
                 raw,poster_text = prepared
                 segments = [{'type':'image','data':{'file':'base64://'+base64.b64encode(raw).decode()}}]
@@ -295,6 +325,15 @@ class Dispatcher:
             status, next_attempt = "uncertain", 0
         except SendRejected as exc:
             attempts = row["attempts"] + 1
+            if feature == "personal" and row["message_format"] == "forward":
+                with self.db.transaction() as conn:
+                    pkg = personal_delivery.lookup(conn, self.settings, row)
+                    if pkg and pkg["link"] and conn.execute(
+                        "UPDATE outbox SET status='failed',last_error='forward_rejected' WHERE id=? AND status='sending'",
+                        (row["id"],)
+                    ).rowcount:
+                        personal_delivery.fallback(self.db, conn, row)
+                        return
             status = "failed" if attempts >= 3 else "pending"
             error = "temp_session_unavailable" if isinstance(exc, TempSessionUnavailable) else "onebot_rejected"
             next_attempt = time.time() + 30 * 2 ** attempts
@@ -317,6 +356,12 @@ class Dispatcher:
         with self.db.transaction() as conn:
             updated = conn.execute("UPDATE outbox SET status=?,last_error=?,next_attempt=? WHERE id=? AND status='sending'",
                                    (status, error, next_attempt, row["id"]))
+            if updated.rowcount and feature == "personal":
+                if status == "sent":
+                    personal_delivery.acknowledged(self.db,conn,row,message_id)
+                elif status == "failed" and row["dedupe_key"].endswith(":brief"):
+                    from packages.core.personal_briefing import recover_reminders
+                    recover_reminders(self.settings,self.db,conn,row)
             if status == "sent" and updated.rowcount and feature == ai_daily_delivery.FEATURE:
                 ai_daily_delivery.acknowledged(self.settings, self.db, conn, row, message_id)
             if status == "sent" and updated.rowcount and caption:

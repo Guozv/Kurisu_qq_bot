@@ -34,6 +34,19 @@ def _inline(content):
     return "base64://" + base64.b64encode(content).decode("ascii")
 
 
+def rejected_forward(data):
+    """Only definite failures *before* sending are safe to replace with plain text."""
+    if (not isinstance(data, dict) or data.get("status") != "failed"
+            or data.get("retcode") not in (1400, 1404)):
+        return False
+    codes = {v.partition(":")[0] for k in ("message", "wording")
+             if isinstance(v := data.get(k), str) and v.startswith("NERONET_")}
+    return len(codes) == 1 and codes.pop() in {
+        "NERONET_ACTION_DISABLED", "NERONET_ACTION_FORBIDDEN",
+        "NERONET_ACTION_UNSUPPORTED", "NERONET_MEDIA_TOO_LARGE",
+    }
+
+
 class SendRejected(RuntimeError):
     pass
 
@@ -140,6 +153,8 @@ class NapCatClient:
             if media:
                 details = " ".join(value for key in ("message", "wording")
                                    if isinstance(data, dict) and isinstance(value := data.get(key), str))
+                if action == "send_private_forward_msg" and rejected_forward(data):
+                    raise SendRejected("Private forward rejected before execution")
                 if (bili_source and isinstance(data, dict) and data.get("status") == "failed"
                         and type(data.get("retcode")) is int and data["retcode"] != 0):
                     reasons = {"NERONET_DOWNLOAD_REFUSED": "source_refused", "NERONET_LOCAL_FILE_REFUSED": "source_refused",
@@ -238,6 +253,16 @@ class NapCatClient:
             raise
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             raise SendUncertain("Missing forward acknowledgement") from None
+
+    async def send_mail_forward(self, owner, title, nodes, images):
+        """Only locally decoded mail assets. Text is always a literal segment."""
+        if owner != self.settings.owner_qq or not images or len(images) + len(nodes) > 49:
+            raise ValueError("Invalid mail forward")
+        messages = self._forward_messages(title, nodes or [title], "Kurisu")[:1+len(nodes)]
+        for data in images:
+            messages.append({"type":"node","data":{"name":"Kurisu", "uin":str(self.settings.bot_qq),
+                             "content":[{"type":"image","data":{"file":"base64://"+data}}]}})
+        return await self._media_call("send_private_forward_msg", {"user_id":owner,"messages":messages}, timeout=60)
 
     async def send_group_forward(self, group_id, title, nodes):
         if not isinstance(group_id, int) or isinstance(group_id, bool) or group_id <= 0:

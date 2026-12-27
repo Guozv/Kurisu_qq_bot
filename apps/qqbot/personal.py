@@ -11,6 +11,8 @@ from packages.core.agent_research import Research, decode_object
 from packages.core.agent_store import JobStore, LABELS, Stale
 from packages.core.private_hybrid import clean, owner
 from packages.core.private_memory import PrivateMemory
+from packages.core.agent_dialogue import Dialogue, TASKS
+from packages.core.agent_schedule import cadence
 from packages.core.personal_tools import CONTROL, CURRENT, proposal
 from packages.core.personal_delivery import delivery_token, install
 from packages.core.mail_queue import MailQueue, can_process
@@ -29,6 +31,7 @@ class PersonalAgent:
         self.metrics = Metrics(s, db)
         self.store = JobStore(s, db)
         self.memory = PrivateMemory(s, db, router.turns.semantic, router.hybrid, router.llm)
+        self.dialogue = Dialogue(self)
         self.mail = MailQueue(s, db)
         install(s, db)
 
@@ -38,7 +41,12 @@ class PersonalAgent:
         )
 
     def valid(self, req):
-        return owner(self.settings, req) and self.enabled() and self.memory.valid(req.personal)
+        return (
+            owner(self.settings, req)
+            and self.enabled()
+            and self.memory.valid(req.personal)
+            and self.dialogue.valid(req.personal)
+        )
 
     def project_available(self, pid):
         if not pid:
@@ -77,6 +85,8 @@ class PersonalAgent:
                 changes = None
                 if act == "补充":
                     changes = {"title": job["title"] + "\n" + arg}
+                    if job["kind"] in {"github", "watch", "schedule"}:
+                        changes.update(cadence(arg))
                 action = {
                     "确认": "approve",
                     "继续": "resume",
@@ -86,7 +96,7 @@ class PersonalAgent:
                     "补充": "edit",
                 }[act]
                 return self.store.control(tid, action, job["version"], mid=mid, changes=changes)
-            if text in {"查看任务", "我的任务", "任务进度", "后台任务"}:
+            if TASKS.fullmatch(text):
                 with closing(self.db.connect()) as c:
                     rows = c.execute(
                         "SELECT id,title,state FROM agent_jobs WHERE bot=? AND owner=? ORDER BY updated DESC LIMIT 8",
@@ -99,6 +109,9 @@ class PersonalAgent:
             memory = await self.memory.handle(req)
             if memory is not None:
                 return memory
+            action = self.dialogue.actions(req, mid)
+            if action is not None:
+                return action
             if spec := proposal(text):
                 project = self.memory.project_id(req)
                 if project is None:
@@ -116,8 +129,12 @@ class PersonalAgent:
             return None
         response = await self.execute(req)
         if response is not None:
+            from packages.core.reasoning_turn import mark_operation
+
+            mark_operation()
             return response
         req.personal = await self.memory.prepare(req)
+        self.dialogue.enrich(req)
         CURRENT.set(req)
         return None
 
@@ -127,6 +144,11 @@ class PersonalAgent:
             with self.metrics.track("direct" if req.addressed or req.kind == "private" else "auto"):
                 with span("turn"):
                     result = await self.router.handle(req, send=send)
+                if getattr(result, "state", None) == "sent" and self.enabled():
+                    try:
+                        self.dialogue.confirm(req, result)
+                    except Exception as exc:
+                        log.warning("Skipped private receipt (%s)", type(exc).__name__)
                 if (
                     getattr(result, "state", None) == "sent"
                     and CURRENT.get() is req
@@ -298,6 +320,7 @@ class PersonalAgent:
     async def clean_old(self):
         with self.db.transaction() as c:
             now = time.time()
+            self.dialogue.purge(c)
             c.execute(
                 "DELETE FROM agent_samples WHERE bot=? AND owner=? AND at<?",
                 (*self.store.scope, now - 30 * 86400),

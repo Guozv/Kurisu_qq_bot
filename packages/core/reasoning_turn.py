@@ -81,6 +81,21 @@ _DIRECTED = re.compile(
 )
 
 
+def scope_action(scope, text):
+    return scope.kind == "private" and bool(
+        re.match(
+            r"^(?:请|帮我|替我|给我|麻烦|详细|认真|深入|直接|一下|\s)*(?:优化代码|修改代码|重构代码|生成文件|导出报表|更新任务)",
+            text,
+        )
+    )
+
+
+def mark_operation():
+    turn = _active.get()
+    if turn is not None and turn.scope.kind == "private":
+        turn.operation()
+
+
 def shortcut(text, *, images=False, previous=False, automatic=False, replying_to_bot=False):
     """Return only a positive shortcut. Everything else starts in the ordinary tier."""
     body = text.strip()[:6000]
@@ -131,6 +146,14 @@ class ReasoningTurn:
     requests: int = 0
     authorize: object = None
 
+    def operation(self):
+        """Intent describes the action, independently of the selected reasoning tier."""
+        self.intent = "operation"
+        if not self.route:
+            self.route = "local"
+            self.requested = "local"
+        self.completed = True
+
     def choose(self, settings, db, text, *, images, previous, replying_to_bot, reminder):
         self.completed = False
         if self.route:
@@ -141,7 +164,7 @@ class ReasoningTurn:
         if reminder:
             self.intent = "operation"
         elif match:
-            self.intent = "question"
+            self.intent = "operation" if scope_action(self.scope, text) else "question"
             self.confirmed.set()
         mode = self.config["mode"]
         if mode == "original":
@@ -150,7 +173,7 @@ class ReasoningTurn:
         elif mode == "fixed":
             self.requested = self.config["fixed"]
             self.route = "fixed"
-        elif self.intent == "question":
+        elif match and not reminder:
             self.requested = self.config["deep"]
             self.route = match
         else:

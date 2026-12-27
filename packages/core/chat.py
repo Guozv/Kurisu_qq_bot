@@ -210,6 +210,7 @@ class ChatService:
                 return False
             with self.db.transaction() as conn:
                 conn.execute("DELETE FROM conversations WHERE scope=?", (scope.key,))
+                conn.execute("DELETE FROM state WHERE namespace='agent_working_turns' AND key=?", (scope.key,))
                 if scope.kind == "group":
                     self.interactions.reset(scope.target_id, conn=conn)
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=?", (scope.key,))
@@ -972,6 +973,9 @@ class ChatService:
             row = conn.execute("SELECT * FROM conversations WHERE scope=?", (scope.key,)).fetchone()
             summary = row["summary"] if row else ""
             history = json.loads(row["messages"]) if row else []
+            if scope.kind == "private" and assistant_message.get("agent_private") and not user_message.get("ddl_private"):
+                # Version-scoped context has a separate 24h lifetime and forget policy.
+                return warning
             history += [user_message, assistant_message]
             updated = time.time()
             # Save first. A slow or interrupted summary can be retried on a later turn.

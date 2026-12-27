@@ -4,7 +4,7 @@ window.KurisuReasoning = (() => {
   const levels = [['low','Low'],['medium','Medium'],['high','High'],['xhigh','XHigh'],['max','Max']];
   const modes = [['smart','智能分级'],['original','原有模式'],['fixed','固定档位']];
   const labels = {question:'求问', casual:'闲聊', operation:'操作'};
-  const routes = {ordinary:'普通档回答',tool:'模型申请升档',explicit:'明确分析',image:'图片分析',
+  const routes = {local:'本地操作',ordinary:'普通档回答',tool:'模型申请升档',explicit:'明确分析',image:'图片分析',
     followup:'延续追问',fixed:'固定档位',original:'原有模式'};
   const rate = (x,n) => n ? (100*x/n).toFixed(1)+'%' : '暂无样本';
 

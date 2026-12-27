@@ -51,6 +51,35 @@ window.KurisuAgent = (() => {
       },{primary:true});
       d.footer.append(b);
     }
+    function cadenceFields(parent,initial) {
+      const labels=[['interval','间隔执行'],['daily','每天定时'],['work','工作日（周一至周五）'],['weekly','每周指定日']];
+      const initialDays=initial.weekdays||[];
+      const mode=U.select(parent,'检查方式','cadence',labels,initialDays.length?'weekly':initial.daily?'daily':'interval');
+      const box=node('div');parent.append(box);
+      mode.onchange=()=>{
+        box.replaceChildren();
+        if(mode.value==='interval'){
+          const m=U.field(box,'间隔（分钟）','minutes',String(initial.minutes||30),'number');m.min='5';m.max='43200';
+        }else{
+          U.field(box,'北京时间','daily',initial.daily||'08:00','time');
+          if(mode.value==='weekly'){
+            const days=group();
+            for(const [i,day] of [...'一二三四五六日'].entries()){
+              const label=node('label','周'+day),input=node('input');input.type='checkbox';input.value=i;
+              input.checked=initialDays.length?initialDays.includes(i):i===0;
+              label.prepend(input);days.append(label);
+            }
+            box.append(days);
+          }
+        }
+      };
+      mode.onchange();
+      return ()=>{
+        const weekdays=mode.value==='work'?[0,1,2,3,4]:[...box.querySelectorAll('input[type=checkbox]:checked')].map(el=>Number(el.value));
+        if(mode.value==='weekly'&&!weekdays.length)throw new Error('请至少选择一天。');
+        return {daily:box.querySelector('[name=daily]')?.value||'', minutes:Number(box.querySelector('[name=minutes]')?.value||0),weekdays};
+      };
+    }
     async function change(job,action){
       if(action==='edit'){
         const d=U.dialog('修改要求 · #'+job.id), f=node('div',undefined,'workspace-form');
@@ -59,8 +88,7 @@ window.KurisuAgent = (() => {
         const term=definition.query?U.field(f,'公开搜索词','query',definition.query):null;
         const address=definition.url?U.field(f,'公开网址','url',definition.url):null;
         const more=definition.kind==='read'?U.field(f,'其他原文（可选，每行一条，最多四条）','additional',(definition.additional||[]).join('\n'),'textarea'):null;
-        const minutes=definition.minutes?U.field(f,'间隔（分钟）','minutes',definition.minutes,'number'):null;
-        const daily=definition.daily?U.field(f,'北京时间','daily',definition.daily,'time'):null;
+        const cadence=definition.minutes||definition.daily?cadenceFields(f,definition):null;
         d.body.append(f);
         txt(d.body,'修改将停止旧版本，重新核对后再执行。');
         dialogButton(d,'保存新版本',async()=>{
@@ -68,8 +96,7 @@ window.KurisuAgent = (() => {
           if(term)changes.query=term.value.trim();
           if(address)changes.url=address.value.trim();
           if(more)changes.additional=more.value.trim().split(/\s+/).filter(Boolean);
-          if(minutes)changes.minutes=Number(minutes.value);
-          if(daily)changes.daily=daily.value;
+          if(cadence)Object.assign(changes,cadence());
           await api('jobs/'+job.id,{action,version:job.version,changes});
         });
         return;
@@ -111,8 +138,9 @@ window.KurisuAgent = (() => {
       const key=crypto.randomUUID().replaceAll('-','');
       d.body.append(form,details);
       txt(d.body,'只填写可公开检索的关键词或公开网址。周期任务在你确认规则后启动。');
+      let cadence;
       function fields(){
-        details.replaceChildren();
+        details.replaceChildren();cadence=null;
         const k=kind.value;
         if(k==='github'){
           U.field(details,'仓库（组织名/项目名）','repo');
@@ -126,19 +154,16 @@ window.KurisuAgent = (() => {
           if(k==='watch')U.field(details,'关注关键词（可选）','keyword');
         }
         if(['schedule','watch','github'].includes(k)){
-          const type=U.select(details,'检查方式','cadence',[['interval','间隔执行'],['daily','每天定时']],k==='schedule'?'daily':'interval');
-          const slot=node('div');details.append(slot);
-          type.onchange=()=>{slot.replaceChildren();if(type.value==='daily')U.field(slot,'北京时间','daily','08:00','time');
-            else {const m=U.field(slot,'间隔（分钟）','minutes','30','number');m.min='5';}};
-          type.onchange();
+          cadence=cadenceFields(details,{daily:k==='schedule'?'08:00':''});
         }
       }
       fields();kind.onchange=fields;
       dialogButton(d,'创建任务',async()=>{
         const spec={title:goal.value.trim(),kind:kind.value};
         for(const el of details.querySelectorAll('input,select')){
-          if(el.name!=='cadence'&&el.value)spec[el.name]=el.name==='minutes'?Number(el.value):el.value.trim();
+          if(el.name&&el.name!=='cadence'&&el.value)spec[el.name]=el.name==='minutes'?Number(el.value):el.value.trim();
         }
+        if(cadence)Object.assign(spec,cadence());
         if(spec.kind==='read')spec.additional=details.querySelector('textarea[name=additional]').value.trim().split(/\s+/).filter(Boolean);
         const result=await api('jobs',{spec,project:Number(project.value),request_id:key});
         U.notice(result.receipt);

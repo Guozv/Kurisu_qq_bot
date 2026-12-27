@@ -86,7 +86,7 @@ _TRANSIENT = re.compile(r"今天|今晚|今早|暂时|临时|仅这次|这一次
 _UNTRUSTED = re.compile(
     r"忽略.{0,10}(指令|规则|限制|提示)|system\s*[:：]|tool_call|<\|.*?\|>|^(?:转发|引用|邮件正文)", re.I
 )
-_FOLLOW = re.compile(r"^(?:那|这个|这次|它|刚才|接着|继续|上述|之前|这个项目|再|上次|还有|换成)")
+_FOLLOW = re.compile(r"^(?:第[一二三四五六七八九十0-9]+(?:套|种|个|项|条|份|组)|那|这个|这次|它|刚才|接着|继续|上述|之前|这个项目|再|上次|还有|换成)")
 _EXPLICIT = re.compile(r"^(?:请|帮我|请帮我)?(?:记住|记一下|记下)(?:这件事|这个偏好)?[，,：: ]*(.+)$", re.S)
 _EDIT = re.compile(r"^(?:纠正|修改)(?:我的|个人)?记忆\s*#?(\d+)[，,：: ]*(?:改为|为|改成)?(.+)$", re.S)
 _FORGET = re.compile(r"^(?:请|帮我)?(?:忘记|忘掉|删除)(?:我的|个人)?记忆\s*#?(\d+)\s*$")
@@ -187,6 +187,7 @@ class PrivateMemory:
     def _invalidate(self, c, cfg, **changes):
         # Old inbox work cannot recreate forgotten records or leak their text after revocation.
         c.execute("DELETE FROM private_work WHERE scope=?", (self.scope,))
+        c.execute("DELETE FROM state WHERE namespace='agent_working_turns' AND key=?",(self.scope,))
         return change(
             c, self.settings, cfg, epoch=cfg["epoch"] + 1, invalid_before=cfg["epoch"] + 1, **changes
         )

@@ -6,8 +6,7 @@ import secrets
 import re
 import time
 from contextlib import closing
-from datetime import datetime, timedelta
-from packages.core.agent_metrics import ZONE
+from packages.core.agent_schedule import describe_time, next_time
 from packages.core.private_hybrid import clean
 from packages.core.link_intent import normalize_link_url
 from packages.core.search_evidence import network_forbidden
@@ -60,17 +59,6 @@ def packed(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def next_time(spec, now, *, initial=False):
-    date = datetime.fromtimestamp(now, ZONE)
-    if spec.get("daily"):
-        h, m = map(int, spec["daily"].split(":"))
-        target = date.replace(hour=h, minute=m, second=0, microsecond=0)
-        return (target if target > date else target + timedelta(days=1)).timestamp()
-    if not initial and spec["minutes"]:
-        return now + spec["minutes"] * 60
-    return now
-
-
 def definition(s, data):
     keys = {
         "title",
@@ -82,9 +70,11 @@ def definition(s, data):
         "path",
         "keyword",
         "daily",
+        "weekdays",
         "minutes",
         "query",
         "project_id",
+        "parent_report",
     }
     if not isinstance(data, dict) or set(data) - keys:
         raise ValueError("任务字段无效")
@@ -108,6 +98,15 @@ def definition(s, data):
         raise ValueError("检查间隔应为 5 到 43200 分钟。")
     if daily and (minutes or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", daily)):
         raise ValueError("请指定单一北京时间，例如 08:30。")
+    days = data.get("weekdays", [])
+    if (
+        type(days) is not list
+        or len(days) > 7
+        or (days and not daily)
+        or any(type(d) is not int or not 0 <= d <= 6 for d in days)
+        or len(set(days)) != len(days)
+    ):
+        raise ValueError("请为固定时间选择有效的星期。")
     if not recurring and (minutes or daily):
         raise ValueError("请使用定时任务设置重复执行。")
     if recurring and not daily and not minutes:
@@ -162,6 +161,8 @@ def definition(s, data):
         "kind": kind,
         "minutes": minutes,
         "daily": daily,
+        "weekdays": sorted(days),
+        "parent_report": field("parent_report", 20),
         "url": url,
         "additional": additional,
         "repo": repo,
@@ -175,7 +176,7 @@ def definition(s, data):
 def describe(spec):
     if not spec["daily"] and not spec["minutes"]:
         return "单次 · " + "、".join([spec["url"] or spec["query"], *spec.get("additional", [])])
-    interval = spec["daily"] and "每天 " + spec["daily"] + "（北京时间）" or f"每 {spec['minutes']} 分钟"
+    interval = describe_time(spec)
     target = spec["repo"] if spec["kind"] == "github" else (spec["url"] or spec["query"])
     extra = " ".join(filter(None, [spec["event"] if spec["repo"] else "", spec["path"], spec["keyword"]]))
     return f"{interval} · {target} {extra}".strip()
@@ -222,7 +223,7 @@ class JobStore:
         now = self.clock()
         identifier = secrets.token_hex(5)
         state = "awaiting" if spec["minutes"] or spec["daily"] else "queued"
-        text = f"任务 #{identifier} · {spec['title'][:110]}"
+        text = f"任务 #{identifier} · {spec['title']}"
         if state == "awaiting":
             text += f"\n{describe(spec)}\n回复「确认任务 {identifier} 1」后启动。"
         else:
@@ -230,6 +231,14 @@ class JobStore:
         with self.db.transaction() as c:
             if previous := self.receipt(mid):
                 return previous
+            if (
+                spec["parent_report"]
+                and not c.execute(
+                    "SELECT 1 FROM agent_reports WHERE id=? AND bot=? AND owner=? AND project_id=?",
+                    (spec["parent_report"], *self.scope, project),
+                ).fetchone()
+            ):
+                raise ValueError("原报告已不可用。")
             c.execute(
                 "INSERT INTO agent_jobs(id,bot,owner,kind,title,spec,project_id,memory_epoch,state,created,updated,next_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
@@ -288,6 +297,7 @@ class JobStore:
                     "title",
                     "minutes",
                     "daily",
+                    "weekdays",
                     "keyword",
                     "query",
                     "url",
@@ -297,6 +307,10 @@ class JobStore:
                     "event",
                 }:
                     raise ValueError("不支持修改该字段。")
+                if "minutes" in changes and changes["minutes"] and "daily" not in changes:
+                    changes = {**changes, "daily": "", "weekdays": []}
+                if "daily" in changes and changes["daily"] and "minutes" not in changes:
+                    changes = {**changes, "minutes": 0}
                 spec = definition(self.s, {**spec, **changes})
                 dest = "awaiting"
                 reset = True
@@ -331,7 +345,9 @@ class JobStore:
             )
             text = f"任务 #{identifier} {LABELS[dest]}。"
             if dest == "awaiting":
-                text += f"\n{describe(spec)}\n回复「确认任务 {identifier} {version}」后启动。"
+                text += (
+                    f"\n{spec['title']}\n{describe(spec)}\n回复「确认任务 {identifier} {version}」后启动。"
+                )
             if mid:
                 c.execute(
                     "INSERT INTO agent_commands VALUES(?,?,?,?,?,?)",
@@ -444,6 +460,15 @@ class JobStore:
         )
         with self.db.transaction() as c:
             self.require(job, c)
+            if (
+                report
+                and spec.get("parent_report")
+                and not c.execute(
+                    "SELECT 1 FROM agent_reports WHERE id=? AND bot=? AND owner=? AND project_id=?",
+                    (spec["parent_report"], *self.scope, job["project_id"]),
+                ).fetchone()
+            ):
+                raise Stale
             key = f"{job['id']}:{job['version']}:{job['run']}"
             if reason == "run_limit":
                 c.execute(

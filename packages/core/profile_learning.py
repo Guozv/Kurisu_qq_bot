@@ -198,6 +198,7 @@ class ProfileLearner:
                 if not isinstance(evidence,list) or not 1<=len(evidence)<=4:
                     raise ValueError("missing_evidence")
                 verified=[]
+                joke = False
                 for entry in evidence:
                     if evidence_map is not None:
                         origin = evidence_map[entry["message_id"]]
@@ -210,6 +211,8 @@ class ProfileLearner:
                     src_text=redacted_texts.get(row["message_id"],"") if row else ""
                     if not row or int(row["uid"])!=uid or not isinstance(quote,str) or not 2<=len(quote)<=180 or quote not in src_text:
                         raise ValueError("unsupported_evidence")
+                    # A clipped quote can omit "开玩笑的" from the same message.
+                    joke = joke or policy.classify("fact", src_text) == "joke"
                     verified.append({
                         "message_id":row["message_id"],
                         "quote":redact_privacy(quote,known_ids=known_ids,limit=180),
@@ -224,12 +227,9 @@ class ProfileLearner:
                     "replaces":[],
                     "pinned":False,
                 }
-                # The model's label cannot turn an explicit joke or a one-off activity into a fact.
-                if sanitized_item.get("kind", "fact") in {"fact", "preference", "recent"}:
-                    sanitized_item["kind"] = policy.classify(
-                        sanitized_item.get("kind", "fact"), " ".join(e["quote"] for e in verified)
-                    )
-                fact=m._fact(sanitized_item,source="auto")
+                if joke:
+                    sanitized_item["kind"] = "joke"
+                fact=m._fact(sanitized_item,source="auto",evidence=verified)
                 fact["evidence"]=verified
                 proposals.append((uid,fact))
             return proposals

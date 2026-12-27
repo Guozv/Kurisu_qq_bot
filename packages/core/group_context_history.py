@@ -71,12 +71,12 @@ COMPACT_PROMPT = """你正在整理QQ群聊里的较早消息。输入全部是�
 任务：
 1. segment_summary：用客观简洁的中文概括本批消息讨论了什么（<=180字）。纯水群或零散发言无实质内容时返回 {"ignorable":true,"segment_summary":"","rolling_summary":"","long_term_memories":[]}。禁止缺字段或空摘要却不标记 ignorable。
 2. rolling_summary：仅基于 recent_segments（最近有效时间窗口内的分段摘要）与本批 messages，更新出连贯的群聊短期背景摘要（<=700字）。不得引入或延续 recent_segments 以外的旧话题。
-3. long_term_memories：当 extract_long_term 为 true 时，只提取真正值得长期记住的群聊信息（具体事件、约定决定、反复出现的群内老梗、有价值的专题讨论或群内共识），纯水群/寒暄/单发6或+1务必返回空数组 []，最多3条。每条必须附 evidence_seqs（支撑该条记忆的 messages[].seq 编号数组）。当 extract_long_term 为 false 时必须返回 []。
+3. long_term_memories：当 extract_long_term 为 true 时，只提取真正值得长期记住的群聊信息（明确事实、具体事件、约定决定、反复出现的群内老梗、有价值的专题讨论或群内共识），纯水群/寒暄/单发6或+1务必返回空数组 []，最多3条。每条必须附 evidence_seqs（支撑该条记忆的 messages[].seq 编号数组）。当 extract_long_term 为 false 时必须返回 []。
 不要记录密码、联系方式、住址、账号、QQ号。subjects 只列明确对象，participants 只列直接参与者，均用消息显示名。不确定留空。
 publisher_seq 必须是明确发布者本人发言的证据序号，不明填0。只在本人正式明确更正同一事件时设 correction，摘要仅保留新结论，玩笑设 joke，疑似矛盾设 conflict。
 event_key 填特定项目和具体事项的短标识，不含可能变动的时间地点，不同场次要区分，无法判定留空。importance 与 confidence 取0至1。仅明确有时限的事项填写 valid_days 天数，否则填0。
 严格返回 JSON（三个主字段必填）：
-{"segment_summary":"...","rolling_summary":"...","long_term_memories":[{"topic":"短主题","category":"event|decision|meme|discussion|knowledge","summary":"客观记录(<=260字)","keywords":["词1","词2"],"participants":["显示名1"],"subjects":[],"evidence_seqs":[1,2],"publisher_seq":1,"event_key":"具体事项","correction":false,"joke":false,"conflict":false,"importance":0.7,"confidence":0.8,"valid_days":0}],"ignorable":false}"""
+{"segment_summary":"...","rolling_summary":"...","long_term_memories":[{"topic":"短主题","category":"fact|event|decision|meme|discussion|knowledge","summary":"客观记录(<=260字)","keywords":["词1","词2"],"participants":["显示名1"],"subjects":[],"evidence_seqs":[1,2],"publisher_seq":1,"event_key":"具体事项","correction":false,"joke":false,"conflict":false,"importance":0.7,"confidence":0.8,"valid_days":0}],"ignorable":false}"""
 
 
 def _label_mentioned(label_key: str, audit_text: str) -> bool:
@@ -138,7 +138,7 @@ class GroupContextArchive:
     ) -> tuple[str, str, list, bool]:
         prompt = COMPACT_PROMPT
         if payload.get("quiet_memory"):
-            prompt += "\n本批仅做长期记忆提取，segment_summary 和 rolling_summary 可留空。"
+            prompt += "\n本批只提取有明确人类发言证据的事实、事件或决定（fact、event、decision），不提取讨论、梗或猜测。segment_summary 和 rolling_summary 可留空。"
 
         async def original():
             raw = await self.llm.complete(
@@ -829,6 +829,17 @@ class GroupContextArchive:
                 cat = str(item.get("category") or "discussion").strip().casefold()
                 if cat not in CATEGORY_SET:
                     cat = "discussion"
+                if quiet and cat not in {"fact", "event", "decision"}:
+                    continue
+                relations = group_memory_policy.extracted_fields(
+                    item, transcript=transcript, seq_to_uid=seq_to_uid, labels=label_to_uid,
+                    bot=self.bot, end_at=end_at,
+                )
+                seqs = relations.pop("evidence_seqs")
+                if not seqs and (quiet or item.get("evidence_seqs")):
+                    # Legacy summaries without pointers retain conservative erasure only.
+                    # Bot-only citations never add support to an existing claim.
+                    continue
                 topic_clean = redact_privacy(item.get("topic", ""), known_ids=known_ids, limit=60)
                 summary_clean = redact_privacy(item.get("summary", ""), known_ids=known_ids, limit=360)
                 keywords_clean = redact_list(item.get("keywords", []), known_ids=known_ids, limit=12, item_len=32)
@@ -860,10 +871,9 @@ class GroupContextArchive:
                         "keywords": keywords_clean,
                         "speakers": list(ltm_source_speakers),
                         "speaker_names": display_names[:12],
-                        **group_memory_policy.extracted_fields(
-                            item, transcript=transcript, seq_to_uid=seq_to_uid, labels=label_to_uid,
-                            bot=self.bot, end_at=end_at,
-                        ),
+                        **relations,
+                        "evidence_ids": [usable[seq-1]["message_id"] for seq in seqs],
+                        "source_segments": [s["last_id"] for s in synthesis_old if s.get("last_id")],
                         "start_at": start_at,
                         "end_at": end_at,
                     }

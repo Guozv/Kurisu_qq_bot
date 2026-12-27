@@ -6,7 +6,7 @@ import re
 import unicodedata
 
 DAY = 86400
-IMPORTANCE = {"decision": .9, "event": .75, "knowledge": .8, "meme": .55, "discussion": .35}
+IMPORTANCE = {"fact": .8, "decision": .9, "event": .75, "knowledge": .8, "meme": .55, "discussion": .35}
 _JOKE = re.compile(r"开(?:个)?玩笑|开玩笑的|说着玩|玩梗|整活|狗头|反串|仅供娱乐|别当真|just kidding|/s\b", re.I)
 _CHANGE = re.compile(r"更正|订正|纠正|改(?:为|成|到|在|期|至)|调整(?:为|到|至)|取消|作废|推迟|延期|说错|实际是|以.+为准")
 _TIME = (
@@ -57,6 +57,18 @@ def is_joke(text: str) -> bool:
     return bool(_JOKE.search(text))
 
 
+def supports_correction(text: str, summary: str) -> bool:
+    """A change verb alone is not evidence for the proposed new value."""
+    if not _CHANGE.search(text) or re.search(r"[?？]|要不|听说|据说|如果|假如", text):
+        return False
+    for pattern in _TIME:
+        if not set(pattern.findall(summary)) <= set(pattern.findall(text)):
+            return False
+    words = normalized(_CHANGE.sub("", text))
+    proposed = normalized(_CHANGE.sub("", summary))
+    return any(proposed[i:i + 2] in words for i in range(len(proposed) - 1))
+
+
 def possible_conflict(old: str, new: str) -> bool:
     if normalized(new) == normalized(old):
         return False
@@ -78,7 +90,8 @@ def retention(row, now: float) -> tuple:
     strength = min(1., row["support_count"] / 5)
     score = (.30 * row["importance"] + .25 * row["confidence"] + .20 * recency +
              .15 * usage + .10 * strength)
-    return not obsolete, score, confirmed, row["id"]
+    important = (row["status"] == "active" and row["category"] == "decision" and row["importance"] >= .75)
+    return not obsolete, important and not obsolete, score, confirmed, row["id"]
 
 
 def extracted_fields(item, *, transcript, seq_to_uid, labels, bot, end_at) -> dict:
@@ -103,9 +116,10 @@ def extracted_fields(item, *, transcript, seq_to_uid, labels, bot, end_at) -> di
         publisher_seq = None
     text = transcript[publisher_seq - 1]["text"] if publisher_seq else ""
     requested_change = item.get("correction") is True
-    explicit = bool(_CHANGE.search(text)) and not re.search(r"[?？]|要不|听说|据说|如果|假如", text)
+    explicit = supports_correction(text, item["summary"])
     validity = item.get("valid_days")
     return {
+        "evidence_seqs": seqs,
         "evidence_speakers": sorted(evidence),
         "subjects": resolve(item.get("subjects")),
         "direct_participants": resolve(item.get("participants")),

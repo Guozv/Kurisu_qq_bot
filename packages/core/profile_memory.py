@@ -150,6 +150,8 @@ class ProfileMemory:
                 if isinstance(e,dict)
             ],
         }
+        if entry["source"] == "auto" and entry["kind"] == "fact":
+            entry["kind"] = policy.classify(entry["kind"], entry["text"])
         topic_key = str(entry["topic"]).casefold()
         history["items"] = [i for i in history["items"] if str(i.get("topic","")).casefold()!=topic_key]+[entry]
         history["items"] = history["items"][-MAX_HISTORY_ITEMS:]
@@ -376,7 +378,7 @@ class ProfileMemory:
                          "SELECT * FROM profile_versions WHERE bot=? AND gid=? AND uid=? ORDER BY revision DESC LIMIT 50",
                          (self.bot,int(gid),int(uid)))]
 
-    def _fact(self,payload,*,source,existing=None):
+    def _fact(self,payload,*,source,existing=None,evidence=None):
         kind=payload.get("kind",(existing or {}).get("kind","fact"))
         if not isinstance(kind,str) or kind not in KINDS:
             raise ProfileError("画像条目类型无效。")
@@ -395,7 +397,10 @@ class ProfileMemory:
         if type(pinned) is not bool:
             raise ProfileError("固定选项无效。")
         if source == "auto":
-            kind = policy.classify(kind, value)
+            # A summary may phrase a concrete self-report ("我一直使用 Vim") as a
+            # preference. Use the authenticated evidence for classification when present.
+            basis = " ".join(e["quote"] for e in evidence) if evidence else value
+            kind = policy.classify(kind, basis)
         lifetime = policy.lifetime(kind, payload.get("ttl_days")) if source == "auto" and not pinned else 0
         return {"id":(existing or {}).get("id") or uuid.uuid4().hex,"topic":topic,"kind":kind,"text":value,
                 "alias":alias,"replaces":replaces,"source":source,"pinned":pinned,"status":"active",

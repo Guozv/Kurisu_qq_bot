@@ -13,9 +13,10 @@ from packages.core import group_memory_policy as policy
 from packages.core.group_context import suspect_summary
 from packages.core.memory_privacy import redact_list, redact_privacy, safe_display_name
 
-CATEGORIES = ("event", "decision", "meme", "discussion", "knowledge")
+CATEGORIES = ("fact", "event", "decision", "meme", "discussion", "knowledge")
 CATEGORY_SET = frozenset(CATEGORIES)
 CATEGORY_LABELS = {
+    "fact": "事实",
     "event": "事件",
     "decision": "约定决定",
     "meme": "群内老梗",
@@ -66,16 +67,19 @@ _COLUMNS = {
     "last_accessed_at": "REAL",
     "access_count": "INTEGER NOT NULL DEFAULT 0",
     "support_count": "INTEGER NOT NULL DEFAULT 0",
+    "evidence_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+    "source_segments_json": "TEXT NOT NULL DEFAULT '[]'",
     "evidence_speakers_json": "TEXT NOT NULL DEFAULT '[]'",
     "subjects_json": "TEXT NOT NULL DEFAULT '[]'",
     "direct_participants_json": "TEXT NOT NULL DEFAULT '[]'",
     "publisher": "INTEGER",
     "event_key": "TEXT NOT NULL DEFAULT ''",
     "conflict": "INTEGER NOT NULL DEFAULT 0",
+    "conflict_until": "REAL",
     "parent_id": "INTEGER REFERENCES group_long_term_memories(id) ON DELETE CASCADE",
 }
 _RELATIONS = ("evidence_speakers", "subjects", "direct_participants")
-_ACTIVE = "status='active' AND (expires_at IS NULL OR expires_at>?)"
+_ACTIVE = "status='active' AND start_at<=? AND (expires_at IS NULL OR expires_at>?)"
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff]+")
 _ALNUM_RE = re.compile(r"[a-z0-9][a-z0-9._+-]*")
@@ -193,6 +197,12 @@ def _unique_ints(values: object, limit: int | None = None) -> list[int]:
     return out
 
 
+def _pointers(values):
+    if not isinstance(values, (list, tuple)):
+        return []
+    return list(dict.fromkeys(str(v) for v in values if type(v) in (str, int) and 0 < len(str(v)) <= 128))
+
+
 class GroupMemoryStore:
     """Stores distilled long-term group memories for on-demand tool retrieval."""
 
@@ -265,7 +275,7 @@ class GroupMemoryStore:
         with closing(self.db.connect()) as conn:
             row = conn.execute(
                 f"SELECT 1 FROM group_long_term_memories WHERE bot=? AND gid=? AND {_ACTIVE} LIMIT 1",
-                (self.bot, int(gid), self.clock()),
+                (self.bot, int(gid), self.clock(), self.clock()),
             ).fetchone()
             return row is not None
 
@@ -283,15 +293,19 @@ class GroupMemoryStore:
         names = _safe_names(json.loads(row["speaker_names_json"] or "[]"), known_ids=known_ids, limit=6, item_len=40)
         cat = row["category"] if row["category"] in CATEGORY_SET else "discussion"
         status = row["status"]
+        if status == "active" and row["start_at"] > self.clock():
+            status = "scheduled"
         if status != "invalid" and row["expires_at"] is not None and row["expires_at"] <= self.clock():
             status = "expired"
+        conflict = bool(row["conflict"] and status in {"active", "pending"} and
+                        (row["conflict_until"] is None or row["conflict_until"] > self.clock()))
         return {
             "id": int(row["id"]),
             "status": status,
             "version": row["version"],
             "pinned": bool(row["pinned"]),
-            "conflict": bool(row["conflict"]),
-            "conflict_note": "待核对，存在分歧" if row["conflict"] else "",
+            "conflict": conflict,
+            "conflict_note": "待核对，存在分歧" if conflict else "",
             "parent_id": row["parent_id"],
             "importance": row["importance"],
             "confidence": row["confidence"],
@@ -365,6 +379,8 @@ class GroupMemoryStore:
                 continue
 
             expiry = policy.number(raw.get("expires_at"), 0)
+            evidence_ids = _pointers(raw.get("evidence_ids")) if relations["evidence_speakers"] else []
+            segments = _pointers(raw.get("source_segments"))
             values = {
                 "category": cat, "topic": topic, "summary": summary, "event_key": key,
                 "keywords_json": json.dumps(keywords, ensure_ascii=False),
@@ -375,7 +391,9 @@ class GroupMemoryStore:
                 "updated_at": now, "epoch": int(epoch), "expires_at": expiry if expiry > 0 else None,
                 "confidence": policy.fraction(raw.get("confidence"), .75 if publisher else .55),
                 "importance": policy.fraction(raw.get("importance"), policy.IMPORTANCE[cat]),
-                "support_count": len(relations["evidence_speakers"]),
+                "evidence_ids_json": json.dumps(evidence_ids),
+                "source_segments_json": json.dumps(segments),
+                "support_count": len(evidence_ids) or len(relations["evidence_speakers"]),
             }
             rows = conn.execute(
                 "SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND parent_id IS NULL "
@@ -406,14 +424,16 @@ class GroupMemoryStore:
                 known = self._base_known_ids(gid, combined)
                 values["summary"] = redact_privacy(summary, known_ids=known, limit=_MAX_SUMMARY_LEN)
                 values["event_key"] = previous["event_key"] or key
-                if replace:
+                expired = previous["expires_at"] is not None and previous["expires_at"] <= start_at
+                renewed = (expired and not conflict and authorized and previous["summary"] == summary and
+                           (values["expires_at"] is None or values["expires_at"] > now))
+                if replace or renewed:
                     self._close_pending(conn, previous)
-                    values.update(status="active", conflict=0, publisher=previous["publisher"] or publisher)
+                    values.update(status="active", conflict=0, conflict_until=None, publisher=previous["publisher"] or publisher)
                     self._change(conn, previous, values)
                 elif conflict and previous["summary"] != summary:
                     values.update(status="pending", conflict=1, parent_id=previous["id"])
                     # Never mix disputed evidence into confirmed identity or text fields.
-                    self._change(conn, previous, {"conflict": 1, "speakers_json": values["speakers_json"]})
                     pending = conn.execute(
                         "SELECT * FROM group_long_term_memories WHERE parent_id=? AND status='pending' AND summary=?",
                         (previous["id"], summary),
@@ -422,11 +442,17 @@ class GroupMemoryStore:
                         self._change(conn, pending, values)
                     else:
                         self._insert(conn, gid, values)
+                    self._change(conn, previous, {"speakers_json": values["speakers_json"],
+                                                 **self._dispute_state(conn, previous["id"])})
                 else:
                     for field, ids in relations.items():
                         column = field + "_json"
                         values[column] = json.dumps(_unique_ints([*json.loads(previous[column]), *ids]))
+                    evidence_ids = _pointers([*json.loads(previous["evidence_ids_json"]), *evidence_ids])
+                    segments = _pointers([*json.loads(previous["source_segments_json"]), *segments])
                     values.update(
+                        evidence_ids_json=json.dumps(evidence_ids),
+                        source_segments_json=json.dumps(segments),
                         topic=previous["topic"], publisher=previous["publisher"],
                         category=previous["category"] if cat == "discussion" else cat,
                         start_at=min(previous["start_at"], start_at),
@@ -439,7 +465,7 @@ class GroupMemoryStore:
                             ensure_ascii=False),
                         expires_at=previous["expires_at"] or values["expires_at"],
                         importance=max(previous["importance"], values["importance"]),
-                        support_count=len(json.loads(values["evidence_speakers_json"])),
+                        support_count=len(evidence_ids) or len(json.loads(values["evidence_speakers_json"])),
                     )
                     self._change(conn, previous, values)
             saved += 1
@@ -475,16 +501,22 @@ class GroupMemoryStore:
         return conn.execute("SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND id=?",
                             (self.bot, gid, item_id)).fetchone()
 
+    @staticmethod
+    def _dispute_state(conn, parent_id):
+        total, dated, last = conn.execute(
+            "SELECT count(*),count(expires_at),max(expires_at) FROM group_long_term_memories "
+            "WHERE parent_id=? AND status='pending'", (parent_id,),
+        ).fetchone()
+        return {"conflict": int(total > 0), "conflict_until": last if total == dated else None}
+
     def _refresh_conflict(self, conn, row):
         if row["parent_id"] is None:
             return
         parent = self._lookup(conn, row["gid"], row["parent_id"])
-        pending = conn.execute(
-            "SELECT 1 FROM group_long_term_memories WHERE parent_id=? AND status='pending' LIMIT 1",
-            (row["parent_id"],),
-        ).fetchone()
-        if parent and not pending and parent["conflict"] and parent["status"] == "active":
-            self._change(conn, parent, {"conflict": 0})
+        if parent and parent["status"] == "active":
+            changes = self._dispute_state(conn, parent["id"])
+            if any(parent[key] != value for key, value in changes.items()):
+                self._change(conn, parent, changes)
 
     def history(self, gid: int, item_id: int) -> list[dict]:
         """Newest first, including current state. Never expose raw identity or evidence."""
@@ -519,7 +551,7 @@ class GroupMemoryStore:
                 self._change(conn, row, {"status": "invalid", "conflict": 0})
                 self._refresh_conflict(conn, row)
             else:
-                values = {"status": "active", "conflict": 0, "confidence": 1., "confirmed_at": self.clock()}
+                values = {"status": "active", "conflict": 0, "conflict_until": None, "confidence": 1., "confirmed_at": self.clock()}
                 if row["expires_at"] and row["expires_at"] <= self.clock():
                     values["expires_at"] = None
                 if row["parent_id"]:
@@ -528,6 +560,7 @@ class GroupMemoryStore:
                     values.update({key: row[key] for key in (
                         "topic", "category", "summary", "keywords_json", "speaker_names_json",
                         "evidence_speakers_json", "subjects_json", "direct_participants_json",
+                        "evidence_ids_json", "source_segments_json",
                         "start_at", "end_at", "importance", "support_count",
                     )})
                     values["expires_at"] = row["expires_at"] if (row["expires_at"] or 0) > self.clock() else None
@@ -580,7 +613,7 @@ class GroupMemoryStore:
             cat = ""
         now = self.clock()
         sql = f"SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND {_ACTIVE}"
-        params: list = [self.bot, gid, now]
+        params: list = [self.bot, gid, now, now]
         if days is not None:
             safe_days = max(1, min(365, int(days)))
             sql += " AND end_at>=?"
@@ -657,7 +690,7 @@ class GroupMemoryStore:
             changed = conn.execute(
                 "UPDATE group_long_term_memories SET access_count=access_count+1,last_accessed_at=? "
                 f"WHERE bot=? AND gid=? AND id=? AND {_ACTIVE} AND (? IS NULL OR version=?)",
-                (now, self.bot, int(gid), item_id, now, version, version),
+                (now, self.bot, int(gid), item_id, now, now, version, version),
             )
             if changed.rowcount:
                 seen.add(item_id)

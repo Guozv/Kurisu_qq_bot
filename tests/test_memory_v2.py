@@ -386,3 +386,87 @@ async def test_old_quiet_summary_never_generates_a_duplicate_from_later_synthesi
     await a.tick()
     assert calls == [True, False]
     assert env.store.list_items(101)["items"] == [first]
+
+
+@pytest.mark.parametrize("case", ["bot", "unknown", "discussion"])
+async def test_quiet_memory_requires_human_evidence_for_a_fact_or_event(env, case):
+    from packages.core.chat import ConversationScope
+
+    a = archive(env)
+    if case == "bot":
+        a.offer_bot_reply(ConversationScope(800, "group", 101), 1, "假设周六出游", at=env.now[0]-22*3600)
+    put(env, a, 2, text="没有确定过出发日期")
+    payload = json.loads(reply())
+    proposed = payload["long_term_memories"][0]
+    if case == "unknown":
+        proposed.update(evidence_seqs=[501], publisher_seq=501)
+    if case == "discussion":
+        proposed.update(category="discussion")
+    env.llm.complete.return_value = json.dumps(payload)
+    await a.tick()
+    assert not env.store.has_memories(101)
+
+
+async def test_stable_preference_requires_independent_evidence_and_full_message_joke_check(env):
+    for mid, message in enumerate(("我喜欢打排球", "我喜欢打排球，开玩笑的", "我喜欢打排球"), 1):
+        env.learner.offer(Request(800, 201, "group", 101, message, message_id=mid, message_time=env.now[0]))
+        item = dict(user_id="member_1", topic="球类项目", kind="preference", text="喜欢打排球",
+                    evidence=[{"message_id": str(mid), "quote": "我喜欢打排球"}])
+        env.llm.complete.return_value = json.dumps({"items": [item]})
+        await env.learner.tick()
+        env.now[0] += 301
+        detail = env.memory.detail(101, 201)
+        assert ("打排球" in detail["effective"]["bio"]) == (mid == 3)
+    fact, = detail["document"]["facts"]
+    assert [e["message_id"] for e in fact["evidence"]] == ["1", "3"]
+
+
+def test_legacy_temporary_facts_do_not_resurface_in_history(env):
+    doc = empty_document()
+    old = env.memory._fact({"kind": "fact", "text": "今天去机场"}, source="auto")
+    doc["facts"] = [dict(old, kind="fact", expires_at=None)]
+    env.now[0] += DAY
+    assert env.memory.archive_overflow(doc)
+    assert not doc["history"]["needs_compact"]
+    assert not env.memory.effective({"user_id": 201, "bio": "", "aliases": []}, doc)["history_summary"]
+
+
+def test_future_eligibility_expiring_dispute_and_genuine_reconfirmation(env):
+    m = env.store
+    start = env.now[0] + 60
+    m.upsert_memories(101, [decision(start_at=start, end_at=start, expires_at=start+180)])
+    assert not m.has_memories(101)
+    assert m.list_items(101)["items"][0]["status"] == "scheduled"
+    env.now[0] = start
+    m.upsert_memories(101, [decision("改为周日", 202, correction=True, expires_at=start+60)])
+    assert m.search(101, "春游")[0]["conflict"]
+    env.now[0] += 60
+    assert not m.search(101, "春游")[0]["conflict"]
+    env.now[0] += DAY
+    assert not m.has_memories(101)
+    m.upsert_memories(101, [decision(expires_at=env.now[0]+DAY)])
+    assert m.search(101, "春游")[0]["summary"] == "周六出发"
+
+
+async def test_proposed_corrected_value_must_be_supported_by_cited_statement(env):
+    a = archive(env)
+    env.store.upsert_memories(101, [decision()])
+    env.now[0] += DAY
+    put(env, a, 1, text="我的本地文件名改为新名字")
+    env.llm.complete.return_value = reply(summary="改为周日出发", correction=True)
+    await a.tick()
+    item, = env.store.search(101, "春游")
+    assert item["summary"] == "周六出发" and item["conflict"]
+
+
+def test_internal_source_pointers_deduplicate_without_leaking_evidence(env):
+    m = env.store
+    m.upsert_memories(101, [decision(evidence_ids=["private-mid-1"], source_segments=["private-seg-1"])])
+    m.upsert_memories(101, [decision(evidence_ids=["private-mid-1", "private-mid-2"])])
+    item, = m.list_items(101)["items"]
+    assert item["support_count"] == 2
+    assert "private-" not in str(m.history(101, item["id"]))
+    with closing(env.db.connect()) as conn:
+        row = conn.execute("SELECT * FROM group_long_term_memories").fetchone()
+        assert json.loads(row["evidence_ids_json"]) == ["private-mid-1", "private-mid-2"]
+        assert json.loads(row["source_segments_json"]) == ["private-seg-1"]

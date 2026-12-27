@@ -43,7 +43,7 @@ def expires_at(fact: dict):
         return None
     # v1 omitted an expiry on stable preferences. Anchor migration to evidence, never to read time.
     kind = classify(fact.get("kind"), fact.get("text", ""))
-    if kind in DAYS and fact.get("updated_at"):
+    if "first_at" not in fact and kind in DAYS and fact.get("updated_at"):
         return fact["updated_at"] + lifetime(kind)
     return None
 
@@ -87,7 +87,7 @@ def consolidate(old, proposal: dict) -> dict | None:
     proposal["first_at"] = min(first_at, old.get("first_at") or first_at) if same else first_at
     proposal["evidence"] = sorted(evidence.values(), key=lambda e: e["at"])[-4:]
     kind = proposal["kind"]
-    if kind in {"observation", "joke"} and len(evidence) < 2:
+    if kind in {"preference", "observation", "joke"} and len(evidence) < 2:
         proposal["status"] = "candidate"
     if kind == "recent":
         # Only confirmations on different days can turn a recent pattern into a habit.
@@ -103,6 +103,9 @@ def terms(text: str) -> set[str]:
     words = set(_WORD.findall(folded))
     for segment in _HAN.findall(folded):
         words.update(segment[i:i+2] for i in range(len(segment)-1))
+    # A local model question may use no literal words from the member's hardware profile.
+    if re.search(r"本地模型|本地大模型|离线推理|量化|显存|显卡|gpu|[nr]tx|[3-5]0[5-9]0|cuda|llama|ollama", folded):
+        words.add("显卡硬件")
     return words
 
 

@@ -31,7 +31,7 @@ SEARCH_GROUP_MEMORY = {
                 "category": {
                     "type": "string",
                     "enum": list(CATEGORIES),
-                    "description": "可选，按类别筛选（event/decision/meme/discussion/knowledge）。",
+                    "description": "可选，按类别筛选（event/decision/meme/discussion/knowledge/fact）。",
                 },
                 "limit": {
                     "type": "integer",

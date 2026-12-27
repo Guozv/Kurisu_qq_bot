@@ -13,7 +13,8 @@
 | 想做的事 | 从这里开始 |
 | --- | --- |
 | 让机器人后台调研、读 PDF 或跟踪仓库发布 | [个人助手](docs/personal-agent.md) · 主人私聊委托，管理页确认周期任务、查看报告和控制额度 |
-| 管理私人记忆和每日早报 | [项目与记忆](docs/personal-agent.md#私人记忆和项目) · [早报和待办](docs/personal-agent.md#早报和邮件投递) · [GPT 私聊推理分级](docs/personal-agent.md#模型和额度) |
+| 读私人文件、分析表格或生成图表 | [私人知识库](docs/private-documents.md) · [私聊工具](docs/owner-tools.md) · [部署断网计算沙箱](docs/sandbox.md) |
+| 管理项目、私人记忆和早晚报 | [项目与记忆](docs/personal-agent.md#私人记忆和项目) · [早报和待办](docs/personal-agent.md#早报和邮件投递) · [GPT 私聊推理分级](docs/personal-agent.md#模型和额度) |
 | 让机器人接上群里的话题 | [群聊与检索](docs/chat.md) · 按群选择模型，管理上下文、主动接话和表情 |
 | 让独立的 Qwen 分担高频任务 | [按群启用混合模式](docs/chat.md#可选的混合模式) · 聊天正文继续使用 GPT 或 DeepSeek，辅助模型离线时自动回退 |
 | 快速读完一篇文章 | [网页阅读](docs/chat.md#网页阅读) · 主动提问，或按群开启链接和 QQ 分享卡片自动概括 |

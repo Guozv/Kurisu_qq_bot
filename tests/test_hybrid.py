@@ -619,3 +619,18 @@ async def test_compact_sticker_only_allows_offered_choices(tmp_path, response, e
     assert bool(item) == expected_pick
     assert e.llm.complete.await_count == expected_calls
     assert len(json.loads(json.loads(sent[0].content)["messages"][1]["content"])["candidates"]) == 4
+
+async def test_sticker_hybrid_indices_exclude_unapproved_images_before_ranking(tmp_path):
+    e = stickers.env.__wrapped__(tmp_path)
+    calls = []
+    e.service.auto.hybrid = attach(e.s, e.db, lambda req: calls.append(req) or reply("1"))
+    blocked = stickers.add(e, "blue")
+    stickers.legacy_ui(e, blocked)
+    assert not await e.service.auto.choose(stickers.request(), "太棒了！", "zero", {})
+    assert calls == [] and not e.llm.complete.await_count
+    approved = stickers.add(e)
+    choice = await e.service.auto.choose(stickers.request(), "太棒了！", "approved", {})
+    assert choice and choice.asset_id == approved
+    data = json.loads(json.loads(calls[0].content)["messages"][1]["content"])
+    assert len(data["candidates"]) == 1 and "这下可以庆祝了" not in str(data)
+    assert e.llm.complete.await_count == 0

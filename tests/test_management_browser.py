@@ -318,6 +318,10 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             page.get_by_label("图片名称", exact=True).fill("测试图片")
             page.get_by_role("button", name="保存图片", exact=True).click()
             page.locator(".sticker-tile img").wait_for()
+            page.get_by_role("button", name="只看需检查", exact=True).click()
+            playwright.expect(page.locator(".sticker-gallery")).to_contain_text("没有匹配的图片")
+            page.get_by_role("button", name="查看全部图片", exact=True).click()
+            page.locator(".sticker-tile img").wait_for()
             page.get_by_role("button", name="查看／编辑说明", exact=True).click()
             page.locator(".sticker-dialog [name=meaning]").fill("主人备注：用于朋友完成任务后的真心庆祝。")
             page.get_by_role("button", name="保存说明", exact=True).click()
@@ -343,6 +347,13 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             playwright.expect(page.locator(".sticker-summary")).to_contain_text("网页里正在修改")
             updated = router.stickers.notes.detail(stored["id"])
             assert updated["manual"]["style"] == "另一处保存的克制语气" and not updated["auto_enabled"]
+            with router.stickers.db.transaction() as conn:
+                digest = conn.execute("SELECT digest FROM sticker_assets WHERE id=?", (stored["id"],)).fetchone()[0]
+                router.stickers.notes.generated(conn, digest, {"usable": False, "image_kind": "screenshot"})
+            page.get_by_role("button", name="只看需检查", exact=True).click()
+            playwright.expect(page.locator(".sticker-tile")).to_contain_text("疑似屏幕截图")
+            playwright.expect(page.locator(".sticker-tile")).to_contain_text("已停止自动发送")
+            page.get_by_role("button", name="查看全部图片", exact=True).click()
             page.get_by_role("button", name="补全缺失说明", exact=True).click()
             playwright.expect(page.locator(".sticker-message")).to_contain_text("已安排")
             artifacts = Path("/tmp/kurisu-workspace-browser")

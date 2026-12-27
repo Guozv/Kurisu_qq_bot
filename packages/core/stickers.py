@@ -23,6 +23,7 @@ from packages.core.message_images import _segment, _segments
 from packages.core.napcat import SendRejected, SendUncertain
 from packages.core.outbound_media import MediaReply, normalize_image, sticker_answer_ok, sticker_chat_ok
 from packages.core.reply_blacklist import GroupReplyBlacklist
+from packages.core.sticker_review import review_reason
 
 MOODS = ("开心", "无奈", "惊讶", "难过", "困惑", "生气", "赞同", "害羞", "吐槽", "得意", "晚安")
 MOOD_WORDS = {
@@ -282,12 +283,12 @@ class StickerVision:
             async with asyncio.timeout(30):
                 answer=await self.llm.complete([
                     {"role":"system","content":DESCRIPTION_POLICY},
-                    {"role":"user","content":[{"type":"text","text":"审核并描述这张表情，不要省略适用和不适用场景。"},
+                    {"role":"user","content":[{"type":"text","text":"请先客观识别图片类型。只有明确的表情或梗图才填写适用场景。"},
                                                {"type":"image_url","image_url":{"url":preview}}]},
                 ],model=self.settings.vision_model,max_tokens=2200,temperature=.1,thinking="disabled")
             if not isinstance(answer,str) or len(answer)>16000:
                 raise ValueError("Invalid image description")
-            return validate_description(json.loads(answer.strip().removeprefix("```json").removesuffix("```")))
+            return validate_description(json.loads(answer.strip().removeprefix("```json").removesuffix("```")), require_kind=True)
 
 
 class StickerService:
@@ -517,6 +518,15 @@ class StickerService:
         if cached is None:
             return False
         if cached["mood"] is not None:
+            # A previous positive cache entry only stores a mood. It cannot
+            # overrule the current review or restore an unverified asset.
+            if callable(getattr(self.vision, "describe", None)):
+                previous = conn.execute("SELECT value,status FROM sticker_descriptions WHERE digest=?", (digest,)).fetchone()
+                if previous is None or previous["status"] != "ready":
+                    return False
+                if review_reason(json.loads(previous["value"])):
+                    self._cache(conn, digest, now + VISION_REJECT_TTL)
+                    return True
             self._save(conn, self.global_scope, cached["mood"], cached["mood"], False, image=image)
         return True
 
@@ -537,8 +547,9 @@ class StickerService:
             describe=getattr(self.vision,"describe",None)
             async with asyncio.timeout(35 if callable(describe) else VISION_TIMEOUT):
                 if callable(describe):
-                    description=await describe(image)
-                    usable,mood=description["usable"],description["mood"]
+                    from packages.core.sticker_notes import validate_description
+                    description = validate_description(await describe(image), require_kind=True)
+                    usable, mood = description["usable"], description["mood"]
                 else:
                     usable, mood = await self.vision.classify(image)
             ttl = VISION_REJECT_TTL
@@ -713,6 +724,22 @@ class StickerService:
                 "AND NOT EXISTS (SELECT 1 FROM sticker_recent r WHERE r.scope=? AND r.digest=s.digest "
                 "AND r.picked_at>?) ", (scope, self.global_scope, now - AUTO_TTL, scope, now - REPEAT_WINDOW))
 
+    def _hint_eligible(self, conn, row):
+        """Apply the same review to the older mood-based reply path."""
+        note = self.notes._detail(conn, row)
+        if note["auto_eligible"]:
+            return True
+        # Legacy callers can explicitly request a mood from a library
+        # without a vision backend. Never override a finished review.
+        if not note["auto_enabled"] or note["status"] != "queued" or note["automatic"] or note["manual"]:
+            return False
+        if not self.vision.configured:
+            return True
+        if callable(getattr(self.vision, "describe", None)):
+            return False
+        cached = self._cached(conn, row["digest"], self.clock())
+        return row["manual"] or bool(cached and cached["mood"] is not None)
+
     def labels(self, req):
         if not self._allowed(req):
             return ()
@@ -721,7 +748,10 @@ class StickerService:
             if not self._ready(conn, scope, now):
                 return ()
             selection, params = self._selection(scope, now)
-            rows = {row[0] for row in conn.execute("SELECT DISTINCT s.mood" + selection, params)}
+            rows = set()
+            for row in conn.execute("SELECT s.id,s.digest,s.scope,s.name,s.mood,s.manual" + selection, params):
+                if row["mood"] not in rows and self._hint_eligible(conn, row):
+                    rows.add(row["mood"])
         return tuple(mood for mood in MOODS if mood in rows)
 
     def _inline_ready(self, scope, now):
@@ -747,9 +777,13 @@ class StickerService:
             if not self._allowed(req) or not self._ready(conn, scope, now):
                 return fallback
             selection, params = self._selection(scope, now)
-            row = conn.execute("SELECT s.id,s.digest,s.image,s.face_id" + selection +
-                               "AND s.mood=? ORDER BY s.picked_at,s.manual DESC,(s.scope=?) DESC,s.id LIMIT 1",
-                               (*params, mood, scope)).fetchone()
+            matches = conn.execute("SELECT s.id,s.digest,s.scope,s.name,s.mood,s.manual" + selection +
+                                   "AND s.mood=? ORDER BY s.picked_at,s.manual DESC,(s.scope=?) DESC,s.id",
+                                   (*params, mood, scope))
+            candidate = next((item for item in matches if self._hint_eligible(conn, item)), None)
+            if candidate is None:
+                return fallback
+            row = conn.execute("SELECT id,digest,image,face_id FROM sticker_assets WHERE id=?", (candidate["id"],)).fetchone()
             if row is None:
                 return fallback
             conn.execute("UPDATE sticker_assets SET picked_at=? WHERE id=?", (now, row["id"]))

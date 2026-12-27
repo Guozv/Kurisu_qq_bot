@@ -244,3 +244,131 @@ async def test_provider_material_rejection_is_redacted_and_not_automatically_ret
     assert e.notes.detail(identifier)["automatic"]["usable"] is False
     e.vision.describe.assert_awaited_once()
 
+
+@pytest.mark.parametrize("kind", ["photo", "screenshot", "artwork", "document", "uncertain", "other"])
+def test_kind_overrules_usable_even_when_the_suggested_joke_matches(kind):
+    doc = validate_description(description(image_kind=kind), require_kind=True)
+    assert not doc["usable"] and doc["mood"] == ""
+
+
+@pytest.mark.parametrize("visual,ocr", [
+    ("每周限额剩余的提示条，左边有一个花瓣图标。", ""),
+    ("一张对话产品的界面截图，有两个按钮。", ""),
+    ("像素风游戏界面，金币和暂停键。", ""),
+    ("成绩查询图标，右下角是重修申请。", ""),
+    ("一排账号状态卡片和蓝色进度条。", ""),
+    ("电脑屏幕前的合影，朋友们在笑。", ""),
+    ("一个男生的自拍式表情包。", ""),
+    ("普通插画，并非表情包。", ""),
+    ("卡通猫微笑", "本周额度已用尽"),
+    ("卡通猫微笑", "邮箱 demo@example.org"),
+    ("一只卡通猫举牌", "这是很长的资料" * 12),
+])
+def test_objective_evidence_beats_a_mislabelled_meme(visual, ocr):
+    doc = description(image_kind="meme", visual=visual, visible_text=ocr)
+    assert not validate_description(doc)["usable"]
+
+
+@pytest.mark.parametrize("kind", ["", None, "unknown", [], True])
+def test_model_review_requires_recognized_image_kind(kind):
+    with pytest.raises(ProfileError):
+        validate_description(description(image_kind=kind), require_kind=True)
+
+
+async def test_real_vision_prompt_classifies_image_before_describing_it(env):
+    from packages.core.stickers import StickerVision
+
+    model = SimpleNamespace(configured=True, complete=AsyncMock(side_effect=[
+        json.dumps(description()), json.dumps(description(image_kind="sticker")),
+    ]))
+    vision = StickerVision(env.s, model)
+    with pytest.raises(ProfileError):
+        await vision.describe(image("green"))
+    assert (await vision.describe(image("green")))["usable"]
+    prompt = model.complete.await_args_list[0].args[0]
+    assert "image_kind" in prompt[0]["content"] and "screenshot" in prompt[0]["content"]
+    assert "这张表情" not in prompt[-1]["content"][0]["text"]
+
+
+def legacy_ui(e, asset):
+    """Simulate old approved rows without passing through the current validator."""
+    doc = description("欢乐庆祝表情包", "这下可以庆祝了", visual="聊天界面截图，下方有两个按钮。")
+    with e.db.transaction() as conn:
+        digest = conn.execute("SELECT digest FROM sticker_assets WHERE id=?", (asset,)).fetchone()[0]
+        conn.execute("UPDATE sticker_descriptions SET value=?, status='ready' WHERE digest=?", (json.dumps(doc), digest))
+    return digest
+
+
+async def test_legacy_screen_stays_manageable_but_never_reaches_a_selector(env):
+    e = env
+    asset = add(e)
+    digest = legacy_ui(e, asset)
+    old = e.notes.detail(asset)
+    assert old["status"] == "needs_review" and old["auto_enabled"] and not old["auto_eligible"]
+    assert old["automatic"]["usable"] and "截图" in old["review_reason"]
+    e.notes.save(asset, {"visual": "卡通猫举手微笑。"}, True, old["revision"], "edit-legacy-picture")
+    assert not e.notes.detail(asset)["auto_eligible"]
+    assert e.notes.list(review_only=True, group=101)["total"] == 1
+    assert await e.service.auto.choose(request(), "太好啦！", "empty", {}) is None
+    e.llm.complete.assert_not_awaited()
+    assert not e.service.labels(request())
+    assert e.service.decorate(request(text="太棒了！"), "开心！", "开心") == "开心！"
+    assert e.service.send(request(), str(asset)).image == image("green")
+    with e.db.transaction() as conn:
+        assert conn.execute("SELECT status FROM sticker_descriptions WHERE digest=?", (digest,)).fetchone()[0] == "ready"
+        assert not conn.execute("SELECT 1 FROM sticker_cooldown").fetchone()
+    good = add(e, "blue")
+    assert {a["id"] for a in e.notes.list(review_only=True)["items"]} == {asset}
+    decision(e, asset)
+    assert not await e.service.auto.choose(request(), "太好啦！", "unlisted", {})
+    offered = json.loads(e.llm.complete.await_args.args[0][1]["content"])["candidates"]
+    assert [a["id"] for a in offered] == [good]
+    assert e.service.decorate(request(text="太棒了！"), "开心！", "开心").image == image("blue")
+
+
+@pytest.mark.parametrize("when", ["during", "after"])
+async def test_inflight_image_is_rechecked_even_without_a_revision_change(env, when):
+    asset = add(env)
+
+    async def choose(*args, **kwargs):
+        if when == "during":
+            legacy_ui(env, asset)
+        return json.dumps({"asset_id": asset, "reason": "matched"})
+
+    env.llm.complete.side_effect = choose
+    picked = await env.service.auto.choose(request(), "太好啦！", "race", {})
+    if when == "during":
+        assert picked is None
+    else:
+        assert picked and env.service.auto.current(request(), picked)
+        legacy_ui(env, asset)
+        assert not env.service.auto.current(request(), picked)
+
+
+async def test_positive_cache_cannot_restore_old_false_positive(env):
+    asset = add(env)
+    digest = legacy_ui(env, asset)
+    with env.db.transaction() as conn:
+        env.service._cache(conn, digest, env.now[0]+600, "开心")
+        conn.execute("DELETE FROM sticker_assets WHERE id=?", (asset,))
+        assert env.service._restore_or_seen(conn, digest, image("green"), env.now[0])
+        assert not conn.execute("SELECT 1 FROM sticker_assets").fetchone()
+        assert env.service._cached(conn, digest, env.now[0])["mood"] is None
+
+
+@pytest.mark.parametrize("hint,kind,allowed", [
+    (0, "meme", True), (1, "sticker", True), (0, "photo", False), (1, "screenshot", False),
+])
+async def test_qq_hint_is_neither_required_nor_sufficient_to_learn(env, hint, kind, allowed):
+    env.service._download = AsyncMock(return_value=image("blue"))
+    env.vision.describe.return_value = description(image_kind=kind)
+    segment = {"type": "image", "data": {"file": "demo", "sub_type": hint}}
+    env.service.offer(request(), [segment])
+    await env.service.tick()
+    assert env.notes.list()["total"] == int(allowed)
+    env.service.offer(request(), [segment])
+    await env.service.tick()
+    env.vision.describe.assert_awaited_once()
+    if allowed:
+        note = env.notes.list()["items"][0]
+        assert note["auto_eligible"] and note["automatic"]["image_kind"] == kind

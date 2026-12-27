@@ -197,6 +197,64 @@ async def execute(docker, image, job):
             inputs.chmod(0o700)
 
 
+SERVICES = ("qqbot", "worker", "gmail", "bilibili", "hustrun", "pixiv", "flaresolverr")
+HEALTH_STATES = {
+    "running",
+    "healthy",
+    "starting",
+    "unhealthy",
+    "exited",
+    "restarting",
+    "paused",
+    "dead",
+    "created",
+    "unknown",
+}
+
+
+def inspect_services(docker):
+    # Only the fixed application roles. No environment, mounts or arbitrary identifiers.
+    names = {f"myllm-qqbot-{r}-1": r for r in SERVICES}
+    names["kurisu-neronet"] = "neronet"
+    rows = subprocess.run(
+        [
+            docker,
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
+            *names,
+        ],
+        timeout=4,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    ).stdout
+    result = {}
+    for row in rows.splitlines():
+        parts = row.lstrip("/").split()
+        if len(parts) < 2 or parts[0] not in names:
+            continue
+        result[names[parts[0]]] = parts[-1] if parts[-1] in HEALTH_STATES else "unknown"
+    return result
+
+
+async def health(directory):
+    try:
+        async with asyncio.timeout(6):
+            reader, writer = await asyncio.open_unix_connection(str(directory / SOCKET))
+            try:
+                await send(writer, {"health": True}, 256)
+                data = await receive(reader, 2048)
+                return {k: v for k, v in data.items() if k in (*SERVICES, "neronet") and v in HEALTH_STATES}
+            finally:
+                writer.close()
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError, asyncio.IncompleteReadError):
+        return {}
+
+
 async def serve(directory, docker, image):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     root = directory.lstat()
@@ -220,7 +278,11 @@ async def serve(directory, docker, image):
             async with busy:
                 try:
                     message = await asyncio.wait_for(receive(reader, REQUEST_LIMIT), 8)
-                    result = await execute(docker, image, message)
+                    result = (
+                        await asyncio.to_thread(inspect_services, docker)
+                        if message == {"health": True}
+                        else await execute(docker, image, message)
+                    )
                 except Exception:
                     result = {"error": "invalid"}
                 await asyncio.wait_for(send(writer, result, RESPONSE_LIMIT), 8)

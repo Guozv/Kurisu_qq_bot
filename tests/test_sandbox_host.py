@@ -128,3 +128,17 @@ async def test_private_socket_and_offline(tmp_path, monkeypatch):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_fixed_service_status_only(monkeypatch):
+    from types import SimpleNamespace
+
+    def inspect(*args, **kwargs):
+        argv = args[0]
+        assert argv[:2] == ["docker", "inspect"] and "kurisu-neronet" in argv
+        return SimpleNamespace(
+            stdout="/myllm-qqbot-qqbot-1 running healthy\n/unrelated running healthy\n/kurisu-neronet running"
+        )
+
+    monkeypatch.setattr(sandbox.subprocess, "run", inspect)
+    assert sandbox.inspect_services("docker") == {"qqbot": "healthy", "neronet": "running"}

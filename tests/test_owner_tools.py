@@ -289,3 +289,41 @@ def test_dashboard_private_download_and_switches(agent, env, width):
         pw.expect(main).not_to_contain_text("样本.csv")
         assert not problems
         browser.close()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "不准分析文件 #1",
+        "别帮我画图",
+        "请勿运行 Python 计算",
+        "不允许使用沙箱",
+        "假如我要用 Python 分析文件 #1",
+        "解释这段 Python 画图的代码",
+        "不要画图",
+        "不想用 Python 计算数据",
+        "不用你做图",
+        "这个人说要画图是什么意思？",
+    ],
+)
+def test_no_compute_for_negation_or_discussion(text):
+    assert owner_tools._subject(text) is None
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("attachments", (object(),)),
+        ("document_files", (object(),)),
+        ("share_cards", (object(),)),
+        ("forward_ids", ("f",)),
+        ("has_quoted_share_card", True),
+        ("reply_message_id", 123),
+        ("quoted_text", "input"),
+    ],
+)
+def test_unresolved_file_is_not_permission_to_compute(agent, field, value):
+    req = msg("用 Python 画图")
+    setattr(req, field, value)
+    assert not owner_tools.OwnerTools(agent, req, None).specs
+    assert owner_tools._subject("不要联网，用 Python 分析文件 #1") == ("python", None)

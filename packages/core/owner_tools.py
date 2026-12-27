@@ -111,11 +111,18 @@ WHEN OLD.version!=NEW.version OR OLD.scope!=NEW.scope BEGIN
 END;
 """
 CALC = re.compile(
-    r"Python\s*(?:分析|沙箱|计算|统计|画图|绘制)|用\s*Python.*(?:算|图|分析)|数据分析|(?:分析|处理).{0,8}(?:文件|表格|Excel|CSV)|绘(?:图|制)|做图|画(?:个|一张)?(?:图|表|折线图|饼图|柱状图|散点图)|生成(?:图表|Excel|CSV|表格)|(?:用|运行|使用|进)沙箱|统计.*(?:文件|表格|数据)|(?:文件|表格|数据).*统计",
+    r"Python\s*(?:分析|沙箱|计算|统计|画图|绘制)|用\s*Python.*(?:算|图|分析)|数据分析|(?:分析|处理).{0,8}(?:文件|表格|Excel|CSV)|绘(?:图|制)|做图|画(?:个|张|一张)?(?:图|表|折线图|饼图|柱状图|散点图)|生成(?:图表|Excel|CSV|表格)|(?:用|运行|使用|进)沙箱|统计.*(?:文件|表格|数据)|(?:文件|表格|数据).*统计",
     re.I,
 )
 NEGATIVE = re.compile(
-    r"不用|不要|禁止|不允许|不得|能不能|示例|仅讨论|先别|先不要|(?:怎么|如何).{0,8}(?:做图|画图|绘|使用|写)|不能执行|解释这段"
+    r"不(?:要|准|用|允许|得|行|能|许|可以|需要|必|想|执行|画|分析|调用|运行|统计|生成|处理|绘图)|"
+    r"禁止|严禁|请勿|勿(?:分析|执行|做|画|调用|处理)|别(?:再|去|给我|帮我)?(?:用|运行|算|画|分析|处理|执行|生成|统计|绘)|"
+    r"先别|暂缓|以后再|取消|停止|拒绝|能不能|可不可以|示例|比如|例如|只(?:想|是)问|仅讨论|"
+    r"如何|怎么|什么意思|解释这段|有人说|假如|如果|不要运行|[?？]$|do not|don't|never|without",
+    re.I,
+)
+_NO_NET = re.compile(
+    r"(?:不要|不准|别|禁止|不用|不许|不允许|不得|请勿|无需|勿)\s*(?:联网|上网|访问外网|网络搜索)"
 )
 HEALTH = re.compile(
     r"(?:机器人|bot|kurisu|容器|服务|模型|Qwen|GPT|DeepSeek|队列|任务).{0,9}(?:健康|状态|可用吗|积压|在线吗|故障|挂了吗)|(?:健康检查|检查).{0,6}(?:服务|容器|模型)",
@@ -216,7 +223,11 @@ async def status(settings, db):
 
 def _subject(text):
     # A private operation and a public query cannot be combined into one grant.
-    if CALC.search(text) and not NEGATIVE.search(text):
+    if CALC.search(text):
+        # The offline preference is compatible with Python. Other denials
+        # and examples are not permission to execute user-visible material.
+        if NEGATIVE.search(_NO_NET.sub("", text)):
+            return None
         return "python", None
     if HEALTH.search(text):
         return "health", None
@@ -257,6 +268,9 @@ class OwnerTools:
             not req.message_id
             or not owner(self.s, req)
             or req.forward_ids
+            or req.attachments
+            or getattr(req, "document_files", ())
+            or req.has_quoted_share_card
             or req.share_cards
             or req.has_nonchat_segments
         ):
@@ -276,7 +290,11 @@ class OwnerTools:
             if self.key == "python":
                 if getattr(self.app.memory, "library", None):
                     self.files = self.app.memory.library.resolve(req)
-                if not self.files and re.search(r"文件|附件|表格里|该表|这个表|上传|刚才的表", text):
+                if not self.files and (
+                    req.reply_message_id is not None
+                    or req.quoted_text
+                    or re.search(r"文件|附件|表格里|该表|这个表|上传|刚才的表", text)
+                ):
                     self.blocked = "没有找到明确指定的文件，请主人引用原文件或给出文件编号。"
                     return
                 if sum(item["size"] for item in self.files) > sandbox_host.INPUT_BYTES:

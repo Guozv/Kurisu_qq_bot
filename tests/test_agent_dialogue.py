@@ -189,3 +189,12 @@ async def test_quote_bound_report_continuation_and_weekly_watch(agent):
     assert "后台队列" in await agent.execute(req)
     assert json.loads(store.claim()["spec"])["parent_report"]
     assert await agent.execute(q("帮我分析一下刚才的邮件", 91)) is None
+
+
+def test_internal_report_id_is_not_a_verification_code(agent):
+    spec = dict(kind="watch", title="更新", query="公开模型", parent_report="aa123456bbacddeeff00")
+    assert definition(agent.settings, spec)["parent_report"] == spec["parent_report"]
+    with pytest.raises(ValueError):
+        definition(agent.settings, {**spec, "parent_report": "123456"})
+    with pytest.raises(ValueError):
+        agent.store.create(spec, epoch=0, mid="unowned-report")

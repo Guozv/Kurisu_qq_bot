@@ -85,6 +85,10 @@ def definition(s, data):
             raise ValueError("内容过长或含私密信息，请移除凭据后重试。")
         return v.strip()
 
+    # References are server-generated hex IDs, never search terms or prompt data.
+    parent = data.get("parent_report", "")
+    if type(parent) is not str or (parent and not re.fullmatch(r"[a-f0-9]{20}", parent)):
+        raise ValueError("报告编号无效。")
     kind = field("kind", 15)
     title = field("title", 800)
     if kind not in KINDS or not title:
@@ -162,7 +166,7 @@ def definition(s, data):
         "minutes": minutes,
         "daily": daily,
         "weekdays": sorted(days),
-        "parent_report": field("parent_report", 20),
+        "parent_report": parent,
         "url": url,
         "additional": additional,
         "repo": repo,

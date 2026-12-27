@@ -1,4 +1,5 @@
 import json
+from packages.core.agent_metrics import span
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -82,9 +83,11 @@ class Database:
     def transaction(self):
         conn = self.connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            conn.commit()
+            with span("sqlite_wait"):
+                conn.execute("BEGIN IMMEDIATE")
+            with span("sqlite_tx"):
+                yield conn
+                conn.commit()
         except BaseException:
             conn.rollback()
             raise

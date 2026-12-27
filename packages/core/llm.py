@@ -2,11 +2,8 @@ import json
 
 import httpx
 
+from packages.core.llm_errors import LLMUnavailable
 from packages.core.websearch import uses_workspace
-
-
-class LLMUnavailable(RuntimeError):
-    pass
 
 
 class LLMContentBlocked(LLMUnavailable):

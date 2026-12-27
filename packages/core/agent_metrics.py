@@ -1,0 +1,294 @@
+"""Content-free measurements, per-turn deadlines and daily background reservations."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import secrets
+import json
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from packages.core.llm_errors import LLMUnavailable
+
+ZONE = ZoneInfo("Asia/Shanghai")
+RUN = ContextVar("agent_run", default=None)
+GUARD = ContextVar("agent_request_guard", default=None)
+TRACE = ContextVar("agent_trace", default=None)
+SQL = """
+CREATE TABLE IF NOT EXISTS agent_samples(
+ bot INTEGER, owner INTEGER, at REAL, turn TEXT, source TEXT, stage TEXT,
+ ms REAL, first_ms REAL, input_tokens INTEGER, output_tokens INTEGER, outcome TEXT
+);
+CREATE INDEX IF NOT EXISTS agent_samples_date ON agent_samples(bot,owner,at);
+CREATE TABLE IF NOT EXISTS agent_run_usage(
+ bot INTEGER, owner INTEGER, job TEXT, run INTEGER, requests INTEGER NOT NULL,
+ PRIMARY KEY(bot,owner,job));
+CREATE TABLE IF NOT EXISTS agent_usage(
+ bot INTEGER,owner INTEGER,day TEXT,requests INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(bot,owner,day));
+"""
+STAGES = {
+    "turn",
+    "gpt",
+    "qwen",
+    "deepseek",
+    "gpt_attempt",
+    "tool",
+    "send",
+    "judge",
+    "prepare",
+    "sqlite_wait",
+    "sqlite_tx",
+    "index",
+    "recall",
+    "query",
+    "rank",
+    "encode",
+    "route",
+    "queue",
+    "event_loop",
+    "memory",
+    "task",
+    "fetch",
+    "planner",
+    "process",
+    "context",
+}
+
+
+class BudgetExceeded(LLMUnavailable):
+    pass
+
+
+class RunLimitExceeded(BudgetExceeded):
+    """Per-execution allowance, persists across pauses and restarts."""
+
+
+def measure(
+    kind, elapsed_ms, *, first_ms=None, input_tokens=None, output_tokens=None, outcome="ok", **ignored
+):
+    ctx = TRACE.get()
+    if ctx and kind in STAGES:
+
+        def metric(value):
+            return value if type(value) in (int, float) and 0 <= value <= 1e10 else None
+
+        ctx[3].append(
+            (
+                time.time(),
+                kind,
+                metric(elapsed_ms),
+                metric(first_ms),
+                metric(input_tokens),
+                metric(output_tokens),
+                outcome
+                if outcome in {"ok", "timeout", "failed", "cancelled", "error", "success", "fallback"}
+                else "other",
+            )
+        )
+
+
+@contextmanager
+def span(kind):
+    if TRACE.get() is None:
+        yield
+        return
+    start = time.monotonic()
+    outcome = "ok"
+    try:
+        yield
+    except BaseException:
+        outcome = "failed"
+        raise
+    finally:
+        measure(kind, 1000 * (time.monotonic() - start), outcome=outcome)
+
+
+def today():
+    return datetime.now(ZONE).date().isoformat()
+
+
+async def before_gpt():
+    guard = GUARD.get()
+    if guard and not guard():
+        from packages.core.agent_store import Stale
+
+        raise Stale
+    ctx = TRACE.get()
+    if ctx is None:
+        return
+    service, source, _, _ = ctx
+    if source in {"agent", "briefing", "mail", "monitor", "maintenance"}:
+        await asyncio.to_thread(service.reserve)
+        if guard and not guard():
+            from packages.core.agent_store import Stale
+
+            raise Stale
+    measure("gpt_attempt", 0)
+
+
+class Metrics:
+    def __init__(self, settings, db):
+        self.db = db
+        self.bot = settings.bot_qq
+        self.owner = settings.owner_qq
+        self.key = f"{self.bot}:{self.owner}"
+        db.execute_script(SQL)
+        self.foreground = 0
+        self.bg_slots = asyncio.Semaphore(2)
+
+    @contextmanager
+    def track(self, source):
+        assert source in {"agent", "briefing", "mail", "monitor", "maintenance", "direct", "auto", "runtime"}
+        tid = secrets.token_hex(10)
+        samples = []
+        token = TRACE.set((self, source, tid, samples))
+        priority = source == "direct"
+        self.foreground += int(priority)
+        try:
+            yield
+        finally:
+            self.foreground -= int(priority)
+            TRACE.reset(token)
+            if samples:
+                try:
+                    with self.db.transaction() as conn:
+                        conn.executemany(
+                            "INSERT INTO agent_samples VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            [
+                                (self.bot, self.owner, stamp, tid, source, *values)
+                                for stamp, *values in samples
+                            ],
+                        )
+                except Exception:
+                    pass
+
+    def reserve(self):
+        day = today()
+        with self.db.transaction() as c:
+            row = c.execute(
+                "SELECT value FROM state WHERE namespace='agent_limits' AND key=?", (self.key,)
+            ).fetchone()
+            config = json.loads(row[0]) if row else {}
+            limit = config.get("limit", 0)
+            job = RUN.get()
+            if job:
+                from packages.core.agent_store import Stale
+
+                if not c.execute(
+                    """SELECT 1 FROM agent_jobs WHERE bot=? AND owner=? AND id=? AND run=?
+                       AND version=? AND lease=? AND state='running'""",
+                    (self.bot, self.owner, job["id"], job["run"], job["version"], job["lease"]),
+                ).fetchone():
+                    raise Stale
+                count = c.execute(
+                    "SELECT requests FROM agent_run_usage WHERE bot=? AND owner=? AND job=? AND run=?",
+                    (self.bot, self.owner, job["id"], job["run"]),
+                ).fetchone()
+                used = count[0] if count else 0
+                if config.get("per_run", 0) and used >= config["per_run"]:
+                    raise RunLimitExceeded
+                c.execute(
+                    "INSERT OR REPLACE INTO agent_run_usage VALUES(?,?,?,?,?)",
+                    (self.bot, self.owner, job["id"], job["run"], used + 1),
+                )
+            c.execute("INSERT OR IGNORE INTO agent_usage VALUES(?,?,?,0)", (self.bot, self.owner, day))
+            if not c.execute(
+                "UPDATE agent_usage SET requests=requests+1 WHERE bot=? AND owner=? AND day=? AND (?=0 OR requests<?)",
+                (self.bot, self.owner, day, limit, limit),
+            ).rowcount:
+                raise BudgetExceeded
+            n = c.execute(
+                "SELECT requests FROM agent_usage WHERE bot=? AND owner=? AND day=?",
+                (self.bot, self.owner, day),
+            ).fetchone()[0]
+            if n >= config.get("warn", 40):
+                self.db.enqueue(
+                    f"agentquota:{self.key}:{day}",
+                    "private",
+                    self.owner,
+                    f"今天后台已请求 GPT {n} 次。这是机器人自己的计数，账号剩余额度请以服务商为准。",
+                    datetime.now(ZONE).replace(hour=23, minute=59, second=59).timestamp(),
+                    c,
+                )
+
+    async def heartbeat(self):
+        loop = asyncio.get_running_loop()
+        previous = time.process_time()
+        start = loop.time()
+        while True:
+            worst = 0.0
+            for _ in range(60):
+                now = loop.time()
+                await asyncio.sleep(0.25)
+                worst = max(worst, loop.time() - now - 0.25)
+            # Retain one window peak per 15 seconds instead of 10M raw samples/month.
+            with self.track("runtime"):
+                measure("event_loop", worst * 1000)
+            try:
+                from pathlib import Path
+                import os
+                from packages.core.term_engine import engine
+
+                cpu = time.process_time()
+                rss = int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+                self.db.set_state(
+                    "agent_performance",
+                    self.key,
+                    dict(
+                        cpu=round(100 * (cpu - previous) / (loop.time() - start), 2),
+                        rss=round(rss / 1048576, 1),
+                        at=time.time(),
+                        engine=engine(),
+                    ),
+                )
+                previous, start = cpu, loop.time()
+            except (OSError, ValueError, IndexError):
+                pass
+
+    def summary(self, days=7):
+        import math
+
+        samples = {}
+
+        def quantile(values, q):
+            ordered = sorted(v for v in values if v is not None)
+            return round(ordered[math.ceil(len(ordered) * q) - 1], 1) if ordered else None
+
+        with closing(self.db.connect()) as c:
+            for source, stage, ms, first, inp, out, error in c.execute(
+                "SELECT source,stage,ms,first_ms,input_tokens,output_tokens,outcome FROM agent_samples WHERE bot=? AND owner=? AND at>=?",
+                (self.bot, self.owner, time.time() - days * 86400),
+            ):
+                if stage not in STAGES:
+                    continue
+                samples.setdefault((source, stage), []).append((ms, first, inp, out, error))
+            usage = c.execute(
+                "SELECT requests FROM agent_usage WHERE bot=? AND owner=? AND day=?",
+                (self.bot, self.owner, today()),
+            ).fetchone()
+        groups = []
+        for (source, stage), rows in sorted(samples.items()):
+            ms, first, inp, out, error = zip(*rows, strict=True)
+            groups.append(
+                dict(
+                    source=source,
+                    stage=stage,
+                    count=len(rows),
+                    p50=quantile(ms, 0.5),
+                    p95=quantile(ms, 0.95),
+                    p99=quantile(ms, 0.99),
+                    first=quantile(first, 0.95),
+                    input=sum(v or 0 for v in inp) if any(v is not None for v in inp) else None,
+                    output=sum(v or 0 for v in out) if any(v is not None for v in out) else None,
+                    failures=sum(v in {"failed", "error", "timeout"} for v in error),
+                )
+            )
+        return dict(
+            samples=groups,
+            requests=usage[0] if usage else 0,
+            limits={"warn": 40, "limit": 0, **self.db.get_state("agent_limits", self.key, {})},
+        )

@@ -232,6 +232,12 @@ class Library:
                     )
                 ]
             if not ids:
+                # A result may share its filename with a source. Only an explicit
+                # document number may change a quote or result focus into a grant
+                # for that source, even in routes that run before document chat.
+                refs = getattr(req, "_file_focus", {}).get("refs", ())
+                if req.reply_message_id or any(ref["kind"] == "artifact" for ref in refs):
+                    return []
                 # Do not grant access to report.csv when project-report.csv was named.
                 # Keep only the longest explicitly named span, including Chinese names.
                 text = req.text.casefold()

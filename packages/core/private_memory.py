@@ -280,6 +280,9 @@ class PrivateMemory:
                 return None
 
     def _activate(self, c, cfg, pid, pinned):
+        if cfg["active"] != pid:
+            from packages.core.file_context import reset
+            reset(c, self.scope, now=self.clock())
         cfg = {**cfg, "active": pid, "pinned": pinned, "active_at": self.clock()}
         # Switching conversation focus is not a change of data permissions.
         c.execute(
@@ -757,7 +760,11 @@ class PrivateMemory:
 
     def _valid(self, c, context):
         cfg = self._options(c)
-        if context.get("documents"):
+        if context.get("documents") or context.get("artifact"):
+            if context.get("artifact"):
+                from packages.core.artifact_view import valid
+                if not valid(c, self.settings, context, now=self.clock()):
+                    return False
             if "mode_revision" in context:
                 from packages.core.agent_mode import current
                 mode = current(c, self.settings)
@@ -799,7 +806,7 @@ class PrivateMemory:
             return self._valid(c, context)
 
     def confirmed(self, req, context):
-        if not self._owner(req) or not context or not req.message_id or context.get("documents"):
+        if not self._owner(req) or not context or not req.message_id or context.get("documents") or context.get("artifact"):
             return
         value = req.text.strip()
         if (

@@ -84,6 +84,8 @@ def options(conn, settings):
 def change(conn, settings, config, **changes):
     if not configured(settings):
         raise ProfileError("请先配置主人账号。", 403)
+    from packages.core.file_context import reset
+    reset(conn, private_scope(settings))
     updated = {**config, **changes, "revision": config["revision"] + 1}
     conn.execute(
         "INSERT INTO state VALUES(?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",

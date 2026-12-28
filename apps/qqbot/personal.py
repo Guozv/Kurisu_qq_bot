@@ -35,8 +35,9 @@ class PersonalAgent:
         self.dialogue = Dialogue(self)
         self.mail = MailQueue(s, db)
         install(s, db)
-        from packages.core import owner_tools
+        from packages.core import owner_tools, file_reference
         owner_tools.install(db)
+        file_reference.install(db)
         from packages.core.workflow_state import install as install_workflow
         with db.transaction() as c:
             install_workflow(c)
@@ -165,6 +166,8 @@ class PersonalAgent:
                     result = await self.router.handle(req, send=send)
                 if getattr(result, "state", None) == "sent" and self.enabled():
                     try:
+                        from packages.core import file_context
+                        file_context.confirm(self, req, result)
                         self.dialogue.confirm(req, result)
                     except Exception as exc:
                         log.warning("Skipped private receipt (%s)", type(exc).__name__)
@@ -409,6 +412,8 @@ class PersonalAgent:
     async def clean_old(self):
         with self.db.transaction() as c:
             now = time.time()
+            from packages.core import file_context
+            file_context.purge(c, self.memory.scope, now)
             self.dialogue.purge(c)
             c.execute("DELETE FROM workflow_inputs WHERE expires<=?",(now,))
             from packages.core import owner_tools

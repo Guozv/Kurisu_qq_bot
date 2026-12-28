@@ -253,7 +253,7 @@ class Dialogue:
 
     def enrich(self, req):
         ctx = req.personal
-        if not ctx or ctx.get("ambiguous") or ctx.get("documents") or req.attachments:
+        if not ctx or ctx.get("ambiguous") or ctx.get("documents") or ctx.get("artifact") or req.attachments:
             return
         if not (req.reply_message_id or FOLLOW.search(req.text)):
             return
@@ -312,7 +312,7 @@ class Dialogue:
             item["report"] = req._report_id
             item["project"] = self.app.memory.project_id(req)
             item["epoch"] = self.app.memory.epoch()
-        elif ctx and not ctx.get("documents") and self.app.valid(req):
+        elif ctx and not ctx.get("documents") and not ctx.get("artifact") and not getattr(req, "_generated_outputs", None) and self.app.valid(req):
             if ctx.get("report"):
                 item["report"] = ctx["report"]
             elif ctx.get("text") and not re.search("日程|提醒|待办|DDL|邮箱|邮件", req.text, re.I):

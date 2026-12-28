@@ -10,7 +10,7 @@ from urllib.parse import unquote
 
 import httpx
 
-from packages.core import agent_mode, document_agent
+from packages.core import agent_mode, document_agent, file_context
 from packages.core.agent_metrics import GUARD
 from packages.core.chat import ConversationScope
 from packages.core.document_text import MAX_SIZE
@@ -159,13 +159,15 @@ async def _answer(router, req, library, hits):
     if not fragments:
         return "找不到可用的原文证据。可到私人知识库查看内容和解析状态。"
     _context(req, library, valid_hits)
+    if restored := file_context.question(req):
+        req.personal["question"] = restored
 
     def current():
         return router.personal.valid(req)
 
     if not current():
         return ""
-    query = clean(req.text, s, limit=600)
+    query = clean(req.personal.get("question") or req.text, s, limit=600)
     if not query:
         return "请移除私密参数后再提问。"
     body = json.dumps({"主人问题": query, "原文片段": fragments}, ensure_ascii=False)
@@ -213,6 +215,25 @@ async def _answer(router, req, library, hits):
     return result + "\n\n出处\n" + "\n".join(refs)
 
 
+async def _read_output(router, req, library, project, ref):
+    from packages.core.artifact_view import open_artifact
+    from packages.core.workflow_private import ANALYSIS
+
+    view, doc = await open_artifact(library, ref["id"], project)
+    _context(req, library, doc["sources"])
+    req.personal["artifact"] = view.artifact_context
+    question = file_context.question(req)
+    if question:
+        req.personal["question"] = question
+    elif file_context.bare(req.text) or not req.text.strip():
+        return f"已找到「{doc['name']}」。你想根据它了解什么？"
+    elif ANALYSIS.search(req.text) and doc["name"].lower().endswith((".csv", ".xlsx")):
+        from packages.core.workflow_private import calculate_artifact
+
+        return calculate_artifact(router.personal, req, view, doc)
+    return await document_agent.run(router, req, view, doc)
+
+
 async def answer(router, req):
     if not owner(router.settings, req) or not req.message_id:
         return None
@@ -220,21 +241,30 @@ async def answer(router, req):
     file = bool(req.document_files)
     intent = _IMPORT.fullmatch(text)
     save = bool(intent and not re.search(r"不[要用]|先别|可否|能否|示例|如果|如何|怎么|吗$|吧$|提醒我", text))
-    if not file and (req.reply_message_id or EXPLICIT.search(text)):
+    if not file and _ARCHIVE.search(text) and not save:
+        return "未修改保存方式。需要长期保留时，请明确发送「文件 #编号 收进项目 项目名」。"
+    relevant = bool(_LOCAL.search(text) or EXPLICIT.search(text) or save)
+    focus = getattr(req, "_file_focus", {})
+    quote = bool(req.reply_message_id)
+    file_quote = quote and (
+        req.quoted_text.strip() == "[文件]" or str(req.reply_message_id) in focus.get("mids", [])
+    )
+    pointer = file_context.pointed(text) or file_context.followup(req)
+    recent = bool(relevant and _RECENT.search(text))
+    aimed = file_quote or pointer or recent or bool(focus.get("refs") and _FILE.search(text))
+    if not file and (req.share_cards or req.forward_ids or req.attachments) and not relevant:
+        return None
+    if not file and (aimed or relevant or quote):
         from packages.core.ddl_tool import authorize_ddl_request
 
         if authorize_ddl_request(text).actions:
             return None
-    if not file and _ARCHIVE.search(text) and not save:
-        return "未修改保存方式。需要长期保留时，请明确发送「文件 #编号 收进项目 项目名」。"
-    relevant = bool(_LOCAL.search(text) or EXPLICIT.search(text) or save)
     if not file and (
-        not (relevant or req.reply_message_id or _FILE.search(text))
-        or not relevant
-        and req.attachments
-        or _ANALYSIS.search(text)
+        not (relevant or aimed or quote or _FILE.search(text))
+        or (_ANALYSIS.search(text) and not (aimed or quote))
         or re.search(r"https?://", text, re.I)
         or text.startswith(("#", "/"))
+        or len(text) > 6000
     ):
         return None
     if not router.personal or not router.personal.enabled():
@@ -261,7 +291,7 @@ async def answer(router, req):
             save = False
         project = selected[0] if selected else service.memory.project_id(req)
         if project is None:
-            return "请先在私人记忆中选择一个项目。" if relevant or file else None
+            return "请先在私人记忆中选择一个项目。" if relevant or file or aimed else None
         if save and not project and "知识库" not in text:
             if file:
                 save = False
@@ -273,7 +303,61 @@ async def answer(router, req):
             _context(req, library, [item])
             lifetime = "已长期保留" if not item["expires"] else "临时保留 24 小时"
             return f"文件 #{item['id']} {item['name']} 已收到，{lifetime}。解析后可直接引用原消息提问。"
-        docs = library.resolve(req)
+        mode = agent_mode.enabled(router.settings, library.db)
+        if save and mode and not (quote or EXPLICIT.search(text)):
+            return "请引用要长期保存的原件或明确指定文件编号。"
+        # A quoted output must never resolve to a similarly named source. Explicit
+        # document numbers are still authoritative, including for archive requests.
+        if quote and not file_quote and mode:
+            with closing(library.db.connect()) as c:
+                file_quote = bool(
+                    c.execute(
+                        "SELECT 1 FROM owner_result_replies WHERE scope=? AND mid=?",
+                        (library.scope, str(req.reply_message_id)),
+                    ).fetchone()
+                )
+        lookup = (
+            mode
+            and not EXPLICIT.search(text)
+            and (
+                file_quote
+                or quote
+                and (not req.quoted_text or aimed or relevant or save)
+                or not quote
+                and aimed
+            )
+        )
+        docs = [] if lookup and quote else library.resolve(req)
+        if lookup and not docs:
+            with closing(library.db.connect()) as c:
+                available = c.execute(
+                    "SELECT 1 FROM private_documents WHERE scope=? UNION ALL "
+                    "SELECT 1 FROM owner_artifacts WHERE scope=? LIMIT 1",
+                    (library.scope, library.scope),
+                ).fetchone()
+            if available or file_quote or focus.get("refs"):
+                try:
+                    ref = await file_context.resolve(
+                        library, router.chat.media.napcat, req, implicit=not quote
+                    )
+                except ProfileError as exc:
+                    if aimed or relevant:
+                        return file_context.clarification(req, router.settings, str(exc))
+                    return None
+                if ref:
+                    relevant = True
+                    if ref["kind"] == "artifact":
+                        if save:
+                            return "引用的是结果副本。若要保存原件，请明确指定原文件编号。"
+                        return await _read_output(router, req, library, project, ref)
+                    with closing(library.db.connect()) as c:
+                        docs = [library._get(c, ref["id"], ref["version"])]
+                elif not quote and aimed and (relevant or re.search("根据|基于|副本|选课|学分", text)):
+                    return file_context.clarification(req, router.settings)
+                elif file_quote:
+                    return file_context.clarification(
+                        req, router.settings, "暂时未匹配到这份文件，请引用实际文件或告诉我原文件编号。"
+                    )
         if not docs and req.reply_message_id and (relevant or document_agent.wants_export(text)):
             return "引用的原件已过期、删除或不在可用范围，请核对文件编号。"
         if not docs and not relevant:
@@ -283,7 +367,7 @@ async def answer(router, req):
             if files:
                 _context(req, library, files)
             return "\n".join(f"文件 #{f['id']} {f['name']}" for f in files) or "当前项目还没有文件。"
-        if not docs and (_RECENT.search(text) or save):
+        if not docs and not mode and (_RECENT.search(text) or save):
             # Never save an arbitrary latest document when multiple files exist.
             listing = library.list(project)
             docs = listing["items"][:1]
@@ -294,6 +378,8 @@ async def answer(router, req):
                 return "没有可用的最近文件。"
             if listing["total"] != 1:
                 return "请引用目标消息或附上文件 #编号，避免选错。"
+        if not docs and mode and recent:
+            return file_context.clarification(req, router.settings)
         if not docs and document_agent.wants_export(text) and relevant:
             return "请引用要提取的原消息或指定文件编号。"
         if save:
@@ -302,22 +388,32 @@ async def answer(router, req):
             item = library.change(docs[0]["id"], docs[0]["version"], "save", project or docs[0]["project"])
             _context(req, library, [item])
             return f"文件 #{item['id']} 已长期保存。"
+        if docs and not file_context.question(req) and (file_context.bare(text) or not text) and mode:
+            _context(req, library, docs)
+            return f"已找到「{docs[0]['name']}」。你想根据它了解什么？"
         if any(d["status"] != "ready" for d in docs):
             return "文件正在解析或解析失败，请到管理页查看状态。"
         if docs and agent_mode.enabled(router.settings, library.db):
             export = document_agent.wants_export(text)
             if export and len(docs) != 1:
                 return "请一次指定一份要提取的原文件。"
-            if len(docs) == 1 and (export or docs[0]["name"].lower().endswith(".pdf")):
+            if len(docs) == 1 and (
+                export
+                or docs[0]["name"].lower().endswith(".pdf")
+                or document_agent._SYNTHESIS.search(file_context.question(req) or text)
+            ):
                 _context(req, library, docs)
+                req._file_export = export
+                if restored := file_context.question(req):
+                    req.personal["question"] = restored
                 return await document_agent.run(router, req, library, docs[0])
-        hits = await library.search(text, project, docs)
+        hits = await library.search(file_context.question(req) or text, project, docs)
         return await _answer(router, req, library, hits)
     except TimeoutError:
         if file:
             return "接收 QQ 文件超时，请重新发送或在管理页的私人知识库上传。"
         return "读取资料超时，请稍后重试。" if relevant else None
     except ProfileError as e:
-        return str(e) if file or relevant else None
+        return str(e) if file or relevant or file_quote else None
     except Exception:
         return "暂时无法读取资料，请从管理页的私人知识库上传或查看状态。" if file or relevant else None

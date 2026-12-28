@@ -295,7 +295,9 @@ def acknowledged(db, c, row, mid):
     pkg = c.execute("SELECT * FROM personal_packages WHERE token=?", (token,)).fetchone()
     if not pkg:
         return
-    c.execute("INSERT OR IGNORE INTO personal_receipts VALUES(?,?,?,?)", (token, part, str(mid), time.time()))
+    if c.execute("INSERT OR IGNORE INTO personal_receipts VALUES(?,?,?,?)", (token, part, str(mid), time.time())).rowcount:
+        from packages.core.file_context import delivered
+        delivered(c, pkg, part, mid)
     if part == "brief" and (pkg["detail"] or json.loads(pkg["assets"])):
         _part(db, c, pkg, "detail")
 

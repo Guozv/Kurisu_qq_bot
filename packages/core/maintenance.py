@@ -22,7 +22,7 @@ def backup(db, directory, day):
             # Temporary imports are deliberately absent from daily snapshots.
             target.execute("PRAGMA foreign_keys=ON")
             tables = {r[0] for r in target.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            removed = 0
+            removed = target.execute("DELETE FROM state WHERE namespace='private_file_focus'").rowcount if "state" in tables else 0
             for table in ("mail_reads", "owner_artifacts","workflow_inputs"):
                 if table in tables:
                     removed += target.execute(f"DELETE FROM {table}").rowcount

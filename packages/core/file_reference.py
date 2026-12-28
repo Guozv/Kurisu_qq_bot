@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS owner_file_replies(
  artifact TEXT NOT NULL REFERENCES owner_artifacts(id) ON DELETE CASCADE,
  at INTEGER NOT NULL, PRIMARY KEY(scope,mid));
 CREATE INDEX IF NOT EXISTS owner_file_reply_origin ON owner_file_replies(artifact);
+CREATE TABLE IF NOT EXISTS owner_result_replies(
+ scope TEXT NOT NULL, mid TEXT NOT NULL,
+ artifact TEXT NOT NULL REFERENCES owner_artifacts(id) ON DELETE CASCADE,
+ PRIMARY KEY(scope,mid,artifact));
+CREATE INDEX IF NOT EXISTS owner_result_reply_origin ON owner_result_replies(artifact);
 """
 
 

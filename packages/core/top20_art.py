@@ -10,6 +10,8 @@ import httpx
 from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from packages.core import ai_egress, gpt_recovery
+
 PROMPT = "Create a square 1:1 black and gold esports parody poster background using the supplied HLTV card as PLAYER REFERENCE ONLY. Preserve exact player's recognizable eyes, hair, face shape and jersey. Right half only: waist-up photo-realistic cutout of the same player as a playful jewel thief with black bandana covering mouth and nose, gloved hand showing a large faceted gold diamond, gold chain. Dark emerald black arena with gold rim lights, a few flying gold banknotes, distant vault. Subject's head near top right at 75% width, face completely visible above mask. Keep left 50% and bottom right dark and EMPTY for typography added later. NO lettering, ranks, charts, watermarks or UI."
 VERSION = "vault-3"
 MODEL = "gpt-image-1.5"
@@ -100,10 +102,13 @@ def jpeg(im):
 
 
 async def generate(key, raw):
-    async with httpx.AsyncClient(timeout=240, trust_env=False) as client:
+    route = ai_egress.route()
+    handshake = gpt_recovery.Handshake(None, route=route)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(240, connect=8), proxy=route[0], trust_env=False) as client:
         response = await client.post(
             "https://api.openai.com/v1/images/edits",
             headers={"Authorization": "Bearer " + key},
+            extensions={"trace": handshake.trace},
             files={"image": ("reference.jpg", jpeg(decode(raw)), "image/jpeg")},
             data={"model": MODEL, "prompt": PROMPT, "size": "1024x1024", "n": "1"},
         )

@@ -1,4 +1,4 @@
-"""Owner-only GPT transport policy. Nothing in a trace contains message text."""
+"""GPT transport policy and private-turn recovery. Nothing in a trace contains message text."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ KINDS = frozenset(_ERRORS)
 CURRENT = ContextVar("private_gpt_recovery", default=None)
 CONNECT_WINDOW = 12.0
 BACKOFF = (1.0, 3.0)
+_TUNNEL_BACKOFF = (.25, .75)
 
 
 class GPTFailure(LLMUnavailable):
@@ -105,6 +106,7 @@ class Recovery:
     deferred: bool = False
     failure: GPTFailure | None = None
     closed: bool = False
+    login_revision: str = field(default="", repr=False)
 
     def proxy(self):
         # Re-read the caller's grant only on the last, unsent retry.
@@ -142,7 +144,9 @@ def active():
 class Handshake:
     """Observe HTTP core events; never inspect URLs, headers or stream contents."""
 
-    def __init__(self, deadline):
+    def __init__(self, deadline, *, route=None):
+        self.route = route
+        self.tunnel = False
         self.deadline = deadline
         self.written = False
         self.timer = None
@@ -155,7 +159,13 @@ class Handshake:
         phase = event.rpartition(".")[2]
         if phase in ("send_request_headers", "send_request_body") and action == "started":
             # Proxy tunnel establishment does not submit a generation request.
-            if getattr(info.get("request"), "method", None) != b"CONNECT":
+            if getattr(info.get("request"), "method", None) == b"CONNECT":
+                self.tunnel = True
+            elif not self.written:
+                if self.route is not None:
+                    from packages.core import ai_egress
+                    if ai_egress.route() != self.route:
+                        raise GPTFailure("connect")
                 self.sent()
         if phase in ("connect_tcp", "start_tls"):
             if action == "started":
@@ -172,14 +182,30 @@ class Handshake:
     def remaining(self):
         return self.deadline - time.monotonic()
 
+    def attempt_budget(self, failures):
+        remaining = self.remaining()
+        if remaining <= 0:
+            raise GPTFailure("connect")
+        if not self.route or not self.route[0] or failures >= len(_TUNNEL_BACKOFF):
+            return remaining
+        # Budget for all pre-write phases combined, including waiting for CONNECT.
+        # Leave four seconds for a final attempt plus jittered backoff.
+        left = len(_TUNNEL_BACKOFF) - failures
+        reserved = 4 + 1.15 * sum(_TUNNEL_BACKOFF[failures:])
+        return min(remaining, max(.1, (remaining - reserved) / left))
+
     def retry_delay(self, exc, failures):
         if certificate_error(exc):
             raise GPTFailure("certificate") from None
-        if self.written or not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-            raise GPTFailure("unknown") from None
-        if failures >= len(BACKOFF):
+        tunnel_failure = self.tunnel and isinstance(exc, (
+            httpx.ProxyError, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.TimeoutException
+        ))
+        if self.written or not (tunnel_failure or isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))):
+            raise GPTFailure("timeout" if isinstance(exc, httpx.TimeoutException) else "unknown") from None
+        waits = _TUNNEL_BACKOFF if self.route and self.route[0] else BACKOFF
+        if failures >= len(waits):
             raise GPTFailure("connect") from None
-        delay = BACKOFF[failures] * random.uniform(0.85, 1.15)
+        delay = waits[failures] * random.uniform(0.85, 1.15)
         if self.remaining() <= delay:
             raise GPTFailure("connect") from None
         return delay

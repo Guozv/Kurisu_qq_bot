@@ -19,6 +19,8 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 import jwt
 
+from packages.core import ai_egress, gpt_recovery
+
 AUTH = "https://auth.openai.com"
 API = "https://api.openai.com/v1"
 TOKEN = AUTH + "/api/accounts/oauth/token"
@@ -26,7 +28,7 @@ PLAN = "chatgpt.tokens.use.direct"
 SCOPES = "openid profile email offline_access resource.invoke " + PLAN
 DEFAULT_DIR = Path("secrets/kurisu-search")
 DYNAMIC = "dynamic_agent_client"
-_CONNECT_BACKOFF = (0.25, 0.5, 1.0)
+_CONNECT_BACKOFF = (0.25, 0.5)
 
 
 class LoginError(RuntimeError):
@@ -99,20 +101,33 @@ class ChatGPTLogin:
         stage = "exchange" if url == TOKEN else "keys" if url.endswith("jwks.json") else "service"
         try:
             response = None
+            route = ai_egress.route()
             for attempt in range(len(_CONNECT_BACKOFF) + 1):
+                if ai_egress.route() != route:
+                    raise LoginError(stage + "_network")
+                submitted = False
+
+                def trace(name, info):
+                    nonlocal submitted
+                    if name.endswith((".send_request_headers.started", ".send_request_body.started")):
+                        if getattr(info.get("request"), "method", None) != b"CONNECT" and not submitted:
+                            if ai_egress.route() != route:
+                                raise LoginError(stage + "_network")
+                            submitted = True
+
                 try:
                     with httpx.Client(
                         timeout=httpx.Timeout(30, connect=10),
                         # Retry connection establishment only, never replay a one-use
                         # grant after it has been sent to the token endpoint.
-                        transport=self.transport or httpx.HTTPTransport(retries=2, trust_env=False),
+                        transport=self.transport or httpx.HTTPTransport(proxy=route[0], retries=0, trust_env=False),
                         follow_redirects=False,
                         trust_env=False,
                     ) as client:
-                        response = client.request(method, url, **kwargs)
+                        response = client.request(method, url, extensions={"trace": trace}, **kwargs)
                     break
-                except (httpx.ConnectError, httpx.ConnectTimeout):
-                    if attempt >= len(_CONNECT_BACKOFF):
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    if submitted or gpt_recovery.certificate_error(exc) or attempt >= len(_CONNECT_BACKOFF):
                         raise
                     time.sleep(_CONNECT_BACKOFF[attempt])
             if response.status_code != 200:
@@ -132,7 +147,7 @@ class ChatGPTLogin:
             return obj
         except httpx.TimeoutException:
             raise LoginError(stage + "_timeout") from None
-        except (httpx.HTTPError, OSError):
+        except (httpx.HTTPError, OSError, gpt_recovery.GPTFailure):
             raise LoginError(stage + "_network") from None
         except ValueError:
             raise LoginError(stage + "_json") from None

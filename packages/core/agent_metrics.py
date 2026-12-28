@@ -12,6 +12,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from packages.core.llm_errors import LLMUnavailable
+from packages.core import gpt_recovery
 
 ZONE = ZoneInfo("Asia/Shanghai")
 RUN = ContextVar("agent_run", default=None)
@@ -24,6 +25,8 @@ CREATE TABLE IF NOT EXISTS agent_samples(
 );
 CREATE INDEX IF NOT EXISTS agent_samples_date ON agent_samples(bot,owner,at);
 CREATE INDEX IF NOT EXISTS agent_samples_stage ON agent_samples(bot,owner,stage,at);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_gpt_terminal ON agent_samples(bot,owner,source,turn)
+ WHERE stage='gpt_request';
 CREATE TABLE IF NOT EXISTS agent_run_usage(
  bot INTEGER, owner INTEGER, job TEXT, run INTEGER, requests INTEGER NOT NULL,
  PRIMARY KEY(bot,owner,job));
@@ -37,6 +40,9 @@ STAGES = {
     "qwen",
     "deepseek",
     "gpt_attempt",
+    "gpt_call",
+    "gpt_tcp",
+    "gpt_tls",
     "connect_retry",
     "tool",
     "send",
@@ -61,6 +67,39 @@ STAGES = {
 }
 
 
+class _Samples(list):
+    """One track. The final GPT outcome must not depend on QQ send success."""
+
+    def __init__(self):
+        super().__init__()
+        self.recovery = gpt_recovery.CURRENT.get()
+        self.job_key = None
+
+    def record_terminal(self, c, bot, owner, source, tid):
+        if self.recovery:
+            if self.recovery.deferred:
+                return
+            tid, source = self.recovery.key, "private"
+        elif self.job_key:
+            tid = self.job_key
+        calls = [r for r in self if r[1] == "gpt_call"]
+        if not calls:
+            calls = [r for r in self if r[1] == "gpt" and r[-1] != "fallback"]
+        if not calls or calls[-1][-1] in ("cancelled", "fallback"):
+            return
+        last = calls[-1]
+        err = last[-1]
+        outcome = "ok" if err in ("success", "ok") else err if err in gpt_recovery.KINDS else "provider"
+        c.execute(
+            """INSERT INTO agent_samples(bot,owner,at,turn,source,stage,ms,first_ms,outcome)
+            VALUES(?,?,?,?,?,'gpt_request',?,?,?)
+            ON CONFLICT(bot,owner,source,turn) WHERE stage='gpt_request'
+            DO UPDATE SET at=excluded.at,ms=excluded.ms,first_ms=excluded.first_ms,outcome=excluded.outcome
+            WHERE agent_samples.outcome!='ok' AND excluded.outcome='ok'""",
+            (bot, owner, last[0], tid, source, sum(r[2] or 0 for r in calls), last[3], outcome),
+        )
+
+
 class BudgetExceeded(LLMUnavailable):
     pass
 
@@ -78,6 +117,8 @@ def measure(
         def metric(value):
             return value if type(value) in (int, float) and 0 <= value <= 1e10 else None
 
+        if kind == "gpt_call" and (job := RUN.get()) and "id" in job and "run" in job:
+            ctx[3].job_key = gpt_recovery.request_key(f"job:{job['id']}:{job['run']}")
         ctx[3].append(
             (
                 time.time(),
@@ -88,6 +129,7 @@ def measure(
                 metric(output_tokens),
                 outcome
                 if outcome in {"ok", "timeout", "failed", "cancelled", "error", "success", "fallback"}
+                or (kind == "gpt_call" and outcome in gpt_recovery.KINDS)
                 else "other",
             )
         )
@@ -155,12 +197,16 @@ class Metrics:
     def track(self, source):
         assert source in {"agent", "briefing", "mail", "monitor", "maintenance", "direct", "auto", "runtime"}
         tid = secrets.token_hex(10)
-        samples = []
+        samples = _Samples()
         token = TRACE.set((self, source, tid, samples))
         priority = source == "direct"
         self.foreground += int(priority)
         try:
             yield
+        except asyncio.CancelledError:
+            if samples.recovery:
+                samples.recovery.defer()
+            raise
         finally:
             self.foreground -= int(priority)
             TRACE.reset(token)
@@ -174,6 +220,7 @@ class Metrics:
                                 for stamp, *values in samples
                             ],
                         )
+                        samples.record_terminal(conn, self.bot, self.owner, source, tid)
                 except Exception:
                     pass
 
@@ -273,16 +320,27 @@ class Metrics:
         import math
 
         samples = {}
+        source_counts = {}
+        latest = (0, None)
 
         def quantile(values, q):
             ordered = sorted(v for v in values if v is not None)
             return round(ordered[math.ceil(len(ordered) * q) - 1], 1) if ordered else None
 
         with closing(self.db.connect()) as c:
-            for source, stage, ms, first, inp, out, error in c.execute(
-                "SELECT source,stage,ms,first_ms,input_tokens,output_tokens,outcome FROM agent_samples WHERE bot=? AND owner=? AND at>=?",
+            for source, stage, ms, first, inp, out, error, stamp in c.execute(
+                "SELECT source,stage,ms,first_ms,input_tokens,output_tokens,outcome,at FROM agent_samples WHERE bot=? AND owner=? AND at>=?",
                 (self.bot, self.owner, time.time() - days * 86400),
             ):
+                if stage in ("gpt_call", "gpt_request") and error in gpt_recovery.KINDS and stamp > latest[0]:
+                    latest = (stamp, error)
+                if stage == "gpt_request":
+                    stats = source_counts.setdefault(
+                        source, dict(source=source, requests=0, successes=0, failures=0)
+                    )
+                    stats["requests"] += 1
+                    stats["successes" if error == "ok" else "failures"] += 1
+                    continue
                 if stage not in STAGES:
                     continue
                 samples.setdefault((source, stage), []).append((ms, first, inp, out, error))
@@ -304,10 +362,27 @@ class Metrics:
                     first=quantile(first, 0.95),
                     input=sum(v or 0 for v in inp) if any(v is not None for v in inp) else None,
                     output=sum(v or 0 for v in out) if any(v is not None for v in out) else None,
-                    failures=sum(v in {"failed", "error", "timeout"} for v in error),
+                    failures=sum(
+                        v in {"failed", "error", "timeout"} or v in gpt_recovery.KINDS for v in error
+                    ),
                 )
             )
+        requests = sum(s["requests"] for s in source_counts.values())
+        successes = sum(s["successes"] for s in source_counts.values())
         return dict(
+            gpt_health=dict(
+                requests=requests,
+                successes=successes,
+                failures=requests - successes,
+                success_rate=round(100 * successes / requests, 1) if requests else None,
+                connect_retries=sum(len(v) for (_, stage), v in samples.items() if stage == "connect_retry"),
+                first_ms_p95=quantile(
+                    [v[1] for (_, stage), rows in samples.items() if stage == "gpt" for v in rows], 0.95
+                ),
+                latest_error=latest[1],
+                latest_error_at=latest[0] or None,
+                by_source=list(source_counts.values()),
+            ),
             samples=groups,
             requests=usage[0] if usage else 0,
             limits={"warn": 40, "limit": 0, **self.db.get_state("agent_limits", self.key, {})},

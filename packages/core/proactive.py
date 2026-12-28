@@ -44,14 +44,54 @@ def _mark(*parts):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
-def _service_events(c, bot, owner, now, record):
-    """Only count observed requests. Silence and missing traffic do not imply recovery."""
-    for model, name in (("qwen", "Qwen"), ("deepseek", "DeepSeek"), ("gpt", "GPT")):
+def _model_samples(c, bot, owner, now):
+    for model, name in (("qwen", "Qwen"), ("deepseek", "DeepSeek")):
         rows = c.execute(
             "SELECT at,outcome FROM agent_samples WHERE bot=? AND owner=? AND stage=? "
-            "AND at>? AND outcome IN ('ok','success','error','failed','timeout') ORDER BY at DESC LIMIT 30",
+            "AND at>? AND outcome IN ('ok','success','error','failed','timeout') ORDER BY at DESC LIMIT 3",
             (bot, owner, model, now - DAY),
         ).fetchall()
+        yield model, name, rows
+
+    # GPT raw transport samples are useful for diagnostics, but they can all
+    # belong to a single job. Only final outcomes can open/close an incident.
+    sources = {
+        "private": "主人私聊",
+        "direct": "直接提问",
+        "auto": "主动接话",
+        "agent": "后台任务",
+        "monitor": "监控",
+        "mail": "邮件",
+        "briefing": "简报",
+        "maintenance": "维护",
+        "runtime": "运行时",
+        "legacy": "",
+    }
+    requests = {key: [] for key in sources}
+    for row in c.execute(
+        """SELECT source,at,outcome FROM agent_samples
+        WHERE bot=? AND owner=? AND stage='gpt_request' AND at>? AND at<=?
+        ORDER BY at DESC, rowid DESC""",
+        (bot, owner, now - 1800, now),
+    ):
+        source = row["source"]
+        if source in requests and len(requests[source]) < 3:
+            requests[source].append(row)
+    # Uninstrumented producers historically emitted a single aggregate row
+    # without a turn or source. Never reinterpret tagged old HTTP attempts.
+    requests["legacy"] = c.execute(
+        "SELECT at,outcome FROM agent_samples WHERE bot=? AND owner=? AND stage='gpt' "
+        "AND source IS NULL AND turn IS NULL AND at>? AND at<=? "
+        "AND outcome IN ('ok','success','error','failed','timeout') ORDER BY at DESC,rowid DESC LIMIT 3",
+        (bot, owner, now - 1800, now),
+    ).fetchall()
+    for source, rows in requests.items():
+        yield "gpt:v2:" + source, sources[source] + " GPT" if sources[source] else "GPT", rows
+
+
+def _service_events(c, bot, owner, now, record):
+    """Only count observed requests. Silence and missing traffic do not imply recovery."""
+    for model, name, rows in _model_samples(c, bot, owner, now):
         key = f"{bot}:{owner}:{model}"
         incident = state(c, "personal_outage", key, {})
         if rows:
@@ -75,7 +115,14 @@ def _service_events(c, bot, owner, now, record):
                 1 if failed else 2,
                 "service",
                 incident["at"],
-                name + (" 连续三次请求失败，请检查模型连接。" if failed else " 请求已恢复正常。"),
+                name
+                + (
+                    " 最近三个独立请求均未成功，请检查服务状态。"
+                    if failed and model.startswith("gpt:")
+                    else " 连续三次请求失败，请检查模型连接。"
+                    if failed
+                    else " 请求已恢复正常。"
+                ),
             )
 
 

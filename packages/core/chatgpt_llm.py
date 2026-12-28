@@ -10,7 +10,9 @@ import time
 
 import httpx
 
-from packages.core.agent_metrics import DOCUMENT_ATTEMPTS, RUN, GUARD, before_gpt, measure
+from packages.core.agent_metrics import DOCUMENT_ATTEMPTS, RUN, GUARD, BudgetExceeded, before_gpt, measure
+from packages.core import gpt_recovery
+from packages.core.gpt_recovery import GPTFailure
 from packages.core.chatgpt_login import API, ChatGPTLogin, LoginError
 from packages.core.reasoning_turn import check_allowed, observe_attempt
 from packages.core.llm import LLMUnavailable
@@ -294,8 +296,19 @@ class ChatGPTLLMClient:
         self._unsupported = {}
         self._pool = None
         self._pool_loop = None
+        self._leases = {}
 
-    def _acquire_client(self, timeout):
+    def _acquire_client(self, timeout, proxy_url=None):
+        if proxy_url and self.transport is None:
+            # Only explicitly configured, trusted CONNECT proxies are eligible.
+            # Endpoint, trust roots and redirect policy remain unchanged.
+            try:
+                url = httpx.URL(proxy_url)
+                if url.scheme not in ("http", "https") or not url.host or url.path != "/" or url.query or url.fragment:
+                    raise ValueError
+                return httpx.AsyncClient(proxy=url, trust_env=False, timeout=timeout, follow_redirects=False),False,True
+            except (ValueError, httpx.InvalidURL, TypeError):
+                raise GPTFailure("provider") from None
         if self.transport is not None:
             client = httpx.AsyncClient(
                 timeout=timeout,
@@ -317,13 +330,24 @@ class ChatGPTLLMClient:
             return self._pool, False, False
         return self._pool, True, False
 
-    async def _reset_pool(self):
-        old, self._pool, self._pool_loop = self._pool, None, None
-        if old is not None and not old.is_closed:
+    async def _retire(self, client):
+        if self._pool is client:
+            self._pool = self._pool_loop = None
+        if client is not None and client not in self._leases and not client.is_closed:
             try:
-                await old.aclose()
+                await client.aclose()
             except RuntimeError:
                 pass
+
+    async def _release(self, client):
+        self._leases[client] -= 1
+        if not self._leases[client]:
+            del self._leases[client]
+            if client is not self._pool:
+                await self._retire(client)
+
+    async def _reset_pool(self):
+        await self._retire(self._pool)
 
     async def close(self):
         await self._reset_pool()
@@ -351,6 +375,36 @@ class ChatGPTLLMClient:
         return default_model
 
     async def _request(self, messages, *, timeout_seconds=90, **kwargs):
+        policy = gpt_recovery.active()
+        started = time.monotonic()
+        outcome = "cancelled"
+        try:
+            answer = await self._timed_request(messages, timeout_seconds=timeout_seconds, **kwargs)
+            outcome = "ok"
+            if policy:
+                policy.failure = None
+            return answer
+        except BudgetExceeded:
+            raise
+        except GPTFailure as exc:
+            outcome = exc.kind
+            if policy:
+                policy.failure = exc
+            raise
+        except LLMUnavailable as exc:
+            if "已变更" in str(exc):
+                # The user revoked or changed their grants. It's not an outage.
+                raise
+            outcome = "provider"
+            if policy:
+                policy.failure = GPTFailure("auth" if "授权" in str(exc) else "provider")
+                outcome = policy.failure.kind
+                raise policy.failure from None
+            raise
+        finally:
+            measure("gpt_call", 1000 * (time.monotonic() - started), outcome=outcome)
+
+    async def _timed_request(self, messages, *, timeout_seconds=90, **kwargs):
         from packages.core.search_evidence import remaining
         # One wall-clock budget covers authorization, all attempts and backoff,
         # including callers outside Router's turn_deadline context.
@@ -363,6 +417,8 @@ class ChatGPTLLMClient:
                     messages, timeout_seconds=budget, **kwargs
                 )
         except TimeoutError:
+            if gpt_recovery.active():
+                raise GPTFailure("timeout") from None
             raise LLMUnavailable("ChatGPT 连接或响应超时，请稍后再试。") from None
 
     async def _request_with_budget(
@@ -414,6 +470,8 @@ class ChatGPTLLMClient:
         # failure may retain the reservation, within this one call and deadline.
         reserved_connection = False
         workflow = DOCUMENT_ATTEMPTS.get() is not None or (RUN.get() or {}).get("kind") == "workflow"
+        policy = gpt_recovery.active()
+        connect_deadline = min(deadline, time.monotonic() + gpt_recovery.CONNECT_WINDOW)
         connect_failures = 0
         stream_failures = 0
         stale_pool_retries = 0
@@ -446,22 +504,42 @@ class ChatGPTLLMClient:
                 outcome = "failed"
                 t0 = time.monotonic()
                 stage = "headers"
-                req_timeout = httpx.Timeout(budget(), connect=min(8, budget()))
-                client, reused, ephemeral = self._acquire_client(req_timeout)
+                handshake = gpt_recovery.Handshake(connect_deadline) if policy else None
+                fallback_proxy = policy.proxy_url if policy and connect_failures == len(gpt_recovery.BACKOFF) else None
+                if handshake and handshake.remaining() <= 0:
+                    raise GPTFailure("connect")
+                req_timeout = httpx.Timeout(
+                    budget(), connect=min(8, budget(), max(.001, handshake.remaining()) if handshake else 8)
+                )
+                client, reused, ephemeral = self._acquire_client(req_timeout, fallback_proxy)
+                if not ephemeral:
+                    self._leases[client] = self._leases.get(client,0)+1
                 try:
                     try:
-                        async with client.stream(
+                        # Bound the whole pre-write window, including DNS, TCP, TLS and backoff.
+                        # Disable this timer as soon as the HTTP transport starts writing.
+                        timer = asyncio.timeout(handshake.remaining() if handshake and self.transport is None else None)
+                        if handshake:
+                            handshake.timer = timer
+                        async with timer, client.stream(
                             "POST",
                             API + "/responses",
                             headers={"Authorization": "Bearer " + access.token, "Accept": "text/event-stream"},
                             json=body,
                             timeout=req_timeout,
+                            **({"extensions": {"trace": handshake.trace}} if handshake else {}),
                         ) as response:
+                            if handshake:
+                                handshake.sent()
                             if response.status_code != 200:
                                 if await _unsupported_effort(response, sent):
                                     rejected.add(sent)
                                     outcome = "fallback"
+                                    connect_deadline = min(deadline, time.monotonic() + gpt_recovery.CONNECT_WINDOW)
+                                    connect_failures = 0
                                     continue
+                                if policy:
+                                    raise await gpt_recovery.status_error(response)
                                 messages_by_code = {
                                     400: "ChatGPT 请求参数或模型不支持（400）。",
                                     401: "ChatGPT 授权已失效（401），请重新登录。",
@@ -486,13 +564,27 @@ class ChatGPTLLMClient:
                         tokens = _usage(result)
                         observe_attempt(sent, ms, first, tokens, outcome)
                         measure("gpt", ms, first_ms=first, input_tokens=tokens[0], output_tokens=tokens[1], outcome=outcome)
+                        if handshake:
+                            for key, duration in handshake.durations.items():
+                                measure("gpt_tcp" if key == "connect_tcp" else "gpt_tls", duration)
                         if ephemeral:
                             await client.aclose()
+                        else:
+                            await self._release(client)
+                except TimeoutError:
+                    if handshake and timer.expired() and not handshake.written:
+                        raise GPTFailure("connect") from None
+                    raise
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as exc:
                     last_elapsed = time.monotonic() - t0
                     if not ephemeral:
-                        await self._reset_pool()
-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                        await self._retire(client)
+                    if handshake:
+                        delay = handshake.retry_delay(exc,connect_failures)
+                        connect_failures += 1
+                        reserved_connection = True
+                        err_stage = "connect"
+                    elif isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
                         reserved_connection = workflow and stage == "headers"
                         connect_failures += 1
                         if connect_failures > len(_CONNECT_BACKOFF):
@@ -516,7 +608,7 @@ class ChatGPTLLMClient:
                         type(exc).__name__,
                         err_stage,
                         connect_failures,
-                        len(_CONNECT_BACKOFF),
+                        len(gpt_recovery.BACKOFF) if policy else len(_CONNECT_BACKOFF),
                         stream_failures,
                         last_elapsed,
                         _connection_diagnostic(exc),
@@ -537,10 +629,16 @@ class ChatGPTLLMClient:
                 last_elapsed,
                 _connection_diagnostic(exc),
             )
+            if policy:
+                if gpt_recovery.certificate_error(exc):
+                    raise GPTFailure("certificate") from None
+                raise GPTFailure("timeout" if isinstance(exc,(TimeoutError,httpx.TimeoutException)) else "unknown") from None
             raise LLMUnavailable(f"ChatGPT 服务暂时不可用（{type(exc).__name__}）。") from None
         if not self.login.current(access.revision):
             raise LLMUnavailable("ChatGPT 授权已变更或断开，请重试。")
         if not result:
+            if policy:
+                raise GPTFailure("unknown")
             raise LLMUnavailable("ChatGPT 未返回完整响应，请稍后再试。")
         return _to_assistant_message(result, include_web_sources=include_web_sources)
 

@@ -210,7 +210,7 @@ def _workload(settings, db):
         for stage in ("gpt", "qwen", "deepseek"):
             r = c.execute(
                 "SELECT at,outcome,ms FROM agent_samples WHERE bot=? AND owner=? AND stage=? AND at>=? ORDER BY at DESC LIMIT 1",
-                (bot, uid, stage, now - 86400),
+                (bot, uid, "gpt_request" if stage == "gpt" else stage, now - 86400),
             ).fetchone()
             if r:
                 models[stage] = {"at": r[0], "ok": r[1] in {"ok", "success"}, "ms": round(r[2] or 0)}

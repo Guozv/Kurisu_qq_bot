@@ -180,8 +180,12 @@ def install(app, settings, db, authenticated):
             for b in branches:
                 if b["state"] == "running" and (row["state"] != "running" or b["run"] != row["run"]):
                     b["state"] = "stopped"
+            extra={}
+            if row["kind"]=="workflow":
+                from packages.core.workflow_state import detail as workflow_detail
+                extra["workflow"]=workflow_detail(c,settings,row)
             return dict(
-                public(row),
+                public(row), **extra,
                 requests=usage[0] if usage else 0,
                 branches=branches,
                 steps=steps,

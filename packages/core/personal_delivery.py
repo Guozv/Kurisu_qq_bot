@@ -262,6 +262,10 @@ def lookup(c, settings, row):
 
         if not enabled(c, route(c, settings)):
             return None
+    elif pkg["kind"] == "workflow":
+        from packages.core.workflow_state import render as render_workflow
+
+        return render_workflow(c, settings, pkg) if key[2]=="brief" else None
     elif pkg["kind"] == "mail_read":
         from packages.core.mail_reader import render
 

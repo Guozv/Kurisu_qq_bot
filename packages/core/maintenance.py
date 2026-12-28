@@ -23,7 +23,7 @@ def backup(db, directory, day):
             target.execute("PRAGMA foreign_keys=ON")
             tables = {r[0] for r in target.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             removed = 0
-            for table in ("mail_reads", "owner_artifacts"):
+            for table in ("mail_reads", "owner_artifacts","workflow_inputs"):
                 if table in tables:
                     removed += target.execute(f"DELETE FROM {table}").rowcount
             if "private_documents" in tables:

@@ -182,6 +182,8 @@ def definition(s, data):
 
 
 def describe(spec):
+    if spec["kind"] == "workflow":
+        return "单次 · " + "、".join(spec["tools"])
     if not spec["daily"] and not spec["minutes"]:
         return "单次 · " + "、".join([spec["url"] or spec["query"], *spec.get("additional", [])])
     interval = describe_time(spec)
@@ -200,7 +202,9 @@ class JobStore:
         self.scope = (settings.bot_qq, settings.owner_qq)
         if not all(self.scope) or self.scope[0] == self.scope[1]:
             raise ValueError("需配置独立的机器人和主人账号。")
-        db.execute_script(SCHEMA)
+        from packages.core.workflow_state import TABLE
+
+        db.execute_script(SCHEMA + TABLE)
 
     def _job(self, c, identifier):
         row = c.execute(
@@ -224,8 +228,9 @@ class JobStore:
             ).fetchone()
             return row[0] if row else None
 
-    def create(self, params, *, epoch, mid, project=0):
-        spec = definition(self.s, params)
+    def create(self, params, *, epoch, mid, project=0, plan=None):
+        # Browser/model JSON uses definition() and cannot construct a server grant.
+        spec = plan.summary() if plan is not None else definition(self.s, params)
         if not mid or type(project) is not int or project < 0:
             raise ValueError("请明确项目或重新发送委托。")
         now = self.clock()
@@ -263,6 +268,10 @@ class JobStore:
                     now,
                 ),
             )
+            if plan is not None:
+                if not plan.valid(c, self.s):
+                    raise ValueError("任务所需工具已关闭或来源不可用，请检查工具与权限。")
+                plan.bind(c, identifier)
             c.execute(
                 "INSERT INTO agent_commands VALUES(?,?,?,?,?,?)",
                 (*self.scope, str(mid), identifier, text, now),
@@ -279,6 +288,8 @@ class JobStore:
                 raise ValueError("任务已更新，请重新查看当前规则。")
             state = job["state"]
             spec = json.loads(job["spec"])
+            if job["kind"] == "workflow" and action == "edit":
+                raise ValueError("请取消任务并重新发送完整委托，避免扩大旧任务授权。")
             reset = False
             due = now
             if action == "approve" and state == "awaiting":
@@ -326,6 +337,11 @@ class JobStore:
                 raise ValueError("当前状态不支持此操作。")
             version += 1
             elapsed = job["elapsed"] + max(0, now - job["started"]) if state == "running" else job["elapsed"]
+            if job["kind"] == "workflow":
+                if dest == "cancelled":
+                    c.execute("DELETE FROM workflow_inputs WHERE job=?", (identifier,))
+                elif reset:
+                    c.execute("UPDATE workflow_inputs SET cache='{}',result='{}' WHERE job=?", (identifier,))
             if reset or dest == "cancelled":
                 c.execute("DELETE FROM agent_steps WHERE job=?", (identifier,))
             else:
@@ -412,17 +428,21 @@ class JobStore:
         with self.db.transaction() as c:
             self.require(job, c)
             c.execute("UPDATE agent_jobs SET until_at=? WHERE id=?", (now + 90, job["id"]))
-            if not job["notified"] and now - job["started"] + job["elapsed"] >= 600:
+            if not job["notified"] and now - job["started"] + job["elapsed"] >= (
+                15 if job["kind"] == "workflow" else 600
+            ):
                 count = c.execute(
                     "SELECT count(*) FROM agent_steps WHERE job=? AND version=? AND run=?",
                     (job["id"], job["version"], job["run"]),
                 ).fetchone()[0]
-                if count:
+                if count or job["kind"] == "workflow":
                     self.db.enqueue(
                         f"agentprogress:{job['id']}:{job['version']}:{job['run']}",
                         "private",
                         self.scope[1],
-                        f"任务 #{job['id']} 已完成 {count} 步，正在继续核对资料。",
+                        f"任务 #{job['id']} 已完成 {count} 步，正在继续核对资料。"
+                        if count
+                        else f"任务 #{job['id']} 正在规划执行步骤。",
                         now + 300,
                         c,
                     )
@@ -472,7 +492,11 @@ class JobStore:
         elapsed = job["elapsed"] + now - job["started"]
         repeated = bool(spec["daily"] or spec["minutes"])
         retry = bool(
-            reason and job["attempts"] < 2 and elapsed < 1800 and job["tools"] < 20 and reason != "invalid"
+            reason
+            and job["attempts"] < 2
+            and elapsed < 1800
+            and job["tools"] < 20
+            and reason not in ("invalid", "insufficient")
         )
         with self.db.transaction() as c:
             self.require(job, c)
@@ -486,7 +510,7 @@ class JobStore:
             ):
                 raise Stale
             key = f"{job['id']}:{job['version']}:{job['run']}"
-            if reason == "run_limit":
+            if reason in ("run_limit", "gpt_offline"):
                 c.execute(
                     """UPDATE agent_jobs SET state='paused',lease='',until_at=0,
                           elapsed=?,updated=?,reason=? WHERE id=?""",
@@ -501,7 +525,11 @@ class JobStore:
                     (elapsed, int(not budget), wait, now, reason, job["id"]),
                 )
                 return
-            if report:
+            if report and job["kind"] == "workflow":
+                from packages.core.workflow_state import outcome
+
+                outcome(c, self.s, self.db, job, key, report)
+            elif report:
                 rid = secrets.token_hex(10)
                 c.execute(
                     """INSERT INTO agent_reports(id,bot,owner,job,version,run,created,title,summary,body,sources,source_key,project_id)
@@ -567,6 +595,8 @@ def reason_text(reason):
     return {
         "budget": "已达到后台请求上限",
         "run_limit": "已达单任务 GPT 请求上限，请调整限额后恢复",
+        "gpt_offline": "GPT 暂不可用，已保存进度，请稍后恢复",
+        "insufficient": "缺少可验证的证据，请核对范围或补充具体要求",
         "timeout": "执行超时",
         "invalid": "请检查任务参数或内容格式",
         "service": "模型或数据源暂不可用",

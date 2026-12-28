@@ -159,7 +159,7 @@ class Research:
         self.store.checkpoint(self.job, name, value)
         return value
 
-    async def gpt(self, instruction, content, *, web=False):
+    async def gpt(self, instruction, content, *, web=False, tools=None):
         client = self.app.router.chat.gpt_llm
 
         def allowed_request():
@@ -187,6 +187,7 @@ class Research:
                         include_web_sources=web,
                         reasoning_effort=depth,
                         timeout_seconds=180,
+                        **({"tools":tools,"tool_choice":"required"} if tools else {}),
                     )
                     if not allowed_request():
                         raise Stale

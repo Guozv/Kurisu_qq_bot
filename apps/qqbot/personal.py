@@ -16,7 +16,7 @@ from packages.core.agent_schedule import cadence
 from packages.core.personal_tools import CONTROL, CURRENT, proposal
 from packages.core.personal_delivery import delivery_token, install
 from packages.core.mail_queue import MailQueue, can_process
-from packages.core import agent_quality
+from packages.core import agent_quality, workflow
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.profile_memory import ProfileError
 from packages.core.reasoning_policy import NS, key_for
@@ -123,6 +123,8 @@ class PersonalAgent:
             action = self.dialogue.actions(req, mid)
             if action is not None:
                 return action
+            if receipt:=workflow.create(self,req,mid):
+                return receipt
             if spec := proposal(text):
                 project = self.memory.project_id(req)
                 if project is None:
@@ -190,14 +192,15 @@ class PersonalAgent:
                     or not self.project_available(job["project_id"])
                 ):
                     raise Stale
-                if self.store.clock() + 40 >= job["until_at"]:
+                if (job["kind"]=="workflow" and not job["notified"] and self.store.clock()-job["started"]+job["elapsed"]>=15
+                      or self.store.clock() + 40 >= job["until_at"]):
                     self.store.renew(job)
                     job["until_at"] = self.store.clock() + 90
 
         async def work():
             with self.metrics.track("monitor" if job["kind"] in ("watch", "github") else "agent"):
                 async with asyncio.timeout(max(0.001, 1800 - job["elapsed"])):
-                    research = Research(self, job)
+                    research = workflow.Workflow(self, job) if job["kind"]=="workflow" else Research(self, job)
                     run_token = RUN.set(job)
                     token = GUARD.set(research.allowed)
                     try:
@@ -215,6 +218,12 @@ class PersonalAgent:
             if not self.enabled() or not self.project_available(job["project_id"]):
                 raise Stale
             self.store.finish(job, report, baseline=baseline)
+        except workflow.GPTUnavailable:
+            if self.store.current(job):
+                self.store.finish(job, reason="gpt_offline")
+        except workflow.Insufficient:
+            if self.store.current(job):
+                self.store.finish(job, reason="insufficient")
         except RunLimitExceeded:
             if self.store.current(job):
                 self.store.finish(job, reason="run_limit")
@@ -362,6 +371,7 @@ class PersonalAgent:
         with self.db.transaction() as c:
             now = time.time()
             self.dialogue.purge(c)
+            c.execute("DELETE FROM workflow_inputs WHERE expires<=?",(now,))
             from packages.core import owner_tools
             owner_tools.cleanup(c,now)
             c.execute(

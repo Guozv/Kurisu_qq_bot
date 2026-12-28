@@ -18,7 +18,7 @@ _PRINT = re.compile(
 )
 _DOTS = re.compile(r"[.·•。_…⋯]{2,}(\d{1,5})(?!\d)")
 _CONTENTS = re.compile(r"目录|tableofcontents|^contents", re.I)
-_CHAPTER = re.compile(r"^第[一二三四五六七八九十百零〇0-9]+([章节篇部分])")
+_CHAPTER = re.compile(r"^第[一二三四五六七八九十百零〇0-9]+(章|节|篇|部分)")
 _TITLE = re.compile(r"^(.{2,60}?(?:学院|专业(?:\([^()]{1,26}\))?本科人才培养方案))$")
 _PLAN = re.compile(r"(?:专业)?(?:本科)?(?:人才)?培养方案$")
 
@@ -51,7 +51,7 @@ def _title_level(title, parent):
     return 2 if parent else 1
 
 
-def _contents(text):
+def _contents(text, total):
     # A page can arrive in many chunks. A dotted leader may wrap to another
     # line and several titles can appear on a single OCR line.
     compact = _norm(text)
@@ -70,7 +70,26 @@ def _contents(text):
             match = re.fullmatch(r"(.{2,120}?)\s+(\d{1,5})", line.strip())
             if match and not _CONTENTS.search(_norm(match[1])):
                 rows.append((_norm(match[1]), int(match[2])))
-    return rows if title_marker or len(rows) >= 2 else []
+    if not title_marker:
+        # A dotted leader can be used for scores, dates or exercises too.
+        # Unlabelled continuation pages must have ordered page numbers.
+        numbers = [n for _, n in rows]
+        if len(rows) < 3 or numbers != sorted(set(numbers)) or numbers[0] < 1 or numbers[-1] > total:
+            return []
+    return rows
+
+
+def _tabular(text):
+    """Layout hints only. Confirm ambiguous pages by viewing a bounded rendering."""
+    columns = re.findall(
+        r"课程名称|课程代码|课程性质|学分|学时|序号|课时|总计|小计|单价|金额|数量|单位|比例|备注|编号|姓名|科目|成绩",
+        text,
+    )
+    return bool(
+        len(set(columns)) >= 3
+        or sum(len(re.split(r"\s{2,}|[\t|｜]", line.strip())) >= 3 for line in text.splitlines()) >= 2
+        or sum(len(re.findall(r"(?<!\d)\d+(?:\.\d+)?", line)) >= 4 for line in text.splitlines()) >= 3
+    )
 
 
 def _line_headings(text):
@@ -129,7 +148,7 @@ def _starts(entries, pages, printed, toc):
             row["printed"] = printed.get(start)
 
 
-def build_outline(parts: list[tuple[str, str]], *, bookmarks=(), page_count=None) -> dict:
+def build_outline(parts: list[tuple[str, str]], *, bookmarks=(), page_count=None, image_pages=()) -> dict:
     """Use physical (one-based, inclusive) pages, retaining original printed numbers separately."""
     blocks = defaultdict(list)
     ocr = set()
@@ -148,10 +167,24 @@ def build_outline(parts: list[tuple[str, str]], *, bookmarks=(), page_count=None
     toc_pages = []
     items = []
     has_parent = False
+    anchors = {i: _key(_norm(t[:350])[:180]) for i, t in pages.items()}
     for p, text in pages.items():
-        matches = _contents(text)
+        matches = _contents(text, total)
         if not matches:
             continue
+        if not _CONTENTS.search(_norm(text)[:90]):
+            # Reject accidental matches in the body even when the numbers
+            # happen to increase. Require at least two other matching titles.
+            matches_here = sum(
+                any(
+                    i != p and (printed[i] is None or printed[i] == n) and key in header
+                    for i, header in anchors.items()
+                )
+                for title, n in matches
+                if len(key := _key(title)) >= 2
+            )
+            if matches_here < 2:
+                continue
         toc_pages.append(p)
         for title, n in matches:
             level = _title_level(title, has_parent)
@@ -182,6 +215,10 @@ def build_outline(parts: list[tuple[str, str]], *, bookmarks=(), page_count=None
 
     # Resolve both ends against structural evidence. A missing neighbor must
     # never silently cause a section to absorb the next specialty.
+    if len(items) > 1000:
+        # More than two headings per physical page on average precludes
+        # dependable whole-page extraction. Fall back to text retrieval.
+        items = []
     _starts(items, pages, printed, toc_pages)
     parents = []
     for i, row in enumerate(items):
@@ -203,11 +240,21 @@ def build_outline(parts: list[tuple[str, str]], *, bookmarks=(), page_count=None
         )
     for row in items:
         row.pop("anchor")
+    images = set(image_pages)
     return dict(
         page_count=total,
         toc_pages=toc_pages,
         sections=items,
-        pages=[dict(page=p, printed=printed.get(p), ocr=p in ocr) for p in range(1, total + 1)],
+        pages=[
+            dict(
+                page=p,
+                printed=printed.get(p),
+                ocr=p in ocr,
+                image=(p in images or p in ocr),
+                table=_tabular(pages.get(p, "")),
+            )
+            for p in range(1, total + 1)
+        ],
     )
 
 
@@ -289,6 +336,25 @@ async def pdf_bookmarks(data: bytes) -> dict:
     return json.loads(out)
 
 
+def _has_image(page, depth=0):
+    """Look for image XObjects, without decoding bitmap data."""
+    if depth > 3 or "/Resources" not in page:
+        return False
+    resources = page["/Resources"]
+    if "/XObject" not in resources:
+        return False
+    entries = resources["/XObject"]
+    for i, key in enumerate(entries):
+        if i >= 128:
+            break
+        x = entries[key]
+        if x.get("/Subtype") == "/Image":
+            return True
+        if x.get("/Subtype") == "/Form" and _has_image(x, depth + 1):
+            return True
+    return False
+
+
 if __name__ == "__main__":
     import resource
     from pypdf import PdfReader
@@ -316,4 +382,13 @@ if __name__ == "__main__":
         visit(doc.outline)
     except Exception:
         marks.clear()
-    print(json.dumps(dict(page_count=len(doc.pages), bookmarks=marks), ensure_ascii=False))
+    images = []
+    for index, page in enumerate(doc.pages):
+        try:
+            if _has_image(page):
+                images.append(index + 1)
+        except Exception:
+            continue
+    print(
+        json.dumps(dict(page_count=len(doc.pages), bookmarks=marks, image_pages=images), ensure_ascii=False)
+    )

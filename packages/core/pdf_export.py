@@ -41,7 +41,7 @@ def _signature(page):
         tuple(page.cropbox),
         page.rotation,
         page.user_unit,
-        hashlib.sha256(contents.get_data() if contents else b"").digest(),
+        hashlib.sha256(contents.get_data() if contents is not None else b"").digest(),
         hashlib.sha256((page.extract_text() or "").encode("utf-8", "replace")).digest(),
     )
 

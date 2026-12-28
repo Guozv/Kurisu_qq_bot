@@ -104,3 +104,42 @@ async def test_bookmarks_have_physical_page_ordinal_and_parent():
     assert item["source"] == "bookmark" and item["parent"] == "总论" and item["verified"]
     assert item["start"] == 2 and item["end"] == 3
     assert o["sections"][-1]["end"] == 6
+
+
+def test_no_spurious_contents_from_dotted_lists_and_tables():
+    outline = build_outline(
+        programs()
+        + [
+            ("第 155 页", "写作成绩······15\n附加成绩·····12"),
+            ("第 156 页", "笔试成绩······30\n论文成绩·····40\n答辩成绩······50"),
+            ("第 180 页", "序号课程名称学时\n1 科研训练 20"),
+        ],
+        page_count=200,
+    )
+    assert outline["toc_pages"] == [3]
+    assert outline["pages"][179]["table"]
+    assert not outline["pages"][154]["table"]
+    assert outline["pages"][30]["image"] and outline["pages"][30]["ocr"]
+
+
+def test_continuation_page_requires_body_evidence():
+    parts = [
+        ("第 1 页", "目录\n引言……1\n历史背景……2"),
+        ("第 2 页", "第一章 实验条件……3\n第二章 数据分析……4\n结论……5"),
+        ("第 3 页", "·1· 引言"),
+        ("第 4 页", "·2· 历史背景"),
+        ("第 5 页", "·3· 第一章实验条件"),
+        ("第 6 页", "·4· 第二章数据分析"),
+        ("第 7 页", "·5· 结论"),
+    ]
+    assert build_outline(parts)["toc_pages"] == [1, 2]
+
+
+async def test_image_hint_does_not_require_decoding_images():
+    from PIL import Image
+
+    out = BytesIO()
+    Image.new("RGB", (45, 34), "red").save(out, format="PDF")
+    kw = await pdf_bookmarks(out.getvalue())
+    outline = build_outline([], **kw)
+    assert outline["pages"][0]["image"] and not outline["pages"][0]["ocr"]

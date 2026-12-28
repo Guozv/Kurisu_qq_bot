@@ -18,6 +18,14 @@ MAX_LOOKUPS = 5
 MAX_DEPTH = 2
 MAX_SEGMENTS = 128
 CHAT_SEGMENT_TYPES = frozenset({"text", "face", "at", "reply"})
+# A report sent as multiple forward nodes is one private result. If any node
+# contains its header, omit *all* siblings, including unlabelled continuation rows.
+_PRIVATE_RESULT = re.compile(
+    r"教务查询\s*·\s*(?:教务通知|个人课表|考试安排|成绩|学分)"
+    r"|【(?:变化巡查|定时汇总|定时提醒)\s*#?[0-9a-f]{10}】"
+)
+_PRIVATE_NOTE = "引用中包含私人查询结果，已跳过。请在主人私聊中直接重新查询。"
+
 
 
 def _message_id(value):
@@ -60,8 +68,9 @@ def plain_quote_text(message):
     segments = [_segment(s) for s in message]
     if any(kind not in CHAT_SEGMENT_TYPES for kind, _ in segments):
         return ""
-    return "".join(data["text"] for kind, data in segments
-                   if kind == "text" and isinstance(data.get("text"), str)).strip()
+    value = "".join(data["text"] for kind, data in segments
+                    if kind == "text" and isinstance(data.get("text"), str)).strip()
+    return "" if _PRIVATE_RESULT.search(value) else value
 
 
 def extract_message_links(message, reply=None):
@@ -126,6 +135,7 @@ class _Collection:
     visited: set = field(default_factory=set, repr=False)
     nodes: int = 0
     lookups: int = 0
+    protected: bool = False
 
 
 def _shared_context(records):
@@ -192,7 +202,7 @@ class MessageImageResolver:
         return None
 
     async def _forward(self, state, identifier, depth):
-        if depth > MAX_DEPTH or identifier in state.visited:
+        if state.protected or depth > MAX_DEPTH or identifier in state.visited:
             return
         state.visited.add(identifier)
         payload = await self._call(state, "get_forward_msg", {"message_id": identifier})
@@ -204,7 +214,7 @@ class MessageImageResolver:
         if depth > MAX_DEPTH:
             return
         for node in nodes[:MAX_NODES]:
-            if not isinstance(node, dict) or state.nodes >= MAX_NODES:
+            if state.protected or not isinstance(node, dict) or state.nodes >= MAX_NODES:
                 continue
             if node.get("type") == "node" and isinstance(node.get("data"), dict):
                 node = node["data"]
@@ -214,6 +224,13 @@ class MessageImageResolver:
     async def _message(self, state, message, source, depth):
         body = message.get("message") or message.get("content") or ()
         segments = _segments(body)
+        visible = "".join(
+            d["text"][:64_000] for kind, d in map(_segment, segments)
+            if kind == "text" and isinstance(d.get("text"), str)
+        )
+        if _PRIVATE_RESULT.search(visible):
+            state.protected = True
+            return
         cards = extract_share_cards(segments)
         image_numbers = []
         texts = []
@@ -274,5 +291,7 @@ class MessageImageResolver:
                         await self._forward(state, identifier, 0)
         except TimeoutError:
             state.notes.append("引用或转发记录读取超时，请稍后重试或重新发送原图。")
+        if state.protected:
+            return ResolvedMessageImages(notes=(_PRIVATE_NOTE,))
         context = _shared_context(state.records) if state.records else ""
         return ResolvedMessageImages(tuple(state.refs), context, tuple(dict.fromkeys(state.notes)), quoted_text)

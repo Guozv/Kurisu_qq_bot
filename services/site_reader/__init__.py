@@ -1,0 +1,1 @@
+"""Isolated authenticated website reader."""

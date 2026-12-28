@@ -210,3 +210,30 @@ async def test_forwarded_card_context_fits_history_without_cutting_urls_or_losin
     for record in records:
         if "https://" in record["text"]:
             assert any(url in record["text"] for url in urls)
+
+
+@pytest.mark.parametrize("header", [
+    "教务查询 · 成绩", "教务查询 · 学分", "教务查询 · 个人课表", "教务查询 · 考试安排",
+    "教务查询 · 教务通知", "【变化巡查 #a1b2c3d4e5】", "【定时汇总 #a1b2c3d4e5】", "【定时提醒 #a1b2c3d4e5】"
+])
+async def test_sensitive_owner_quoted_result_omitted_before_model_context(header):
+    from packages.core.message_images import plain_quote_text
+
+    text = [MessageSegment.text(header[:2]), MessageSegment.text(header[2:] + "\n敏感内容")]
+    assert not plain_quote_text(text)
+    message = quoted(message_type="private", user_id=800, sender={"user_id": 800}, target_id=900, message=text)
+    result = await resolver(FakeNapCat({"get_msg": message})).resolve(PRIVATE, 900, reply_message_id=123)
+    assert not result.context and not result.plain_quote and not result.refs and result.notes
+
+
+async def test_nested_forward_omits_entire_private_report_including_unlabelled_rows():
+    nodes = [
+        quoted(message=[IMAGE, MessageSegment.text("上一节点")]),
+        {"type":"node", "data":{"content":[{"type":"forward","data":{"content":[
+            quoted(message=[MessageSegment.text("教务查询 · 成绩\n课程和成绩")]),
+            quoted(message=[MessageSegment.text("后续课程")]),
+        ]}}]}},
+    ]
+    result = await resolver(FakeNapCat({"get_forward_msg":{"messages": nodes}})).resolve(
+        GROUP, 901, forward_ids=("thread",))
+    assert not result.refs and not result.context and not result.plain_quote and result.notes

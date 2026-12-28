@@ -1,0 +1,414 @@
+"""The browser never selects an account, action, or task. HUB reads expose selected columns only."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import os
+import re
+from types import SimpleNamespace
+from urllib.parse import urlsplit, unquote
+
+import httpx
+
+from packages.core.link_intent import _PRIVATE_DATA
+from packages.core.link_reader import LinkReader
+from packages.core.memory_privacy import redact_privacy
+from packages.core.site_reader import TARGETS
+
+HOME = "https://hubs.hust.edu.cn/"
+APP = {"hub.hust.edu.cn", "hubs.hust.edu.cn"}
+SSO = {"pass.hust.edu.cn"}
+HOSTS = APP | SSO
+STATIC = {"stylesheet", "script", "image", "font"}
+BLOCK = re.compile(
+    r"logout|delete|remove|drop|update|upload|write|insert|submit|save|enroll|addcourse|withdraw|selectcourse|confirm|change|send|cancel|register|modify|choose|tuike|xuanke|退课|报名|提交|选课",
+    re.I,
+)
+READ = re.compile(
+    r"(?:^/$|index|main|portal|student|home|menu|info|detail|list|query|view|find|get|notice|announcement|news|score|grade|credit|exam|course|schedule|table|calendar|kcb|cjcx|cjxx|ksap|xf(cx|tj)|tzgg|grkb|^/\w+\.html?$)",
+    re.I,
+)
+LOGIN = re.compile(r"login|认证登录|身份认证|重新登录|请先登录|登录超时|登录过期", re.I)
+SENSITIVE = re.compile(
+    r"学号|身份证|验证码|姓名|密码|https?://|[\w.+-]+@[\w-]+\.|[uU]\d{6,}|\[CQ:|(?<!\d)\d{7,}", re.I
+)
+LABELS = {
+    "notice": (
+        ["标题", "通知标题", "公告标题", "通知名称", "通知内容", "公告名称"],
+        ["日期", "发布部门", "发布时间", "发布日期", "通知内容"],
+    ),
+    "grade": (["课程名称", "课程名"], ["学年", "学期", "学年学期", "成绩", "总成绩", "总评成绩", "最终成绩"]),
+    "credit": (
+        ["课程名称", "课程名", "课程类别", "课程分类", "学分类别"],
+        ["学年", "学期", "学年学期", "已修学分", "获得学分", "学分", "通过学分", "要求学分"],
+    ),
+    "timetable": (
+        ["课程名称", "课程名"],
+        ["周次", "上课时间", "上课地点", "星期", "节次", "教学周", "上课周次", "时间", "地点", "教室"],
+    ),
+    "exam": (
+        ["课程名称", "课程名", "考试科目"],
+        ["考试时间", "考试日期", "考试地点", "考试教室", "考场", "考试场次", "考试校区"],
+    ),
+}
+IDENTITY = {"学年", "学年学期", "学期"}
+FIELD = {
+    "grade": {"成绩", "总成绩", "总评成绩", "最终成绩"},
+    "credit": {"已修学分", "获得学分", "学分", "通过学分"},
+    "timetable": {"时间", "上课时间", "节次", "星期"},
+    "exam": {"考试时间", "考试日期", "考试场次"},
+}
+WIDTH = 1280
+HEIGHT = 840
+
+
+class Rejected(Exception):
+    """Only a member of this small set of error labels reaches the client."""
+
+
+def address(url):
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc not in HOSTS
+        or any(ch.isspace() or ord(ch) < 32 or ch == "\\" for ch in url)
+        or len(url) > 4096
+    ):
+        raise Rejected("blocked")
+    return parsed
+
+
+def admitted(request, manual):
+    u = address(request.url)
+    path = unquote(u.path)
+    if request.method == "POST":
+        return (
+            manual
+            and u.netloc in SSO
+            and re.fullmatch(r"/cas/(?:login|captcha|authcode|verify)(?:/\w+)?", path, re.I) is not None
+        )
+    if request.method != "GET":
+        return False
+    if request.resource_type in STATIC:
+        return bool(
+            manual
+            or (
+                u.netloc in APP
+                and not BLOCK.search(unquote(request.url))
+                and re.search(r"\.(png|svg|gif|webp|jpe?g|css|js|mjs|woff2?|ttf|ico)$", path, re.I)
+            )
+        )
+    if request.resource_type not in {"document", "xhr", "fetch"}:
+        return False
+    if u.netloc in SSO:
+        return manual and path.startswith("/cas/") and not BLOCK.search(path)
+    if BLOCK.search(unquote(request.url)):
+        return False
+    if manual:
+        return True
+    return bool(
+        READ.search(path)
+        and not re.search("ticket=|token=|password=|login|/cas/", unquote(request.url), re.I)
+    )
+
+
+def table_data(target, tables, salt, local=False):
+    keys, fields = LABELS[target]
+    candidates = []
+    for table in tables:
+        if not table:
+            continue
+        head = [re.sub(r"\s+", "", s) for s in table[0]]
+        key = next((k for k in keys if k in head), None)
+        if not key or (target in FIELD and not FIELD[target].intersection(head)):
+            continue
+        if target != "grade" and FIELD["grade"].intersection(head):
+            # A separate grant is required for any transcript.
+            continue
+        if target == "timetable" and FIELD["exam"].intersection(head):
+            continue
+        rows = []
+        if len(table) > 501:
+            raise Rejected("changed")
+        for cells in table[1:]:
+            if len(cells) != len(head):
+                raise Rejected("changed")
+            chosen = {
+                k: " ".join(v.split()) for k, v in zip(head, cells, strict=True) if k == key or k in fields
+            }
+            if not chosen.get(key) or (target in FIELD and not any(chosen.get(f) for f in FIELD[target])):
+                raise Rejected("changed")
+            if any(len(v) > 250 or SENSITIVE.search(v) or _PRIVATE_DATA.search(v) for v in chosen.values()):
+                raise Rejected("changed")
+            title = redact_privacy(chosen.pop(key), limit=100)
+            if not title:
+                raise Rejected("changed")
+            line = " · ".join(f"{k} {redact_privacy(v, limit=250)}" for k, v in chosen.items() if v)
+            if local:
+                rows.append(title + (" · " + line if line else ""))
+                continue
+            # Bind hashes to an opaque grant so that an exposed fingerprint cannot
+            # be used to guess one of a hundred scores or join different accounts.
+            item = title + "|" + "|".join(v for k, v in chosen.items() if k in IDENTITY)
+            ref = hmac.digest(salt, item.encode(), "sha256").hex()
+            if target in ("grade", "credit"):
+                line = (
+                    TARGETS[target]
+                    + "记录 · "
+                    + hmac.digest(salt, (item + "|" + line).encode(), "sha256").hex()[:18]
+                )
+            rows.append(dict(key=ref, title=title, text=line or title, url=HOME, date=""))
+        if rows:
+            candidates.append(rows)
+    if len(candidates) != 1:
+        raise Rejected("changed")
+    results = candidates[0]
+    if not local and len({r["key"] for r in results}) != len(results):
+        # A course can meet multiple times per week. Preserve each occurrence.
+        if target not in ("timetable", "exam"):
+            raise Rejected("changed")
+        for row in results:
+            row["key"] = hashlib.sha256(row["text"].encode()).hexdigest()
+        if len({r["key"] for r in results}) != len(results):
+            raise Rejected("changed")
+    return results
+
+
+async def inspect_page(page, target, salt, local):
+    if address(page.url).netloc not in APP or LOGIN.search(urlsplit(page.url).path):
+        raise Rejected("expired")
+    try:
+        await page.wait_for_selector("table tr", timeout=5500)
+    except Exception:
+        if await page.locator("input[type=password]").count() or LOGIN.search(
+            (await page.locator("body").inner_text(timeout=1200))[:300]
+        ):
+            raise Rejected("expired") from None
+        raise Rejected("changed") from None
+    tables = await page.locator(
+        "table:visible"
+    ).evaluate_all("""tables=>tables.slice(0,20).map(t=>
+        Array.from(t.rows).slice(0,502).map(row=>Array.from(row.cells).slice(0,32).map(c=>c.innerText.slice(0,251))))""")
+    return table_data(target, tables, salt, local)
+
+
+async def resolve():
+    reader = LinkReader(SimpleNamespace(network_fake_ip_ranges="198.18.0.0/15,fdfe:dcba:9876::/48"))
+    async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+
+        async def lookup(host):
+            try:
+                ips = await reader._resolve(client, host, 443)
+                return next(ip for ip in ips if ":" not in ip)
+            except Exception:
+                return ""
+
+        targets = sorted(HOSTS)
+        ips = await asyncio.gather(*(lookup(host) for host in targets))
+        return {h: v for h, v in zip(targets, ips, strict=True) if v}
+
+
+@asynccontextmanager
+async def login_boundary(ips):
+    """Allow TLS to pinned campus servers only, even for redirects, popups and IP literals.
+
+    Chromium may skip per-request interception on redirects. No request data is
+    parsed after CONNECT. The browser performs its normal end-to-end TLS checks.
+    """
+    connections = set()
+
+    async def pipe(source, dest):
+        while chunk := await source.read(32768):
+            dest.write(chunk)
+            await dest.drain()
+
+    async def relay(client, outgoing):
+        incoming = None
+        tasks = []
+        current = asyncio.current_task()
+        connections.add(current)
+        try:
+            async with asyncio.timeout(8):
+                head = await client.readuntil(b"\r\n\r\n")
+                first = head.split(b"\r\n", 1)[0]
+                match = re.fullmatch(rb"CONNECT ([a-z.]+):443 HTTP/1\.[01]", first)
+                host = match[1].decode("ascii") if match else ""
+                if host not in HOSTS or host not in ips:
+                    outgoing.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    await outgoing.drain()
+                    return
+                response, incoming = await asyncio.open_connection(ips[host], 443)
+                outgoing.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await outgoing.drain()
+            tasks = [
+                asyncio.create_task(pipe(client, incoming)),
+                asyncio.create_task(pipe(response, outgoing)),
+            ]
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except (OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            if incoming:
+                incoming.close()
+            outgoing.close()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            connections.discard(current)
+
+    server = await asyncio.start_server(relay, "127.0.0.1", 0, limit=8192)
+    try:
+        async with server:
+            yield server.sockets[0].getsockname()[1]
+    finally:
+        live = list(connections)
+        for task in live:
+            task.cancel()
+        await asyncio.gather(*live, return_exceptions=True)
+
+
+@asynccontextmanager
+async def browser(playwright, *, saved=None):
+    ips = await resolve()
+    if "hubs.hust.edu.cn" not in ips:
+        raise Rejected("network")
+    if saved is None:
+        async with login_boundary(ips) as port, launch(playwright, ips, saved, port) as result:
+            yield result
+    else:
+        async with launch(playwright, ips, saved, None) as result:
+            yield result
+
+
+@asynccontextmanager
+async def launch(playwright, ips, saved, port):
+    manual = saved is None
+    network = (
+        [f"--proxy-server=http://127.0.0.1:{port}", "--proxy-bypass-list=<-loopback>"]
+        if manual
+        else ["--no-proxy-server"]
+    )
+    proc = await playwright.chromium.launch(
+        headless=True,
+        env={k: os.environ[k] for k in ("PATH", "LANG", "TZ", "LD_LIBRARY_PATH", "HOME") if k in os.environ},
+        args=[
+            *network,
+            "--disable-quic",
+            "--disable-background-networking",
+            "--disable-extensions",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+        ],
+    )
+    async with httpx.AsyncClient(timeout=9, trust_env=False, follow_redirects=False) as client:
+        try:
+            ctx = await proc.new_context(
+                viewport=dict(width=WIDTH, height=HEIGHT),
+                accept_downloads=False,
+                storage_state=None if manual else saved["state"],
+                service_workers="block",
+                permissions=[],
+            )
+            await ctx.route_web_socket("**/*", lambda ws: ws.close())
+            authorized = set()
+            issues = set()
+            budget = [450, 24 * 1024 * 1024]
+
+            async def guard(route):
+                req = route.request
+                try:
+                    budget[0] -= 1
+                    if budget[0] < 0 or not admitted(req, manual):
+                        raise Rejected("blocked")
+                    u = address(req.url)
+                    if manual:
+                        if admitted(req, False):
+                            authorized.add(req.url)
+                        await route.continue_()
+                        return
+                    # Replay has no native network. Only previously observed GETs,
+                    # with fresh public-address pinning and no cross-origin redirects.
+                    if u.netloc != saved["host"] or req.url not in saved["allowed"]:
+                        raise Rejected("blocked")
+                    authorized.add(req.url)
+                    headers = await req.all_headers()
+                    sent = {
+                        k: v
+                        for k, v in headers.items()
+                        if k in {"cookie", "authorization", "accept", "user-agent", "x-requested-with"}
+                    }
+                    sent.update(host=u.netloc, **{"accept-encoding": "identity"})
+                    message = httpx.Request(
+                        "GET",
+                        httpx.URL(req.url).copy_with(host=ips[u.netloc]),
+                        headers=sent,
+                        extensions={"sni_hostname": u.netloc},
+                    )
+                    res = await client.send(message, stream=True)
+                    try:
+                        if not res.is_success:
+                            if res.status_code == 401 or (
+                                res.is_redirect and LOGIN.search(res.headers.get("location", ""))
+                            ):
+                                issues.add("expired")
+                            raise Rejected("changed")
+                        body = bytearray()
+                        async for chunk in res.aiter_raw():
+                            budget[1] -= len(chunk)
+                            if budget[1] < 0 or len(body) + len(chunk) > 6 * 1024 * 1024:
+                                raise Rejected("changed")
+                            body.extend(chunk)
+                        await route.fulfill(
+                            body=bytes(body),
+                            headers={
+                                "Content-Type": res.headers.get("content-type", "application/octet-stream")
+                            },
+                        )
+                    finally:
+                        await res.aclose()
+                except Exception:
+                    if req.resource_type in ("document", "xhr", "fetch"):
+                        issues.add("changed")
+                    await route.abort()
+
+            if manual:
+                # Playwright skips route handlers for intermediate redirects.
+                # Only record the final, successful document when its own GET
+                # matches the same read policy as a standalone replay.
+                def remember(response):
+                    req = response.request
+                    try:
+                        if response.ok and req.resource_type == "document" and admitted(req, False):
+                            authorized.add(req.url)
+                    except Rejected:
+                        pass
+
+                ctx.on("response", remember)
+
+            await ctx.route("**/*", guard)
+            page = await ctx.new_page()
+            page.set_default_timeout(6000)
+            yield ctx, page, authorized, issues
+        finally:
+            await proc.close()
+
+
+async def replay(pw, saved, *, local=False):
+    async with browser(pw, saved=saved) as (_, page, used, issues):
+        try:
+            await page.goto(saved["url"], wait_until="domcontentloaded", timeout=12000)
+            rows = await inspect_page(page, saved["target"], bytes.fromhex(saved["salt"]), local)
+        except Exception:
+            if "expired" in issues:
+                raise Rejected("expired") from None
+            raise
+        if "expired" in issues:
+            raise Rejected("expired")
+        if issues:
+            raise Rejected("changed")
+        # Keep only exact URLs exercised during the standalone read probe.
+        saved["allowed"] = sorted(used)
+        return rows

@@ -37,6 +37,7 @@ STAGES = {
     "qwen",
     "deepseek",
     "gpt_attempt",
+    "connect_retry",
     "tool",
     "send",
     "judge",

@@ -10,7 +10,7 @@ import time
 
 import httpx
 
-from packages.core.agent_metrics import before_gpt, measure
+from packages.core.agent_metrics import DOCUMENT_ATTEMPTS, RUN, GUARD, before_gpt, measure
 from packages.core.chatgpt_login import API, ChatGPTLogin, LoginError
 from packages.core.reasoning_turn import check_allowed, observe_attempt
 from packages.core.llm import LLMUnavailable
@@ -410,6 +410,10 @@ class ChatGPTLLMClient:
             body["tools"] = converted_tools
             if tools and converted_choice:
                 body["tool_choice"] = converted_choice
+        # A transport handshake cannot submit a prompt. Only an unsent connection
+        # failure may retain the reservation, within this one call and deadline.
+        reserved_connection = False
+        workflow = DOCUMENT_ATTEMPTS.get() is not None or (RUN.get() or {}).get("kind") == "workflow"
         connect_failures = 0
         stream_failures = 0
         stale_pool_retries = 0
@@ -427,7 +431,15 @@ class ChatGPTLLMClient:
                 else:
                     body.pop("reasoning",None)
                 check_allowed()
-                await before_gpt()
+                if reserved_connection:
+                    guard = GUARD.get()
+                    if guard and not guard():
+                        from packages.core.agent_store import Stale
+                        raise Stale
+                    measure("connect_retry", 0)
+                    reserved_connection = False
+                else:
+                    await before_gpt()
                 check_allowed()
                 timing = {}
                 result = None
@@ -481,6 +493,7 @@ class ChatGPTLLMClient:
                     if not ephemeral:
                         await self._reset_pool()
                     if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                        reserved_connection = workflow and stage == "headers"
                         connect_failures += 1
                         if connect_failures > len(_CONNECT_BACKOFF):
                             raise

@@ -35,6 +35,19 @@ class LoginError(RuntimeError):
     """Only a stable, non-sensitive error code can escape the transport."""
 
 
+class _Unsent(LoginError):
+    """The transport proved that no grant bytes could have reached the issuer."""
+
+
+def _unconfirmed(data):
+    record = data.get("pending")
+    return "pending" in data and not (
+        isinstance(record, dict)
+        and isinstance(record.get("grant"), dict)
+        and type(record.get("at")) in (int, float)
+    )
+
+
 @dataclass(frozen=True, repr=False)
 class Attempt:
     state: str
@@ -95,25 +108,31 @@ class ChatGPTLogin:
                 out.flush()
                 os.fsync(out.fileno())
             os.replace(name, self.file)
+            # The grant-consumption marker must survive a crash after the POST.
+            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
             Path(name).unlink(missing_ok=True)
 
     def _request(self, method, url, **kwargs):
         stage = "exchange" if url == TOKEN else "keys" if url.endswith("jwks.json") else "service"
+        submitted = False
         try:
             response = None
             route = ai_egress.route()
             for attempt in range(len(_CONNECT_BACKOFF) + 1):
                 if ai_egress.route() != route:
-                    raise LoginError(stage + "_network")
-                submitted = False
+                    raise _Unsent(stage + "_network")
 
                 def trace(name, info):
                     nonlocal submitted
                     if name.endswith((".send_request_headers.started", ".send_request_body.started")):
                         if getattr(info.get("request"), "method", None) != b"CONNECT" and not submitted:
                             if ai_egress.route() != route:
-                                raise LoginError(stage + "_network")
+                                raise _Unsent(stage + "_network")
                             submitted = True
 
                 try:
@@ -146,10 +165,16 @@ class ChatGPTLogin:
             if not isinstance(obj, dict):
                 raise ValueError
             return obj
-        except httpx.TimeoutException:
-            raise LoginError(stage + "_timeout") from None
-        except (httpx.HTTPError, OSError, gpt_recovery.GPTFailure):
-            raise LoginError(stage + "_network") from None
+        except (httpx.HTTPError, OSError, gpt_recovery.GPTFailure) as exc:
+            reason = "_timeout" if isinstance(exc, httpx.TimeoutException) else "_network"
+            # Only the stock transport guarantees write traces. An injected
+            # transport's missing trace cannot prove a read/write error was safe.
+            safe = not submitted and (
+                self.transport is None
+                or isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, gpt_recovery.GPTFailure))
+            )
+            error = _Unsent if safe else LoginError
+            raise error(stage + reason) from None
         except ValueError:
             raise LoginError(stage + "_json") from None
 
@@ -276,8 +301,11 @@ class ChatGPTLogin:
             # A new registration and its one-use grant have different lifetimes.
             # Keep the issued ID on exchange failure, without marking it connected.
             if attempt.client_id == DYNAMIC and client.startswith("oaiapp_"):
-                old = dict(old, client_id=client, revision=secrets.token_hex(16))
-                self._save(old)
+                old["client_id"] = client
+            # Consume this callback before exchanging its one-use code. Even a
+            # repeated callback after a lost response must start a new login.
+            old["revision"] = secrets.token_hex(16)
+            self._save(old)
             grant = self._request(
                 "POST",
                 TOKEN,
@@ -301,22 +329,36 @@ class ChatGPTLogin:
             raise LoginError("disconnected")
         if "pending" not in data and data["expires_at"] > time.time() + 120:
             return data
-        if not data.get("refresh_token"):
-            raise LoginError("expired")
+        if _unconfirmed(data):
+            raise LoginError("refresh_uncertain")
         if "pending" not in data:
-            grant = self._request(
-                "POST",
-                TOKEN,
-                data=dict(
-                    grant_type="refresh_token",
-                    client_id=data["client_id"],
-                    refresh_token=data["refresh_token"],
-                    resource=API,
-                ),
-            )
-            # Save a rotated refresh token before fetching keys. A network outage
-            # must not cause reuse of the previous one or trust an unchecked ID.
-            data["pending"] = {"grant": grant, "at": time.time()}
+            if not data.get("refresh_token"):
+                raise LoginError("expired")
+            # The issuer rotates single-use tokens. Do not leave a reusable
+            # token on disk while a POST could have been accepted. The caller
+            # holds _guard across this transition, including across processes.
+            self._save(dict(data, refresh_token="", pending={"state": "unconfirmed"}))
+            try:
+                grant = self._request(
+                    "POST",
+                    TOKEN,
+                    data=dict(
+                        grant_type="refresh_token",
+                        client_id=data["client_id"],
+                        refresh_token=data["refresh_token"],
+                        resource=API,
+                    ),
+                )
+            except _Unsent:
+                self._save(data)
+                raise
+            except LoginError as exc:
+                if str(exc) in ("exchange_timeout", "exchange_network", "exchange_json"):
+                    raise LoginError("refresh_uncertain") from None
+                raise
+            # Keep the received grant for validation retries. An outage fetching
+            # the signing keys must never require another token exchange.
+            data = dict(data, refresh_token="", pending={"grant": grant, "at": time.time()})
             self._save(data)
         record = data["pending"]
         updated = self._verified(data, record["grant"])
@@ -357,8 +399,8 @@ class ChatGPTLogin:
     def status(self):
         data = self._read()
         return dict(
-            connected=bool(data.get("access_token")),
-            plan=PLAN in data.get("scopes", []),
+            connected=bool(data.get("access_token")) and not _unconfirmed(data),
+            plan=PLAN in data.get("scopes", []) and not _unconfirmed(data),
             model=data.get("model", ""),
             models=data.get("models", {}),
             email=data.get("email", ""),
@@ -376,36 +418,32 @@ class ChatGPTLogin:
     def current(self, revision):
         data = self._read()
         return bool(
-            data.get("access_token") and PLAN in data.get("scopes", []) and data.get("revision") == revision
+            "pending" not in data
+            and data.get("access_token")
+            and PLAN in data.get("scopes", [])
+            and data.get("revision") == revision
         )
 
     def logout(self):
         with self._guard():
             data = self._read()
-            refresh = data.get("pending", {}).get("grant", {}).get("refresh_token") or data.get(
-                "refresh_token"
-            )
+            refresh = data.get("refresh_token")
+            if "pending" in data:
+                refresh = None if _unconfirmed(data) else data["pending"]["grant"].get("refresh_token")
             # Stop workers before attempting remote revocation.
             keep = {k: data[k] for k in ("host", "client_id", "subject") if k in data}
             self._save(dict(keep, revision=secrets.token_hex(16)))
-            if not refresh:
+            if not _valid(refresh):
+                return "pending" not in data
+            try:
+                url = self._request("GET", AUTH + "/.well-known/openid-configuration")["revocation_endpoint"]
+                if urlsplit(url).scheme != "https" or urlsplit(url).netloc != "auth.openai.com":
+                    return False
+                self._request(
+                    "POST",
+                    url,
+                    data=dict(token=refresh, token_type_hint="refresh_token", client_id=data["client_id"]),
+                )
                 return True
-            for retry in range(2):
-                try:
-                    url = self._request("GET", AUTH + "/.well-known/openid-configuration")[
-                        "revocation_endpoint"
-                    ]
-                    if urlsplit(url).scheme != "https" or urlsplit(url).netloc != "auth.openai.com":
-                        return False
-                    self._request(
-                        "POST",
-                        url,
-                        data=dict(
-                            token=refresh, token_type_hint="refresh_token", client_id=data["client_id"]
-                        ),
-                    )
-                    return True
-                except (LoginError, ValueError, TypeError, KeyError):
-                    if not retry:
-                        time.sleep(0.3)
-            return False
+            except (LoginError, ValueError, TypeError, KeyError):
+                return False

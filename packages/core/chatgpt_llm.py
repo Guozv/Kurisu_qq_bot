@@ -231,6 +231,8 @@ def _login_error_message(exc):
     code = str(exc)
     if code == "disconnected":
         return "ChatGPT 尚未完成授权，请先在连接管理页登录，或切回 DeepSeek。"
+    if code == "refresh_uncertain":
+        return "ChatGPT 授权刷新结果无法确认，已停止重试，请重新登录。"
     if code in ("expired", "invalid_grant", "invalid_client"):
         return "ChatGPT 授权已过期或失效，请重新登录。"
     if code == "model":

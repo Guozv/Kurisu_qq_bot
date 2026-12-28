@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from packages.core.chatgpt_login import DEFAULT_DIR, ChatGPTLogin, LoginError
 
 ERRORS = {
+    "refresh_uncertain": "授权刷新结果无法确认，已停止重试，请重新连接。",
     "invalid_grant": "这次授权码已经失效。请重新连接，使用新的授权页面。",
     "invalid_client": "应用注册未被接受，请检查当前注册。",
     "token": "OpenAI 没有返回可用的访问凭据，请核对套餐授权。",

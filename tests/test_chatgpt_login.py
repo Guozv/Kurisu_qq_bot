@@ -147,6 +147,8 @@ def test_refresh_once_and_keep_rotated_token_when_keys_down(setup):
     with pytest.raises(LoginError):
         account.access()
     assert "pending" in account._read()
+    assert not account.current(account._read()["revision"])
+    assert "first-refresh" not in account.file.read_text()
     issuer.fail_keys = False
     with ThreadPoolExecutor(max_workers=5) as pool:
         assert list(pool.map(lambda _: account.access().token, range(5))) == ["fresh"] * 5
@@ -325,3 +327,111 @@ def test_ui_does_not_disclose_arbitrary_errors():
 
     for error in (OSError("/secret/path"), ValueError("id_token"), LoginError("exchange_http_200\nraw")):
         assert all(x not in str(notice(error)) for x in ("secret", "id_token", "raw"))
+
+
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout, httpx.WriteError, httpx.ConnectError])
+def test_refresh_lost_reply_after_write_is_never_replayed_even_after_restart(setup, failure):
+    account, issuer, auth, _, params = setup
+    account.finish(auth, params)
+    revision = account.access().revision
+    account._save(dict(account._read(), expires_at=0))
+    attempts = []
+
+    def lose_reply(request):
+        attempts.append(request.url)
+        assert not account._read()["refresh_token"]
+        request.extensions["trace"]("http11.send_request_headers.started", {"request": request})
+        raise failure("sensitive text")
+
+    account.transport = httpx.MockTransport(lose_reply)
+    with pytest.raises(LoginError, match="^refresh_uncertain$"):
+        account.access()
+    restarted = ChatGPTLogin(account.root, transport=account.transport)
+    assert not restarted.current(revision) and not restarted.status()["connected"]
+    for operation in (restarted.access, restarted.catalog):
+        with pytest.raises(LoginError, match="^refresh_uncertain$"):
+            operation()
+    assert len(attempts) == 1
+    assert "first-refresh" not in account.file.read_text()
+    # An explicit new login starts a fresh session and clears the stale marker.
+    restarted.transport = httpx.MockTransport(issuer)
+    attempt, _ = restarted.begin(16456)
+    issuer.nonce = attempt.nonce
+    restarted.finish(attempt, dict(params, state=attempt.state))
+    assert "pending" not in restarted._read() and restarted.access().revision != revision
+
+
+def test_refresh_crash_after_rotation_cannot_leave_old_token_on_disk(setup, monkeypatch):
+    account, issuer, auth, _, params = setup
+    account.finish(auth, params)
+    account._save(dict(account._read(), expires_at=0))
+    save = account._save
+
+    def interrupted(data):
+        if "grant" in data.get("pending", {}):
+            raise OSError("filesystem unavailable")
+        save(data)
+
+    monkeypatch.setattr(account, "_save", interrupted)
+    with pytest.raises(OSError):
+        account.access()
+    restarted = ChatGPTLogin(account.root, transport=account.transport)
+    with pytest.raises(LoginError, match="refresh_uncertain"):
+        restarted.access()
+    assert issuer.requests.count(TOKEN) == 2
+    assert not restarted.logout()
+    assert not restarted.status()["connected"]
+    assert AUTH + "/revoke" not in issuer.requests
+
+
+def test_refresh_preserves_grant_after_proven_unsent_error(setup, monkeypatch):
+    account, issuer, auth, _, params = setup
+    account.finish(auth, params)
+    old = dict(account._read(), expires_at=0)
+    account._save(old)
+    attempts = []
+
+    def unsent(request):
+        attempts.append(request.url)
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr("packages.core.chatgpt_login._CONNECT_BACKOFF", (0, 0))
+    account.transport = httpx.MockTransport(unsent)
+    with pytest.raises(LoginError, match="exchange_network"):
+        account.access()
+    assert len(attempts) == 3 and account._read() == old
+    account.transport = httpx.MockTransport(issuer)
+    assert account.access().token == "fresh"
+
+
+def test_repeated_callback_after_lost_code_exchange_requires_new_attempt(setup):
+    account, _, auth, _, params = setup
+    attempts = []
+
+    def lose_reply(request):
+        attempts.append(request.url)
+        raise httpx.ReadTimeout("lost")
+
+    account.transport = httpx.MockTransport(lose_reply)
+    with pytest.raises(LoginError, match="exchange_timeout"):
+        account.finish(auth, params)
+    with pytest.raises(LoginError, match="state"):
+        account.finish(auth, params)
+    assert not account.status()["connected"] and len(attempts) == 1
+
+
+def test_logout_forgets_local_grant_even_if_revocation_reply_lost(setup):
+    account, issuer, auth, _, params = setup
+    account.finish(auth, params)
+    revision = account.access().revision
+
+    def lost(request):
+        response = issuer(request)
+        if str(request.url) == AUTH + "/revoke":
+            raise httpx.ReadError("lost")
+        return response
+
+    account.transport = httpx.MockTransport(lost)
+    assert not account.logout()
+    assert not account.current(revision) and not account.status()["connected"]
+    assert issuer.requests.count(AUTH + "/revoke") == 1

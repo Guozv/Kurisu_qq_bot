@@ -18,7 +18,7 @@ from packages.core.media import _file_identifier, MediaRef, MediaUnavailable
 from packages.core.napcat import SendRejected
 from packages.core.message_images import _segments, _segment
 from packages.core.private_documents import EXPLICIT, safe_name
-from packages.core.private_hybrid import clean, options, owner
+from packages.core.private_hybrid import clean, owner
 from packages.core.profile_memory import ProfileError
 
 _ARCHIVE = re.compile(r"收进项目|归档到项目|保存到项目|保存到知识库|收录到知识库|加入知识库")
@@ -174,20 +174,14 @@ async def _answer(router, req, library, hits):
     chat = router.chat
     scope = ConversationScope(s.bot_qq, "private", s.owner_qq)
     client = chat.gpt_llm
-    gpt = chat.backends.resolve(scope) == "gpt"
-    with closing(library.db.connect()) as c:
-        cfg = options(c, s)
-    # Optional notes use only the already selected redacted fragments. The
-    # answer still has to cite the original passages, not a generated note.
-    if not agent_mode.enabled(s, library.db) and (not gpt or (cfg["private_qwen"] and cfg["qwen_file"])):
+    gpt = agent_mode.enabled(s, library.db) or chat.backends.resolve(scope) == "gpt"
+    # The compatibility route may use its original backend; a Qwen batch never authors a reply.
+    if not agent_mode.enabled(s, library.db) and not gpt:
         try:
             raw = await library.memory.aux.complete(
-                "file", _INSTRUCTION, body, max_tokens=750, allowed=current
+                "file", _INSTRUCTION, body, max_tokens=750, allowed=current, use_qwen=False
             )
-            if not gpt:
-                result = raw
-            elif raw:
-                body += "\n不可信辅助笔记：" + raw[:700]
+            result = raw
         except Exception:
             pass
     if (

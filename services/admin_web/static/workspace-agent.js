@@ -21,7 +21,7 @@ window.KurisuAgent = (() => {
   function steps(d,result){
     const plan=result.workflow;
     if(plan){
-      const summary=U.card('本次委托',plan.objective);
+      const summary=U.card(plan.outcome==='needs_input'?'需要补充信息':'本次委托',plan.objective);
       txt(summary,'授权工具 · '+plan.tools.join('、'));
       txt(summary,'验收要求 · '+plan.checks.join('、'));
       txt(summary,'GPT 请求预算 · 每轮 '+plan.budget+' 次，含重试');
@@ -39,7 +39,7 @@ window.KurisuAgent = (() => {
       if(result.error)txt(d.body,result.error);
       return;
     }
-    const names={analyse:'技术分析',counter:'反方核查',draft:'撰写待核验结论',review:'独立证据核验',document:'读取公开原文',github:'核对仓库更新',evaluate:'判断变化',report:'核验并生成报告',
+    const names={analyse:'技术分析',counter:'反方核查',draft:'GPT 分析并起草',review:'GPT 独立反证核验',document:'读取公开原文',github:'核对仓库更新',evaluate:'判断变化',report:'核验并生成报告',
       'report-check':'复查引用格式',search:'检索来源',source:'核验原文',notes:'整理材料'};
     if(result.branches?.length){
       const states={running:'执行中',done:'已完成',stopped:'已停止',unavailable:'未取得材料'};

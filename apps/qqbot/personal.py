@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from packages.core.agent_metrics import GUARD, RUN, Metrics, BudgetExceeded, RunLimitExceeded, span
 from packages.core.agent_research import Research, decode_object
 from packages.core.agent_store import JobStore, LABELS, Stale
@@ -16,7 +16,7 @@ from packages.core.agent_schedule import cadence
 from packages.core.personal_tools import CONTROL, CURRENT, proposal
 from packages.core.personal_delivery import delivery_token, install
 from packages.core.mail_queue import MailQueue, can_process
-from packages.core import agent_quality, workflow, workflow_mail, workflow_private
+from packages.core import agent_quality, workflow, workflow_mail, workflow_private, gpt_recovery, private_reliability
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.profile_memory import ProfileError
 from packages.core.reasoning_policy import NS, key_for
@@ -38,6 +38,8 @@ class PersonalAgent:
         from packages.core import owner_tools, file_reference
         owner_tools.install(db)
         file_reference.install(db)
+        from packages.core import file_continuation
+        file_continuation.install(db)
         from packages.core.workflow_state import install as install_workflow
         with db.transaction() as c:
             install_workflow(c)
@@ -157,17 +159,26 @@ class PersonalAgent:
         CURRENT.set(req)
         return None
 
+    def recovery_scope(self, key):
+        with closing(self.db.connect()) as c:
+            cfg = private_reliability.policy(c, self.settings)
+        def fresh_proxy():
+            with closing(self.db.connect()) as c:
+                return private_reliability.proxy(self.settings, private_reliability.policy(c, self.settings))
+
+        return gpt_recovery.scope(key, enabled=cfg["connection"], proxy_url=fresh_proxy if cfg["backup"] else None)
+
     async def route(self, req, send):
         token = CURRENT.set(None)
         try:
             with self.metrics.track("direct" if req.addressed or req.kind == "private" else "auto"):
                 started = time.time()
-                with span("turn"):
+                private = owner(self.settings,req) and req.message_id and self.enabled()
+                ctx = self.recovery_scope("qq:"+str(req.message_id)) if private else nullcontext()
+                with span("turn"), ctx:
                     result = await self.router.handle(req, send=send)
                 if getattr(result, "state", None) == "sent" and self.enabled():
                     try:
-                        from packages.core import file_context
-                        file_context.confirm(self, req, result)
                         self.dialogue.confirm(req, result)
                     except Exception as exc:
                         log.warning("Skipped private receipt (%s)", type(exc).__name__)
@@ -212,6 +223,16 @@ class PersonalAgent:
                     run_token = RUN.set(job)
                     token = GUARD.set(research.allowed)
                     try:
+                        if job["kind"] == "workflow" and research.plan.reading:
+                            from packages.core.document_workflow import recover
+                            with self.recovery_scope("read:"+research.plan.reading["token"]) as trace:
+                                try:
+                                    return await research.run()
+                                except (gpt_recovery.GPTFailure, TimeoutError) as exc:
+                                    failure = exc if isinstance(exc,gpt_recovery.GPTFailure) else gpt_recovery.GPTFailure("timeout")
+                                    if recover(research, failure):
+                                        trace.defer()
+                                    raise Stale from None
                         return await research.run()
                     finally:
                         GUARD.reset(token)
@@ -445,8 +466,14 @@ class PersonalAgent:
                 log.warning("Agent step unavailable (%s)", type(exc).__name__)
             await asyncio.sleep(seconds)
 
+    async def continue_files(self):
+        from packages.core.file_continuation import tick
+        if self.enabled():
+            await tick(self)
+
     def start(self, tasks):
         for fn, delay in (
+            (self.continue_files, 2),
             (self.work_once, 3),
             (self.work_once, 3),
             (self.mail_once, 10),

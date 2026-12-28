@@ -388,7 +388,21 @@ def analyze(plan_parts, transcript_parts):
         evidence.append(msg + "。")
     if issues:
         evidence.append("待核对 " + "；".join(sorted(issues)))
+    summary = []
+    for name in ("专业选修", "集中实践选修"):
+        if name in totals and name in limits and limits[name][0] > 0:
+            required, loc = limits[name]
+            delta = max(Decimal(0), required - totals[name])
+            summary.append(
+                f"{name}已核对 {_fmt(totals[name])} / {_fmt(required)} 学分，按已匹配项相差 {_fmt(delta)} 学分（方案{loc}）。"
+            )
+    if directions and _DIRECTION_COUNT in limits:
+        count, loc = limits[_DIRECTION_COUNT]
+        summary.append(
+            f"已覆盖 {len(directions)} 个方向（{'、'.join(sorted(directions))}），方案{loc}要求至少 {_fmt(count)} 个。"
+        )
     return dict(
+        summary="\n".join(summary),
         verified=verified,
         brief=brief,
         evidence="\n".join(evidence),
@@ -401,4 +415,33 @@ def analyze(plan_parts, transcript_parts):
         totals={name: _fmt(amount) for name, amount in totals.items()},
         requirements={name: _fmt(r[0]) for name, r in limits.items()},
         directions=sorted(directions),
+    )
+
+
+_TRANSCRIPT_SIGNAL = re.compile(
+    r"(?:本科生|研究生|学生)?成绩(?:单|表|一览表|汇总表)|平均学分绩点|"
+    r"(?:课程名称|科目名称).{0,22}(?:学分.{0,12}(?:成绩|分数)|(?:成绩|分数).{0,12}学分)|"
+    r"academictranscript|transcriptofrecords|(?:course|subject).{0,20}(?:credits?grade|gradecredits?)",
+    re.I,
+)
+
+
+def sensitive(parts, name=""):
+    """A weak signal may block disclosure. It cannot grant access or certify a match."""
+    if re.search("成绩单|成绩表|transcript", name, re.I):
+        return True
+    return any(_TRANSCRIPT_SIGNAL.search(re.sub(r"[\s|]", "", text)) for _, text in parts) or is_transcript(
+        parts
+    )
+
+
+def overview(parts):
+    rows = list(_records(parts))
+    if not rows:
+        return "检测到成绩资料，但无法确认列顺序。请核对课程名、学分和成绩列，不会将原表交给模型。"
+    passed = [r for r in rows if r.status == "通过"]
+    total = sum((r.credit for r in passed), Decimal(0))
+    return (
+        f"本地识别 {len(rows)} 条课程记录，其中 {len(passed)} 条初筛通过，逐行合计 {_fmt(total)} 学分。"
+        "百分制按 60 分初筛，重复和未分类记录仍需核对。若要继续选课分析，请引用培养方案或相应的摘选版。"
     )

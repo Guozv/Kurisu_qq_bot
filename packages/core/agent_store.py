@@ -5,7 +5,7 @@ import json
 import secrets
 import re
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from packages.core.agent_schedule import describe_time, next_time
 from packages.core.private_hybrid import clean
 from packages.core.link_intent import normalize_link_url
@@ -228,7 +228,7 @@ class JobStore:
             ).fetchone()
             return row[0] if row else None
 
-    def create(self, params, *, epoch, mid, project=0, plan=None):
+    def create(self, params, *, epoch, mid, project=0, plan=None, conn=None):
         # Browser/model JSON uses definition() and cannot construct a server grant.
         spec = plan.summary() if plan is not None else definition(self.s, params)
         if not mid or type(project) is not int or project < 0:
@@ -241,9 +241,13 @@ class JobStore:
             text += f"\n{describe(spec)}\n回复「确认任务 {identifier} 1」后启动。"
         else:
             text += "\n已加入后台队列，完成后通知你。"
-        with self.db.transaction() as c:
-            if previous := self.receipt(mid):
-                return previous
+        with (self.db.transaction() if conn is None else nullcontext(conn)) as c:
+            previous = c.execute(
+                "SELECT receipt FROM agent_commands WHERE bot=? AND owner=? AND mid=?",
+                (*self.scope, str(mid)),
+            ).fetchone()
+            if previous:
+                return previous[0]
             if (
                 spec["parent_report"]
                 and not c.execute(
@@ -340,6 +344,18 @@ class JobStore:
             if job["kind"] == "workflow":
                 if dest == "cancelled":
                     c.execute("DELETE FROM workflow_inputs WHERE job=?", (identifier,))
+                elif action == "resume":
+                    # A failed verification can be retried without re-reading
+                    # either source or losing this run's durable GPT budget.
+                    reading=c.execute("SELECT cache FROM workflow_inputs WHERE job=? AND json_extract(plan,'$.reading.token') IS NOT NULL", (identifier,)).fetchone()
+                    if reading:
+                        cache=json.loads(reading[0])
+                        cache.pop("reading_inflight",None)
+                        for step in ("advice-0","advice-1"):
+                            if step in cache and not cache[step]:
+                                del cache[step]
+                                c.execute("DELETE FROM agent_steps WHERE job=? AND run=? AND step=?", (identifier,job["run"],step))
+                        c.execute("UPDATE workflow_inputs SET cache=? WHERE job=?", (packed(cache),identifier))
                 elif reset:
                     c.execute("DELETE FROM workflow_outputs WHERE job=?", (identifier,))
                     c.execute("UPDATE workflow_inputs SET cache='{}',result='{}' WHERE job=?", (identifier,))
@@ -436,6 +452,9 @@ class JobStore:
                     "SELECT count(*) FROM agent_steps WHERE job=? AND version=? AND run=?",
                     (job["id"], job["version"], job["run"]),
                 ).fetchone()[0]
+                from packages.core.document_workflow import progress
+                if progress(c, self, job, now):
+                    return
                 if count or job["kind"] == "workflow":
                     self.db.enqueue(
                         f"agentprogress:{job['id']}:{job['version']}:{job['run']}",
@@ -511,12 +530,20 @@ class JobStore:
             ):
                 raise Stale
             key = f"{job['id']}:{job['version']}:{job['run']}"
-            if reason in ("run_limit", "gpt_offline"):
+            reading = job["kind"]=="workflow" and reason and c.execute(
+                "SELECT 1 FROM workflow_inputs WHERE job=? AND json_extract(plan,'$.reading.token') IS NOT NULL",
+                (job["id"],)
+            ).fetchone()
+            if reading and (budget or reason=="run_limit"):
+                c.execute("UPDATE workflow_inputs SET cache=json_remove(cache,'$.reading_inflight') WHERE job=?", (job["id"],))
+            if reason in ("run_limit", "gpt_offline") or (reading and not budget):
                 c.execute(
-                    """UPDATE agent_jobs SET state='paused',lease='',until_at=0,
-                          elapsed=?,updated=?,reason=? WHERE id=?""",
-                    (elapsed, now, reason, job["id"]),
+                    """UPDATE agent_jobs SET state='paused',lease='',until_at=0,elapsed=?,updated=?,reason=? WHERE id=?""",
+                    (elapsed,now,reason,job["id"]),
                 )
+                if reading:
+                    from packages.core.document_workflow import progress
+                    progress(c,self,job,now)
                 return
             if budget or retry:
                 wait = next_time({"daily": "00:00"}, now) if budget else now + 60 * (1 + job["attempts"])
@@ -606,6 +633,13 @@ CLARIFY = {
 def reason_text(reason):
     return {
         **CLARIFY,
+        "connect": "GPT 连接中断，已保留进度",
+        "rate_limit": "GPT 暂时限流，已保留进度",
+        "uncertain": "GPT 请求是否完成尚不明确，请核对后再继续",
+        "quota": "GPT 额度不足，请检查额度后恢复",
+        "auth": "请检查 GPT 登录授权后恢复",
+        "certificate": "GPT 安全连接校验未通过，请检查网络",
+        "interrupted": "上次模型请求被中断，核对后再继续",
         "budget": "已达到后台请求上限",
         "run_limit": "已达单任务 GPT 请求上限，请调整限额后恢复",
         "gpt_offline": "GPT 暂不可用，已保存进度，请稍后恢复",

@@ -171,7 +171,11 @@ class Research:
 
         if not allowed_request():
             raise Stale
+        reading = bool(getattr(getattr(self, "plan", None), "reading", None))
         if not getattr(client, "configured", False):
+            if reading:
+                from packages.core.gpt_recovery import GPTFailure
+                raise GPTFailure("auth")
             raise RuntimeError("GPT unavailable")
         depth = tiering(self.s, self.store.db, "private", self.s.owner_qq)["deep"]
         # Discovery has a fresh context with only an explicitly delegated public search string.
@@ -180,7 +184,7 @@ class Research:
                 raise Stale
             guard = GUARD.set(allowed_request)
             try:
-                async with asyncio.timeout(180):
+                async with asyncio.timeout(245 if reading else 180):
                     answer = await client.complete_message(
                         [
                             {"role": "system", "content": instruction},
@@ -189,7 +193,7 @@ class Research:
                         web_search=web,
                         include_web_sources=web,
                         reasoning_effort=depth,
-                        timeout_seconds=180,
+                        timeout_seconds=240 if reading else 180,
                         **({"tools":tools,"tool_choice":"required"} if tools else {}),
                     )
                     if not allowed_request():

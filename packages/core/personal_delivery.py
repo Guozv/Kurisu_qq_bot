@@ -262,6 +262,12 @@ def lookup(c, settings, row):
 
         if not enabled(c, route(c, settings)):
             return None
+    elif pkg["kind"] == "file_clarify":
+        from packages.core.file_continuation import render
+        return render(c, settings, pkg) if key[2] == "brief" else None
+    elif pkg["kind"] == "reading_status":
+        from packages.core.document_workflow import render_status
+        return render_status(c, settings, pkg) if key[2] == "brief" else None
     elif pkg["kind"] == "workflow":
         from packages.core.workflow_state import render as render_workflow
 

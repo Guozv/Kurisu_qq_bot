@@ -862,6 +862,9 @@ async def run(router, req, lib, doc):
             if not matches[0]["verified"]:
                 return "目录与正文边界未能相互核实，请指定要保留的 PDF 实际页码。"
         reader = Reader(lib, doc, outline, await asyncio.to_thread(_parts, lib, doc))
+        from packages.core.academic_review import sensitive, overview
+        if await asyncio.to_thread(sensitive,reader.parts,doc["name"]):
+            return await asyncio.to_thread(overview, reader.parts)
         reader.study = bool(_ADVICE.search(question))
         reader.has_major = bool(facts and reader.study)
         try:
@@ -869,6 +872,16 @@ async def run(router, req, lib, doc):
         except Exception as exc:
             import logging
 
+            from packages.core.gpt_recovery import GPTFailure
+            if isinstance(exc, GPTFailure):
+                if exc.retryable and not export and current():
+                    from packages.core.document_workflow import interrupted
+                    try:
+                        if notice := interrupted(router.personal, req, doc, exc):
+                            return notice
+                    except (ValueError, ProfileError):
+                        pass
+                return str(exc)
             logging.getLogger(__name__).warning("Private document planner stopped (%s)", type(exc).__name__)
             return "这次 GPT 未能完成核对，原件仍在私人知识库，请稍后继续。"
         if not current():

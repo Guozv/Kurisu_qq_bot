@@ -723,12 +723,22 @@ class Router:
                 answer = draft.answer
                 draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
                 draft.metrics["queue_ms"] = queue_ms
-            return await send_reply(self.chat.deliveries, scope, req, answer, send,
+            delivery = await send_reply(self.chat.deliveries, scope, req, answer, send,
                                     lambda: self._permitted(req) and self.turns.valid(req) and self._personal_current(req),
                                     metrics=draft.metrics if draft else None,
                                     schedule=self.reply_tasks.scheduler(scope, req),
                                     on_confirm=partial(self.chat.confirm, draft) if draft else None,
                                     after_text=self._after_text_sticker(req))
+            if (req.kind == "private" and req.user_id == self.settings.owner_qq
+                    and getattr(delivery, "state", "") == "sent" and getattr(delivery,"receipts",None)
+                    and getattr(self.personal, "memory", None) and self.personal.enabled()):
+                try:
+                    from packages.core import file_context
+                    file_context.confirm(self.personal, req, delivery)
+                except Exception as exc:
+                    import logging
+                    logging.getLogger(__name__).warning("Skipped private file receipt (%s)", type(exc).__name__)
+            return delivery
         finally:
             lock.release()
 

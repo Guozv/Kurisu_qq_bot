@@ -429,6 +429,9 @@ class Workflow(Research):
         raise Insufficient
 
     async def run(self):
+        if self.plan.reading:
+            from packages.core.document_workflow import run
+            return await run(self)
         if self.plan.artifact is not None:
             from packages.core.workflow_calculation import prepare_artifact
 

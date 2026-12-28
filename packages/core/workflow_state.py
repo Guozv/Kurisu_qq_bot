@@ -46,6 +46,7 @@ class TaskPlan:
     account: str = ""
     facts: list = field(default_factory=list)
     artifact: dict | None = None
+    reading: dict | None = None
 
     @classmethod
     def unpack(cls, text):
@@ -82,6 +83,11 @@ class TaskPlan:
             return False
         if owner_tools.policy(c, s)["revision"] != self.revision:
             return False
+        if self.reading is not None:
+            from packages.core.document_workflow import valid
+
+            if not valid(c, s, self):
+                return False
         if self.artifact is not None:
             from packages.core.artifact_view import valid
 
@@ -144,6 +150,16 @@ def install(c):
             BEGIN DELETE FROM workflow_inputs WHERE EXISTS(SELECT 1 FROM json_each(plan,'$.docs')
             WHERE json_extract(value,'$.id')=OLD.id); END""")
 
+    # Source documents authorize revocation, never a read of pages outside a copy.
+    for event in ("DELETE", "UPDATE OF version,scope"):
+        suffix = "drop" if event == "DELETE" else "change"
+        c.execute(f"""CREATE TRIGGER IF NOT EXISTS reading_parent_{suffix} AFTER {event} ON private_documents
+            BEGIN DELETE FROM workflow_inputs WHERE EXISTS(SELECT 1 FROM json_each(plan,'$.reading.copy.sources')
+                WHERE json_extract(value,'$.id')=OLD.id); END""")
+    for event in ("DELETE", "UPDATE"):
+        c.execute(f"""CREATE TRIGGER IF NOT EXISTS reading_result_{event} AFTER {event} ON owner_artifacts
+            BEGIN DELETE FROM workflow_inputs WHERE json_extract(plan,'$.reading.copy.id')=OLD.id; END""")
+
     # A copy can have no parent documents, so document revocation alone is insufficient.
     for event in ("DELETE", "UPDATE"):
         c.execute(f"""CREATE TRIGGER IF NOT EXISTS workflow_copy_{event} AFTER {event} ON owner_artifacts
@@ -172,6 +188,8 @@ def outcome(c, s, db, job, key, result):
     if not data or not enabled(s, db):
         raise Stale
     plan = data[0]
+    if plan.reading:
+        key = "reading:" + plan.reading["token"]
     if any(g.key == "python" for g in plan.tools):
         from packages.core.workflow_calculation import publish
 
@@ -219,7 +237,34 @@ def detail(c, s, row):
     ]
     team = state(c, "agent_team", f"{s.bot_qq}:{s.owner_qq}", {})
     per = state(c, "agent_limits", f"{s.bot_qq}:{s.owner_qq}", {}).get("per_run", 0)
+    reading = None
+    if data and data[0].reading:
+        plan = data[0]
+        names = []
+        copy = plan.reading.get("copy")
+        if copy:
+            label = c.execute(
+                "SELECT name FROM owner_artifacts WHERE id=? AND scope=?", (copy["id"], copy["scope"])
+            ).fetchone()
+            if label:
+                names.append("副本 · " + label[0])
+        for ref in plan.docs:
+            name = c.execute(
+                "SELECT name FROM private_documents WHERE id=? AND version=?", (ref["id"], ref["version"])
+            ).fetchone()
+            if name:
+                names.append(f"文件 #{ref['id']} · {name[0]}")
+        delivery = {"progress": "none", "final": "none"}
+        for kind, status, mid in c.execute(
+            """SELECT p.kind,o.status,r.mid FROM personal_packages p JOIN outbox o ON o.body=p.token
+            LEFT JOIN personal_receipts r ON p.token=r.token AND r.part='brief'
+            WHERE p.source=? AND p.bot=? AND p.owner=? AND p.kind IN ('reading_status','workflow')""",
+            (task, s.bot_qq, s.owner_qq),
+        ):
+            delivery["final" if kind == "workflow" else "progress"] = "sent" if mid else status
+        reading = dict(files=names, delivery=delivery)
     return dict(
+        **({"reading": reading} if reading else {}),
         objective=data[0].objective if data else "资料已失效",
         deliverable=spec["title"],
         checks=spec["checks"],

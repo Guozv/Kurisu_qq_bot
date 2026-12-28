@@ -127,6 +127,10 @@ async def evidence(worker, ref, query=""):
                 facts.append(row[0])
     objective = worker.plan.objective
     parts = await asyncio.to_thread(_parts, lib, doc)
+    from packages.core.academic_review import sensitive, overview
+    if await asyncio.to_thread(sensitive,parts,doc["name"]):
+        summary=await asyncio.to_thread(overview,parts)
+        return [worker.evidence("成绩单本地核对",summary)]
     selected = set()
     if doc["name"].lower().endswith(".pdf"):
         outline = await outline_for(lib, doc)

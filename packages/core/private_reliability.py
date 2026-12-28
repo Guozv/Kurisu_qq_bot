@@ -45,6 +45,13 @@ def change(c, s, key, value, revision):
         raise ProfileError("设置已变化，请刷新。", 409)
     if key == "backup" and value and not proxy(s, {**cfg, "backup": True}):
         raise ProfileError("请先开启连接保护，并在服务端配置可信的备用代理。")
+    if key == "recovery" and not value:
+        c.execute(
+            """UPDATE agent_jobs SET state='paused',lease='',until_at=0 WHERE bot=? AND owner=?
+           AND state='queued' AND reason IN ('connect','rate_limit')
+           AND id IN (SELECT job FROM workflow_inputs WHERE json_extract(plan,'$.reading.token') IS NOT NULL)""",
+            (s.bot_qq, s.owner_qq),
+        )
     if key == "continuation" and not value:
         from packages.core.file_continuation import clear
 

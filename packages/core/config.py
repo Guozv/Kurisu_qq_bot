@@ -91,6 +91,7 @@ class Settings(BaseSettings):
     chat_backend: Literal["deepseek", "gpt"] = "deepseek"
     chatgpt_chat_enabled: bool = True
     chatgpt_chat_model: str = ""
+    private_gpt_proxy: SecretStr = SecretStr("")
     chatgpt_chat_reasoning_effort: Literal["provider_default", "low", "medium", "high", "xhigh", "max"] = "high"
     group_discovery_seconds: float = Field(default=40, gt=0, le=90)
     group_verification_seconds: float = Field(default=18, gt=0, le=60)

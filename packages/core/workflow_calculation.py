@@ -14,6 +14,7 @@ import sys
 import time
 
 from packages.core.agent_store import Stale, packed
+from packages.core.profile_memory import ProfileError
 from packages.core.document_text import parse, ExtractionError
 from packages.core.private_hybrid import clean, private_scope
 from packages.core.personal_delivery import state
@@ -33,7 +34,28 @@ with Image.open(io.BytesIO(sys.stdin.buffer.read(10*1024**2))) as image:
 """
 
 
+async def prepare_artifact(worker):
+    """Reopen the granted result after dequeue or resume. Never reopen its parents."""
+    from packages.core.artifact_view import open_artifact
+
+    ref = worker.plan.artifact
+    if not worker.allowed():
+        raise Stale
+    try:
+        view, doc = await open_artifact(worker.app.memory.library, ref["id"], ref["project"])
+        if view.artifact_context != ref or not worker.allowed():
+            raise Stale
+        parts = view.parts(doc)
+    except (ProfileError, ExtractionError) as exc:
+        raise Stale from exc
+    hint = clean(parts[0][1].partition("\n")[0], worker.s, limit=200) if parts else ""
+    worker.copy_input = view, doc, hint
+
+
 def inputs(worker):
+    if worker.plan.artifact is not None:
+        _, _, hint = worker.copy_input
+        return [dict(path="/input/input1." + worker.plan.artifact["format"], hint=hint)]
     lib = worker.app.memory.library
     files = []
     with closing(lib.db.connect()) as c:
@@ -107,10 +129,18 @@ async def calculate(worker, code):
     if any(f["path"] not in code for f in descriptors):
         return []
     files = {}
-    lib = worker.app.memory.library
-    for ref, hint in zip(worker.plan.docs, descriptors, strict=True):
-        _, body = await asyncio.to_thread(lib.raw, ref["id"], ref["version"])
-        files[Path(hint["path"]).name] = body
+    if worker.plan.artifact is not None:
+        view, doc, _ = worker.copy_input
+        try:
+            _, body = await asyncio.to_thread(view.raw, doc["id"], doc["version"])
+        except ProfileError as exc:
+            raise Stale from exc
+        files[Path(descriptors[0]["path"]).name] = body
+    else:
+        lib = worker.app.memory.library
+        for ref, hint in zip(worker.plan.docs, descriptors, strict=True):
+            _, body = await asyncio.to_thread(lib.raw, ref["id"], ref["version"])
+            files[Path(hint["path"]).name] = body
     if not worker.allowed() or sum(map(len, files.values())) > sandbox_host.INPUT_BYTES:
         raise Stale
     async with asyncio.timeout(85):
@@ -154,6 +184,7 @@ def publish(c, s, job, plan, result, cache):
     )
     if [row["name"] for row in outputs] != names:
         raise Stale
+    result["artifacts"] = []
     if not outputs:
         return
     now = time.time()
@@ -164,6 +195,7 @@ def publish(c, s, job, plan, result, cache):
             "INSERT INTO owner_artifacts VALUES(?,?,?,?,?,?,?)",
             (aid, scope, filename, now, plan.deadline, packed(plan.docs), data),
         )
+        result["artifacts"].append(aid)
     c.execute("DELETE FROM workflow_outputs WHERE job=?", (job,))
     destination = "管理页 → 个人助手 → 工具与权限"
     origin = state(c, "owner_tools_admin", scope, "")

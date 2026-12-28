@@ -45,6 +45,7 @@ class TaskPlan:
     pin: int = 0
     account: str = ""
     facts: list = field(default_factory=list)
+    artifact: dict | None = None
 
     @classmethod
     def unpack(cls, text):
@@ -81,6 +82,18 @@ class TaskPlan:
             return False
         if owner_tools.policy(c, s)["revision"] != self.revision:
             return False
+        if self.artifact is not None:
+            from packages.core.artifact_view import valid
+
+            if (
+                [t.key for t in self.tools] != ["python"]
+                or not valid(c, s, {"artifact": self.artifact, "documents": self.docs})
+                or self.artifact["format"] not in ("csv", "xlsx")
+                or self.deadline > self.artifact["expires"]
+                or self.facts
+                or self.account
+            ):
+                return False
         if self.policy >= 0:
             from packages.core.private_documents import VISIBLE
             from packages.core.private_hybrid import options, private_scope
@@ -130,6 +143,11 @@ def install(c):
         c.execute(f"""CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON private_documents
             BEGIN DELETE FROM workflow_inputs WHERE EXISTS(SELECT 1 FROM json_each(plan,'$.docs')
             WHERE json_extract(value,'$.id')=OLD.id); END""")
+
+    # A copy can have no parent documents, so document revocation alone is insufficient.
+    for event in ("DELETE", "UPDATE"):
+        c.execute(f"""CREATE TRIGGER IF NOT EXISTS workflow_copy_{event} AFTER {event} ON owner_artifacts
+            BEGIN DELETE FROM workflow_inputs WHERE json_extract(plan,'$.artifact.id')=OLD.id; END""")
 
 
 def load(c, s, task):

@@ -59,6 +59,52 @@ def mail_grant(text):
     )
 
 
+def calculate_artifact(app, req, view, doc):
+    """Queue one calculation on a generated table. Source IDs are revocation guards only."""
+    from packages.core.workflow import eligible
+
+    text = req.text.strip()
+    if (
+        not owner(app.settings, req)
+        or not app.enabled()
+        or not eligible(req)
+        or GUARD.search(text)
+        or owner_tools.NEGATIVE.search(owner_tools._NO_NET.sub("", text))
+        or EXPLICIT.search(text)
+        or MAIL.search(text)
+        or re.search(r"https?://|GitHub|联网查询|网络搜索|查找论文", text, re.I)
+    ):
+        raise ProfileError("请单独说明需要对这份副本做的计算。")
+    goal = clean(text, app.settings, limit=800)
+    if not goal:
+        raise ProfileError("请移除敏感参数后再委托。")
+    if view.memory is not app.memory:
+        raise ProfileError("这份副本不在本次授权内。")
+    ref = view.artifact_context
+    if ref["format"] not in ("csv", "xlsx") or ref["size"] > sandbox_host.INPUT_BYTES:
+        raise ProfileError("副本计算只支持 20 MiB 以内的 CSV 或 XLSX 表格。")
+    view.parts(doc)  # Verify the exact selected copy, including the current document grant.
+    plan = TaskPlan(
+        goal,
+        "副本数据分析与结果核对",
+        [Grant("python", "仅使用本次指定的表格副本进行断网计算")],
+        ["完成指定计算", "检查结果格式与可读性", "核对实际输出"],
+        ref["tools"],
+        min(time.time() + DAY, ref["expires"]),
+        ref["mode"],
+        docs=ref["sources"],
+        policy=ref["policy"],
+        pin=ref["pin"],
+        artifact=ref,
+    )
+    try:
+        return app.store.create(
+            None, epoch=app.memory.epoch(), mid="qq:" + str(req.message_id), project=ref["project"], plan=plan
+        )
+    except ValueError as exc:
+        raise ProfileError("副本或授权已变化，请重新指定资料。") from exc
+
+
 def submit(app, req):
     from packages.core.page_selection import wants_export
     from packages.core.workflow import eligible

@@ -372,6 +372,7 @@ class OwnerTools:
         if any(not clean(name, self.s, limit=120, for_model=True) for name in files):
             return {"ok": False, "error": ERRORS["output"]}
         names = []
+        artifacts = []
         now = time.time()
         expires = min([now + 86400] + [item["expires"] for item in self.files if item["expires"]])
         sources = packed([{"id": d["id"], "version": d["version"]} for d in self.files])
@@ -390,11 +391,13 @@ class OwnerTools:
                         (aid, self.scope, filename, now, expires, sources, body),
                     )
                     names.append(filename)
+                    artifacts.append(aid)
                 generic = "管理网页 → 个人助手 → 工具与权限"
                 address = state(c, "owner_tools_admin", self.scope, "")
                 if re.fullmatch(r"https://[a-zA-Z\d.-]+(?::\d{1,5})?", address):
                     generic = address + "/#global/agent/tools"
                 self.footer = "生成文件：" + "、".join(names) + "（最多保留 24 小时）\n下载：" + generic
+        self.req._generated_outputs = artifacts
         text = clean(result["text"], self.s, limit=1400) if result["text"] else ""
         return {"ok": True, "data": {"text": text or "无可展示文字输出", "files": names}}
 

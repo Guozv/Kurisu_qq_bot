@@ -429,6 +429,10 @@ class Workflow(Research):
         raise Insufficient
 
     async def run(self):
+        if self.plan.artifact is not None:
+            from packages.core.workflow_calculation import prepare_artifact
+
+            await prepare_artifact(self)
         evidence = await self.collect()
         wanted = set(self.tools)
         for retry in range(3):

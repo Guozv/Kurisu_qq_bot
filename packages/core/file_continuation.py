@@ -33,7 +33,14 @@ _AGAIN = re.compile(
 _CHOOSE = re.compile(
     r"(?:请)?(?:用|选|选择|根据)?(?:文件|资料|文档)\s*[#＃]\s*(\d{1,18})\s*(?:继续|来|继续分析|继续核对)?[。!！ ]*"
 )
-_ASK = re.compile(r"请|需要你|还需要|能否|麻烦|可以|方便|发我|发给我|给我|告诉我|补充|提供|上传")
+# Verbs in a recap ("根据你上传的报告") are not permission to wait for
+# another file. Require a present request with a material as its object.
+_ADDRESS = r"(?:请|麻烦|能否|能不能|可否|(?:你|您)?(?:也)?可以|(?:我)?还?需要(?:你|您))(?:你|您)?(?:再|直接|先|再给我)?"
+_ASK = re.compile(
+    rf"^(?:{_ADDRESS}(?:上传|提供|补充|给我|发送给我|发给我|发来|发我|发(?!给|送)|告诉我)(?!的|过|了)"
+    rf"|(?:{_ADDRESS})?(?:把|将)(?=.{{1,96}}(?:发给我|发我|发来|上传|告诉我|给我))"
+    rf"|(?:发我|发给我|告诉我|我还需要你?的))(?:一下)?(.{{1,128}})$"
+)
 _TYPE = re.compile(
     r"成绩单|成绩表|已修(?:的)?课程|已修(?:的)?学分|已修(?:的)?专业选修|"
     r"明细表|数据表|原始数据|表格|Excel|CSV|XLSX|论文|简历|合同|报告|附件|文档|资料|文件|PDF",
@@ -111,12 +118,20 @@ def purge(c, scope, now):
 def _requested(body):
     """Only count a direct request in the answer, never citations or file excerpts."""
     kinds = set()
-    for phrase in re.split(r"[\n。！？；!?]", body.partition("\n出处")[0][:5000]):
-        if not _ASK.search(phrase) or _NEGATIVE.search(phrase):
+    text = re.sub(r"\s*[*_]\s*", "", body.partition("\n出处")[0][:5000])
+    for phrase in re.split(r"[\n。？！!?，,;；]", text):
+        phrase = re.sub(r"^(?:[-•]|\d+[.、])?\s*", "", phrase.strip())
+        ask = _ASK.fullmatch(phrase)
+        if (
+            not ask
+            or _NEGATIVE.search(phrase)
+            or re.search(
+                r"发(?:送)?给(?!我)|上传.{0,64}[到至]|提交给|发送至|转发|已收到|已经收到|的要求|[「“《]",
+                phrase,
+            )
+        ):
             continue
-        if not re.search(r"发|上传|给我|补充|提供|告诉我|还需要|请把", phrase):
-            continue
-        for word in _TYPE.findall(phrase):
+        for word in _TYPE.findall(ask[1]):
             if word.startswith(("成绩", "已修")):
                 kinds.add("transcript")
             elif _TABULAR.fullmatch(word):
@@ -387,7 +402,7 @@ def begin(app, req):
                 task["uploads"].append(dict(row))
             task["selected"] = identifier
             task.update(state="processing", error="")
-        elif len(task["uploads"]) > 1 or task["state"] == "ambiguous":
+        elif task["state"] == "ambiguous":
             req._file_notice = _clarify(task)
         elif not task["uploads"]:
             req._file_notice = f"请补充{_LABELS[task['expected']]}，收到后我会接着核对。"
@@ -522,22 +537,31 @@ def _consume(app):
         uploads = task["uploads"]
         if selected := task.get("selected"):
             uploads = [x for x in uploads if x["id"] == selected]
-        if len(uploads) == 1:
-            row = _doc(c, app.settings, uploads[0], clock(), task["project"])
-            if not row or row["status"] not in ("ready", "failed"):
-                return False
-            matched = row["status"] == "ready" and (selected or _matches(c, row, task["expected"]))
+        # A second candidate may still be parsing. Do not select the first
+        # file simply because it finished earlier. Check the content of all
+        # candidates before inferring that exactly one satisfies the request.
+        rows = [_doc(c, app.settings, x, clock(), task["project"]) for x in uploads]
+        if any(not r or r["status"] not in ("ready", "failed") for r in rows):
+            return False
+        failed = any(r["status"] == "failed" for r in rows)
+        matches = (
+            []
+            if failed
+            else [
+                ref
+                for ref, row in zip(uploads, rows, strict=True)
+                if selected or _matches(c, row, task["expected"])
+            ]
+        )
     # All I/O and document parsing have finished before taking the write lock.
     with app.db.transaction() as c:
         if state(c, _NS, scope + _SUFFIX + task["token"]) != task or not _valid(
             c, app.settings, task, clock()
         ):
             return False
-        if len(uploads) != 1:
-            _prompt(app, c, task)
-        elif row["status"] == "failed":
+        if failed and len(uploads) == 1:
             _prompt(app, c, task, "补充文件解析失败，请到私人知识库查看原因或上传可读的新文件。")
-        elif not matched:
+        elif len(matches) != 1:
             _prompt(app, c, task)
         else:
             from packages.core.document_workflow import submit
@@ -549,7 +573,7 @@ def _consume(app):
                     c,
                     token=task["token"],
                     primary=task["primary"],
-                    supplement=uploads[0],
+                    supplement=matches[0],
                     question=task["question"],
                     project=task["project"],
                     facts=task["facts"],

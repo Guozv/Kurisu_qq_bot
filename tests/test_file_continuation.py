@@ -278,3 +278,49 @@ async def test_single_document_order_never_combines_earlier_material(ready):
     file_context.begin(x.app, single)
     assert single._only_supplement["id"] == item["id"]
     assert not await fc.tick(x.app)
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("把已修的专业选修课名、各类已修学分和想走的方向告诉我", "transcript"),
+        ("请把成绩单发给我。", "transcript"),
+        ("还需要你提供已修学分", "transcript"),
+        ("你可以上传一份成绩单，我帮你核对。", "transcript"),
+        ("请补充已修课程和目标学期。", "transcript"),
+        ("请将成绩单发我，也可以直接告诉我已修学分。", "transcript"),
+        ("能否再给我一份论文？", "paper"),
+        ("还需要你提供简历", "resume"),
+        ("麻烦上传合同。", "contract"),
+        ("请上传原始数据表格，再一起分析。", "table"),
+        ("请按报告要求发展相关技能。", ""),
+        ("根据你上传的报告，可以看出市场需求下降。", ""),
+        ("我已结合你上传的简历核对了案例。", ""),
+        ("请核对你刚发来的成绩单。", ""),
+        ("请注意你提供的报告中存在错误。", ""),
+        ("我已经根据你提供的成绩单完成了核算。", ""),
+        ("请上传成绩单和报告，核对后再看。", ""),
+        ("成绩单我已经看完了，请补充目标学期。", ""),
+        ("请把成绩单发给辅导员。", ""),
+        ("请上传成绩单到学校网站。", ""),
+        ("原文写着“请发给我成绩单”。", ""),
+        ("请提供的合同已经收到。", ""),
+    ],
+)
+def test_only_explicit_requests_for_a_single_type(answer, expected):
+    assert fc._requested(answer) == expected
+
+
+@pytest.mark.parametrize("first_matches", [True, False])
+async def test_wait_for_all_candidates_before_resolving_a_unique_match(ready, first_matches):
+    x = ready
+    matching = None
+    for n, yes in enumerate((first_matches, not first_matches), start=201):
+        q, item = inbound(x, n)
+        receipt(x, q)
+        if yes:
+            matching = item["id"]
+        assert not await fc.tick(x.app)
+        parse(x, body=TRANSCRIPT if yes else "无关资料")
+    assert await fc.tick(x.app)
+    assert len(x.jobs) == 1 and x.jobs[0]["supplement"]["id"] == matching

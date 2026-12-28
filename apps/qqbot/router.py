@@ -736,6 +736,10 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
         if owner and req.kind=="private" and (req.document_files or getattr(self.personal,"memory",None)):
+            if getattr(self.personal,"memory",None) and not self.web.enabled:
+                from packages.core.workflow_private import route as private_workflow
+                if response:=private_workflow(self.personal, req):
+                    return response
             from apps.qqbot.document_chat import answer as document_answer
             document_response=await document_answer(self,req)
             if document_response is not None:

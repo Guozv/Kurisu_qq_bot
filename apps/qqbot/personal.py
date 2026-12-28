@@ -16,7 +16,7 @@ from packages.core.agent_schedule import cadence
 from packages.core.personal_tools import CONTROL, CURRENT, proposal
 from packages.core.personal_delivery import delivery_token, install
 from packages.core.mail_queue import MailQueue, can_process
-from packages.core import agent_quality, workflow
+from packages.core import agent_quality, workflow, workflow_mail, workflow_private
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.profile_memory import ProfileError
 from packages.core.reasoning_policy import NS, key_for
@@ -37,6 +37,9 @@ class PersonalAgent:
         install(s, db)
         from packages.core import owner_tools
         owner_tools.install(db)
+        from packages.core.workflow_state import install as install_workflow
+        with db.transaction() as c:
+            install_workflow(c)
         agent_quality.install(db)
 
     def enabled(self):
@@ -75,6 +78,8 @@ class PersonalAgent:
         try:
             if answer := agent_quality.feedback(self, req):
                 return answer
+            if result := workflow_private.route(self,req):
+                return result
             if not req.reply_message_id and not req.attachments:
                 from packages.core.mail_reader import command as read_mail
 
@@ -218,6 +223,9 @@ class PersonalAgent:
             if not self.enabled() or not self.project_available(job["project_id"]):
                 raise Stale
             self.store.finish(job, report, baseline=baseline)
+        except workflow_mail.NeedsInput as e:
+            if self.store.current(job):
+                self.store.finish(job, reason=e.args[0])
         except workflow.GPTUnavailable:
             if self.store.current(job):
                 self.store.finish(job, reason="gpt_offline")

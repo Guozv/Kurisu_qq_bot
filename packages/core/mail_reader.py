@@ -195,6 +195,12 @@ class Queue:
             ).fetchone()
             if not row:
                 return
+            if re.fullmatch("workflow:[a-f0-9]{10}:[0-9]+:[a-z]+", row["nonce"]):
+                from packages.core.workflow_mail import current as active_workflow
+
+                if not active_workflow(c, self.settings, row["nonce"]):
+                    c.execute("DELETE FROM mail_reads WHERE id=?", (row["id"],))
+                    return
             lease = secrets.token_hex(12)
             c.execute(
                 "UPDATE mail_reads SET lease=?,status='running',until_at=? WHERE id=?",
@@ -203,6 +209,11 @@ class Queue:
             return dict(row, lease=lease)
 
     def valid(self, c, job):
+        if re.fullmatch("workflow:[a-f0-9]{10}:[0-9]+:[a-z]+", job.get("nonce", "")):
+            from packages.core.workflow_mail import current as active_workflow
+
+            if not active_workflow(c, self.settings, job["nonce"]):
+                return False
         current_row = read(c, self.settings, job["id"])
         return bool(
             current_row

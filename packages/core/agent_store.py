@@ -341,6 +341,7 @@ class JobStore:
                 if dest == "cancelled":
                     c.execute("DELETE FROM workflow_inputs WHERE job=?", (identifier,))
                 elif reset:
+                    c.execute("DELETE FROM workflow_outputs WHERE job=?", (identifier,))
                     c.execute("UPDATE workflow_inputs SET cache='{}',result='{}' WHERE job=?", (identifier,))
             if reset or dest == "cancelled":
                 c.execute("DELETE FROM agent_steps WHERE job=?", (identifier,))
@@ -496,7 +497,7 @@ class JobStore:
             and job["attempts"] < 2
             and elapsed < 1800
             and job["tools"] < 20
-            and reason not in ("invalid", "insufficient")
+            and reason not in ("invalid", "insufficient", *CLARIFY)
         )
         with self.db.transaction() as c:
             self.require(job, c)
@@ -591,8 +592,18 @@ class JobStore:
             )
 
 
+CLARIFY = {
+    "mail_error": "请在邮件中心检查邮箱授权、正文及附件解析状态",
+    "mail_many": "有多封匹配邮件，请指定更精确的主题，或明确使用最新一封",
+    "no_mail": "在指定 Gmail 搜索范围内未找到邮件，请核对搜索条件",
+    "attachment_many": "匹配邮件有多个附件，请在邮件中心选择目标文件后再指定文件编号",
+    "no_attachment": "匹配邮件中没有可读取的附件，请检查原邮件",
+}
+
+
 def reason_text(reason):
     return {
+        **CLARIFY,
         "budget": "已达到后台请求上限",
         "run_limit": "已达单任务 GPT 请求上限，请调整限额后恢复",
         "gpt_offline": "GPT 暂不可用，已保存进度，请稍后恢复",

@@ -7,7 +7,7 @@ from contextlib import closing
 import re
 import time
 
-from packages.core import agent_public, owner_tools
+from packages.core import agent_public, owner_tools, workflow_private
 from packages.core.agent_dialogue import private_search
 from packages.core.agent_metrics import BudgetExceeded, span
 from packages.core.agent_mode import enabled, current
@@ -244,13 +244,19 @@ class Workflow(Research):
         specs = []
         for key in pending:
             grant = self.tools[key]
+            instructions, params = workflow_private.schema(self, grant)
             specs.append(
                 {
                     "type": "function",
                     "function": {
                         "name": key,
-                        "description": grant.title,
-                        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                        "description": grant.title + instructions,
+                        "parameters": {
+                            "type": "object",
+                            "properties": params,
+                            "required": ["code"] if grant.key == "python" else [],
+                            "additionalProperties": False,
+                        },
                     },
                 }
             )
@@ -269,7 +275,7 @@ class Workflow(Research):
             try:
                 name = item["function"]["name"]
                 args = decode_object(item["function"]["arguments"])
-                if name in pending and not args:
+                if name in pending and workflow_private.valid_args(self.tools[name], args):
                     actions[name] = args
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
@@ -282,6 +288,8 @@ class Workflow(Research):
     async def execute_tool(self, key, args, attempt):
         grant = self.tools[key]
         action, target = grant.key, grant.target
+        if action in ("document", "python", "mail"):
+            return await workflow_private.execute(self, grant, args)
         if action == "health":
             data = (
                 (await asyncio.to_thread(self.app.metrics.summary, 1))["samples"]
@@ -348,7 +356,13 @@ class Workflow(Research):
                     self.tools[key].title,
                     lambda key=key, args=args, turn=turn: self.safe_action(key, args, turn),
                 )
-                observations.append({"tool": key, "records": len(items)})
+                observations.append(
+                    {
+                        "tool": key,
+                        "records": len(items),
+                        "next": "更换关键词或更正程序，勿扩大范围" if not items else "已取得资料",
+                    }
+                )
                 if items:
                     remaining.remove(key)
                     for item in items:
@@ -368,7 +382,7 @@ class Workflow(Research):
                     + "每一项工具都必须提供至少一条有原文依据的结论，不要宣称已经发送、写入或修改。",
                     {
                         "goal": self.plan.objective,
-                        "materials": evidence,
+                        "materials": [{k: v for k, v in item.items() if k != "url"} for item in evidence],
                         "required_tools": list(self.tools),
                         "retry": "补齐遗漏的来源，纠正不准确引文。" if retry else "",
                     },

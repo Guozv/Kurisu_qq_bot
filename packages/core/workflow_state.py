@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from contextlib import closing
 
 from packages.core import owner_tools
@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS workflow_inputs(
  expires REAL NOT NULL, plan TEXT NOT NULL, cache TEXT NOT NULL DEFAULT '{}',
  result TEXT NOT NULL DEFAULT '{}');
 CREATE INDEX IF NOT EXISTS workflow_expiry ON workflow_inputs(expires);
+CREATE TABLE IF NOT EXISTS workflow_outputs(
+ job TEXT REFERENCES workflow_inputs(job) ON DELETE CASCADE, name TEXT, body BLOB, PRIMARY KEY(job,name));
 """
 
 
@@ -38,6 +40,10 @@ class TaskPlan:
     revision: int
     deadline: float
     generation: int
+    docs: list = field(default_factory=list)
+    policy: int = -1
+    pin: int = 0
+    account: str = ""
 
     @classmethod
     def unpack(cls, text):
@@ -74,6 +80,27 @@ class TaskPlan:
             return False
         if owner_tools.policy(c, s)["revision"] != self.revision:
             return False
+        if self.policy >= 0:
+            from packages.core.private_documents import VISIBLE
+            from packages.core.private_hybrid import options, private_scope
+            from packages.core.mail_reader import current as mailbox
+
+            cfg = options(c, s)
+            if (cfg["revision"], cfg["active"]) != (self.policy, self.pin):
+                return False
+            if self.account and mailbox(c, s) != (s.bot_qq, s.owner_qq, self.account):
+                return False
+            if not state(c, "features", "chat", s.chat_enabled):
+                return False
+            for ref in self.docs:
+                if (
+                    not cfg["documents"]
+                    or not c.execute(
+                        f"SELECT 1 FROM private_documents d WHERE {VISIBLE} AND d.id=? AND d.version=? AND d.status='ready'",
+                        (private_scope(s), time.time(), ref["id"], ref["version"]),
+                    ).fetchone()
+                ):
+                    return False
         for tool in self.tools:
             if tool.key in owner_tools.TOOLS:
                 if not owner_tools._enabled(c, s, tool.key, self.revision):
@@ -84,6 +111,15 @@ class TaskPlan:
                 if tool.key == "search" and not state(c, "features", "websearch", s.websearch_enabled):
                     return False
         return True
+
+
+def install(c):
+    # Trigger installation is deliberately deferred until the document tables exist.
+    for event in ("DELETE", "UPDATE OF version,scope"):
+        name = "workflow_forget" if event == "DELETE" else "workflow_version"
+        c.execute(f"""CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON private_documents
+            BEGIN DELETE FROM workflow_inputs WHERE EXISTS(SELECT 1 FROM json_each(plan,'$.docs')
+            WHERE json_extract(value,'$.id')=OLD.id); END""")
 
 
 def load(c, s, task):
@@ -108,6 +144,10 @@ def outcome(c, s, db, job, key, result):
     if not data or not enabled(s, db):
         raise Stale
     plan = data[0]
+    if any(g.key == "python" for g in plan.tools):
+        from packages.core.workflow_calculation import publish
+
+        publish(c, s, job["id"], plan, result, data[1])
     c.execute("UPDATE workflow_inputs SET result=?,cache='{}' WHERE job=?", (packed(result), job["id"]))
     token = package(
         s,
@@ -158,6 +198,6 @@ def detail(c, s, row):
         tools=spec["tools"],
         steps=steps,
         budget=min(team.get("limit", 6), per or 6, 6),
-        outcome=row["state"],
+        outcome="needs_input" if row["reason"] in {"attachment_many", "mail_many"} else row["state"],
         result=data[2].get("detail", "") if data and row["state"] == "done" else "",
     )

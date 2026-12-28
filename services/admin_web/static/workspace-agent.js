@@ -373,10 +373,11 @@ window.KurisuAgent = (() => {
         for(const key of ['test','restart',detail.paused?'resume':'pause']){
           bar.append(U.button(labels[key],async()=>{
             if(warnings[key]&&!confirm(warnings[key]))return;
-            for(const button of bar.querySelectorAll('button'))button.disabled=true;
+            const available=bar.querySelectorAll('button:enabled');
+            for(const button of available)button.disabled=true;
             try{await network(key);}
-            finally{for(const button of bar.querySelectorAll('button'))button.disabled=false;}
-          },{disabled:!!detail.pending,primary:key==='test',danger:key==='pause'}));
+            finally{for(const button of available)button.disabled=false;}
+          },{disabled:key!=='pause'&&(!!detail.pending||detail.paused&&key!=='resume'),primary:key==='test',danger:key==='pause'}));
         }
       }
       bar.append(U.button('刷新状态',()=>network()),link('查看性能分析','perf'));

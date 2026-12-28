@@ -18,7 +18,9 @@ async def handle(ctx, command, argument):
     if action in {"", "help"}:
         return HELP
     if action == "on" and not value:
-        client.set_enabled(True)
+        if client.set_enabled(True) is False:
+            from packages.core.webchat import BRIDGE_BLOCKED
+            return BRIDGE_BLOCKED
         return "私聊已切换到 ChatGPT 网页。请用 #web status 检查登录，再用 #web new 或 #web bind 选择对话。"
     if action == "off" and not value:
         client.set_enabled(False)

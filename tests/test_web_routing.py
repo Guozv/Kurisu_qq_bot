@@ -280,3 +280,24 @@ async def test_empty_bridge_token_fails_closed_before_network(app):
     answer = await router.handle(req("hello"))
     assert "尚未配置" in answer
     assert bridge.calls == [] and router.llm.calls == []
+
+
+@pytest.mark.parametrize("source", ["policy", "paused", "marker", "remembered"])
+async def test_dedicated_egress_blocks_every_browser_entry(app, source, monkeypatch, tmp_path):
+    from packages.core import ai_egress
+
+    router, bridge = app
+    router.settings.chatgpt_search_dir = tmp_path
+    if source == "marker":
+        (tmp_path / ai_egress.MARKER).touch()
+    elif source == "remembered":
+        monkeypatch.setattr(ai_egress, "_required", True)
+    else:
+        router.db.set_state(ai_egress.NS, "policy", {"verified": True, "paused": source == "paused"})
+    assert not router.web.enabled
+    assert router.web.set_enabled(True) is False
+    assert router.db.get_state("chatgpt_web", "enabled") is None
+    for i, command in enumerate(("#web on", "#web status", "#web new", f"#web bind {URL}", "#web result abc")):
+        assert "专用线路" in await router.handle(req(command, message_id=200+i))
+    assert (await router.web.send("private", "synthetic"))["status"] == "unavailable"
+    assert bridge.calls == []

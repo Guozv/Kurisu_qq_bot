@@ -303,3 +303,17 @@ async def test_web_requests_keep_metadata_only_and_require_owned_selection(env):
 def test_malformed_mutations_rejected_before_queue(env, params):
     with pytest.raises(ProfileError):
         env.store.submit("malformed-job", "ui.group.subscription", params)
+
+
+async def test_dedicated_egress_blocks_bridge_actions_even_if_cached_enabled(env):
+    store = directory(env)
+    store.cached("web", {"enabled": True, "status": "ready"})
+    env.db.set_state("ai_egress", "policy", {"verified": True, "paused": False})
+    assert store.global_view()["web"]["items"] == {"blocked": True, "enabled": False}
+    env.router.web._request = AsyncMock()
+    for index, (action, params) in enumerate(
+        [("ui.web.enabled", {"enabled": True}), ("ui.web.new", {}), ("ui.web.status", {})]
+    ):
+        result = await run(env, action, params, f"blocked-web-{index}", confirmed=action == "ui.web.new")
+        assert result["state"] == "failed" and "专用线路" in result["result"]
+    env.router.web._request.assert_not_awaited()

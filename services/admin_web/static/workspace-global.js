@@ -84,6 +84,13 @@ window.KurisuGlobalWorkspace = (() => {
     }
     if (!catalog.models?.length) U.empty(gpt, '尚无可用模型列表。连接 ChatGPT 账号后刷新目录。');
     root.append(gpt);
+    if (data.models.stale && Date.now() / 1000 - (data.models.attempted_at || 0) > 30) U.quietRefresh('models', null, token);
+    if (data.web.items?.blocked) {
+      const blocked = U.card('主人网页聊天通道', '使用 GPT 专用线路期间，网页聊天通道不可用。');
+      blocked.append(U.link('查看网络健康', '#global/agent/network'));
+      root.append(blocked);
+      return;
+    }
     const web = U.card('主人网页聊天通道', '用于主人私聊的独立网页会话。群聊后端在各群页面设置。');
     const webState = data.web.items || {};
     web.append(U.toggle('启用主人网页通道', Boolean(webState.enabled), enabled => U.job('ui.web.enabled', {enabled}, {label: '更新网页通道'})));
@@ -100,7 +107,6 @@ window.KurisuGlobalWorkspace = (() => {
       row.actions.append(U.button('查看结果', async () => { const result = await U.job('ui.web.result', {request: item.id}, {label: '查询网页结果', refresh: false}); if (result) preview(result.data, web); })); web.append(row.element);
     }
     root.append(web);
-    if (data.models.stale && Date.now() / 1000 - (data.models.attempted_at || 0) > 30) U.quietRefresh('models', null, token);
   }
   function webStatus(value) { return ({ready: '通道就绪', bound: '已绑定会话', new: '已建立新会话', completed: '已完成', uncertain: '结果待确认', busy: '正在处理上一条消息', error: '请求未完成', login_required: '请在服务器浏览器登录 ChatGPT', verification_required: '请在服务器浏览器完成人工验证', queued: '等待处理', running: '正在生成', unavailable: '通道暂不可用', disabled: '已关闭'})[value] || '点击刷新，读取当前通道状态。'; }
   async function tasks(group, root, token) {

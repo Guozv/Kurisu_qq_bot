@@ -594,8 +594,10 @@ class WorkspaceStore:
                 if exists(conn, "tibo_deliveries")
                 else []
             )
+        from packages.core.webchat import bridge_blocked
+
         web = self.cache("web")
-        web["items"] = {
+        web["items"] = {"blocked": True, "enabled": False} if bridge_blocked(self.settings, self.db) else {
             **(web["items"] if isinstance(web["items"], dict) else {}),
             "enabled": bool(self.db.get_state("chatgpt_web", "enabled", self.settings.chatgpt_web_enabled)),
         }
@@ -1071,8 +1073,15 @@ async def execute(app, action, params, operation_id):
         client.model = ""
         await refresh_directory(app, "models")
         return {"message": "全局 GPT 模型已切换。", "data": {"model": selected}}
+    elif action.startswith("ui.web.") and app.web.blocked and not (
+        action == "ui.web.enabled" and params["enabled"] is False
+    ):
+        from packages.core.webchat import BRIDGE_BLOCKED
+
+        raise ProfileError(BRIDGE_BLOCKED, 409)
     elif action == "ui.web.enabled":
-        app.web.set_enabled(params["enabled"])
+        if app.web.set_enabled(params["enabled"]) is False:
+            raise ProfileError("专用线路启用期间不可打开网页聊天通道。", 409)
         store.cached("web", {**(store.cache("web")["items"] or {}), "enabled": app.web.enabled})
         return {"message": "主人私聊通道已更新。", "data": {"enabled": app.web.enabled}}
     elif action in {"ui.web.new", "ui.web.bind", "ui.web.status"}:

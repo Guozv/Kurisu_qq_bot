@@ -8,10 +8,13 @@ import hashlib
 import re
 import time
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 
+from packages.core import ai_egress
+from packages.core.gpt_recovery import GPTFailure
 from packages.core.outbound_media import parse_chat_reply, sticker_chat_ok, sticker_prompt, strip_reply_controls
 
 
@@ -42,24 +45,51 @@ def web_request_id(bot_id, owner_id, message_id=None):
     return "qq-" + hashlib.sha256(identity).hexdigest()
 
 
+BRIDGE_BLOCKED = "GPT 专用线路已启用，网页聊天通道不可用。"
+
+
+def bridge_blocked(settings, db):
+    # The console runs outside the qqbot process. Check its shared policy and
+    # marker too, even before the worker has observed a route transition.
+    try:
+        return (
+            ai_egress.route()[0] is not None
+            or db.get_state(ai_egress.NS, "policy") is not None
+            or (Path(settings.chatgpt_search_dir) / ai_egress.MARKER).exists()
+        )
+    except (GPTFailure, OSError):
+        return True
+
+
 class WebChatClient:
     def __init__(self, settings, db, transport=None):
         self.settings, self.db, self.transport = settings, db, transport
         self.lock = asyncio.Lock()
 
     @property
+    def blocked(self):
+        return bridge_blocked(self.settings, self.db)
+
+    @property
     def enabled(self):
+        if self.blocked:
+            return False
         return bool(self.db.get_state("features", "web", True) and self.db.get_state(
             "chatgpt_web", "enabled", self.settings.chatgpt_web_enabled))
 
     def set_enabled(self, enabled):
+        if enabled and self.blocked:
+            return False
         self.db.set_state("chatgpt_web", "enabled", bool(enabled))
+        return True
 
     def _remember(self, result):
         self.db.set_state("health", "chatgpt_web", {"at": time.time(), "status": result["status"]})
         return result
 
     async def _request(self, action, **payload):
+        if self.blocked:
+            return {"status": "unavailable", "error_code": "dedicated_egress"}
         token = self.settings.chatgpt_web_token.get_secret_value()
         if not token or not self.settings.owner_qq:
             return self._remember({"status": "unavailable", "error_code": "not_configured"})
@@ -160,6 +190,8 @@ class WebChatClient:
     @staticmethod
     def render(result, request_id=None):
         status = result.get("status", "unavailable")
+        if result.get("error_code") == "dedicated_egress":
+            return BRIDGE_BLOCKED
         if status == "completed":
             return strip_reply_controls(result["reply"]) or "没能生成正文，请稍后再试。"
         if status == "ready":

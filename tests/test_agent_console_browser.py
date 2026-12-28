@@ -217,12 +217,15 @@ def test_agent_owner_dashboard(env, width, monkeypatch):
             pw.expect(app).to_contain_text(label)
         button("暂停请求", app).click()
         pw.expect(app).to_contain_text("已暂停")
+        pw.expect(button("测试连接", app)).to_be_disabled()
+        pw.expect(button("重启专线", app)).to_be_disabled()
         button("恢复请求", app).click()
         button("重启专线", app).click()
         assert "重启" in approvals[-1]
         button("测试连接", app).click()
         pw.expect(app).to_contain_text("正在处理")
         pw.expect(button("重启专线", app)).to_be_disabled()
+        pw.expect(button("暂停请求", app)).to_be_enabled()
         assert commands == ["pause", "resume", "restart", "test"]
         if width == 375:
             state.update(pending="", updated_at=time.time() - 700)

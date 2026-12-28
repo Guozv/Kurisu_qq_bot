@@ -44,6 +44,9 @@ def pointed(text):
 
 def reset(c, key, *, now=None):
     # The watermark prevents recovery of pre-reset files through QQ history.
+    from packages.core import file_continuation
+
+    file_continuation.reset(c, key)
     put(c, NS, key, {"floor": time.time() if now is None else now})
 
 
@@ -53,6 +56,9 @@ def _ticket(c, s):
 
 
 def purge(c, key, now):
+    from packages.core import file_continuation
+
+    file_continuation.purge(c, key, now)
     data = state(c, NS, key, {})
     if data.get("until", now + 1) <= now:
         put(c, NS, key, {"floor": data.get("floor", 0)})
@@ -71,12 +77,15 @@ def begin(app, req):
     req._file_ticket = ticket
     req._file_focus = {}
     req._file_floor = data.get("floor", 0)
+    from packages.core import file_continuation
+
+    file_continuation.begin(app, req)
     if "until" not in data:
         return
     with app.db.transaction() as c:
         if state(c, NS, lib.scope, {}) != data:
             return
-        put(c, NS, lib.scope, {"floor": req._file_floor})
+        put(c, NS, lib.scope, {"floor": req._file_floor, "topic": now})
     if data["until"] > now and data["ticket"] == ticket:
         req._file_focus = data
 
@@ -127,6 +136,7 @@ def _store(c, key, now, refs, mids, *, ticket=None, question="", started=None):
         dict(
             floor=floor,
             at=now,
+            topic=now if started is None else started,
             until=now + (1800 if question else DAY),
             ticket=ticket,
             refs=refs,
@@ -157,6 +167,9 @@ def confirm(app, req, result):
         return
     with app.db.transaction() as c:
         if req._file_ticket == _ticket(c, app.settings):
+            from packages.core import file_continuation
+
+            file_continuation.confirmed(app, c, req, result, refs)
             _store(
                 c,
                 lib.scope,
@@ -177,7 +190,11 @@ def delivered(c, pkg, part, mid):
         row = c.execute(
             "SELECT result FROM workflow_inputs WHERE job=? AND expires>?", (pkg["source"], time.time())
         ).fetchone()
-        outputs, mids = (json.loads(row[0]).get("artifacts", []) if row else []), [mid]
+        from packages.core import file_continuation
+
+        result = json.loads(row[0]) if row else {}
+        file_continuation.delivered(c, pkg, mid, result)
+        outputs, mids = result.get("artifacts", []), [mid]
     else:
         return
     if outputs:

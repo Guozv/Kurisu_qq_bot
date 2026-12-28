@@ -212,6 +212,7 @@ async def _answer(router, req, library, hits):
     ids = re.findall(r"\[(\d+)\]", result)
     if not ids or any(len(i) > 2 or not 1 <= int(i) <= len(fragments) for i in ids):
         result = fallback
+    req._reading_file = result != fallback
     return result + "\n\n出处\n" + "\n".join(refs)
 
 
@@ -231,6 +232,7 @@ async def _read_output(router, req, library, project, ref):
         from packages.core.workflow_private import calculate_artifact
 
         return calculate_artifact(router.personal, req, view, doc)
+    req._reading_file = True
     return await document_agent.run(router, req, view, doc)
 
 
@@ -238,12 +240,15 @@ async def answer(router, req):
     if not owner(router.settings, req) or not req.message_id:
         return None
     text = req.text.strip()
-    file = bool(req.document_files)
+    if notice := getattr(req, "_file_notice", None):
+        return notice
+    file = bool(req.document_files or getattr(req, "_file_wait_image", False))
     intent = _IMPORT.fullmatch(text)
     save = bool(intent and not re.search(r"不[要用]|先别|可否|能否|示例|如果|如何|怎么|吗$|吧$|提醒我", text))
     if not file and _ARCHIVE.search(text) and not save:
         return "未修改保存方式。需要长期保留时，请明确发送「文件 #编号 收进项目 项目名」。"
-    relevant = bool(_LOCAL.search(text) or EXPLICIT.search(text) or save)
+    only = getattr(req, "_only_supplement", None)
+    relevant = bool(only or _LOCAL.search(text) or EXPLICIT.search(text) or save)
     focus = getattr(req, "_file_focus", {})
     quote = bool(req.reply_message_id)
     file_quote = quote and (
@@ -302,7 +307,13 @@ async def answer(router, req):
                 item = await _ingest(router, req, library, project, save)
             _context(req, library, [item])
             lifetime = "已长期保留" if not item["expires"] else "临时保留 24 小时"
-            return f"文件 #{item['id']} {item['name']} 已收到，{lifetime}。解析后可直接引用原消息提问。"
+            from packages.core import file_continuation
+
+            with closing(library.db.connect()) as c:
+                note = file_continuation.attach(c, service, req, item)
+            return f"文件 #{item['id']} {item['name']} 已收到，{lifetime}。" + (
+                note or "解析后可直接引用原消息提问。"
+            )
         mode = agent_mode.enabled(router.settings, library.db)
         if save and mode and not (quote or EXPLICIT.search(text)):
             return "请引用要长期保存的原件或明确指定文件编号。"
@@ -327,7 +338,11 @@ async def answer(router, req):
                 and aimed
             )
         )
-        docs = [] if lookup and quote else library.resolve(req)
+        if only:
+            with closing(library.db.connect()) as c:
+                docs = [library._get(c, only["id"], only["version"])]
+        else:
+            docs = [] if lookup and quote else library.resolve(req)
         if lookup and not docs:
             with closing(library.db.connect()) as c:
                 available = c.execute(
@@ -404,6 +419,7 @@ async def answer(router, req):
             ):
                 _context(req, library, docs)
                 req._file_export = export
+                req._reading_file = not export
                 if restored := file_context.question(req):
                     req.personal["question"] = restored
                 return await document_agent.run(router, req, library, docs[0])

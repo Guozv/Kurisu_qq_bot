@@ -43,7 +43,21 @@ def target_url(text):
     return normalize_link_url(urls[0].rstrip(".,;!")) if len(urls) == 1 else ""
 
 
-def github_request(text):
+def github_actions(text):
+    return [
+        label
+        for pattern, label in [
+            (r"(?<![a-z])pr(?![a-z])|pull request|合并请求", "pulls"),
+            (r"issue|议题", "issues"),
+            (r"commit|提交", "commits"),
+            (r"(?<![a-z])tag(?![a-z])|标签", "tags"),
+            (r"release|发布|版本", "releases"),
+        ]
+        if re.search(pattern, text, re.I)
+    ]
+
+
+def github_request(text, *, intent=None):
     url = target_url(text)
     match = GIT_URL.match(url) if url else GIT_TEXT.search(text)
     if not match or (not url and PUBLIC_URL.search(text)):
@@ -53,6 +67,8 @@ def github_request(text):
         return None
     tail = (match[2] or "").strip("/") if url else ""
     base = "https://api.github.com/repos/" + repo
+    if intent is not None:
+        text = intent
     if issue := re.fullmatch(r"(issues|pull)/([1-9]\d{0,9})(?:/files)?", tail):
         kind = "issues" if issue[1] == "issues" else "pulls"
         files = kind == "pulls" and (tail.endswith("/files") or re.search("文件|改了什么|diff", text, re.I))
@@ -76,17 +92,8 @@ def github_request(text):
     if tail and tail not in {*_GIT_EVENTS, "releases/latest"}:
         return None
     kind = tail.split("/")[0] if tail else ""
-    if not kind:
-        for pattern, label in [
-            (r"(?<![a-z])pr(?![a-z])|pull request|合并请求", "pulls"),
-            (r"issue|议题", "issues"),
-            (r"commit|提交", "commits"),
-            (r"(?<![a-z])tag(?![a-z])|标签", "tags"),
-            (r"release|发布|版本", "releases"),
-        ]:
-            if re.search(pattern, text, re.I):
-                kind = label
-                break
+    if not kind and (actions := github_actions(text)):
+        kind = actions[0]
     if not kind:
         return base, repo, "repo", ""
     if kind in ("issues", "pulls") and (

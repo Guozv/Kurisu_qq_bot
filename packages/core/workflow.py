@@ -9,7 +9,7 @@ import time
 
 from packages.core import agent_public, owner_tools, workflow_private
 from packages.core.agent_dialogue import private_search
-from packages.core.agent_metrics import BudgetExceeded, span
+from packages.core.agent_metrics import STAGES, BudgetExceeded, span
 from packages.core.agent_mode import enabled, current
 from packages.core.agent_research import Research, decode_object
 from packages.core.agent_schedule import CALENDAR
@@ -81,12 +81,93 @@ def eligible(req):
     )
 
 
+def diagnostic_request(text):
+    return bool(DIAGNOSE.search(text) and re.search(r"看看|看一下|看下|为啥|怎么|为什么|为何|咋", text))
+
+
+def _source_grants(text):
+    """Apply the shared operation to each explicit target, never another target's URL."""
+    targets = [
+        (m.start(), normalize_link_url(m[0].rstrip(".,;!")), True)
+        for m in agent_public.PUBLIC_URL.finditer(text)
+    ]
+    # Blank URLs before looking for repository shorthand, preserving source order.
+    masked = agent_public.PUBLIC_URL.sub(lambda m: " " * len(m[0]), text)
+    targets.extend((m.start(), m[0], False) for m in agent_public.GIT_TEXT.finditer(masked))
+    if not targets:
+        return []
+    intent = agent_public.GIT_TEXT.sub(" ", masked)
+    repos = sum(not is_url or bool(agent_public.GIT_URL.match(token)) for _, token, is_url in targets)
+    ids = set(re.findall(r"(?:issue|pr|议题|合并请求)\s*#?(\d+)", intent, re.I))
+    if repos > 1 and (len(agent_public.github_actions(intent)) > 1 or len(ids) > 1):
+        raise ValueError("多个仓库的查询项目不一致，请分别指定发布页、提交页或其他目标链接。")
+    grants = []
+    for _, token, is_url in sorted(targets):
+        target = agent_public.github_request(token, intent=intent)
+        if target:
+            title = "公开 GitHub · " + target[1]
+            grant = Grant("github", title, target)
+            if grant not in grants:
+                grants.append(grant)
+        elif is_url:
+            if not any(g.key == "read" and g.target == token for g in grants):
+                grants.append(Grant("read", "公开原文 " + str(len(grants) + 1), token))
+        else:
+            raise ValueError("请检查公开 GitHub 仓库名。")
+    if len(grants) > 5:
+        raise ValueError("每次最多核对五个公开来源。")
+    return grants
+
+
+def _health_digest(data, metrics):
+    """Keep six-digit millisecond durations from looking like a passcode, without relaxing privacy rules."""
+
+    def duration(ms):
+        return f"{ms / 1000:,.2f} 秒" if ms >= 1000 else f"{ms:.2f} 毫秒"
+
+    lines = []
+    if metrics:
+        stages = {"turn", "gpt", "qwen", "deepseek", "tool", "fetch", "queue", "send", "event_loop"}
+        for row in sorted(data, key=lambda r: (r["stage"] not in stages, r["source"] != "direct")):
+            if row["stage"] not in STAGES or row["source"] not in {
+                "direct",
+                "auto",
+                "agent",
+                "briefing",
+                "mail",
+                "monitor",
+                "maintenance",
+                "runtime",
+            }:
+                continue
+            timing = " ".join(
+                f"{field.upper()} 耗时 {duration(row[field])}"
+                for field in ("p50", "p95", "p99")
+                if isinstance(row.get(field), (int, float))
+            )
+            lines.append(
+                f"{row['source']}/{row['stage']} 共 {row['count']:,} 次，失败 {row['failures']:,} 次。{timing}"
+            )
+    else:
+        for key, value in data.get("containers", {}).items():
+            lines.append(f"容器 {key} 的状态是 {value}")
+        for key in ("waiting", "running", "delivery"):
+            if key in data.get("backlog", {}):
+                lines.append(f"队列 {key} 共 {data['backlog'][key]:,} 项")
+        for key in ("gpt", "qwen", "deepseek"):
+            if value := data.get("last_24h", {}).get(key):
+                lines.append(
+                    f"{key} 最近一次{'成功' if value['ok'] else '失败'}，耗时 {duration(value['ms'])}"
+                )
+    return "\n".join(lines)
+
+
 def public_steps(text, settings):
     """The model never supplies a target URL, search query, repository or account."""
     # Dedicated single-action readers and research commands keep their existing semantics.
     if re.match(r"^(?:请|帮我|给我|请帮我)?整理这几篇", text):
         return []
-    if not MULTI.search(text) or not EXPLICIT.search(text):
+    if not diagnostic_request(text) and (not MULTI.search(text) or not EXPLICIT.search(text)):
         return []
     if owner_tools.HEALTH.search(text) or DIAGNOSE.search(text):
         if owner_tools.CALC.search(text) or re.search(r"https?://|文件|邮件|附件", text):
@@ -94,28 +175,7 @@ def public_steps(text, settings):
         return [Grant("health", "服务健康与队列"), Grant("health", "近期模型耗时与失败统计", "metrics")]
     if offline(text) or PRIVATE.search(text):
         return []
-    urls = list(
-        dict.fromkeys(normalize_link_url(u.rstrip(".,;!")) for u in agent_public.PUBLIC_URL.findall(text))
-    )
-    if len(urls) > 5:
-        raise ValueError("每次最多核对五个公开来源。")
-    grants = []
-    for url in urls:
-        target = agent_public.github_request(text if len(urls) == 1 else url)
-        if target:
-            grants.append(Grant("github", "公开 GitHub · " + target[1], target))
-        else:
-            grants.append(Grant("read", "公开原文 " + str(len(grants) + 1), url))
-    if grants:
-        return grants
-    for match in agent_public.GIT_TEXT.finditer(text):
-        if target := agent_public.github_request(
-            text if len(agent_public.GIT_TEXT.findall(text)) == 1 else match.group(0)
-        ):
-            grants.append(Grant("github", "公开 GitHub · " + target[1], target))
-    if len(grants) > 5:
-        raise ValueError("每次最多核对五个公开来源。")
-    if grants:
+    if grants := _source_grants(text):
         return grants
     topic = re.split(r"[，,；;。]|(?:并|然后|再)(?:比较|对比|总结|整理|分析|给出|筛选)", text, maxsplit=1)[0]
     if owner_tools.PAPER.search(topic) and (query := agent_public.paper_topic(topic)):
@@ -128,7 +188,7 @@ def public_steps(text, settings):
 def create(app, req, mid):
     if (
         not owner(app.settings, req)
-        or not MULTI.search(req.text)
+        or not (MULTI.search(req.text) or diagnostic_request(req.text))
         or not eligible(req)
         or not enabled(app.settings, app.db)
     ):
@@ -298,10 +358,7 @@ class Workflow(Research):
             )
             if not data:
                 return [self.evidence(grant.title, "最近二十四小时没有可用的模型调用记录。")]
-            # Avoid timestamp-shaped strings in model input.
-            if not target:
-                data["last_24h"] = {k: {"ok": v["ok"], "ms": v["ms"]} for k, v in data["last_24h"].items()}
-            return [self.evidence(grant.title, packed(data))]
+            return [self.evidence(grant.title, _health_digest(data, bool(target)))]
         if action in ("github", "papers"):
             api = agent_public.github if action == "github" else agent_public.papers
             async with asyncio.timeout(owner_tools.TOOLS[action].seconds):

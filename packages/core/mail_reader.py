@@ -54,7 +54,7 @@ def read(c, s, rid, now=None):
     return dict(row) if row else None
 
 
-def new(s, db, kind, nonce, *, query="", parent="", index=0, notify=False):
+def new(s, db, kind, nonce, *, query="", parent="", index=0, notify=False, expected_account=None):
     if not isinstance(kind, str) or kind not in {"search", "open", "thread", "attachment"}:
         raise ValueError("不支持此邮件操作。")
     if not isinstance(nonce, str) or not re.fullmatch(r"[a-zA-Z0-9:._-]{6,80}", nonce):
@@ -74,6 +74,8 @@ def new(s, db, kind, nonce, *, query="", parent="", index=0, notify=False):
         scope = current(c, s)
         if not scope or scope[:2] != (s.bot_qq, s.owner_qq):
             raise ValueError("未启用私人邮件查询。")
+        if expected_account is not None and (not expected_account or scope[2] != expected_account):
+            raise ValueError(NOTICE)
         prior = c.execute(
             "SELECT id FROM mail_reads WHERE bot=? AND owner=? AND account=? AND nonce=?", (*scope, nonce)
         ).fetchone()
@@ -201,6 +203,12 @@ class Queue:
                 if not active_workflow(c, self.settings, row["nonce"]):
                     c.execute("DELETE FROM mail_reads WHERE id=?", (row["id"],))
                     return
+            if row["nonce"].startswith(("patrol:", "preview:")):
+                from packages.core.patrol_private import mail_authorized
+
+                if not mail_authorized(c, self.settings, row):
+                    c.execute("DELETE FROM mail_reads WHERE id=?", (row["id"],))
+                    return
             lease = secrets.token_hex(12)
             c.execute(
                 "UPDATE mail_reads SET lease=?,status='running',until_at=? WHERE id=?",
@@ -213,6 +221,11 @@ class Queue:
             from packages.core.workflow_mail import current as active_workflow
 
             if not active_workflow(c, self.settings, job["nonce"]):
+                return False
+        if job.get("nonce", "").startswith(("patrol:", "preview:")):
+            from packages.core.patrol_private import mail_authorized
+
+            if not mail_authorized(c, self.settings, job):
                 return False
         current_row = read(c, self.settings, job["id"])
         return bool(

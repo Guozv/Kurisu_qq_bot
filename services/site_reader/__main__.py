@@ -78,7 +78,7 @@ class Service:
         self.login = browser(self.pw)
         try:
             self.ctx, page, self.observed, _ = await self.login.__aenter__()
-            response = await page.goto(HOME, wait_until="domcontentloaded", timeout=15000)
+            response = await page.goto(HOME + "login", wait_until="domcontentloaded", timeout=15000)
             if not response or not response.ok or address(page.url).netloc not in APP | SSO:
                 raise Rejected("network")
         except BaseException:

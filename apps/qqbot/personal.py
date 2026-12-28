@@ -17,7 +17,7 @@ from packages.core.agent_schedule import cadence
 from packages.core.personal_tools import CONTROL, CURRENT, proposal
 from packages.core.personal_delivery import delivery_token, install
 from packages.core.mail_queue import MailQueue, can_process
-from packages.core import agent_quality, workflow, workflow_mail, workflow_private, gpt_recovery, private_reliability
+from packages.core import patrol_dialogue, patrol_run, agent_quality, workflow, workflow_mail, workflow_private, gpt_recovery, private_reliability
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.profile_memory import ProfileError
 from packages.core.reasoning_policy import NS, key_for
@@ -133,6 +133,8 @@ class PersonalAgent:
             action = self.dialogue.actions(req, mid)
             if action is not None:
                 return action
+            if answer := await patrol_dialogue.safe_handle(self, req, mid):
+                return answer
             if receipt:=workflow.create(self,req,mid):
                 return receipt
             if spec := proposal(text):
@@ -191,6 +193,7 @@ class PersonalAgent:
     def confirm_turn(self, req, result, started, *, learn):
         if getattr(result, "state", None) == "sent" and self.enabled():
             try:
+                patrol_dialogue.confirm(self, req, result)
                 self.dialogue.confirm(req, result)
             except Exception as exc:
                 log.warning("Skipped private receipt (%s)", type(exc).__name__)
@@ -228,6 +231,13 @@ class PersonalAgent:
         async def work():
             with self.metrics.track("monitor" if job["kind"] in ("watch", "github") else "agent"):
                 async with asyncio.timeout(max(0.001, 1800 - job["elapsed"])):
+                    if job["kind"] == "patrol":
+                        token = RUN.set(job)
+                        try:
+                            await patrol_run.run(self, job)
+                        finally:
+                            RUN.reset(token)
+                        return None, None
                     research = workflow.Workflow(self, job) if job["kind"]=="workflow" else Research(self, job)
                     run_token = RUN.set(job)
                     token = GUARD.set(research.allowed)
@@ -253,6 +263,8 @@ class PersonalAgent:
             if watch.done():
                 await watch
             report, baseline = await one
+            if job["kind"] == "patrol":
+                return
             if not self.enabled() or not self.project_available(job["project_id"]):
                 raise Stale
             self.store.finish(job, report, baseline=baseline)
@@ -445,6 +457,10 @@ class PersonalAgent:
             from packages.core import file_context
             file_context.purge(c, self.memory.scope, now)
             self.dialogue.purge(c)
+            c.execute("DELETE FROM patrol_requests WHERE expires<=?", (now,))
+            c.execute("DELETE FROM patrol_history WHERE at<?", (now-30*86400,))
+            c.execute("DELETE FROM state WHERE namespace='patrol_reference' AND json_extract(value,'$.at')<?", (now-1800,))
+            c.execute("DELETE FROM personal_packages WHERE kind='patrol' AND expires<=?", (now,))
             c.execute("DELETE FROM workflow_inputs WHERE expires<=?",(now,))
             from packages.core import owner_tools
             owner_tools.cleanup(c,now)
@@ -484,6 +500,7 @@ class PersonalAgent:
         for fn, delay in (
             (self.continue_files, 2),
             (self.questions.tick, 2),
+            (lambda: patrol_dialogue.console(self), 1),
             (self.work_once, 3),
             (self.work_once, 3),
             (self.mail_once, 10),

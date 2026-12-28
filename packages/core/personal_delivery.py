@@ -252,6 +252,10 @@ def lookup(c, settings, row):
             ).fetchone()
         ):
             return None
+    elif pkg["kind"] == "patrol":
+        from .patrol import delivery
+        if not delivery(c, settings, None, pkg):
+            return None
     elif pkg["kind"] == "mail":
         from packages.core.mail_queue import available
 

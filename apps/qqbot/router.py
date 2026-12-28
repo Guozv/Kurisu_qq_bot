@@ -583,6 +583,9 @@ class Router:
         self.chat.interactions.observe(req)
 
     def _personal_current(self, req):
+        if grant := getattr(req, "_site_grant", None):
+            from packages.core.site_reader import valid
+            return valid(self.settings, self.db, grant)
         return req.kind != "private" or not self.personal or req.personal is None or self.personal.valid(req)
 
     async def handle(self, req: Request, *, send=None):

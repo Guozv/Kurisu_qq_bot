@@ -25,7 +25,7 @@ REPORT = re.compile(
     r"^(?:请|帮我|打开|看看|查看|阅读|读一下|给我|显示|最近|最新|上次|上个|刚才|的|一份|一次|那份|研究|调研)*报告(?:全文|详情)?[？?。！!]*$"
 )
 CHANGE = re.compile(
-    r"^(?:(?:请|麻烦|帮我|把|将|先|一下|上个|上一条|刚才|那个|这个|之前|最近|后台|当前|的|任务|监控|定时|订阅|追踪|仓库|频率|时间|检查|计划|周期|\s))*(暂停|取消|停止|恢复|重新启动|继续执行|改成|修改为|调整为|改为|改到|换成)(.*)$"
+    r"^(?:(?:请|麻烦|帮我|把|将|先|一下|上个|上一条|刚才|那个|这个|之前|最近|后台|当前|的|任务|巡查|监控|定时|订阅|追踪|仓库|频率|时间|检查|计划|周期|\s))*(暂停|取消|停止|恢复|重新启动|继续执行|改成|修改为|调整为|改为|改到|换成)(.*)$"
 )
 CONTINUE = re.compile(r"^(?:请|帮我)*(?:接着|继续|再|补充|重新)+(?:深入)?(?:研究|调查|调研|分析)(.*)$")
 VERBS = {
@@ -183,19 +183,24 @@ class Dialogue:
         if text in ("确认", "确认启动", "同意启动") and req.reply_message_id:
             job = self._job(req, approval=True)
             return self.store.control(job["id"], "approve", job["version"], mid=mid)
-        if (m := CHANGE.fullmatch(text)) and (req.reply_message_id or re.search("任务|监控|订阅|追踪", text)):
+        if (m := CHANGE.fullmatch(text)) and (req.reply_message_id or re.search("任务|巡查|监控|订阅|追踪", text)):
             verb, tail = m.groups()
             if verb in VERBS and not re.fullmatch(
-                r"(?:这个|刚才|之前|的|上个|一下|后台|任务|监控|订阅|追踪|吧|。|\s)*", tail
+                r"(?:这个|刚才|之前|的|上个|一下|后台|任务|巡查|监控|订阅|追踪|吧|。|\s)*", tail
             ):
                 return None
             if verb not in VERBS and not CALENDAR.search(tail):
                 return None
             job = self._job(req)
-            if re.search("监控|订阅|追踪", text) and job["kind"] not in ("watch", "github", "schedule"):
+            if re.search("监控|巡查|订阅|追踪", text) and job["kind"] not in ("watch", "github", "schedule", "patrol"):
                 return "请直接引用要操作的监控任务。"
             if verb in VERBS:
                 return self.store.control(job["id"], VERBS[verb], job["version"], mid=mid)
+            if job["kind"] == "patrol":
+                from . import patrol, patrol_schedule
+                spec = patrol.visible(json.loads(job["spec"]))
+                spec["schedule"] = patrol_schedule.parse(tail, self.store.clock())
+                return patrol.save(self.store, spec, mid, identifier=job["id"], version=job["version"])
             if job["kind"] not in ("github", "watch", "schedule"):
                 raise ValueError("这是一次性任务，请明确新建监控或定时研究。")
             return self.store.control(job["id"], "edit", job["version"], changes=cadence(tail), mid=mid)

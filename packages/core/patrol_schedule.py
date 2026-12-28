@@ -29,7 +29,7 @@ def normalize(data, now):
     spec = {k: data.get(k, 0) for k in ("once", "until", "minutes")}
     for name in ("once", "until"):
         n = spec[name]
-        if type(n) not in (float, int) or not math.isfinite(n) or n and not now < n < 4102444800:
+        if type(n) not in (float, int) or n and not now < n < 4102444800 or not math.isfinite(n):
             raise ValueError("请指定未来的北京时间。")
     n = spec["minutes"]
     if type(n) is not int or n and not 5 <= n <= 43200:
@@ -138,6 +138,8 @@ def _minutes(m):
 def parse(text, now, default=30):
     """Only accept explicit times. Never silently replace an unparsed time by 08:00."""
     text = re.sub(r"https?://[^\s，。；、]+", " ", text)
+    # Separate day numbers from adjacent hours before parsing 一9点 or 周四八点.
+    text = re.sub(r"((?:周|星期|礼拜)[一二三四五六日天1-7])(?=[0-9零一二三四五六七八九十])", r"\1 ", text)
     base = datetime.fromtimestamp(now, ZONE)
     out = {}
     end = re.search(r"(?:持续到|截止到?|截至|直到|运行到|到期日)\s*(" + DATE.pattern + r")", text)
@@ -165,7 +167,7 @@ def parse(text, now, default=30):
             if not day:
                 raise ValueError("请指定每月哪一天。")
             out["monthdays"] = [number(day[1])]
-        elif "周" in text or "星期" in text or "工作日" in text or "礼拜" in text:
+        elif re.search("每周|每星期|工作日|每个?礼拜|周一至周五", text):
             week = cadence(CLOCK.sub("", text)).get("weekdays", [])
             if not week:
                 raise ValueError("请选择具体星期。")
@@ -180,7 +182,7 @@ def parse(text, now, default=30):
             raise ValueError("请指定单次运行的时刻。")
         h, m = map(int, clocks[0].split(":"))
         out["once"] = _date(day, base).replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
-    elif clocks or re.search("每隔|每天|定时执行|明早|明晚", text):
+    elif clocks or re.search("每隔|每天|定时执行|明早|明晚", text) or DATE.search(text):
         raise ValueError("请补充执行日期和具体时间。")
     else:
         out["minutes"] = default

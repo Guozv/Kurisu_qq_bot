@@ -182,6 +182,9 @@ def definition(s, data):
 
 
 def describe(spec):
+    if spec["kind"] == "patrol":
+        from .patrol import describe as summary
+        return summary(spec)
     if spec["kind"] == "workflow":
         return "单次 · " + "、".join(spec["tools"])
     if not spec["daily"] and not spec["minutes"]:
@@ -204,7 +207,8 @@ class JobStore:
             raise ValueError("需配置独立的机器人和主人账号。")
         from packages.core.workflow_state import TABLE
 
-        db.execute_script(SCHEMA + TABLE)
+        from .patrol import SCHEMA as PATROL
+        db.execute_script(SCHEMA + TABLE + PATROL)
 
     def _job(self, c, identifier):
         row = c.execute(
@@ -296,11 +300,19 @@ class JobStore:
                 raise ValueError("请取消任务并重新发送完整委托，避免扩大旧任务授权。")
             reset = False
             due = now
+            patrol = job["kind"] == "patrol"
+            if patrol:
+                from .patrol import due as patrol_due
+                due = patrol_due(self, c, spec, action, job, now)
+            if action == "run_now" and patrol:
+                c.execute("UPDATE agent_jobs SET next_at=? WHERE id=?", (now, identifier))
+                return "已安排立即检查。"
             if action == "approve" and state == "awaiting":
                 if now - job["updated"] > 86400:
                     raise ValueError("审批已过期，请重新编辑规则。")
                 dest = "queued"
-                due = next_time(spec, now, initial=True)
+                if not patrol:
+                    due = next_time(spec, now, initial=True)
             elif action == "pause" and state in ("queued", "running"):
                 dest = "paused"
             elif action == "resume" and state == "paused":
@@ -510,7 +522,7 @@ class JobStore:
         now = self.clock()
         spec = json.loads(job["spec"])
         elapsed = job["elapsed"] + now - job["started"]
-        repeated = bool(spec["daily"] or spec["minutes"])
+        repeated = bool(spec.get("daily") or spec.get("minutes") or spec.get("schedule"))
         retry = bool(
             reason
             and job["attempts"] < 2
@@ -610,7 +622,7 @@ class JobStore:
                 tools=0,attempts=0,replans=0,notified=0,elapsed=0,reason=?,baseline=? WHERE id=?""",
                 (
                     dest,
-                    next_time(spec, now),
+                    next_time(spec, now) if job["kind"] != "patrol" else now,
                     now,
                     reason,
                     job["baseline"] if baseline is None or reason else baseline,
@@ -658,7 +670,7 @@ def allowed_notice(settings, db, row):
         kind, task, version, run = row["dedupe_key"].split(":")
         with closing(db.connect()) as c:
             job = c.execute(
-                "SELECT state,version,run,reason FROM agent_jobs WHERE id=? AND bot=? AND owner=?",
+                "SELECT state,version,run,reason,kind FROM agent_jobs WHERE id=? AND bot=? AND owner=?",
                 (task, settings.bot_qq, settings.owner_qq),
             ).fetchone()
             if not job or int(version) != job["version"]:
@@ -667,7 +679,7 @@ def allowed_notice(settings, db, row):
                 return job["state"] == "running" and job["run"] == int(run)
             return (
                 kind == "agentfailure"
-                and job["state"] in {"queued", "failed"}
+                and (job["state"] in {"queued", "failed"} or job["kind"] == "patrol" and job["state"] == "paused")
                 and bool(job["reason"])
                 and job["run"] == int(run) + 1
             )

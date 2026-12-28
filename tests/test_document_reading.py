@@ -87,7 +87,7 @@ async def test_scoped_reading_original_question_confirmed_identity_and_entire_sh
 async def test_credential_paragraph_dropped_and_coverage_disclosed(selection):
     x = selection
     x.view.rows[-1] = ("第 13 页（原件第 31 页）", "短信验证码 123456")
-    x.gpt.return_value = {"content": "建议按阶段安排 [1]。"}
+    x.gpt.return_value = {"content": "建议按阶段安排必修课 [1]。"}
     ans = await x.call()
     assert "123456" not in str(x.gpt.await_args.args)
     assert "31/32" in ans
@@ -140,7 +140,7 @@ async def test_long_reading_selects_original_evidence_under_same_budget(selectio
         evidence = json.loads(messages[1]["content"])["原文节选"]
         assert "伪造证据" not in str(evidence)
         assert len(evidence) == 6 and "证据1。" in evidence[0]
-        return dict(content="结合各章建议 [1] 与 [5]。")
+        return dict(content="结合各章建议，先核对必修学分 [1] 与 [5]。")
 
     x.gpt.side_effect = handle
     ans = await x.call()
@@ -203,3 +203,63 @@ async def test_only_in_scope_citation_ids_are_accepted(selection):
     ans = await x.call()
     assert "实践要求" in ans and "无效" not in ans and "33" not in ans
     assert "原件第 31 页" in ans and x.gpt.await_count == 3
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "[1]",
+        "我可以给建议。[1]",
+        "选课建议：[1]\n你准备选哪个学期的课？",
+        "请先告诉我目标学期、已修课程和学分，才能给建议。[1]",
+        "建议先告诉我你的选课目标，再给你建议。[1]",
+        "先看必修课 [1]。请先告诉我你是哪个班的。",
+        "先排必修课，毕业必须修满 999 学分。[1]",
+        "先排必修课，毕业总学分：999。[1]",
+        "先排必修课，毕业必须修满 124 学分。[1]",  # A different, uncited section has that number.
+        "先排必修课，详见副本第 999 页。[1]",
+        "建议先选必修课，原件第 1 页有明确要求。[1]",
+    ],
+)
+async def test_study_rejects_empty_deflection_and_unsupported_requirements(selection, bad):
+    x = selection
+    x.mem.record("create", text=IDENTITY)
+    x.view.rows[0] = ("第 1 页（原件第 19 页）", "必修学分 合计 112.50")
+    x.view.rows[1] = ("第 1 页（原件第 19 页）", "另一专业毕业要求是 124 学分")
+    good = "先按照副本第 1 页（原件第 19 页）的必修要求排课，共 112.5 学分 [1]。你准备选哪个学期的课？"
+    x.gpt.side_effect = [dict(content=bad), dict(content=good)]
+    ans = await x.call()
+    assert x.gpt.await_count == 2
+    assert "必修要求排课" in ans and "112.5" in ans
+
+
+async def test_study_allows_hypothetical_workload_separate_from_real_credit_totals(selection):
+    x = selection
+    x.view.rows[0] = ("第 1 页（原件第 19 页）", "毕业总学分：160.0；建议按学期安排必修。")
+    x.gpt.return_value = dict(
+        content="毕业要求 160 学分 [1]。建议先排当学期的必修课。例如按 18 学分试排，这只是示例。"
+    )
+    assert "18" in await x.call()
+    x.gpt.assert_awaited_once()
+
+
+async def test_study_deflection_repair_does_not_expand_request_limit(selection):
+    x = selection
+    x.mem.db.set_state("agent_limits", f"{x.s.bot_qq}:{x.s.owner_qq}", {"per_run": 2})
+
+    async def ask(*a, **kw):
+        await before_gpt()
+        return dict(content="请先告诉我你的目标学期。[1]")
+
+    x.gpt.side_effect = ask
+    ans = await x.call()
+    assert "请先告诉我" not in ans
+    assert x.gpt.await_count == x.req.personal["audit"]["requests"] == 2
+
+
+async def test_study_accepts_named_course_without_generic_course_word(selection):
+    x = selection
+    x.view.rows[0] = ("第 1 页（原件第 19 页）", "数学分析（上）")
+    x.gpt.return_value = dict(content="先修《数学分析（上）》 [1]。你已经修过哪些相关课程？")
+    assert "数学分析" in await x.call()
+    x.gpt.assert_awaited_once()

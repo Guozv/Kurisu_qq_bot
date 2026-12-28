@@ -294,3 +294,42 @@ async def test_layout_questions_can_still_render_a_page(selection):
     x.gpt.return_value = {"content": "先核对必修课安排 [1]。"}
     assert "必修" in await x.call()
     assert [t["function"]["name"] for t in x.gpt.await_args.kwargs["tools"]] == ["render_document_page"]
+
+
+async def test_credit_table_preserves_labeled_columns_without_relaxing_contact_filter(selection):
+    x = selection
+    x.view.rows[1] = (
+        "第 2 页",
+        """课内学时学分修读要求
+课程类别 课程性质 学分 学时 学分占比（％）
+人文素质基础
+必修 27 550 15.88
+专业选修课程 选修 22.5 360 13.24
+必修 18.5 160+28W 10.88
+合计 170 2720+36W 100
+咨询电话 138 0013 8000
+必修 138 0013 8000""",
+    )
+    x.view.rows[2] = (
+        "第 3 页",
+        "课程类别 课程性质 学分 学时 学分占比(%)\n必修 35 760 18.88\n登录口令 123456",
+    )
+    x.gpt.return_value = {"content": "建议先核对课内合计 170 学分 [2]。"}
+    result = await x.call()
+    assert "170 学分" in result
+    body = json.loads(x.gpt.await_args.args[0][1]["content"])
+    text = "".join(body["原文节选"])
+    assert "合计 170 学分" in text and "选修 22.5 学分" in text
+    assert "必修 27 学分" in text and "160+28W" in text
+    assert "0013" not in text and "8000" not in text and "123456" not in text and "18.88" not in text
+
+
+def test_credit_table_requires_explicit_units_and_only_recognizes_credit_rows(env):
+    header = "课程类别 课程性质 学分 学时 学分占比(%)\n"
+    assert "占比 1%" not in da._evidence_text(header.replace("(%)", "") + "合计 180 2880 1", env.s, 480)
+    for row in ("咨询电话 必修 138 0013 80.00", "必修 138 0013 80.00", "必修 139 1122 33.44"):
+        result = da._evidence_text(header + row, env.s, 480)
+        assert "0013" not in result and "1122" not in result
+    assert "27 学分" not in da._evidence_text("必修 27 550 15.88\n" + header, env.s, 480)
+    full = header + "必修 27 550 15.88\n" + "课" * 420 + "\n合计 170 2720 100"
+    assert "合计 170 学分" in da._evidence_text(full, env.s, 480)

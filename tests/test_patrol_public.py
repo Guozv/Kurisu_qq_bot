@@ -194,3 +194,16 @@ async def test_notice_postal_footer_does_not_turn_into_login_or_otp(agent, monke
     rows = await web.collect(agent, dict(kind="web", target=ROOT), allowed=yes, ask=None)
     assert "选课" in rows[0]["text"] and "430074" not in rows[0]["text"]
     assert not web._text("本次验证码为 234567", agent.settings)
+
+
+async def test_examples_do_not_erase_official_prose(agent, monkeypatch):
+    html = """<main><p>Path objects provide filesystem operations.</p>
+        <pre><span>Path</span>('/etc/passwd')</pre>
+        <pre>File "/home/documents/example/interpreter/lib/python3.12/pathlib.py"</pre>
+        <pre>sample = Path('src')</pre>
+        <pre>password = 'HIDDEN_VALUE'</pre></main>"""
+    site(monkeypatch, {ROOT: html})
+    rows = await web.collect(agent, dict(kind="web", target=ROOT), allowed=yes, ask=None)
+    assert "filesystem operations" in rows[0]["text"] and "sample" in rows[0]["text"]
+    assert "HIDDEN_VALUE" not in str(rows) and "passwd" not in str(rows)
+    assert not web._text("公开资料\npassword = 'HIDDEN_VALUE'", agent.settings)

@@ -232,6 +232,7 @@ def _article_links(content, url):
 
 def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query: str = "", *, links=False) -> Page:
     anchors = ()
+    omitted_examples = False
     title = url.host
     published_at = ""
     if mime in {"text/html", "application/xhtml+xml"}:
@@ -247,6 +248,17 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query:
                 item.decompose()
         content = soup.find("main") or soup.find("article") or soup.body or soup
         if links:
+            # An unsafe example must not make the surrounding manual unreadable.
+            # Drop entire self-contained blocks before flattening syntax-highlighted spans.
+            # The owner reader still validates the final text against actual credentials.
+            from packages.core.private_hybrid import clean
+            for block in content.find_all("pre", limit=256):
+                if block.parent is None:
+                    continue
+                sample = block.get_text().strip()
+                if sample and not clean(sample, None, limit=1, for_model=True):
+                    block.decompose()
+                    omitted_examples = True
             anchors = tuple(_article_links(content, url))
         text = content.get_text("\n", strip=True)
     else:
@@ -255,7 +267,7 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query:
         except (LookupError, UnicodeError):
             text = body.decode("utf-8-sig", errors="replace")
     text = _compact_text(text)
-    truncated = len(text) > MAX_TEXT_CHARS
+    truncated = omitted_examples or len(text) > MAX_TEXT_CHARS
     # Search terms are applied locally, never added to the HTTP request.
     # Select from the entire bounded body before truncating long documentation.
     text = (page_passages(text, query, MAX_TEXT_CHARS) if query else text[:MAX_TEXT_CHARS]).rstrip()

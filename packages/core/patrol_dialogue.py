@@ -356,10 +356,9 @@ async def handle(app, req, mid):
 async def safe_handle(app, req, mid):
     try:
         return await handle(app, req, mid)
-    except site_reader.SiteUnavailable as exc:
-        return str(exc)
+    except (site_reader.SiteUnavailable, LinkReadUnavailable) as exc:
+        return str(exc)[:160]
     except (
-        LinkReadUnavailable,
         Stale,
         TimeoutError,
         RuntimeError,
@@ -412,7 +411,11 @@ async def console(app):
                 if not guard():
                     raise Stale
     except Exception as exc:
-        result = dict(error=str(exc)[:140] if type(exc) is ValueError else "查询失败，请检查来源和授权。")
+        result = dict(
+            error=str(exc)[:140]
+            if type(exc) is ValueError or isinstance(exc, (LinkReadUnavailable, site_reader.SiteUnavailable))
+            else "查询失败，请检查来源和授权。"
+        )
     with app.db.transaction() as c:
         c.execute(
             "UPDATE patrol_requests SET result=?,args='{}',status='done' WHERE id=?", (packed(result), rid)

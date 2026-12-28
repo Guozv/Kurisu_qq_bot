@@ -17,7 +17,8 @@ _PRINT = re.compile(
     r"[·•]\s*([0-9]{1,5})\s*[·•]|(?:^|\n)\s*(?:[-—–]\s*(\d{1,5})\s*[-—–]|第\s*(\d{1,5})\s*页)\s*(?:\n|$)"
 )
 _DOTS = re.compile(r"[.·•。_…⋯]{2,}(\d{1,5})(?!\d)")
-_CONTENTS = re.compile(r"目录|tableofcontents|^contents", re.I)
+# A prose reference such as “见《选课目录》” is not a TOC heading.
+_CONTENTS = re.compile(r"^(?:[·•.—–-]?[ivxlcdm0-9]{1,8}[·•.—–-]?)?(?:目录|tableofcontents|contents)", re.I)
 _CHAPTER = re.compile(r"^第[一二三四五六七八九十百零〇0-9]+(章|节|篇|部分)")
 _TITLE = re.compile(r"^(.{2,60}?(?:学院|专业(?:\([^()]{1,26}\))?本科人才培养方案))$")
 _PLAN = re.compile(r"(?:专业)?(?:本科)?(?:人才)?培养方案$")

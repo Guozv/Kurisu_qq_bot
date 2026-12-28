@@ -143,3 +143,17 @@ async def test_image_hint_does_not_require_decoding_images():
     kw = await pdf_bookmarks(out.getvalue())
     outline = build_outline([], **kw)
     assert outline["pages"][0]["image"] and not outline["pages"][0]["ocr"]
+
+
+def test_running_text_reference_to_course_catalog_never_marks_a_table_as_toc():
+    parts = programs()
+    parts.extend(
+        [
+            (
+                "第 195 页",
+                "课程要求" + "应当参照适用规定" * 7 + "见《专业选择目录》\n专业课 10\n实践课 20\n合计 30",
+            ),
+            ("第 196 页", "总部课程\n见《课外活动选择目录》\n实习 2\n准备 5"),
+        ]
+    )
+    assert build_outline(parts)["toc_pages"] == [3]

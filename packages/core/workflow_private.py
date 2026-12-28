@@ -72,7 +72,7 @@ def submit(app, req):
     if is_mail and re.search("刚才|之前|上次|前面|那封|这封", text) and not re.search("查询|查找|搜索", text):
         return
     compare = COMPARE.search(text)
-    calculate = ANALYSIS.search(text)
+    calculate = ANALYSIS.search(re.sub("数学与统计学院|统计学(?:专业|院)?", "", text))
     if not is_mail and not ((compare or calculate) and (DOC_REF.search(text) or req.reply_message_id)):
         return
     if (
@@ -99,6 +99,7 @@ def submit(app, req):
         generation = agent_mode.current(c, app.settings)["revision"]
         account = mail_reader.current(c, app.settings) if is_mail else None
     docs = []
+    facts = []
     constraints = []
     deadline = time.time() + DAY
     if is_mail:
@@ -127,9 +128,13 @@ def submit(app, req):
         project = next((d["project"] for d in rows if d["project"]), 0)
         docs = [dict(id=d["id"], version=d["version"]) for d in rows]
         deadline = min(deadline, *[d["expires"] or deadline for d in rows])
-        if calculate and (
-            re.search(r"python|数据|表格|画|统计|计算|可视化|绘图|生成图表", text, re.I)
-            or all(Path(d["name"]).suffix.lower() in (".csv", ".xlsx", ".tsv") for d in rows)
+        if (
+            calculate
+            and not (compare and any(d["name"].lower().endswith(".pdf") for d in rows))
+            and (
+                re.search(r"python|数据|表格|画|统计|计算|可视化|绘图|生成图表", text, re.I)
+                or all(Path(d["name"]).suffix.lower() in (".csv", ".xlsx", ".tsv") for d in rows)
+            )
         ):
             if sum(d["size"] for d in rows) > sandbox_host.INPUT_BYTES:
                 return "计算文件合计超过了 20 MiB，请拆分后重试。"
@@ -142,6 +147,9 @@ def submit(app, req):
             grants = [Grant("python", "仅使用已授权输入文件进行断网计算")]
             constraints = ["完成指定计算", "检查结果格式与可读性", "核对实际输出"]
         elif compare and len(rows) > 1:
+            from packages.core.workflow_documents import bind_facts
+
+            facts = bind_facts(app.memory.library, req, rows)
             title = "多文档比较"
             grants = [Grant("document", f"核实文件 #{d['id']} 的原文", d) for d in docs]
             constraints = ["逐份定位相关片段", "核验各文件的引文与比较依据"]
@@ -163,6 +171,7 @@ def submit(app, req):
         cfg["revision"],
         cfg["active"],
         account[-1] if account else "",
+        facts,
     )
     return app.store.create(None, epoch=app.memory.epoch(), mid=mid, project=project, plan=plan)
 
@@ -175,18 +184,9 @@ def route(app, req):
 
 
 async def doc_evidence(worker, ref, query=""):
-    lib = worker.app.memory.library
-    with closing(lib.db.connect()) as c:
-        doc = lib._get(c, ref["id"], ref["version"])
-    query = query or worker.plan.objective
-    hits = await lib.search(query, doc["project"], [doc])
-    pieces = []
-    for h in hits:
-        if text := clean(h["body"], worker.s, limit=480):
-            pieces.append(f"{h['location']} {text}")
-    if not pieces:
-        return []
-    return [worker.evidence(f"文件 #{doc['id']}", "\n".join(pieces))]
+    from packages.core.workflow_documents import evidence
+
+    return await evidence(worker, ref, query)
 
 
 async def execute(worker, grant, args):

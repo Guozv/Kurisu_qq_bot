@@ -44,6 +44,7 @@ class TaskPlan:
     policy: int = -1
     pin: int = 0
     account: str = ""
+    facts: list = field(default_factory=list)
 
     @classmethod
     def unpack(cls, text):
@@ -92,6 +93,15 @@ class TaskPlan:
                 return False
             if not state(c, "features", "chat", s.chat_enabled):
                 return False
+            for fact, version in self.facts:
+                if (
+                    not cfg["memory"]
+                    or not c.execute(
+                        "SELECT 1 FROM private_memories WHERE scope=? AND id=? AND version=? AND origin='owner' AND status='active' AND (expires IS NULL OR expires>?)",
+                        (private_scope(s), fact, version, time.time()),
+                    ).fetchone()
+                ):
+                    return False
             for ref in self.docs:
                 if (
                     not cfg["documents"]
@@ -198,6 +208,8 @@ def detail(c, s, row):
         tools=spec["tools"],
         steps=steps,
         budget=min(team.get("limit", 6), per or 6, 6),
-        outcome="needs_input" if row["reason"] in {"attachment_many", "mail_many"} else row["state"],
+        outcome="needs_input"
+        if row["reason"] in {"attachment_many", "mail_many", "section_many", "section_conflict"}
+        else row["state"],
         result=data[2].get("detail", "") if data and row["state"] == "done" else "",
     )

@@ -6,12 +6,15 @@ import asyncio
 import json
 import re
 from contextlib import closing
-from urllib.parse import urlsplit
+from urllib.parse import unquote
+
+import httpx
 
 from packages.core.agent_metrics import GUARD
 from packages.core.chat import ConversationScope
 from packages.core.document_text import MAX_SIZE
-from packages.core.media import _file_identifier, _url_host, MediaRef
+from packages.core.media import _file_identifier, MediaRef, MediaUnavailable
+from packages.core.napcat import SendRejected
 from packages.core.message_images import _segments, _segment
 from packages.core.private_documents import EXPLICIT, safe_name
 from packages.core.private_hybrid import clean, options, owner
@@ -77,24 +80,28 @@ async def _ingest(router, req, library, project, permanent):
         if len(req.document_files) > 1:
             raise ProfileError("请一次发送一个文件，或在管理页逐份上传。")
         item = req.document_files[0]
-        name = safe_name(item.get("name") or item.get("file"))
+        name = item.get("name") or item.get("file")
+        if isinstance(name, str) and re.search(r"%[0-9a-fA-F]{2}", name):
+            try:
+                name = unquote(name, errors="strict")
+            except UnicodeDecodeError:
+                pass  # Preserve literal percent sequences that aren't UTF-8.
+        name = safe_name(name)
         length = item.get("file_size", item.get("size", 0))
         if str(length).isdecimal() and int(length) > MAX_SIZE:
             raise ProfileError("文件超过 20 MiB，请缩小或拆分。")
-        identifier = _file_identifier(item.get("file_id") or item.get("id"))
-        payload = {"file_id": identifier}
-        if item.get("file_hash"):
-            payload["file_hash"] = _file_identifier(item["file_hash"])
-        result = await media.napcat.call("get_private_file_url", payload, max_response_bytes=32_768)
-        url = result.get("url")
-        # NeroNet 2.2.2 formats its privateFileUrl result as http://host:port.
-        # Use TLS for the signed link, including redirects. Never log the URL.
-        if isinstance(url, str) and url.lower().startswith("http://"):
-            host, _ = _url_host(url)
-            url = urlsplit(url)._replace(scheme="https", netloc=host).geturl()
-        if not isinstance(url, str) or not url.lower().startswith("https://"):
-            raise ProfileError("QQ 未提供可用的安全下载地址。请在管理页的私人知识库上传。")
-        body, _ = await media._fetch(url, MAX_SIZE, https_only=True)
+        try:
+            payload = {"file_id": _file_identifier(item.get("file_id") or item.get("id"))}
+            if item.get("file_hash"):
+                payload["file_hash"] = _file_identifier(item["file_hash"])
+            result = await media.napcat.call("get_private_file_url", payload, max_response_bytes=32_768)
+        except (MediaUnavailable, SendRejected, ValueError, httpx.HTTPError):
+            raise ProfileError("无法从 QQ 获取文件地址，请重新发送文件或在私人知识库上传。") from None
+        try:
+            url = result.get("url") if isinstance(result, dict) else None
+            body, _ = await media.private_file(url, MAX_SIZE)
+        except (MediaUnavailable, httpx.HTTPError):
+            raise ProfileError("QQ 文件下载失败，请重新发送原文件或在管理页的私人知识库上传。") from None
     elif req.attachments:
         allowed = [a for a in req.attachments if isinstance(a, MediaRef) and a.kind == "image"]
         if len(allowed) != 1:
@@ -295,6 +302,10 @@ async def answer(router, req):
             return "文件正在解析或解析失败，请到管理页查看状态。"
         hits = await library.search(text, project, docs)
         return await _answer(router, req, library, hits)
+    except TimeoutError:
+        if file:
+            return "接收 QQ 文件超时，请重新发送或在管理页的私人知识库上传。"
+        return "读取资料超时，请稍后重试。" if relevant else None
     except ProfileError as e:
         return str(e) if file or relevant else None
     except Exception:

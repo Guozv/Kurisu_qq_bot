@@ -4,14 +4,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import ipaddress
 import re
 import socket
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 
 from packages.core.napcat import NapCatClient
+from packages.core.network import destination_allowed
 
 
 class MediaUnavailable(Exception):
@@ -92,7 +94,6 @@ def extract_media(message, *, include_market=False) -> tuple[MediaRef, ...]:
 async def _resolve_public_host(host: str, port: int, settings=None) -> bool:
     try:
         addresses = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
-        from packages.core.network import destination_allowed
         return bool(addresses) and all(destination_allowed(item[4][0], settings) for item in addresses)
     except (OSError, ValueError, TypeError):
         return False
@@ -193,6 +194,69 @@ class MediaService:
         if not allowed:
             raise MediaUnavailable("附件地址无法安全读取，请重新发送原图或语音。")
 
+    @staticmethod
+    async def _download_body(response, limit):
+        if not response.is_success:
+            raise MediaDownloadUnavailable("附件暂时无法下载，请重新发送原图或语音。")
+        if response.headers.get("content-encoding", "identity").lower() not in {"", "identity"}:
+            raise MediaUnavailable("附件响应格式无法读取，请重新发送。")
+        declared = response.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > limit or int(declared) < 0:
+                    raise MediaUnavailable("附件过大，请压缩或分段后再发送。")
+            except ValueError:
+                raise MediaUnavailable("附件响应无效，请重新发送。") from None
+        body = bytearray()
+        async for chunk in response.aiter_bytes(64 * 1024):
+            if len(body) + len(chunk) > limit:
+                raise MediaUnavailable("附件过大，请压缩或分段后再发送。")
+            body.extend(chunk)
+        if not body:
+            raise MediaUnavailable("附件为空，请重新发送。")
+        return bytes(body), response.headers.get("content-type", "").split(";", 1)[0].lower().strip()
+
+    async def private_file(self, url, limit):
+        """Only for URLs obtained from the owner-only get_private_file_url action."""
+        try:
+            if (not isinstance(url, str) or len(url) > 8192 or "#" in url
+                    or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url)):
+                raise ValueError
+            parsed = urlsplit(url)
+            host = parsed.hostname or ""
+            if parsed.scheme not in {"http", "https"} or parsed.username is not None:
+                raise ValueError
+            try:
+                address = ipaddress.IPv4Address(host)
+            except ipaddress.AddressValueError:
+                # _fetch also validates the original domain and every redirect.
+                if parsed.scheme == "http":
+                    host, _ = _url_host(url)
+                    url = parsed._replace(scheme="https", netloc=host).geturl()
+                return await self._fetch(url, limit, https_only=True)
+
+            # NeroNet may return a signed FTN URL with a numeric edge address.
+            # Use that edge and Host, but authenticate TLS as QQ's file service.
+            # Never permit a caller-selected TLS identity or follow redirects.
+            port = 80 if parsed.scheme == "http" else 443
+            params = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32)
+            if (not destination_allowed(str(address)) or address.is_reserved
+                    or parsed.netloc not in {host, f"{host}:{port}"}
+                    or parsed.path != "/asn.com/qqdownloadftnv5"
+                    or params.get("openid") != [str(self.settings.bot_qq)]
+                    or len(params.get("rkey", [])) != 1 or not params["rkey"][0].strip()):
+                raise ValueError
+            target = parsed._replace(scheme="https", netloc=host).geturl()
+        except ValueError:
+            raise MediaUnavailable("QQ 未提供有效的安全文件地址。") from None
+
+        async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport, trust_env=False,
+                                     follow_redirects=False, headers={"Accept-Encoding": "identity"}) as client:
+            async with client.stream("GET", target, extensions={"sni_hostname": "multimedia.qfile.qq.com"}) as response:
+                if response.status_code != 200:
+                    raise MediaDownloadUnavailable("QQ 文件链接已失效或下载服务不可用。")
+                return await self._download_body(response, limit)
+
     async def _fetch(self, url, limit, *, https_only=False):
         async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport, trust_env=False,
                                      follow_redirects=False, headers={"Accept-Encoding": "identity"}) as client:
@@ -208,25 +272,7 @@ class MediaService:
                             raise MediaUnavailable("附件下载跳转异常，请重新发送。")
                         current = urljoin(current, location)
                         continue
-                    if not response.is_success:
-                        raise MediaDownloadUnavailable("附件暂时无法下载，请重新发送原图或语音。")
-                    if response.headers.get("content-encoding", "identity").lower() not in {"", "identity"}:
-                        raise MediaUnavailable("附件响应格式无法读取，请重新发送。")
-                    declared = response.headers.get("content-length")
-                    if declared is not None:
-                        try:
-                            if int(declared) > limit or int(declared) < 0:
-                                raise MediaUnavailable("附件过大，请压缩或分段后再发送。")
-                        except ValueError:
-                            raise MediaUnavailable("附件响应无效，请重新发送。") from None
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes(64 * 1024):
-                        if len(body) + len(chunk) > limit:
-                            raise MediaUnavailable("附件过大，请压缩或分段后再发送。")
-                        body.extend(chunk)
-                    if not body:
-                        raise MediaUnavailable("附件为空，请重新发送。")
-                    return bytes(body), response.headers.get("content-type", "").split(";", 1)[0].lower().strip()
+                    return await self._download_body(response, limit)
         raise MediaUnavailable("附件暂时无法下载，请重新发送。")
 
     async def _api_data(self, ref, action, limit, *, audio=False, bounded=False):

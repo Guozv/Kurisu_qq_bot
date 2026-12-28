@@ -12,6 +12,7 @@ from pathlib import Path
 
 MAX_SIZE = 20 * 1024 * 1024
 MAX_CHARS = 600_000
+MAX_PDF_PAGES = 500
 OFFICE = {"docx", "xlsx", "pptx"}
 PICTURES = {"png", "jpg", "jpeg", "webp"}
 CODE = set(
@@ -114,8 +115,8 @@ def _pdf(data):
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted:
         raise ExtractionError("PDF 已加密。")
-    if len(reader.pages) > 200:
-        raise ExtractionError("PDF 超过 200 页。")
+    if len(reader.pages) > MAX_PDF_PAGES:
+        raise ExtractionError(f"PDF 超过 {MAX_PDF_PAGES} 页，请拆分后上传。")
     for i, page in enumerate(reader.pages, 1):
         text = (page.extract_text() or "").strip()
         tag = f"第 {i} 页"

@@ -53,6 +53,7 @@ class Page:
     text: str = field(repr=False)
     truncated: bool = False
     published_at: str = ""
+    links: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
 
 
 def _public_address(value: str) -> bool:
@@ -202,7 +203,35 @@ def _publication_date(soup, url):
     return ""
 
 
-def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query: str = "") -> Page:
+def _article_links(content, url):
+    """Bound follow-up choices to visible same-origin anchors. Never use page-supplied base URLs."""
+    from packages.core.memory_privacy import is_private_link_url
+
+    seen = {str(url)}
+    for tag in content.find_all("a", href=True, limit=160):
+        href = tag["href"].strip()
+        if not href or href.startswith("#") or len(href) > 2048 or tag.has_attr("download"):
+            continue
+        try:
+            resolved = urljoin(str(url), href)
+            address = normalize_link_url(resolved)
+            target = httpx.URL(address)
+        except (ValueError, httpx.InvalidURL):
+            continue
+        if (target.scheme, target.netloc) != (url.scheme, url.netloc):
+            continue
+        if address in seen or is_private_link_url(resolved):
+            continue
+        label = " ".join(tag.get_text(" ", strip=True).split())[:160]
+        if label:
+            seen.add(address)
+            yield label, address
+            if len(seen) > 64:
+                break
+
+
+def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query: str = "", *, links=False) -> Page:
+    anchors = ()
     title = url.host
     published_at = ""
     if mime in {"text/html", "application/xhtml+xml"}:
@@ -217,6 +246,8 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query:
             if item.parent is not None:
                 item.decompose()
         content = soup.find("main") or soup.find("article") or soup.body or soup
+        if links:
+            anchors = tuple(_article_links(content, url))
         text = content.get_text("\n", strip=True)
     else:
         try:
@@ -231,11 +262,12 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query:
     if not text or not any(char.isalnum() for char in text):
         raise LinkReadUnavailable("这个页面没有可读正文，可能需要登录或由网页脚本加载。")
     title = " ".join(_compact_text(title).split())[:MAX_TITLE_CHARS] or url.host
-    return Page(str(url), title, text, truncated=truncated, published_at=published_at)
+    return Page(str(url), title, text, truncated=truncated, published_at=published_at, links=anchors)
 
 
 class LinkReader:
-    def __init__(self, settings, *, transport=None, private_documents=False):
+    def __init__(self, settings, *, transport=None, private_documents=False, links=False):
+        self.links = links
         self.private_documents = private_documents
         self.settings = settings
         self.transport = transport
@@ -300,7 +332,7 @@ class LinkReader:
                 if mime not in WEB_TYPES:
                     raise LinkReadUnavailable(UNSUPPORTED)
                 body = await _body(response, MAX_BODY_BYTES)
-                return await asyncio.to_thread(_extract, current, mime, body, response.charset_encoding, query)
+                return await asyncio.to_thread(_extract, current, mime, body, response.charset_encoding, query, links=self.links)
             finally:
                 await response.aclose()
         raise LinkReadUnavailable("网页跳转次数过多或跳转地址有误。")

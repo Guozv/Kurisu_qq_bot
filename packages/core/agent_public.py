@@ -249,8 +249,10 @@ def _papers(body):
     return records
 
 
-async def papers(settings, query, allowed):
+async def papers(settings, query, allowed, *, recent=False):
     params = {"id_list": query} if PAPER_ID.fullmatch(query) else {"search_query": "all:" + query}
+    if recent and "search_query" in params:
+        params.update(sortBy="submittedDate", sortOrder="descending")
     url = "https://export.arxiv.org/api/query?" + urlencode({**params, "max_results": 5})
     raw = await api_bytes(settings, url, allowed)
     return dict(source="arXiv", records=_papers(raw))
@@ -310,7 +312,7 @@ class _PageBridge:
             await route.abort()
 
 
-async def render_dynamic(settings, url, allowed):
+async def render_dynamic(settings, url, allowed, *, links=False):
     """Fresh browser profile, no login or inherited secrets, no off-site scripts or redirects."""
     try:
         from playwright.async_api import async_playwright
@@ -352,7 +354,7 @@ async def render_dynamic(settings, url, allowed):
                 html = await page.evaluate("()=>document.documentElement.outerHTML.slice(0, 1200000)")
                 if not allowed():
                     raise LinkReadUnavailable(UNSAFE_ADDRESS)
-                return await asyncio.to_thread(_extract, bridge.url, "text/html", html.encode(), "utf-8", "")
+                return await asyncio.to_thread(_extract, bridge.url, "text/html", html.encode(), "utf-8", "", links=links)
             finally:
                 await browser.close()
     except Exception:

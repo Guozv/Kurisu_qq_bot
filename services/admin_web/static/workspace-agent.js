@@ -6,7 +6,7 @@ window.KurisuAgent = (() => {
   const sourceLabels={direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
   const stages={turn:'收信至处理结束',send:'QQ 投递',judge:'接话判断',gpt:'GPT',gpt_attempt:'GPT 请求次数',
     deepseek:'DeepSeek',qwen:'Qwen',prepare:'准备上下文',query:'候选读取与脱敏',encode:'向量编码',rank:'结果排序',recall:'记忆召回',
-    tool:'工具执行',fetch:'获取原文',queue:'会话排队',event_loop:'事件循环延迟（每 15 秒取峰值）',sqlite_wait:'数据库写锁',sqlite_tx:'写事务',route:'路由',memory:'记忆处理'};
+    planner:'GPT 规划',tool:'工具执行',fetch:'获取原文',queue:'会话排队',event_loop:'事件循环延迟（每 15 秒取峰值）',sqlite_wait:'数据库写锁',sqlite_tx:'写事务',route:'路由',memory:'记忆处理'};
   const actions={approve:'确认启动',pause:'暂停',resume:'恢复',cancel:'取消任务',retry:'重新执行',edit:'补充要求'};
   const api=(path,body)=>U.api('agent/'+path,body);
   const node=(tag,text,cls)=>U.node(tag,text,cls);
@@ -19,11 +19,31 @@ window.KurisuAgent = (() => {
   }
   const link=(name,key)=>U.link(name,'#global/agent/'+key);
   function steps(d,result){
+    const plan=result.workflow;
+    if(plan){
+      const summary=U.card('本次委托',plan.objective);
+      txt(summary,'授权工具 · '+plan.tools.join('、'));
+      txt(summary,'验收要求 · '+plan.checks.join('、'));
+      txt(summary,'GPT 请求预算 · 每轮 '+plan.budget+' 次，含重试');
+      d.body.append(summary);
+      const states={done:'已完成',unavailable:'未取得有效结果',running:'执行中',stopped:'已停止',failed:'失败'};
+      for(const s of plan.steps){
+        d.body.append(U.row(s.name,(states[s.status]||'待核对')+' · '+(s.ms/1000).toFixed(2)+' 秒').element);
+      }
+      if(!plan.steps.length)U.empty(d.body,'尚未完成第一步。');
+      if(plan.result){
+        const text=node('div',plan.result);
+        text.style.whiteSpace='pre-wrap';text.style.overflowWrap='anywhere';
+        d.body.append(node('h3','核验结果'),text);
+      }
+      if(result.error)txt(d.body,result.error);
+      return;
+    }
     const names={analyse:'技术分析',counter:'反方核查',draft:'撰写待核验结论',review:'独立证据核验',document:'读取公开原文',github:'核对仓库更新',evaluate:'判断变化',report:'核验并生成报告',
       'report-check':'复查引用格式',search:'检索来源',source:'核验原文',notes:'整理材料'};
     if(result.branches?.length){
       const states={running:'执行中',done:'已完成',stopped:'已停止',unavailable:'未取得材料'};
-      for(const b of result.branches)d.body.append(U.row(names[b.step.split('-')[0]]||b.step,'第 '+b.run+' 轮 · '+states[b.state]));
+      for(const b of result.branches)d.body.append(U.row(names[b.step.split('-')[0]]||b.step,'第 '+b.run+' 轮 · '+states[b.state]).element);
     }
     if(!result.steps.length) U.empty(d.body,'还没有已完成的步骤。');
     for(const item of result.steps) {
@@ -32,7 +52,7 @@ window.KurisuAgent = (() => {
     }
   }
   function describeJob(row){
-    return [labels[row.kind],row.label,'版本 '+row.version,row.schedule,
+    return [row.kind==='workflow'?'多步委托':labels[row.kind],row.label,'版本 '+row.version,row.schedule,
       row.state==='queued'?'下次运行 '+stamp(row.next_at):'',row.error].filter(Boolean).join(' · ');
   }
   async function render(root,data,route,token){
@@ -125,6 +145,7 @@ window.KurisuAgent = (() => {
       const buttons={awaiting:['approve','edit','cancel'],queued:['pause','edit','cancel'],running:['pause','edit','cancel'],
         paused:['resume','edit','cancel'],failed:['retry','edit','cancel']};
       for (const action of buttons[job.state]||[]){
+        if(job.kind==='workflow'&&action==='edit')continue;
         row.actions.append(U.button(actions[action],async()=>{
           const fresh=action==='edit'?await api('jobs/'+job.id):job;
           if(live())await change(fresh,action);

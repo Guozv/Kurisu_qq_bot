@@ -226,10 +226,21 @@ _CREDIT_ROW = re.compile(
 )
 
 
+_TERM_HEADER = re.compile(
+    r"(?m)^[ \t]*序号[ \t]+课程名称[ \t]+课程代码[ \t]+课程性质[ \t]+学分[ \t]+学时[ \t]*$"
+)
+_TERM_TOTAL = re.compile(
+    r"(?m)^(必修要求合计|选修要求建议|总计)[ \t]+"
+    r"((?:0|[1-9][0-9]?)(?:\.[0-9])?)[ \t]+"
+    r"([1-9][0-9]{0,2})\+([1-9][0-9]?)W[ \t]*$"
+)
+
+
 def _evidence_text(body, settings, limit):
     plain = clean(body, settings, limit=limit)
     header = _CREDIT_HEADER.search(body)
-    if not plain or not header:
+    semester = _TERM_HEADER.search(body)
+    if not plain or not (header or semester):
         return plain
 
     def label(match):
@@ -241,8 +252,14 @@ def _evidence_text(body, settings, limit):
 
     # Keep the original privacy gate and avoid clipping a numeric cell when
     # adding labels to a full-size excerpt. Never relabel text above the header.
-    end = header.end()
-    expanded = body[:end] + _CREDIT_ROW.sub(label, body[end:])
+    expanded = body
+    if header:
+        end = header.end()
+        expanded = body[:end] + _CREDIT_ROW.sub(label, body[end:])
+    if semester:
+        # Mixed hours + weeks is a distinct format, with no percentage column.
+        end = _TERM_HEADER.search(expanded).end()
+        expanded = expanded[:end] + _TERM_TOTAL.sub(r"\1 \2 学分 | 学时 \3+\4W", expanded[end:])
     return clean(expanded, settings, limit=limit + min(1000, len(expanded) - len(body)))
 
 

@@ -333,3 +333,13 @@ def test_credit_table_requires_explicit_units_and_only_recognizes_credit_rows(en
     assert "27 学分" not in da._evidence_text("必修 27 550 15.88\n" + header, env.s, 480)
     full = header + "必修 27 550 15.88\n" + "课" * 420 + "\n合计 170 2720 100"
     assert "合计 170 学分" in da._evidence_text(full, env.s, 480)
+
+
+def test_semester_hours_and_weeks_are_not_contacts_or_percentage_cells(env):
+    rows = "选修要求建议 10.5 140+2W\n总计 19.5 240+10W\n咨询电话 138 0013 8000"
+    table = "序号 课程名称 课程代码 课程性质 学分 学时\n" + rows
+    result = da._evidence_text(table, env.s, 480)
+    assert "10.5 学分 | 学时 140+2W" in result
+    assert "19.5 学分 | 学时 240+10W" in result
+    assert "%" not in result and "0013" not in result
+    assert "10.5 学分" not in da._evidence_text(rows, env.s, 480)

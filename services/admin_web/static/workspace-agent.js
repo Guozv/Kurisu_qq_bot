@@ -3,8 +3,8 @@ window.KurisuAgent = (() => {
   const U=window.KurisuUI, stamp=U.stamp;
   const labels={research:'深度研究',read:'网页与 PDF',watch:'变化监控',github:'GitHub 项目',schedule:'定时研究'};
   const links={home:'今日概览',jobs:'任务中心',pending:'待我确认',monitor:'定时与监控',reports:'研究报告',usage:'模型用量',perf:'性能分析',tools:'工具与权限'};
-  const sourceLabels={direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
-  const stages={turn:'收信至处理结束',send:'QQ 投递',judge:'接话判断',gpt:'GPT',gpt_attempt:'GPT 请求次数',
+  const sourceLabels={private:'主人私聊',direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
+  const stages={turn:'收信至处理结束',send:'QQ 投递',judge:'接话判断',gpt:'GPT 传输尝试',gpt_call:'GPT 模型调用',gpt_attempt:'GPT 请求预留',
     deepseek:'DeepSeek',qwen:'Qwen',prepare:'准备上下文',query:'候选读取与脱敏',encode:'向量编码',rank:'结果排序',recall:'记忆召回',
     connect_retry:'握手重连',planner:'GPT 规划',tool:'工具执行',fetch:'获取原文',queue:'会话排队',event_loop:'事件循环延迟（每 15 秒取峰值）',sqlite_wait:'数据库写锁',sqlite_tx:'写事务',route:'路由',memory:'记忆处理'};
   const actions={approve:'确认启动',pause:'暂停',resume:'恢复',cancel:'取消任务',retry:'重新执行',edit:'补充要求'};
@@ -19,7 +19,27 @@ window.KurisuAgent = (() => {
   }
   const link=(name,key)=>U.link(name,'#global/agent/'+key);
   const outcomes={ok:'符合要求',incomplete:'有遗漏',wrong_scope:'选错资料',incorrect:'结论错误',delivery:'投递问题',undo:'撤销评价'};
-  const delivery={pending:'等待投递',sending:'投递中',sent:'QQ 已确认',uncertain:'请核对 QQ',failed:'投递失败',cancelled:'投递已取消',expired:'已过期'};
+  const delivery={none:'未投递',pending:'等待投递',sending:'投递中',sent:'QQ 已确认',uncertain:'请核对 QQ',failed:'投递失败',cancelled:'投递已取消',expired:'已过期'};
+  const failures={connect:'网络连接中断',rate_limit:'暂时限流',auth:'授权不可用',quota:'额度不足',
+    certificate:'证书校验失败',provider:'服务暂不可用',timeout:'响应超时，结果待核实',unknown:'响应中断，结果待核实'};
+  function connectionHealth(parent,health){
+    if(!health)return;
+    const grid=node('div',undefined,'agent-grid');
+    parent.append(node('h3','GPT 连接健康'));
+    txt(parent,'按独立请求的最终结果统计。握手重试单独计数，不重复算作请求失败。');
+    tile(grid,'请求成功率',health.success_rate==null?'—':health.success_rate+'%');
+    tile(grid,'成功 / 总请求',health.successes+' / '+health.requests);
+    tile(grid,'握手重试',health.connect_retries+' 次');
+    tile(grid,'首包 P95',health.first_ms_p95==null?'—':health.first_ms_p95+' ms');
+    parent.append(grid);
+    if(health.latest_error){
+      txt(parent,'最近一次异常 · '+(failures[health.latest_error]||'待核实')+' · '+stamp(health.latest_error_at));
+    }
+    for(const entry of health.by_source){
+      parent.append(U.row(sourceLabels[entry.source]||'其他来源','请求 '+entry.requests+' 次 · 成功 '+entry.successes+' 次 · 失败 '+entry.failures+' 次').element);
+    }
+    parent.append(node('h3','各环节计时'));
+  }
   function feedback(d,kind,ref){
     const area=U.card('这次执行符合要求吗？','只记录评价类别，不保存问题和文件正文。');
     const choices=group();
@@ -69,7 +89,20 @@ window.KurisuAgent = (() => {
       txt(summary,'授权工具 · '+plan.tools.join('、'));
       txt(summary,'验收要求 · '+plan.checks.join('、'));
       txt(summary,'GPT 请求预算 · 每轮 '+plan.budget+' 次，含重试');
+      txt(summary,'本轮剩余 '+Math.max(0,plan.budget-result.requests)+' 次，恢复执行沿用已用额度。');
       d.body.append(summary);
+      if(plan.reading){
+        const sources=U.card('关联资料');
+        for(const name of plan.reading.files)txt(sources,name);
+        const receipt=plan.reading.delivery;
+        for(const [part,title] of [['progress','阶段性通知'],['final','最终结果']]){
+          const state=receipt[part],row=U.row(title);
+          row.actions.append(U.badge(delivery[state]||'待核对',state==='sent',['uncertain','failed'].includes(state)));
+          sources.append(row.element);
+        }
+        if(Object.values(receipt).includes('uncertain'))txt(sources,'QQ 回执尚未确认。请到私聊核对，系统不会自动补发。');
+        d.body.append(sources);
+      }
       const states={done:'已完成',unavailable:'未取得有效结果',running:'执行中',stopped:'已停止',failed:'失败'};
       for(const s of plan.steps){
         d.body.append(U.row(s.name,(states[s.status]||'待核对')+' · '+(s.ms/1000).toFixed(2)+' 秒').element);
@@ -98,8 +131,9 @@ window.KurisuAgent = (() => {
     }
   }
   function describeJob(row){
-    return [row.kind==='workflow'?'多步委托':labels[row.kind],row.label,'版本 '+row.version,row.schedule,
-      row.state==='queued'?'下次运行 '+stamp(row.next_at):'',row.error].filter(Boolean).join(' · ');
+    const stage=row.recovery?(row.state==='paused'?'已暂停，等待手动恢复':'等待自动恢复'):row.label;
+    return [row.kind==='workflow'?'多步委托':labels[row.kind],stage,'版本 '+row.version,row.schedule,
+      row.state==='queued'?(row.recovery?'下次尝试 ':'下次运行 ')+stamp(row.next_at):'',row.error].filter(Boolean).join(' · ');
   }
   async function render(root,data,route,token){
     const page=Object.hasOwn(links,route.page)?route.page:'home';
@@ -112,7 +146,7 @@ window.KurisuAgent = (() => {
     }
     const content=node('section',undefined,'agent-section');
     root.replaceChildren(menu,content);
-    let seq=0,offset=0,days=7;
+    let seq=0,offset=0,days=7,recovering=false;
     const live=()=>U.live(token);
     function dialogButton(d,name,run){
       const b=U.button(name,async()=>{
@@ -173,21 +207,27 @@ window.KurisuAgent = (() => {
       }
       if (action==='cancel'&&!confirm('取消任务「'+job.title+'」并停止待发送的结果？'))return;
       if (action==='approve'&&!confirm('按以下规则执行？\n'+job.title+'\n'+job.schedule))return;
-      const result=await api('jobs/'+job.id,{action,version:job.version});
+      const patch={action,version:job.version};
+      if(['resume','retry'].includes(action)&&['uncertain','interrupted'].includes(job.recovery)){
+        if(!confirm('上一次 GPT 请求可能已经完成。请先核对任务步骤。确认从中断处继续并允许再次请求 GPT？'))return;
+        patch.confirmed_unknown=true;
+      }
+      const result=await api('jobs/'+job.id,patch);
       if(live()){U.notice(result.receipt);await refresh();}
+    }
+    async function showSteps(id){
+      const item=await api('jobs/'+id);
+      if(!live())return;
+      const d=U.dialog(item.title);
+      txt(d.body,describeJob(item));
+      txt(d.body,'当前轮耗时 '+Math.floor(item.work)+' 秒 · 工具 '+item.tools+' 次 · 重试 '+item.attempts+' 次');
+      txt(d.body,'最近执行轮 GPT 请求 '+item.requests+' 次（含重试）');
+      steps(d,item);
     }
     function jobView(parent,job){
       const row=U.row(job.title,describeJob(job));
       txt(row.main,'#'+job.id+' · 更新于 '+stamp(job.updated));
-      row.actions.append(U.button('查看步骤',async()=>{
-        const item=await api('jobs/'+job.id);
-        if(!live())return;
-        const d=U.dialog(item.title);
-        txt(d.body,describeJob(item));
-        txt(d.body,'当前轮耗时 '+Math.floor(item.work)+' 秒 · 工具 '+item.tools+' 次 · 重试 '+item.attempts+' 次');
-        txt(d.body,'最近执行轮 GPT 请求 '+item.requests+' 次（含重试）');
-        steps(d,item);
-      }));
+      row.actions.append(U.button('查看步骤',()=>showSteps(job.id)));
       const buttons={awaiting:['approve','edit','cancel'],queued:['pause','edit','cancel'],running:['pause','edit','cancel'],
         paused:['resume','edit','cancel'],failed:['retry','edit','cancel']};
       for (const action of buttons[job.state]||[]){
@@ -262,6 +302,52 @@ window.KurisuAgent = (() => {
         box.append(row.element);
       }
     }
+    function taskControls(info,enabled){
+      const cfg=info.settings,task=info.continuation;
+      const panel=U.card('私聊任务与连接');
+      const states={waiting:'等待补充',processing:'正在核对资料',ambiguous:'请选择补充资料',submitted:'已关联任务'};
+      if(states[task.state]){
+        const detail=task.job?'任务 #'+task.job:'自动接续至 '+stamp(task.until)+'（北京时间）';
+        const row=U.row(states[task.state]+' · '+task.expected,detail);
+        const decide=async(action,id)=>{
+          if(action==='dismiss'&&!confirm('放弃本次资料接续？已上传的文件会保留。'))return;
+          await api('continuation',{token:task.token,action,id});
+          if(live())await refresh();
+        };
+        if(task.state==='ambiguous'){
+          for(const id of task.candidates){
+            row.actions.append(U.button('使用文件 #'+id,()=>decide('choose',id),{disabled:!enabled}));
+          }
+        }else if(task.candidates.length&&!task.job){
+          txt(row.main,'候选文件 · '+task.candidates.map(id=>'#'+id).join('、'));
+        }
+        if(task.job)row.actions.append(U.button('查看关联任务',()=>showSteps(task.job)));
+        else{
+          row.actions.append(U.link('核对文件','#global/documents'),U.button('放弃接续',()=>decide('dismiss')));
+          if(task.state==='waiting')txt(row.main,'请在 QQ 私聊发送资料。收到唯一匹配的文件后会继续处理。');
+        }
+        panel.append(row.element);
+      }
+      const grid=node('div',undefined,'agent-switches');
+      const configured=info.proxy_configured;
+      const backupHint=!configured?'服务端尚未配置备用出口。':!cfg.connection?'需先开启 GPT 连接保护。':'只在直连建连失败时尝试可信备用出口。';
+      for(const [key,title,hint] of [
+        ['continuation','自动接续资料','主动索要资料后，在同一话题内等待匹配文件，最长 2 小时。'],
+        ['recovery','断网后自动恢复','仅在确认请求未提交等可安全重试的情况下继续。'],
+        ['connection','GPT 连接保护','私聊建连失败时短暂重试。关闭后同时停用备用出口。'],
+        ['backup','备用出口',backupHint]
+      ]){
+        const toggle=U.toggle(title,cfg[key],async value=>{
+          if(key==='continuation'&&!value&&!confirm('关闭自动接续并清除等待补充的任务关联？已上传的文件会保留。'))return;
+          await api('reliability',{key,value,revision:cfg.revision});
+          if(live())await refresh();
+        },hint);
+        if(key==='backup'&&!cfg.backup&&(!configured||!cfg.connection))toggle.querySelector('button').disabled=true;
+        grid.append(toggle);
+      }
+      panel.append(grid);
+      return panel;
+    }
     function metrics(info){
       const top=U.card(page==='usage'?'后台 GPT 用量':'性能分析','样本以北京时间汇总。仅统计机器人实际观测到的请求与计时。');
       const range=group();
@@ -292,6 +378,7 @@ window.KurisuAgent = (() => {
         }));
       }else{
         const rt=info.runtime;
+        connectionHealth(top,info.gpt_health);
         txt(top,'运行模式 '+(rt.engine||'Python')+' · CPU '+(rt.cpu??'—')+'% · 常驻内存 '+(rt.rss??'—')+' MiB');
         top.append(U.link('群聊记忆与分流数据','#global/runtime'));
       }
@@ -313,7 +400,10 @@ window.KurisuAgent = (() => {
         if(!live()||seq!==generation)return;
         content.replaceChildren();metrics(stats);return;
       }
-      const result=await api('overview?view='+page+'&offset='+offset);
+      const [result,reliability]=await Promise.all([
+        api('overview?view='+(recovering?'recovery':page)+'&offset='+offset),
+        page==='jobs'?api('reliability'):null
+      ]);
       if(!live()||seq!==generation)return;
       content.replaceChildren();
       const intro=U.card(links[page],page==='home'?'私人任务、报告及待确认事项，仅主人可见。':'');
@@ -329,6 +419,12 @@ window.KurisuAgent = (() => {
         const shortcuts=group();
         for (const [id,label] of [['projects','项目工作区'],['reminders','日程与 DDL'],['briefing','通知与早晚报'],['quality','质量与反馈'],['mail','邮件中心'],['private-memory','项目与私人记忆'],['documents','私人知识库'],['reasoning','模型与推理']])shortcuts.append(U.link(label,'#global/'+id));
         intro.append(shortcuts);
+      }
+      if(reliability){
+        toolbar.append(U.button(recovering?'查看全部任务':'待恢复 · '+reliability.recovering,async()=>{
+          recovering=!recovering;offset=0;await refresh();
+        },{primary:recovering}),link('GPT 连接健康','perf'));
+        content.append(taskControls(reliability,result.enabled));
       }
       if(page==='pending')toolbar.append(U.link('邮件提醒草稿 · '+result.drafts,'#global/mail'));
       intro.append(toolbar);content.append(intro);
@@ -346,7 +442,7 @@ window.KurisuAgent = (() => {
       if(page==='jobs')pdfHistory(content,result.exports);
       if(page==='reports')reports(intro,result.reports);
       else{
-        if(!result.items.length)U.empty(intro,page==='pending'?'暂无待确认的个人任务。':'还没有任务。');
+        if(!result.items.length)U.empty(intro,recovering?'没有等待恢复的任务。':page==='pending'?'暂无待确认的个人任务。':'还没有任务。');
         for(const job of result.items)jobView(intro,job);
       }
       const more=page==='reports'?result.more_reports:result.more;

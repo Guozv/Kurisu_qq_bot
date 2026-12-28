@@ -8,10 +8,29 @@ from datetime import datetime
 from fastapi import Depends, HTTPException
 from packages.core.agent_metrics import Metrics, ZONE
 from packages.core.agent_store import JobStore, LABELS, describe, reason_text
-from packages.core import execution_audit
+from packages.core import execution_audit, file_continuation, private_reliability
+from packages.core.profile_memory import ProfileError
 from packages.core.private_hybrid import configured, private_scope, batch_stats
 from packages.core.private_memory import PrivateMemory
 from packages.core.personal_delivery import delivery_token, route
+
+
+# Keep connection diagnostics separate from stopped jobs that need different inputs.
+_REASONS = (
+    "connect",
+    "rate_limit",
+    "auth",
+    "quota",
+    "certificate",
+    "uncertain",
+    "interrupted",
+    "gpt_offline",
+)
+_RECOVERY = (
+    " AND kind='workflow' AND state IN ('paused','queued') AND reason IN ("
+    + ",".join("?" for _ in _REASONS)
+    + ")"
+)
 
 
 def install(app, settings, db, authenticated):
@@ -31,6 +50,72 @@ def install(app, settings, db, authenticated):
 
     auth = [Depends(authenticated), Depends(require)]
 
+    @app.get(base + "/reliability", dependencies=auth)
+    def reliability():
+        with closing(db.connect()) as c:
+            c.execute("BEGIN")
+            cfg = private_reliability.policy(c, settings)
+            configured_proxy = private_reliability.proxy(settings, {"connection": True, "backup": True})
+            pending = file_continuation.status(c, settings)
+            recovering = c.execute(
+                "SELECT count(*) FROM agent_jobs WHERE bot=? AND owner=?" + _RECOVERY,
+                (*store.scope, *_REASONS),
+            ).fetchone()[0]
+            # No proxy URLs, raw prompts, file contents or grant objects leave this endpoint.
+            return dict(
+                settings={key: cfg[key] for key in (*private_reliability.DEFAULTS, "revision")},
+                proxy_configured=bool(configured_proxy),
+                recovering=recovering,
+                continuation={
+                    k: pending[k]
+                    for k in ("state", "expected", "until", "job", "candidates", "token")
+                    if k in pending
+                },
+            )
+
+    @app.post(base + "/reliability", dependencies=auth)
+    def change_reliability(body: dict):
+        if set(body) != {"key", "value", "revision"}:
+            raise HTTPException(422, "请一次修改一项设置。")
+        try:
+            with db.transaction() as c:
+                if not route(c, settings):
+                    raise HTTPException(403, "主人账号已变更。")
+                private_reliability.change(c, settings, body["key"], body["value"], body["revision"])
+            return {"ok": True}
+        except ProfileError as e:
+            raise HTTPException(e.status, str(e)) from None
+
+    @app.post(base + "/continuation", dependencies=auth)
+    def choose_document(body: dict):
+        token = body.get("token")
+        choose = body.get("action") == "choose"
+        if (
+            not isinstance(token, str)
+            or not re.fullmatch("[0-9a-f]{24}", token)
+            or (
+                choose
+                and (
+                    set(body) != {"action", "token", "id"}
+                    or type(body["id"]) is not int
+                    or not 0 < body["id"] < 2**63
+                )
+            )
+            or (not choose and (set(body) != {"action", "token"} or body["action"] != "dismiss"))
+        ):
+            raise HTTPException(422, "请从当前候选资料中选择。")
+        try:
+            with db.transaction() as c:
+                if not route(c, settings):
+                    raise HTTPException(403, "主人账号已变更。")
+                if choose:
+                    file_continuation.choose(c, settings, token, body["id"])
+                else:
+                    file_continuation.dismiss(c, settings, token)
+            return {"ok": True}
+        except ProfileError as e:
+            raise HTTPException(e.status, str(e)) from None
+
     def public(job):
         job = dict(job)
         spec = json.loads(job["spec"])
@@ -39,6 +124,15 @@ def install(app, settings, db, authenticated):
         job["error"] = reason_text(job["reason"]) if job["reason"] else ""
         job["work"] = job["elapsed"] + (
             max(0, time.time() - job["started"]) if job["state"] == "running" else 0
+        )
+        job["recovery"] = (
+            job["reason"]
+            if (
+                job["kind"] == "workflow"
+                and job["state"] in ("paused", "queued")
+                and job["reason"] in _REASONS
+            )
+            else ""
         )
         return {
             k: job[k]
@@ -59,6 +153,7 @@ def install(app, settings, db, authenticated):
                 "tools",
                 "attempts",
                 "error",
+                "recovery",
             )
         }
 
@@ -98,6 +193,7 @@ def install(app, settings, db, authenticated):
             where = {
                 "monitor": " AND kind IN ('schedule','github','watch')",
                 "pending": " AND state='awaiting'",
+                "recovery": _RECOVERY,
             }.get(view, "")
             jobs = [
                 public(row)
@@ -105,7 +201,7 @@ def install(app, settings, db, authenticated):
                     "SELECT * FROM agent_jobs WHERE bot=? AND owner=?"
                     + where
                     + " ORDER BY updated DESC,id LIMIT 21 OFFSET ?",
-                    (*store.scope, offset),
+                    (*store.scope, *(_REASONS if view == "recovery" else ()), offset),
                 )
             ]
             reports = [
@@ -204,6 +300,25 @@ def install(app, settings, db, authenticated):
         if not isinstance(body.get("action"), str):
             raise HTTPException(422, "请指定操作。")
         try:
+            if body["action"] in ("resume", "retry"):
+                with closing(db.connect()) as c:
+                    job = store._job(c, task)
+                    if (
+                        job["kind"] == "workflow"
+                        and c.execute(
+                            """SELECT 1 FROM personal_packages p JOIN outbox o ON o.body=p.token
+                           WHERE p.bot=? AND p.owner=? AND p.source=? AND p.kind='workflow'
+                           AND o.status IN ('sending','uncertain','sent','pending') LIMIT 1""",
+                            (*store.scope, task),
+                        ).fetchone()
+                    ):
+                        raise HTTPException(409, "最终结果已有投递记录，请在 QQ 核对。")
+                    if (
+                        job["kind"] == "workflow"
+                        and job["reason"] in ("uncertain", "interrupted")
+                        and body.get("confirmed_unknown") is not True
+                    ):
+                        raise HTTPException(409, "GPT 请求结果未知，请先核对并确认继续。")
             return {
                 "receipt": store.control(
                     task, body["action"], body.get("version"), changes=body.get("changes")

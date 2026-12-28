@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS private_documents(
  progress INTEGER NOT NULL DEFAULT 0, info TEXT NOT NULL DEFAULT '', lease TEXT DEFAULT '',
  until_at REAL DEFAULT 0, reply TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS doc_scope ON private_documents(scope, project, expires);
+CREATE TABLE IF NOT EXISTS private_outlines(
+ doc INTEGER PRIMARY KEY REFERENCES private_documents(id) ON DELETE CASCADE,
+ version INTEGER NOT NULL, outline TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS invalidate_outline AFTER UPDATE OF version ON private_documents
+ WHEN OLD.version!=NEW.version BEGIN DELETE FROM private_outlines WHERE doc=OLD.id; END;
 CREATE TABLE IF NOT EXISTS private_imports(
  scope TEXT NOT NULL, source TEXT NOT NULL, doc INTEGER, PRIMARY KEY(scope,source));
 CREATE TABLE IF NOT EXISTS private_passages(
@@ -369,8 +374,10 @@ class Library:
                 except ExtractionError as e:
                     error = str(e)
                 await asyncio.to_thread(self._finish, item, lease, result, error)
+            from packages.core.document_agent import index_next
+            indexed = await index_next(self)
             saved = await self.embed()
-            return bool(task or saved)
+            return bool(task or saved or indexed)
         except ProfileError:
             return False
 

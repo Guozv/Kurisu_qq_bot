@@ -9,6 +9,7 @@ from urllib.parse import quote
 from fastapi import Depends, HTTPException
 from fastapi.responses import Response
 
+from packages.core import agent_mode, pdf_delivery
 from packages.core import owner_tools as tools
 from packages.core.private_hybrid import configured, private_scope
 from packages.core.private_memory import PrivateMemory
@@ -50,7 +51,10 @@ def install(app, settings, db, authenticated, origin):
                 (scope, time.time()),
             ):
                 if valid(c, row):
-                    files.append({k: row[k] for k in ("id", "name", "created", "expires", "bytes")})
+                    item = {k: row[k] for k in ("id", "name", "created", "expires", "bytes")}
+                    if pdf := pdf_delivery.status(c, row["id"]):
+                        item["delivery"] = pdf
+                    files.append(item)
             items = [
                 dict(
                     key=k,
@@ -65,12 +69,29 @@ def install(app, settings, db, authenticated, origin):
                 for k, meta in tools.TOOLS.items()
             ]
             return dict(
+                execution=agent_mode.current(c, settings),
                 tools=items,
                 revision=prefs["revision"],
                 files=files,
                 health=metrics if tools._enabled(c, settings, "health") else {},
                 sandbox=(settings.data_dir / "agent-sandbox" / tools.sandbox_host.SOCKET).is_socket(),
             )
+
+    @app.post(base + "/execution", dependencies=auth)
+    def execution(body: dict):
+        if (
+            set(body) != {"enabled", "revision"}
+            or type(body["enabled"]) is not bool
+            or type(body["revision"]) is not int
+        ):
+            raise HTTPException(422, "执行模式无效。")
+        with db.transaction() as c:
+            require(c)
+            cfg = agent_mode.current(c, settings)
+            if cfg["revision"] != body["revision"]:
+                raise HTTPException(409, "执行模式已有更新，请刷新。")
+            put(c, agent_mode.NS, scope, dict(enabled=body["enabled"], revision=cfg["revision"] + 1))
+        return {"ok": True}
 
     @app.post(base, dependencies=auth)
     def toggle(body: dict):
@@ -99,11 +120,21 @@ def install(app, settings, db, authenticated, origin):
                 "SELECT id,name,docs,body FROM owner_artifacts WHERE scope=? AND id=? AND expires>?",
                 (scope, identifier, time.time()),
             ).fetchone()
-            if not row or not valid(c, row) or not tools.sandbox_host.ALLOWED_OUTPUT.fullmatch(row["name"]):
+            pdf = bool(
+                row
+                and row["name"].endswith(".pdf")
+                and row["body"].startswith(b"%PDF-")
+                and pdf_delivery.status(c, identifier)
+            )
+            if (
+                not row
+                or not valid(c, row)
+                or not (pdf or tools.sandbox_host.ALLOWED_OUTPUT.fullmatch(row["name"]))
+            ):
                 raise HTTPException(404, "附件已过期或不可用。")
             return Response(
                 row["body"],
-                media_type="application/octet-stream",
+                media_type="application/pdf" if pdf else "application/octet-stream",
                 headers={
                     "Content-Disposition": "attachment; filename*=UTF-8''" + quote(row["name"], safe=""),
                     "X-Content-Type-Options": "nosniff",

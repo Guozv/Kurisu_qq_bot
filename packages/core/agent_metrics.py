@@ -112,7 +112,16 @@ def today():
     return datetime.now(ZONE).date().isoformat()
 
 
+# Per-interactive document turn. Count provider retries as well as model tool rounds.
+DOCUMENT_ATTEMPTS = ContextVar("document_attempts", default=None)
+
+
 async def before_gpt():
+    counter = DOCUMENT_ATTEMPTS.get()
+    if counter is not None:
+        if counter[0] >= counter[1]:
+            raise RunLimitExceeded("文件任务已达到请求次数上限。")
+        counter[0] += 1
     guard = GUARD.get()
     if guard and not guard():
         from packages.core.agent_store import Stale

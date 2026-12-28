@@ -217,10 +217,10 @@ def lookup(c, settings, row):
         len(key) != 3
         or key[0] != "personal"
         or row["body"] != key[1]
-        or key[2] not in ("brief", "detail", "fallback")
+        or key[2] not in ("brief", "detail", "fallback", "artifact")
     ):
         return None
-    if row["message_format"] != ("forward" if key[2] == "detail" else "text"):
+    if row["message_format"] != ("forward" if key[2] == "detail" else "file" if key[2] == "artifact" else "text"):
         return None
     pkg = c.execute(
         "SELECT * FROM personal_packages WHERE token=? AND bot=? AND owner=?",
@@ -229,6 +229,11 @@ def lookup(c, settings, row):
     if not pkg or not route(c, settings) or pkg["expires"] <= time.time():
         return None
     receipts = {r[0] for r in c.execute("SELECT part FROM personal_receipts WHERE token=?", (key[1],))}
+    if key[2] == "artifact":
+        from packages.core import pdf_delivery
+        if pkg["kind"] != "pdf" or receipts or not pdf_delivery.lookup(c, settings, pkg):
+            return None
+        return dict(pkg)
     if (
         key[2] in receipts
         or (key[2] != "brief" and "brief" not in receipts)
@@ -310,6 +315,11 @@ async def transmit(settings, db, client, row):
         title, brief, detail, link = pkg["title"], pkg["brief"], pkg["detail"], pkg["link"]
         part = row["dedupe_key"].rsplit(":", 1)[-1]
         images = []
+        if part == "artifact":
+            from packages.core import pdf_delivery
+            artifact = pdf_delivery.lookup(c, settings, pkg, body=True)
+            if not artifact:
+                return None
         if part == "detail":
             pieces = nodes(detail)
             ids = json.loads(pkg["assets"])
@@ -325,6 +335,8 @@ async def transmit(settings, db, client, row):
                     images.append(base64.b64encode(blob[0]).decode("ascii"))
             else:
                 raise SendRejected("Forward too large")
+    if part == "artifact":
+        return await client.send_owner_pdf(artifact["name"], artifact["body"])
     if part == "detail":
         if not pieces and not images:
             return None

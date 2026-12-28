@@ -294,6 +294,23 @@ class NapCatClient:
         return await self._media_call(action, {destination: group_id,
                                     "messages": [*nodes[:-1], *image_nodes, nodes[-1]]}, timeout=90)
 
+    async def send_owner_pdf(self, name, content):
+        """The caller revalidates the source and active owner just before delivery."""
+        from packages.core.pdf_delivery import name_for_export
+        target = self.settings.owner_qq
+        if (not self.settings.bot_qq or not target or target == self.settings.bot_qq
+                or not isinstance(content, bytes) or not content.startswith(b"%PDF-")
+                or len(content) > 20 * 1024**2):
+            raise SendRejected("Invalid private PDF")
+        params = {"user_id": target, "name": name_for_export(name), "file": _inline(content), "upload_file": True}
+        if _json_bytes(params) > _NERONET_JSON_BUDGET:
+            raise SendRejected("Private PDF exceeds upload budget")
+        reply = await self._media_call("upload_private_file", params, timeout=90, receipt_field="file_id")
+        receipt = str(reply["file_id"]).strip()
+        if not receipt or receipt in ("0", "-1"):
+            raise SendUncertain("Invalid file receipt")
+        return hashlib.sha256(receipt.encode()).hexdigest()
+
     async def send_media(self, kind, target_id, url, name, *, as_file=False, provider="bili", before_send=None,
                          expected_size=None, expected_sha256=None, check_staging=None):
         if provider == "bili":

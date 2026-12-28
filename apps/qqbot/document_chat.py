@@ -10,6 +10,7 @@ from urllib.parse import unquote
 
 import httpx
 
+from packages.core import agent_mode, document_agent
 from packages.core.agent_metrics import GUARD
 from packages.core.chat import ConversationScope
 from packages.core.document_text import MAX_SIZE
@@ -178,7 +179,7 @@ async def _answer(router, req, library, hits):
         cfg = options(c, s)
     # Optional notes use only the already selected redacted fragments. The
     # answer still has to cite the original passages, not a generated note.
-    if not gpt or (cfg["private_qwen"] and cfg["qwen_file"]):
+    if not agent_mode.enabled(s, library.db) and (not gpt or (cfg["private_qwen"] and cfg["qwen_file"])):
         try:
             raw = await library.memory.aux.complete(
                 "file", _INSTRUCTION, body, max_tokens=750, allowed=current
@@ -225,6 +226,11 @@ async def answer(router, req):
     file = bool(req.document_files)
     intent = _IMPORT.fullmatch(text)
     save = bool(intent and not re.search(r"不[要用]|先别|可否|能否|示例|如果|如何|怎么|吗$|吧$|提醒我", text))
+    if not file and (req.reply_message_id or EXPLICIT.search(text)):
+        from packages.core.ddl_tool import authorize_ddl_request
+
+        if authorize_ddl_request(text).actions:
+            return None
     if not file and _ARCHIVE.search(text) and not save:
         return "未修改保存方式。需要长期保留时，请明确发送「文件 #编号 收进项目 项目名」。"
     relevant = bool(_LOCAL.search(text) or EXPLICIT.search(text) or save)
@@ -274,6 +280,8 @@ async def answer(router, req):
             lifetime = "已长期保留" if not item["expires"] else "临时保留 24 小时"
             return f"文件 #{item['id']} {item['name']} 已收到，{lifetime}。解析后可直接引用原消息提问。"
         docs = library.resolve(req)
+        if not docs and req.reply_message_id and (relevant or document_agent.wants_export(text)):
+            return "引用的原件已过期、删除或不在可用范围，请核对文件编号。"
         if not docs and not relevant:
             return None
         if text in ("知识库", "我的文件", "文件列表", "私人知识库"):
@@ -292,6 +300,8 @@ async def answer(router, req):
                 return "没有可用的最近文件。"
             if listing["total"] != 1:
                 return "请引用目标消息或附上文件 #编号，避免选错。"
+        if not docs and document_agent.wants_export(text) and relevant:
+            return "请引用要提取的原消息或指定文件编号。"
         if save:
             if len(docs) != 1:
                 return "请指定一个文件。"
@@ -300,6 +310,13 @@ async def answer(router, req):
             return f"文件 #{item['id']} 已长期保存。"
         if any(d["status"] != "ready" for d in docs):
             return "文件正在解析或解析失败，请到管理页查看状态。"
+        if docs and agent_mode.enabled(router.settings, library.db):
+            export = document_agent.wants_export(text)
+            if export and len(docs) != 1:
+                return "请一次指定一份要提取的原文件。"
+            if len(docs) == 1 and (export or docs[0]["name"].lower().endswith(".pdf")):
+                _context(req, library, docs)
+                return await document_agent.run(router, req, library, docs[0])
         hits = await library.search(text, project, docs)
         return await _answer(router, req, library, hits)
     except TimeoutError:

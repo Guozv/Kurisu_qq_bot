@@ -13,6 +13,10 @@ window.KurisuOwnerTools=(()=>{
       if(!live()||seq!==generation)return;
       const switches=U.card('工具与权限','仅主人私聊可用。外部查询只使用当前明确指定的公开目标。');
       switches.append(U.button('刷新工具状态',refresh));
+      if(info.execution)switches.append(U.toggle('GPT 规划与多步执行',info.execution.enabled,async enabled=>{
+        await api('/execution',{enabled,revision:info.execution.revision});
+        await refresh();
+      },'仅影响主人私聊。关闭后恢复原有问答路径，正在执行的新版操作将停止。'));
       for(const tool of info.tools) {
         const active=tool.enabled&&!tool.available?' · 依赖功能已停用':'';
         const control=U.toggle(tool.label,tool.enabled,async value=>{
@@ -23,10 +27,14 @@ window.KurisuOwnerTools=(()=>{
         switches.append(control);
       }
       switches.append(U.node('p','断网 Python 计算 · '+(info.sandbox?'已检测到本地套接字':'尚未连接')+'。单次最多 60 秒，输入不超过 20 MiB。','muted'));
-      const outputs=U.card('计算结果','附件最多保留 24 小时，源文件过期或删除后不可下载。');
+      const outputs=U.card('计算结果','PDF 摘选与沙箱结果最多保留 24 小时。源文件过期或删除后不可下载，已投递到 QQ 的副本由你保管。');
       if(!info.files.length)U.empty(outputs,'暂时没有结果。可以在私聊中说「用 Python 分析文件 #1，画一张柱状图」。');
       for(const file of info.files){
         const row=U.row(file.name,Math.ceil(file.bytes/1024)+' KiB · '+U.stamp(file.expires)+' 到期');
+        if(file.delivery){
+          const labels={pending:'等待投递',sending:'正在发送',sent:'QQ 已确认',uncertain:'回执不明，请核对 QQ',failed:'发送失败，可直接下载',expired:'已到期',cancelled:'已取消'};
+          row.actions.append(U.badge(file.delivery.pages.length+' 页 · '+(labels[file.delivery.status]||'待核对'),file.delivery.status==='sent'));
+        }
         const a=U.button('下载',async()=>{
           const blob=await (await request('/api/workspace/agent/tools/files/'+file.id)).blob();
           if(!live())return;

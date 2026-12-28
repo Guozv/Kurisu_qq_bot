@@ -757,6 +757,17 @@ class PrivateMemory:
     def _valid(self, c, context):
         cfg = self._options(c)
         if context.get("documents"):
+            if "mode_revision" in context:
+                from packages.core.agent_mode import current
+                mode = current(c, self.settings)
+                if mode["revision"] != context["mode_revision"] or not mode["enabled"]:
+                    return False
+            for identifier, version in context.get("owner_facts", ()):
+                if not cfg["memory"] or not c.execute(
+                    "SELECT 1 FROM private_memories WHERE id=? AND scope=? AND version=? AND status='active' AND origin='owner' AND (expires IS NULL OR expires>?)",
+                    (identifier,self.scope,version,self.clock()),
+                ).fetchone():
+                    return False
             return (
                 self.library.check(c, context["documents"])
                 and context.get("scope") == self.scope

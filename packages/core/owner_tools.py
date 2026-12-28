@@ -142,7 +142,8 @@ ERRORS = {
 
 
 def install(db):
-    db.execute_script(SCHEMA)
+    from packages.core import pdf_delivery
+    db.execute_script(SCHEMA + pdf_delivery.SCHEMA)
     with closing(db.connect()) as c:
         if c.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_documents'"

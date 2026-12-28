@@ -336,7 +336,7 @@ class ChatGPTLLMClient:
         if client is not None and client not in self._leases and not client.is_closed:
             try:
                 await client.aclose()
-            except RuntimeError:
+            except (RuntimeError, httpx.HTTPError, OSError):
                 pass
 
     async def _release(self, client):
@@ -505,7 +505,9 @@ class ChatGPTLLMClient:
                 t0 = time.monotonic()
                 stage = "headers"
                 handshake = gpt_recovery.Handshake(connect_deadline) if policy else None
-                fallback_proxy = policy.proxy_url if policy and connect_failures == len(gpt_recovery.BACKOFF) else None
+                fallback_proxy = (
+                    policy.proxy() if policy and connect_failures == len(gpt_recovery.BACKOFF) else None
+                )
                 if handshake and handshake.remaining() <= 0:
                     raise GPTFailure("connect")
                 req_timeout = httpx.Timeout(
@@ -518,7 +520,7 @@ class ChatGPTLLMClient:
                     try:
                         # Bound the whole pre-write window, including DNS, TCP, TLS and backoff.
                         # Disable this timer as soon as the HTTP transport starts writing.
-                        timer = asyncio.timeout(handshake.remaining() if handshake and self.transport is None else None)
+                        timer = asyncio.timeout(handshake.remaining() if handshake else None)
                         if handshake:
                             handshake.timer = timer
                         async with timer, client.stream(
@@ -572,7 +574,7 @@ class ChatGPTLLMClient:
                         else:
                             await self._release(client)
                 except TimeoutError:
-                    if handshake and timer.expired() and not handshake.written:
+                    if handshake and timer.expired() and not handshake.written and self.transport is None:
                         raise GPTFailure("connect") from None
                     raise
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as exc:

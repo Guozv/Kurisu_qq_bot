@@ -348,3 +348,37 @@ async def test_handshake_diagnostic_and_tunnel_connect_not_user_payload(tmp_path
     with metrics.track("direct"), scope("key"):
         assert await client.complete(PROMPT) == "ok"
     assert {"gpt_tls", "gpt_tcp", "gpt_call", "gpt_request"} <= {r["stage"] for r in rows(metrics)}
+
+
+async def test_backup_permission_rechecked_after_backoff(tmp_path, delays, monkeypatch):
+    from unittest.mock import Mock
+
+    def down(request):
+        raise httpx.ConnectError("drop")
+
+    client, _ = _make_gpt_client(tmp_path, down)
+    acquire = Mock(wraps=client._acquire_client)
+    monkeypatch.setattr(client, "_acquire_client", acquire)
+    permission = Mock(return_value="https://trusted.invalid")
+
+    async def revoke(_):
+        permission.return_value = None
+
+    delays.side_effect = revoke
+    with scope("key", proxy_url=permission), pytest.raises(GPTFailure):
+        await client.complete(PROMPT)
+    permission.assert_called_once_with()
+    assert all(c.args[1] is None for c in acquire.call_args_list)
+
+
+async def test_connection_timer_also_bounds_injected_transports(tmp_path, monkeypatch):
+    async def wait(request):
+        await asyncio.sleep(0.2)
+        return _completed_sse("unexpected")
+
+    client, _ = _make_gpt_client(tmp_path, wait)
+    monkeypatch.setattr(gpt_recovery, "CONNECT_WINDOW", 0.01)
+    with scope("key"), pytest.raises(GPTFailure) as err:
+        await client.complete(PROMPT)
+    # Custom transports may not publish write events. No proof of non-submission.
+    assert err.value.uncertain and not err.value.retryable

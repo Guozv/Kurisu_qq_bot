@@ -7,6 +7,7 @@ import math
 import random
 import ssl
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -100,10 +101,16 @@ def request_key(key):
 class Recovery:
     key: str
     enabled: bool
-    proxy_url: str | None = field(repr=False)
+    proxy_url: str | Callable[[], str | None] | None = field(repr=False)
     deferred: bool = False
     failure: GPTFailure | None = None
     closed: bool = False
+
+    def proxy(self):
+        # Re-read the caller's grant only on the last, unsent retry.
+        if not self.enabled or self.closed:
+            return None
+        return self.proxy_url() if callable(self.proxy_url) else self.proxy_url
 
     def defer(self):
         """The same logical task remains in progress and has no final outcome yet."""

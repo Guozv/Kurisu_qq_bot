@@ -199,7 +199,9 @@ class ChatGPTSearch(ResponsesPool):
                     return None, "", "revoked"
                 if ai_egress.route() != route:
                     return None, "", "unavailable"
-                handshake = gpt_recovery.Handshake(connect_deadline, route=route)
+                handshake = gpt_recovery.Handshake(
+                    connect_deadline, route=route, authorize=lambda: allowed() and self.login.current(access.revision),
+                )
                 limits = httpx.Timeout(timeout, connect=min(8, handshake.attempt_budget(attempt)))
                 client, _, ephemeral = await self._acquire_client(limits, None, route)
                 try:

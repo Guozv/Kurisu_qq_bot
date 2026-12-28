@@ -144,7 +144,8 @@ def active():
 class Handshake:
     """Observe HTTP core events; never inspect URLs, headers or stream contents."""
 
-    def __init__(self, deadline, *, route=None):
+    def __init__(self, deadline, *, route=None, authorize=None):
+        self.authorize = authorize
         self.route = route
         self.tunnel = False
         self.deadline = deadline
@@ -166,6 +167,15 @@ class Handshake:
                     from packages.core import ai_egress
                     if ai_egress.route() != self.route:
                         raise GPTFailure("connect")
+                if self.authorize is not None and not self.authorize():
+                    raise GPTFailure("auth")
+                from packages.core.agent_metrics import GUARD
+                from packages.core.reasoning_turn import check_allowed
+                check_allowed()
+                guard = GUARD.get()
+                if guard and not guard():
+                    from packages.core.agent_store import Stale
+                    raise Stale
                 self.sent()
         if phase in ("connect_tcp", "start_tls"):
             if action == "started":

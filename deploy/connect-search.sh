@@ -5,6 +5,9 @@ cd "$(dirname "$0")/.."
 umask 077
 root="$PWD"
 python="$root/.venv/bin/python"
+if [[ -e secrets/kurisu-search/.dedicated-egress ]]; then
+    exec "$python" -I -B deploy/connect-bridge.py "$@"
+fi
 if [[ -f scripts/connect_search.py && -f packages/core/chatgpt_login.py ]] &&
    "$python" -c 'import cryptography,httpx,jwt' 2>/dev/null; then
     exec "$python" -B -m scripts.connect_search --directory "$root/secrets/kurisu-search" "$@"
@@ -17,7 +20,9 @@ trap 'rm -rf -- "$tmp"' EXIT
 runtime=myllm-qqbot-qqbot-1
 mkdir -p "$tmp/scripts" "$tmp/packages/core"
 docker cp "$runtime:/app/scripts/connect_search.py" "$tmp/scripts/"
-docker cp "$runtime:/app/packages/core/chatgpt_login.py" "$tmp/packages/core/"
+for module in chatgpt_login ai_egress gpt_recovery llm_errors; do
+    docker cp "$runtime:/app/packages/core/$module.py" "$tmp/packages/core/"
+done
 jwt_dir="$(docker exec "$runtime" python -B -c 'from pathlib import Path; import jwt; print(Path(jwt.__file__).parent)')"
 docker cp "$runtime:$jwt_dir" "$tmp/jwt"
 cd "$tmp"

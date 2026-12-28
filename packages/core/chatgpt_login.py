@@ -60,6 +60,7 @@ def _valid(value):
 class ChatGPTLogin:
     def __init__(self, root=DEFAULT_DIR, *, transport=None):
         self.root = Path(root)
+        ai_egress.guard_directory(self.root)
         self.file = self.root / "session.json"
         self.transport = transport
 

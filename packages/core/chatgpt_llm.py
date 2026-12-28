@@ -419,7 +419,9 @@ class ChatGPTLLMClient(ResponsesPool):
                 outcome = "failed"
                 t0 = time.monotonic()
                 stage = "headers"
-                handshake = gpt_recovery.Handshake(connect_deadline, route=route)
+                handshake = gpt_recovery.Handshake(
+                    connect_deadline, route=route, authorize=lambda: self.login.current(access.revision),
+                )
                 fallback_proxy = (
                     policy.proxy() if not route[0] and policy and connect_failures == len(gpt_recovery.BACKOFF) else None
                 )

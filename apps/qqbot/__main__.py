@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse
 from apps.qqbot.router import Request, Router
 from apps.qqbot.document_chat import file_segments
 from apps.qqbot import personal
+from packages.core import ai_egress
 from packages.core.agent_metrics import span
 from apps.qqbot.transport import send_reply
 from apps.qqbot.background import run_plugin_task
@@ -30,6 +31,7 @@ from packages.core.share_cards import extract_share_cards
 def main():
     settings = Settings()
     db = Database(settings.database_path)
+    ai_egress.configure(db, settings.chatgpt_search_dir)
     # Never log full QQ events, prompts, credentials or completion bodies.
     nonebot.init(driver="~fastapi", command_start={"#"}, host=settings.bot_bind_host, port=settings.bot_port, log_level="WARNING",
                  onebot_access_token=settings.onebot_access_token.get_secret_value())
@@ -121,6 +123,12 @@ def main():
                 await dispatcher.close()
             except Exception as exc:
                 logger.warning("Dispatcher close error: {}", type(exc).__name__)
+            for client in (router.chat.gpt_llm, router.chat.backup_search):
+                if client is not None:
+                    try:
+                        await client.close()
+                    except Exception as exc:
+                        logger.warning("GPT client close error: {}", type(exc).__name__)
             seen_clients: set[int] = set()
             for owner_obj in (
                 getattr(router, "message_images", None),

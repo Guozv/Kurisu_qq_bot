@@ -211,12 +211,30 @@ def main():
     parser.add_argument("--port", type=int, default=16456)
     parser.add_argument("--directory", type=Path, default=DEFAULT_DIR)
     parser.add_argument("--seconds", type=int, default=3600)
+    parser.add_argument("--socket-name", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler(ChatGPTLogin(args.directory))) as httpd:
+    from packages.core import ai_egress
+    if (args.directory / ai_egress.MARKER).exists():
+        from packages.core.config import Settings
+        from packages.core.db import Database
+        ai_egress.configure(Database(Settings().database_path), args.directory)
+    login = handler(ChatGPTLogin(args.directory))
+    if args.socket_name:
+        from socketserver import ThreadingUnixStreamServer
+        import re
+
+        if not re.fullmatch(r"[0-9a-f]{24}", args.socket_name):
+            parser.error("Invalid socket name")
+        address = args.directory / (args.socket_name + ".sock")
+        server = ThreadingUnixStreamServer(str(address), login)
+        server.server_port = args.port
+    else:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), login)
+    with server as httpd:
         print(f"Kurisu 连接管理 http://127.0.0.1:{httpd.server_port}/", flush=True)
         httpd.timeout = 2
         end = time.monotonic() + args.seconds
-        while time.monotonic() < end:
+        while time.monotonic() < end and (not args.socket_name or address.exists()):
             httpd.handle_request()
 
 

@@ -172,7 +172,13 @@ window.KurisuPrivateMemory = (() => {
       };
       settings.append(U.toggle('启用私人记忆',cfg.memory,toggle('memory')),
         U.toggle('从主人发言中学习',cfg.learning,toggle('learning'),'关闭会丢弃待学习内容。后台通知和助手回复不会当作主人的偏好证据。'));
-      const aux=U.card('私人 Qwen 分流','仅控制私人辅助任务，与群聊开关独立。需同时开启服务端分流。仅传必要的脱敏文字，服务异常时可回退到原模型。');
+      const aux=U.card('私人 Qwen 分流','仅批量摘录脱敏原文，与群聊开关独立。任务规划、反证检查和最终结论由 GPT 负责。聊天无需等待摘录完成。');
+      const stats=view.batch;
+      if(stats){
+        const rate=stats.attempts?(100*stats.completed/stats.attempts).toFixed(1)+'%':'暂无数据';
+        aux.append(U.node('p','近 7 天 · 已请求 '+stats.attempts+' 批，完成 '+stats.completed+' 批（'+rate+'），共 '+stats.items+' 条。按每条单独请求估算，合并少发 '+stats.combined+' 次。','muted'),
+          U.node('p','主动取消或撤权 '+stats.cancelled+' 批，繁忙等跳过 '+stats.skipped+' 批。取消计入已请求，跳过不计入。','muted'));
+      }
       aux.append(U.toggle('私人任务使用 Qwen',cfg.private_qwen,toggle('private_qwen')));
       for(const [key,label] of Object.entries(view.tasks))aux.append(U.toggle(label,cfg['qwen_'+key],toggle('qwen_'+key)));
       const cards=[settings,drawProjects(view,choices,active),drawRecords(view,choices),aux];

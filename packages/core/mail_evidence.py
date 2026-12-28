@@ -89,3 +89,43 @@ def context_match(row, prior, thread, project):
         and row["subject"] == prior["subject"]
         and (project or (row["body"] and row["body"] == prior["body"]))
     )
+
+
+def source_drafts(drafts, text, selected=None):
+    """Use only literal, dated evidence. Restore the source's original spacing and date spelling."""
+    if not isinstance(drafts, list):
+        return []
+    from unicodedata import normalize
+
+    date = re.compile(r"(?<!\d)(20\d\d)[/-](\d{1,2})[/-](\d{1,2})(?!\d)")
+
+    def canonical(line):
+        line = date.sub(r"\1年\2月\3日", normalize("NFKC", line))
+        return " ".join(line.split())
+
+    # Do not consider the queue's received-at time or the subject a quoted body.
+    body = text.split("\n", 2)[-1]
+    # Restrict the candidate pool to the original segments retained for GPT.
+    # Keep the separate check against the actual body to reject joined excerpts.
+    shown = "\n".join(selected or [body])
+    lines = {line.strip(): canonical(line) for line in shown.splitlines() if 6 <= len(line.strip()) <= 300}
+    accepted = []
+    for draft in drafts[:40]:
+        if not isinstance(draft, dict):
+            continue
+        quote = draft.get("evidence")
+        if not isinstance(quote, str) or not 6 <= len(quote.strip()) <= 300:
+            continue
+        quote = quote.strip()
+        if not DATE.search(quote):
+            continue
+        if quote in shown and quote in body:
+            accepted.append({**draft, "evidence": quote})
+            continue
+        # Model input uses NFKC, normalized dates and collapsed whitespace.
+        # Fall back only to a short, unique matching line in the original.
+        wanted = canonical(quote)
+        matches = [line for line, normalized in lines.items() if wanted in normalized]
+        if len(matches) == 1 and matches[0] in body:
+            accepted.append({**draft, "evidence": matches[0]})
+    return accepted

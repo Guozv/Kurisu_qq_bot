@@ -1,6 +1,7 @@
 """No real mail, reminders, QQ or provider calls in these workflow tests."""
 
 import time
+import json
 from contextlib import closing
 from datetime import datetime
 from types import SimpleNamespace
@@ -166,20 +167,22 @@ async def test_long_mail_scan_beyond_first_20000_and_keep_original(env):
     phrase = "请在周三之前提交项目乙报告"
     body = ("课程通知正文\n" * 8000) + phrase
     inbox(env, now, "mail", body=body)
-    aux = AsyncMock(
-        return_value={
-            "summary": "摘要",
-            "drafts": [dict(title="提交报告", due=due, evidence=phrase, project="项目乙")],
-        }
-    )
+    answer = {
+        "summary": "摘要",
+        "drafts": [dict(title="提交报告", due=due, evidence=phrase, project="项目乙")],
+    }
+    env.s.chatgpt_chat_enabled = True
+    gpt = AsyncMock(return_value={"content": json.dumps(answer, ensure_ascii=False)})
     agent = SimpleNamespace(
-        settings=env.s,
-        memory=SimpleNamespace(aux=SimpleNamespace(complete=aux)),
-        router=SimpleNamespace(chat=SimpleNamespace(gpt_llm=None)),
+        settings=env.s, db=env.db, enabled=lambda: True, metrics=Metrics(env.s,env.db),
+        router=SimpleNamespace(chat=SimpleNamespace(gpt_llm=SimpleNamespace(configured=True, complete_message=gpt))),
     )
     assert await env.jobs.tick(lambda text, g: PersonalAgent.process_mail(agent, text, g)) == "ready"
-    assert any(phrase in c.args[2] for c in aux.await_args_list)
-    assert all(len(c.args[2]) <= 4200 for c in aux.await_args_list)
+    gpt.assert_awaited_once()
+    assert gpt.await_args.kwargs["web_search"] is False
+    excerpts = json.loads(gpt.await_args.args[0][1]["content"])["segments"]
+    assert any(phrase in part for part in excerpts)
+    assert all(len(part) <= 4200 for part in excerpts)
     assert body in query(env, "select * from personal_packages where kind='mail'")[0]["detail"]
     assert len(query(env, "select * from personal_mail_drafts where title like '%项目乙%'")) == 1
 

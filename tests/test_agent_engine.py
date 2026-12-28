@@ -384,7 +384,7 @@ async def test_watch_cannot_suppress_changes_outside_first_source(agent, monkeyp
     ]
     monkeypatch.setattr(research, "collect", AsyncMock(return_value=sources))
     noise = AsyncMock(return_value="SKIP")
-    monkeypatch.setattr(research, "aux", noise)
+    monkeypatch.setattr(agent.memory.aux, "complete", noise)
     agent.router.chat.gpt_llm.complete_message.return_value = {
         "content": json.dumps({"summary": "发布", "body": "正式上线[2]"})
     }

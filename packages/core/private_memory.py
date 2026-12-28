@@ -23,6 +23,7 @@ from packages.core.private_hybrid import (
     DEFAULTS,
     TASKS,
     PrivateAuxiliary,
+    batch_stats,
     change,
     clean,
     configured,
@@ -857,18 +858,26 @@ class PrivateMemory:
             )
             if not cfg["memory"] or not cfg["learning"]:
                 return None
-            row = c.execute(
-                "SELECT * FROM private_work WHERE scope=? AND retry_at<=? ORDER BY at LIMIT 1",
-                (self.scope, now),
-            ).fetchone()
-            if not row:
+            size = 8 if cfg["private_qwen"] and cfg["qwen_memory"] else 1
+            rows = c.execute(
+                "SELECT * FROM private_work WHERE scope=? AND retry_at<=? ORDER BY at,source LIMIT ?",
+                (self.scope, now, size),
+            ).fetchall()
+            if not rows:
                 return None
-            token = secrets.token_hex(16)
-            c.execute(
-                "UPDATE private_work SET retry_at=?,lease=? WHERE scope=? AND source=?",
-                (now + 120, token, self.scope, row["source"]),
+            # Never use a single prompt for two projects. Unresolved turns are
+            # kept separate, even if all of them have project=-1.
+            group = (
+                [r for r in rows if r["project"] == rows[0]["project"]]
+                if rows[0]["project"] >= 0
+                else rows[:1]
             )
-            return {**row, "lease": token}
+            token = secrets.token_hex(16)
+            c.executemany(
+                "UPDATE private_work SET retry_at=?,lease=? WHERE scope=? AND source=?",
+                [(now + 120, token, self.scope, row["source"]) for row in group],
+            )
+            return [{**row, "lease": token} for row in group]
 
     def _leased(self, c, row):
         cfg = self._options(c)
@@ -883,7 +892,53 @@ class PrivateMemory:
             is not None
         )
 
-    async def _learn(self, row):
+    def _defer(self, rows):
+        # Retry the same authorised material with backoff and the existing 24 h expiry.
+        with self.db.transaction() as c:
+            for row in rows:
+                if self._leased(c, row):
+                    delay = min(3600, 120 * 2 ** min(row["attempts"], 5))
+                    c.execute(
+                        "UPDATE private_work SET attempts=attempts+1,lease='',retry_at=? WHERE scope=? AND source=?",
+                        (self.clock() + delay, self.scope, row["source"]),
+                    )
+
+    async def _learn_batch(self, rows):
+        def allowed():
+            with closing(self.db.connect()) as c:
+                return all(self._leased(c, row) for row in rows)
+
+        hints = self.aux.offer("memory", [row["text"] for row in rows], allowed=allowed)
+        if hints is None:
+            # The original provider has one row per request. A busy or disabled
+            # batch route must not turn one tick into eight sequential calls.
+            if len(rows) > 1:
+                with self.db.transaction() as c:
+                    c.executemany(
+                        "UPDATE private_work SET retry_at=0,lease='' WHERE scope=? AND source=? AND lease=?",
+                        [(self.scope, row["source"], row["lease"]) for row in rows[1:]],
+                    )
+            await self._learn(rows[0])
+            return
+        quotes = await hints.wait()
+        if not quotes:
+            # A revoked or failed batch never triggers retransmission to a
+            # different provider. The durable rows can be reclaimed after the lease.
+            self._defer(rows)
+            return
+        for row, quote in zip(rows, quotes, strict=True):
+            if not quote:
+                # Empty output is not a veto. A short unambiguous statement
+                # is itself a bounded candidate; defer anything less certain.
+                if not re.fullmatch(
+                    r"我(?:喜欢|不喜欢|更喜欢|习惯|偏好|常用)[^，,；;。！？!?]{1,80}[。]?", row["text"]
+                ):
+                    self._defer([row])
+                    continue
+                quote = row["text"]
+            await self._learn(row, quote=quote)
+
+    async def _learn(self, row, *, quote=None):
         def allowed():
             with closing(self.db.connect()) as c:
                 return self._leased(c, row)
@@ -898,7 +953,7 @@ class PrivateMemory:
             phrase = _validate(self.settings, obj.get("text"), 240)
             # An extract must preserve speaker and negation. A model cannot
             # silently invent a fact or turn "I dislike" into "I like".
-            if phrase not in row["text"] or not _STABLE.search(phrase):
+            if phrase not in row["text"] or not _STABLE.search(phrase) or _STABLE.fullmatch(phrase):
                 raise ValueError("unsubstantiated private fact")
             if re.search(r"我(?:并不|不|没有|从不|没|不再)", row["text"]) and not re.search(
                 r"我(?:并不|不|没有|从不|没|不再)", phrase
@@ -907,19 +962,27 @@ class PrivateMemory:
             return kind, phrase
 
         try:
-            result = await self.aux.complete(
-                "memory", _PROMPT, row["text"], max_tokens=360, decode=decode, allowed=allowed
-            )
+            if quote is None:
+                result = await self.aux.complete(
+                    "memory",
+                    _PROMPT,
+                    row["text"],
+                    max_tokens=360,
+                    decode=decode,
+                    allowed=allowed,
+                    use_qwen=False,
+                )
+            else:
+                # Qwen proposes text only. Original-message checks, category,
+                # two independent sources and any conflict hold remain local.
+                kind = (
+                    "procedure" if re.search("模板|流程|以后(?:回答|回复|写)|格式要求", quote) else "semantic"
+                )
+                result = decode(packed(dict(kind=kind, text=quote)))
         except (Revoked, UnsafePayload):
             result = ()
         except Exception:
-            with self.db.transaction() as c:
-                if self._leased(c, row):
-                    delay = min(3600, 120 * 2 ** min(row["attempts"], 5))
-                    c.execute(
-                        "UPDATE private_work SET attempts=attempts+1,lease='',retry_at=? WHERE scope=? AND source=?",
-                        (self.clock() + delay, self.scope, row["source"]),
-                    )
+            self._defer([row])
             return
         with self.db.transaction() as c:
             if not self._leased(c, row):
@@ -980,7 +1043,7 @@ class PrivateMemory:
             return
         candidate = await asyncio.to_thread(self._claim)
         if candidate:
-            await self._learn(candidate)
+            await self._learn_batch(candidate)
         await self.refresh()
 
     def view(self, *, project=None, offset=0, query="", status=""):
@@ -1034,6 +1097,7 @@ class PrivateMemory:
                 "learning_queue": work,
                 "kinds": KINDS,
                 "tasks": TASKS,
+                "batch": batch_stats(self.db, self.settings),
             }
 
     def history(self, item):

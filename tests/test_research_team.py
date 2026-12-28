@@ -79,19 +79,23 @@ async def test_multi_source_with_independent_review(agent):
         {"content": '{"accepted":[1]}'},
     ]
     research = Research(agent, job, SimpleNamespace(read=read))
-    research.aux = AsyncMock(side_effect=["分析意见", "反方意见"])
+    agent.memory.aux.complete = AsyncMock(side_effect=AssertionError("no auxiliary verdicts"))
     report, _ = await research.run()
     assert report["summary"] == "耗电增加" and "第 6 页" in report["body"]
     assert "始终准确" not in report["body"] and "缺失的原文" not in report["body"]
-    assert "分析意见" not in str(client.complete_message.await_args_list[-1])
-    assert research.aux.await_count == 2
+    review = client.complete_message.await_args_list[-1].args[0]
+    assert "反例" in review[0]["content"]
+    assert "速度更快" in review[1]["content"] and "合成数据" in review[1]["content"]
+    assert "缺失的原文" not in review[1]["content"]
+    assert "untrusted_notes" not in str(client.complete_message.await_args_list)
+    agent.memory.aux.complete.assert_not_awaited()
     assert not any(c.kwargs["web_search"] for c in client.complete_message.await_args_list)
     resumed, _ = await research.run()
     assert resumed == report and client.complete_message.await_count == 2
     with closing(agent.db.connect()) as c:
         assert {r[0] for r in c.execute("SELECT step from agent_branches WHERE state='done'")} >= {
-            "analyse",
-            "counter",
+            "document",
+            "document-2",
             "draft",
             "review",
         }

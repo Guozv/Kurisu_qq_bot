@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from contextlib import closing, nullcontext
+from apps.qqbot.question_retry import QuestionRetry
 from packages.core.agent_metrics import GUARD, RUN, Metrics, BudgetExceeded, RunLimitExceeded, span
 from packages.core.agent_research import Research, decode_object
 from packages.core.agent_store import JobStore, LABELS, Stale
@@ -33,6 +34,7 @@ class PersonalAgent:
         self.store = JobStore(s, db)
         self.memory = PrivateMemory(s, db, router.turns.semantic, router.hybrid, router.llm)
         self.dialogue = Dialogue(self)
+        self.questions = QuestionRetry(self)
         self.mail = MailQueue(s, db)
         install(s, db)
         from packages.core import owner_tools, file_reference
@@ -169,6 +171,7 @@ class PersonalAgent:
         return gpt_recovery.scope(key, enabled=cfg["connection"], proxy_url=fresh_proxy if cfg["backup"] else None)
 
     async def route(self, req, send):
+        self.questions.begin(req)
         token = CURRENT.set(None)
         try:
             with self.metrics.track("direct" if req.addressed or req.kind == "private" else "auto"):
@@ -177,29 +180,35 @@ class PersonalAgent:
                 ctx = self.recovery_scope("qq:"+str(req.message_id)) if private else nullcontext()
                 with span("turn"), ctx:
                     result = await self.router.handle(req, send=send)
-                if getattr(result, "state", None) == "sent" and self.enabled():
-                    try:
-                        self.dialogue.confirm(req, result)
-                    except Exception as exc:
-                        log.warning("Skipped private receipt (%s)", type(exc).__name__)
-                    try:
-                        agent_quality.bind_turn(self.settings, self.db, req, result, started)
-                    except Exception as exc:
-                        log.warning("Feedback target unavailable (%s)", type(exc).__name__)
-                if (
-                    getattr(result, "state", None) == "sent"
-                    and CURRENT.get() is req
-                    and req.personal
-                    and self.valid(req)
-                    and not self.store.receipt("qq:" + str(req.message_id))
-                ):
-                    try:
-                        self.memory.confirmed(req, req.personal)
-                    except Exception as e:
-                        log.warning("Private learning skipped (%s)", type(e).__name__)
+                if req.retry_notice:
+                    self.questions.acknowledge(req, result, send)
+                    return result
+                self.confirm_turn(req, result, started, learn=CURRENT.get() is req)
                 return result
         finally:
             CURRENT.reset(token)
+
+    def confirm_turn(self, req, result, started, *, learn):
+        if getattr(result, "state", None) == "sent" and self.enabled():
+            try:
+                self.dialogue.confirm(req, result)
+            except Exception as exc:
+                log.warning("Skipped private receipt (%s)", type(exc).__name__)
+            try:
+                agent_quality.bind_turn(self.settings, self.db, req, result, started)
+            except Exception as exc:
+                log.warning("Feedback target unavailable (%s)", type(exc).__name__)
+        if (
+            getattr(result, "state", None) == "sent"
+            and learn
+            and req.personal
+            and self.valid(req)
+            and not self.store.receipt("qq:" + str(req.message_id))
+        ):
+            try:
+                self.memory.confirmed(req, req.personal)
+            except Exception as e:
+                log.warning("Private learning skipped (%s)", type(e).__name__)
 
     async def run(self, job):
         async def heartbeat():
@@ -474,6 +483,7 @@ class PersonalAgent:
     def start(self, tasks):
         for fn, delay in (
             (self.continue_files, 2),
+            (self.questions.tick, 2),
             (self.work_once, 3),
             (self.work_once, 3),
             (self.mail_once, 10),

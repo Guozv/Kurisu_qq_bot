@@ -145,6 +145,8 @@ class ReasoningTurn:
     attempts: list = field(default_factory=list)
     requests: int = 0
     authorize: object = None
+    plain_question: bool = False
+    read_only_retry: bool = False
 
     def operation(self):
         """Intent describes the action, independently of the selected reasoning tier."""

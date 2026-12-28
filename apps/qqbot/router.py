@@ -89,6 +89,7 @@ class Request:
     feedback: str | None = field(default=None, repr=False)
     personal: object = field(default=None, repr=False)
     document_files: tuple[dict,...] = field(default=(),repr=False)
+    retry_notice: bool = field(default=False, init=False, repr=False)
 
 
 @dataclass
@@ -587,6 +588,7 @@ class Router:
     async def handle(self, req: Request, *, send=None):
         received = time.monotonic()
         req.personal = None
+        req.retry_notice = False
         req.sticker_context = {}
         req.turn = None
         self.observe_group(req)
@@ -1003,6 +1005,11 @@ class Router:
             req.sticker_context = {}
             if auto_reply:
                 return None
+            if (private_owner and defer_commit and gpt_turn and not forced_backend
+                    and getattr(self.personal, "questions", None)
+                    and self.personal.questions.offer(req, reasoning_turn.resolve(self.chat, scope, False), exc)):
+                from apps.qqbot.question_retry import NOTICE
+                return NOTICE
             return str(exc)
 
     def _after_text_sticker(self, req):

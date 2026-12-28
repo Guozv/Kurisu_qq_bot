@@ -280,31 +280,58 @@ def _aliases(name):
     return {a for a in aliases if len(a) >= 2}
 
 
+def _longest_mentions(text, names):
+    # Suppress e.g. 化学 inside 应用化学 and 物理学 inside 物理学院,
+    # but retain it if the owner separately named both programmes.
+    spans = sorted(
+        (match.start(), -len(name), name) for name in names for match in re.finditer(re.escape(name), text)
+    )
+    result = set()
+    end = 0
+    for start, negative_length, name in spans:
+        if start >= end:
+            result.add(name)
+            end = start - negative_length
+    return result
+
+
 def match_sections(outline, query: str) -> list[dict]:
     """Return all plausible matches in source order. Consumers must resolve ties."""
     text = _norm(query).casefold().replace("专业(", "(")
-    rows = []
+    variants = []
+    names = set()
     for row in outline["sections"]:
         title = _key(row["title"])
         base, _, special = title.partition("(")
-        parent = _key(row["parent"])
-        major = any(alias in text for alias in _aliases(base))
-        area = bool(parent and any(alias in text for alias in _aliases(parent)))
-        track = bool(special and any(alias in text for alias in _aliases(special.rstrip(")"))))
-        rows.append((row, major, area, track, bool(special)))
-    has_area = any(t[2] for t in rows)
-    has_track = any(t[3] for t in rows)
-    has_major = any(t[1] and not t[0]["title"].endswith("学院") for t in rows)
+        major = _aliases(base)
+        area = _aliases(_key(row["parent"]))
+        track = _aliases(special.rstrip(")"))
+        variants.append((row, major, area, track))
+        names.update(major, area, track)
+    mentions = _longest_mentions(text, names)
+    has_area = any(area & mentions for _, _, area, _ in variants)
+    has_track = any(track & mentions for _, _, _, track in variants)
+    has_major = any(major & mentions and not row["title"].endswith("学院") for row, major, _, _ in variants)
+    if not has_track and re.search(r"强基|创新实验班|留学生班", text):
+        # A requested track missing from the outline must not silently
+        # select the ordinary programme with the same name.
+        return []
     if not (has_major or has_track):
-        return [row for row, major, area, track, _ in rows if major]
+        return [row for row, major, _, _ in variants if major & mentions]
     return [
         row
-        for row, major, area, track, special in rows
-        if (not has_area or area or (not has_track and major and not row["parent"]))
-        and (not has_track or track)
-        and (not has_major or major)
-        and ("普通班" not in text or not special)
-        and (major or track)
+        for row, major, area, track in variants
+        if (
+            not has_area
+            or area & mentions
+            or (
+                not has_track and major & mentions and not row["parent"] and not row["title"].endswith("学院")
+            )
+        )
+        and (not has_track or track & mentions)
+        and (not has_major or major & mentions)
+        and ("普通班" not in text or not track)
+        and ((major | track) & mentions)
     ]
 
 

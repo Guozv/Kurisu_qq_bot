@@ -147,7 +147,19 @@ async def _answer(router, req, library, hits):
     fragments = []
     refs = []
     valid_hits = []
+    from packages.core.academic_review import sensitive, overview
+
+    # Selected snippets can omit a transcript header. Check the document
+    # before constructing a prompt, including unnumbered library searches.
+    seen = set()
     for h in hits:
+        key = (h["id"], h["version"])
+        if key not in seen:
+            seen.add(key)
+            parts = await asyncio.to_thread(document_agent._parts, library, h)
+            if await asyncio.to_thread(sensitive, parts, h["name"]):
+                _context(req, library, [h])
+                return await asyncio.to_thread(overview, parts)
         text = clean(h["body"], s, limit=480)
         location = clean(h["location"], s, limit=150)
         if not text or not location:
@@ -159,6 +171,7 @@ async def _answer(router, req, library, hits):
     if not fragments:
         return "找不到可用的原文证据。可到私人知识库查看内容和解析状态。"
     _context(req, library, valid_hits)
+    req._reading_file = True
     if restored := file_context.question(req):
         req.personal["question"] = restored
 

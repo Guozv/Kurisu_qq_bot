@@ -874,7 +874,7 @@ async def run(router, req, lib, doc):
 
             from packages.core.gpt_recovery import GPTFailure
             if isinstance(exc, GPTFailure):
-                if exc.retryable and not export and current():
+                if (exc.retryable or exc.uncertain) and not export and current():
                     from packages.core.document_workflow import interrupted
                     try:
                         if notice := interrupted(router.personal, req, doc, exc):

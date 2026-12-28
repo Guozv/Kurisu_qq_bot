@@ -83,7 +83,10 @@ def calculate_artifact(app, req, view, doc):
     ref = view.artifact_context
     if ref["format"] not in ("csv", "xlsx") or ref["size"] > sandbox_host.INPUT_BYTES:
         raise ProfileError("副本计算只支持 20 MiB 以内的 CSV 或 XLSX 表格。")
-    view.parts(doc)  # Verify the exact selected copy, including the current document grant.
+    from packages.core.academic_review import sensitive, overview
+    parts = view.parts(doc)
+    if sensitive(parts,doc["name"]):
+        return overview(parts)
     plan = TaskPlan(
         goal,
         "副本数据分析与结果核对",
@@ -189,6 +192,10 @@ def submit(app, req):
                 for d in rows
             ):
                 return "表格计算只支持 CSV、TSV、XLSX、JSON 或文本，请先转换文件。"
+            from packages.core.academic_review import protected_input
+            with closing(app.db.connect()) as c:
+                if any(protected_input(c,row) for row in rows):
+                    return "成绩资料仅在本地核算。请将成绩单与培养方案一同指定，或引用成绩单查看本地统计。"
             title = "数据分析与结果核对"
             grants = [Grant("python", "仅使用已授权输入文件进行断网计算")]
             constraints = ["完成指定计算", "检查结果格式与可读性", "核对实际输出"]

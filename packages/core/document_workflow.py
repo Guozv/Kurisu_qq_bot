@@ -353,14 +353,13 @@ def interrupted(app, req, doc, failure):
 
     ctx = req.personal
     trace = gpt_recovery.active()
-    question = ctx.get("question") or req.text
+    question = (ctx or {}).get("question") or req.text
     if (
         trace is None
         or not ctx
         or not app.valid(req)
         or document_agent.wants_export(question)
-        or not failure.retryable
-        or not doc["name"].lower().endswith(".pdf")
+        or not (failure.retryable or failure.uncertain)
     ):
         return ""
     primary = (
@@ -373,7 +372,12 @@ def interrupted(app, req, doc, failure):
     now = time.time()
     with app.db.transaction() as c:
         cfg = policy(c, app.settings)
-        if not cfg["recovery"] or not cfg["continuation"] or used >= 6 or not app.memory._valid(c, ctx):
+        cap = min(
+            6,
+            state(c, "agent_limits", app.metrics.key, {}).get("per_run") or 6,
+            state(c, "agent_team", app.metrics.key, {}).get("limit", 6),
+        )
+        if not cfg["recovery"] or not cfg["continuation"] or used >= cap or not app.memory._valid(c, ctx):
             return ""
         mid = "continuation:" + token
         if c.execute(
@@ -394,16 +398,19 @@ def interrupted(app, req, doc, failure):
         delay = max(60, failure.retry_after or 0)
         if now + delay >= load(c, app.settings, task)[0].deadline or delay >= 1800:
             raise ProfileError("等待时间超过资料有效期，请稍后核对。")
+        status = "paused" if failure.uncertain else "queued"
         c.execute(
-            "UPDATE agent_jobs SET reason=?,next_at=?,notified=1,attempts=1 WHERE id=?",
-            (failure.kind, now + delay, task),
+            "UPDATE agent_jobs SET state=?,reason=?,next_at=?,notified=1,attempts=1 WHERE id=?",
+            (status, "uncertain" if failure.uncertain else failure.kind, now + delay, task),
         )
         c.execute(
             "INSERT INTO agent_run_usage(bot,owner,job,run,requests) VALUES(?,?,?,?,?)",
             (*app.store.scope, task, job["run"], used),
         )
+    if failure.uncertain:
+        return f"GPT 请求是否完成尚不明确。任务 #{task} 已暂停，核对后可在任务中心继续。"
     trace.defer()
-    return f"GPT 连接暂时不可用。任务 #{task} 已保留，稍后会自动继续，不用重复提交。"
+    return f"任务 #{task} 已保留。{reason_text(failure.kind)}，稍后会自动继续，不用重复提交。"
 
 
 def render_status(c, s, pkg):

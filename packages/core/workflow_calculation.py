@@ -46,6 +46,9 @@ async def prepare_artifact(worker):
         if view.artifact_context != ref or not worker.allowed():
             raise Stale
         parts = view.parts(doc)
+        from packages.core.academic_review import sensitive
+        if sensitive(parts,doc["name"]):
+            raise Stale
     except (ProfileError, ExtractionError) as exc:
         raise Stale from exc
     hint = clean(parts[0][1].partition("\n")[0], worker.s, limit=200) if parts else ""
@@ -61,6 +64,9 @@ def inputs(worker):
     with closing(lib.db.connect()) as c:
         for i, ref in enumerate(worker.plan.docs, 1):
             row = lib._get(c, ref["id"], ref["version"])
+            from packages.core.academic_review import protected_input
+            if protected_input(c, row):
+                raise Stale
             ext = Path(row["name"]).suffix.lower()
             sample = c.execute(
                 "SELECT body FROM private_passages WHERE doc=? ORDER BY id LIMIT 1", (row["id"],)

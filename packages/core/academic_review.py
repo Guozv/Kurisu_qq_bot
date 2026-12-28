@@ -445,3 +445,17 @@ def overview(parts):
         f"本地识别 {len(rows)} 条课程记录，其中 {len(passed)} 条初筛通过，逐行合计 {_fmt(total)} 学分。"
         "百分制按 60 分初筛，重复和未分类记录仍需核对。若要继续选课分析，请引用培养方案或相应的摘选版。"
     )
+
+
+def protected_input(c, item):
+    """Prevent direct Python tool prompts or stdout from including academic records."""
+    if sensitive([], item["name"]):
+        return True
+    if item.get("status") is None:
+        return False
+    if item["status"] != "ready":
+        return True
+    rows = c.execute(
+        "SELECT location,body FROM private_passages WHERE doc=? ORDER BY id", (item["id"],)
+    ).fetchall()
+    return sensitive(rows)

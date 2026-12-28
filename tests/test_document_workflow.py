@@ -271,3 +271,59 @@ async def test_credit_claims_are_only_generated_by_local_code(agent, claim):
     worker = workflow.Workflow(agent, agent.store.claim())
     material = dw._materials(worker, *await dw._parts(worker))
     assert not dw._answer(worker, material, GOOD + claim)
+
+
+@pytest.mark.parametrize("text", ["文件 #1 的虚拟代数成绩是什么？", "知识库里的虚拟代数成绩是什么？"])
+async def test_transcript_hit_without_header_never_sent_to_gpt(agent, text):
+    from test_private_documents import req
+    from apps.qqbot.document_chat import answer
+
+    add(agent.memory.library, "成绩单.txt", [("第 1 行", "课程名称 学分 成绩"), ("第 2 行", "虚拟代数 3 89")])
+    result = await answer(agent.router, req(text))
+    assert result and "初筛" in result and "89" not in result
+    agent.router.chat.gpt_llm.complete_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["connect", "unknown", "rate_limit"])
+async def test_failed_direct_pdf_preserves_inputs_and_existing_budget(doc, kind):
+    from test_private_documents import req
+
+    app = doc.router.personal
+    doc.s.chatgpt_chat_enabled = True
+
+    async def failing(*a, **kw):
+        await before_gpt()
+        raise GPTFailure(kind)
+
+    doc.gpt.side_effect = failing
+    result = await app.route(
+        req("分析这份文件的主要课程要求", 187, reply_message_id=99),
+        AsyncMock(return_value={"message_id": 211}),
+    )
+    assert result and "任务 #" in result.text
+    with closing(doc.db.connect()) as c:
+        row = c.execute("select id,state,reason from agent_jobs").fetchone()
+        assert row["id"] in result.text
+        assert c.execute("select requests from agent_run_usage where job=?", (row["id"],)).fetchone()[0] == 1
+        assert workflow_state.load(c, doc.s, row["id"])[0].docs == [dict(id=1, version=1)]
+    if kind == "unknown":
+        assert row["state"] == "paused" and run_now(app) is None
+    else:
+        assert row["state"] == "queued"
+        fake(app, ["建议先查看课程表内的必修内容，再确认你的目标学期 [A1]。"])
+        await app.run(run_now(app))
+        assert app.store.get(row["id"])["state"] == "done"
+        assert "建议先查看" in notice(app, "workflow")["brief"]
+
+
+async def test_no_raw_transcript_in_python_schema_or_output(agent):
+    from packages.core import workflow_private, owner_tools
+    from test_private_documents import req
+
+    add(agent.memory.library, "report.csv", [("第 1 行", "姓名 某人 学号 X1234567"), ("第 2 行", TRANSCRIPT)])
+    q = req("请用 Python 统计文件 #1 的学分数据")
+    assert "本地" in workflow_private.route(agent, q)
+    tool = owner_tools.OwnerTools(agent, q, None)
+    assert not tool.specs
+    assert not agent.store.claim()
+    agent.router.chat.gpt_llm.complete_message.assert_not_awaited()

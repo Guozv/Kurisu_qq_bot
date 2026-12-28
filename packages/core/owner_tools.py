@@ -304,6 +304,12 @@ class OwnerTools:
                 ):
                     self.blocked = "没有找到明确指定的文件，请主人引用原文件或给出文件编号。"
                     return
+                if self.files:
+                    from packages.core.academic_review import protected_input
+                    with closing(self.db.connect()) as c:
+                        if any(protected_input(c,item) for item in self.files):
+                            self.blocked = "文件未就绪或含成绩记录，仅在本地核算。"
+                            return
                 if sum(item["size"] for item in self.files) > sandbox_host.INPUT_BYTES:
                     self.blocked = "输入文件合计不能超过 20 MiB。"
                     return

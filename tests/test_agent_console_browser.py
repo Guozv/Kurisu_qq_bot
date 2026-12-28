@@ -1,5 +1,6 @@
 """Drive the local Agent console through its real admin login and ASGI routes only."""
 
+import time
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -7,7 +8,7 @@ from urllib.parse import urlsplit
 import pytest
 from fastapi.testclient import TestClient
 
-from packages.core import personal_delivery
+from packages.core import ai_egress, personal_delivery
 from packages.core.agent_metrics import Metrics, measure
 from packages.core.agent_store import JobStore
 from test_admin_management import ORIGIN, PASSWORD, env as env
@@ -44,7 +45,7 @@ def _seed(env):
 
 
 @pytest.mark.parametrize("width", [375, 1360])
-def test_agent_owner_dashboard(env, width):
+def test_agent_owner_dashboard(env, width, monkeypatch):
     pw = pytest.importorskip("playwright.sync_api")
     _seed(env)
     problems, approvals = [], []
@@ -184,5 +185,53 @@ def test_agent_owner_dashboard(env, width):
         pw.expect(app).to_contain_text("会话排队")
         pw.expect(app).to_contain_text("12.3 / 12.3 / 12.3 ms")
         fits()
+        tab("网络健康")
+        pw.expect(app).to_contain_text("沿用原有网络")
+        pw.expect(button("重启专线", app)).to_have_count(0)
+        fits()
+
+        state = ai_egress.status(env.db)
+        state.update(
+            mode="dedicated",
+            verified=True,
+            healthy=True,
+            updated_at=time.time(),
+            requests=10,
+            successes=9,
+            reused=6,
+            tcp_ms=11.9,
+            tls_ms=39,
+            first_ms=320,
+        )
+        commands = []
+
+        def control(db, action):
+            commands.append(action)
+            state.update(paused=action == "pause", pending="test" if action == "test" else "")
+            return state
+
+        monkeypatch.setattr(ai_egress, "status", lambda db: state)
+        monkeypatch.setattr(ai_egress, "command", control)
+        button("刷新状态", app).click()
+        for label in ("来源已核对", "连接正常", "90.0%", "6 次", "12 ms", "39 ms", "320 ms"):
+            pw.expect(app).to_contain_text(label)
+        button("暂停请求", app).click()
+        pw.expect(app).to_contain_text("已暂停")
+        button("恢复请求", app).click()
+        button("重启专线", app).click()
+        assert "重启" in approvals[-1]
+        button("测试连接", app).click()
+        pw.expect(app).to_contain_text("正在处理")
+        pw.expect(button("重启专线", app)).to_be_disabled()
+        assert commands == ["pause", "resume", "restart", "test"]
+        if width == 375:
+            state.update(pending="", updated_at=time.time() - 700)
+            pw.expect(app).to_contain_text("待复检", timeout=8500)
+            pw.expect(button("重启专线", app)).to_be_enabled()
+            assert commands.count("test") == 1
+        fits()
+        tab("任务中心")
+        pw.expect(app).to_contain_text("专用线路中断时不会切换出口")
+        pw.expect(app.get_by_role("switch", name="备用出口")).to_have_count(0)
         assert problems == []
         browser.close()

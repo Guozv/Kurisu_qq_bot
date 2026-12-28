@@ -2,7 +2,7 @@
 window.KurisuAgent = (() => {
   const U=window.KurisuUI, stamp=U.stamp;
   const labels={research:'深度研究',read:'网页与 PDF',watch:'变化监控',github:'GitHub 项目',schedule:'定时研究'};
-  const links={home:'今日概览',jobs:'任务中心',pending:'待我确认',monitor:'定时与监控',reports:'研究报告',usage:'模型用量',perf:'性能分析',tools:'工具与权限'};
+  const links={home:'今日概览',jobs:'任务中心',pending:'待我确认',monitor:'定时与监控',reports:'研究报告',usage:'模型用量',perf:'性能分析',network:'网络健康',tools:'工具与权限'};
   const sourceLabels={private:'主人私聊',direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
   const stages={turn:'收信至处理结束',send:'QQ 投递',judge:'接话判断',gpt:'GPT 传输尝试',gpt_call:'GPT 模型调用',gpt_attempt:'GPT 请求预留',
     deepseek:'DeepSeek',qwen:'Qwen',prepare:'准备上下文',query:'候选读取与脱敏',encode:'向量编码',rank:'结果排序',recall:'记忆召回',
@@ -334,9 +334,10 @@ window.KurisuAgent = (() => {
       for(const [key,title,hint] of [
         ['continuation','自动接续资料','主动索要资料后，在同一话题内等待匹配文件，最长 2 小时。'],
         ['recovery','断网后自动恢复','仅在确认请求未提交等可安全重试的情况下继续。'],
-        ['connection','GPT 连接保护','私聊建连失败时短暂重试。关闭后同时停用备用出口。'],
+        ['connection','GPT 连接保护',info.dedicated?'私聊建连失败时短暂重试。专用线路中断时不会切换出口。':'私聊建连失败时短暂重试。关闭后同时停用备用出口。'],
         ['backup','备用出口',backupHint]
       ]){
+        if(info.dedicated&&key==='backup')continue;
         const toggle=U.toggle(title,cfg[key],async value=>{
           if(key==='continuation'&&!value&&!confirm('关闭自动接续并清除等待补充的任务关联？已上传的文件会保留。'))return;
           await api('reliability',{key,value,revision:cfg.revision});
@@ -347,6 +348,60 @@ window.KurisuAgent = (() => {
       }
       panel.append(grid);
       return panel;
+    }
+    async function network(action){
+      const generation=++seq;
+      const detail=await api('network',action?{action}:undefined);
+      if(!live()||seq!==generation)return;
+      const dedicated=detail.mode==='dedicated',active=dedicated&&detail.verified;
+      const card=U.card('GPT 网络健康');
+      const status=U.row(dedicated?'GPT 专用线路':'沿用原有网络',
+        detail.updated_at?'最近检查 · '+stamp(detail.updated_at)+'（北京时间）':'尚无线路检查记录');
+      const stale=!detail.updated_at||Date.now()/1000-detail.updated_at>600;
+      const summary=detail.paused?'已暂停':stale?'待复检':detail.healthy?'连接正常':'连接异常';
+      status.actions.append(U.badge(detail.verified?'来源已核对':'来源待核对',detail.verified));
+      if(dedicated)status.actions.append(U.badge(summary,summary==='连接正常',summary==='连接异常'));
+      card.append(status.element);
+      if(dedicated)txt(card,'私聊、群聊和后台 GPT 请求共用这条线路。暂停或断线时不会切换至其他出口。');
+      if(!active)txt(card,'完成来源核对并在服务器启用专用线路后，可在此测试和管理连接。');
+      if(detail.last_error)txt(card,'最近异常 · '+detail.last_error);
+
+      const bar=group(),labels={test:'测试连接',restart:'重启专线',pause:'暂停请求',resume:'恢复请求'};
+      const warnings={restart:'重启可能中断正在处理的 GPT 请求。确认重启专用线路？',
+        pause:'将暂停私聊、群聊与后台任务的新 GPT 请求。确认暂停？'};
+      if(active){
+        for(const key of ['test','restart',detail.paused?'resume':'pause']){
+          bar.append(U.button(labels[key],async()=>{
+            if(warnings[key]&&!confirm(warnings[key]))return;
+            for(const button of bar.querySelectorAll('button'))button.disabled=true;
+            try{await network(key);}
+            finally{for(const button of bar.querySelectorAll('button'))button.disabled=false;}
+          },{disabled:!!detail.pending,primary:key==='test',danger:key==='pause'}));
+        }
+      }
+      bar.append(U.button('刷新状态',()=>network()),link('查看性能分析','perf'));
+      card.append(bar);
+      if(action&&!detail.pending)U.notice('已处理「'+labels[action]+'」，请查看当前线路状态。');
+      if(detail.pending){
+        txt(card,'正在处理 · '+(labels[detail.pending]||'线路操作')+'，页面会自动更新。');
+        setTimeout(()=>{
+          if(live()&&seq===generation)network().catch(e=>{if(live())U.notice(e.message,true);});
+        },3000);
+      }
+      const metrics=U.card('近 24 小时 GPT 请求','按独立请求计算成功率，握手重试不重复计数。');
+      const grid=node('div',undefined,'agent-grid');
+      tile(grid,'请求成功率',detail.requests?(100*detail.successes/detail.requests).toFixed(1)+'%':'—');
+      tile(grid,'成功 / 总请求',detail.successes+' / '+detail.requests);
+      tile(grid,'连接复用',detail.reused+' 次');
+      metrics.append(grid);
+      const timing=node('div',undefined,'agent-grid');
+      const duration=value=>value==null?'—':Math.round(value)+' ms';
+      tile(timing,'TCP 建连',duration(detail.tcp_ms));
+      tile(timing,'TLS 握手',duration(detail.tls_ms));
+      tile(timing,'首包耗时',duration(detail.first_ms));
+      metrics.append(timing);
+      txt(metrics,'复用已有连接时无需重新建连和握手。没有计时样本的项目显示为 —。');
+      content.replaceChildren(card,metrics);
     }
     function metrics(info){
       const top=U.card(page==='usage'?'后台 GPT 用量':'性能分析','样本以北京时间汇总。仅统计机器人实际观测到的请求与计时。');
@@ -393,6 +448,7 @@ window.KurisuAgent = (() => {
       content.append(top);
     }
     async function refresh(){
+      if(page==='network')return network();
       const generation=++seq;
       if(page==='tools')return window.KurisuOwnerTools.render(content,live);
       if(page==='usage'||page==='perf'){

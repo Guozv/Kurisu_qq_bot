@@ -8,7 +8,7 @@ from datetime import datetime
 from fastapi import Depends, HTTPException
 from packages.core.agent_metrics import Metrics, ZONE
 from packages.core.agent_store import JobStore, LABELS, describe, reason_text
-from packages.core import execution_audit, file_continuation, private_reliability
+from packages.core import ai_egress, execution_audit, file_continuation, private_reliability
 from packages.core.profile_memory import ProfileError
 from packages.core.private_hybrid import configured, private_scope, batch_stats
 from packages.core.private_memory import PrivateMemory
@@ -33,6 +33,31 @@ _RECOVERY = (
 )
 
 
+_NETWORK_ACTIONS = ("test", "restart", "pause", "resume")
+
+
+def _network_info(info):
+    # Explicit public surface. Future route/config fields must stay server-side.
+    return {
+        key: info[key]
+        for key in (
+            "mode",
+            "verified",
+            "paused",
+            "healthy",
+            "updated_at",
+            "tcp_ms",
+            "tls_ms",
+            "first_ms",
+            "requests",
+            "successes",
+            "reused",
+            "pending",
+            "last_error",
+        )
+    }
+
+
 def install(app, settings, db, authenticated):
     if not configured(settings):
         return
@@ -50,8 +75,25 @@ def install(app, settings, db, authenticated):
 
     auth = [Depends(authenticated), Depends(require)]
 
+    @app.get(base + "/network", dependencies=auth)
+    def network():
+        return _network_info(ai_egress.status(db))
+
+    @app.post(base + "/network", dependencies=auth)
+    def control_network(body: dict):
+        if set(body) != {"action"} or body["action"] not in _NETWORK_ACTIONS:
+            raise HTTPException(422, "请选择页面提供的线路操作。")
+        current = ai_egress.status(db)
+        if current["mode"] != "dedicated" or not current["verified"]:
+            raise HTTPException(409, "专用线路尚未启用或未完成来源核对。")
+        try:
+            return _network_info(ai_egress.command(db, body["action"]))
+        except ValueError:
+            raise HTTPException(409, "线路状态已变化或仍有操作待处理，请刷新。") from None
+
     @app.get(base + "/reliability", dependencies=auth)
     def reliability():
+        dedicated = ai_egress.status(db)["mode"] == "dedicated"
         with closing(db.connect()) as c:
             c.execute("BEGIN")
             cfg = private_reliability.policy(c, settings)
@@ -64,7 +106,8 @@ def install(app, settings, db, authenticated):
             # No proxy URLs, raw prompts, file contents or grant objects leave this endpoint.
             return dict(
                 settings={key: cfg[key] for key in (*private_reliability.DEFAULTS, "revision")},
-                proxy_configured=bool(configured_proxy),
+                dedicated=dedicated,
+                proxy_configured=not dedicated and bool(configured_proxy),
                 recovering=recovering,
                 continuation={
                     k: pending[k]
@@ -77,6 +120,8 @@ def install(app, settings, db, authenticated):
     def change_reliability(body: dict):
         if set(body) != {"key", "value", "revision"}:
             raise HTTPException(422, "请一次修改一项设置。")
+        if body["key"] == "backup" and body["value"] is True and ai_egress.status(db)["mode"] == "dedicated":
+            raise HTTPException(409, "专用线路启用期间不允许使用备用出口。")
         try:
             with db.transaction() as c:
                 if not route(c, settings):

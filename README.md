@@ -12,6 +12,7 @@
 
 | 想做的事 | 从这里开始 |
 | --- | --- |
+| 查网页、盯通知、定时汇总邮件与待办 | [巡查中心](docs/personal-agent.md#网页查询和巡查) · 支持自然语言建任务、试运行、按变化提醒和多时刻定时 |
 | 让机器人后台调研、读 PDF 或跟踪仓库发布 | [个人助手](docs/personal-agent.md) · 主人私聊委托，管理页确认周期任务、查看报告和控制额度 |
 | 读私人文件、分析表格或生成图表 | [私人知识库](docs/private-documents.md) · [私聊工具](docs/owner-tools.md) · [部署断网计算沙箱](docs/sandbox.md) |
 | 管理项目、私人记忆和早晚报 | [项目与记忆](docs/personal-agent.md#私人记忆和项目) · [早报和待办](docs/personal-agent.md#早报和邮件投递) · [GPT 私聊推理分级](docs/personal-agent.md#模型和额度) |

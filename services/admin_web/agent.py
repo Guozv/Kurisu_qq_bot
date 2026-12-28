@@ -8,7 +8,7 @@ from datetime import datetime
 from fastapi import Depends, HTTPException
 from packages.core.agent_metrics import Metrics, ZONE
 from packages.core.agent_store import JobStore, LABELS, describe, reason_text
-from packages.core import ai_egress, execution_audit, file_continuation, private_reliability
+from packages.core import patrol, ai_egress, execution_audit, file_continuation, private_reliability
 from packages.core.profile_memory import ProfileError
 from packages.core.private_hybrid import configured, private_scope, batch_stats
 from packages.core.private_memory import PrivateMemory
@@ -74,6 +74,8 @@ def install(app, settings, db, authenticated):
                 raise HTTPException(403, "私人助手尚未启动或主人账号已变更。")
 
     auth = [Depends(authenticated), Depends(require)]
+    from .patrol import install as install_patrol
+    install_patrol(app,settings,db,store,auth,base)
 
     @app.get(base + "/network", dependencies=auth)
     def network():
@@ -337,7 +339,7 @@ def install(app, settings, db, authenticated):
                 requests=usage[0] if usage else 0,
                 branches=branches,
                 steps=steps,
-                definition=json.loads(row["spec"]),
+                definition=patrol.visible(json.loads(row["spec"])) if row["kind"]=="patrol" else json.loads(row["spec"]),
             )
 
     @app.post(base + "/jobs/{task}", dependencies=auth)

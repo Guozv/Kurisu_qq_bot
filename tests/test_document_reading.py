@@ -263,3 +263,34 @@ async def test_study_accepts_named_course_without_generic_course_word(selection)
     x.gpt.return_value = dict(content="先修《数学分析（上）》 [1]。你已经修过哪些相关课程？")
     assert "数学分析" in await x.call()
     x.gpt.assert_awaited_once()
+
+
+async def test_complete_text_does_not_invite_repeated_reads(selection):
+    x = selection
+    x.gpt.side_effect = [
+        {
+            "tool_calls": [
+                {
+                    "id": "again",
+                    "function": {"name": "read_document_pages", "arguments": '{"start":1,"end":6}'},
+                }
+            ]
+        },
+        {"content": "先核对必修课要求 [1]。"},
+    ]
+    assert "必修课" in await x.call()
+    assert x.gpt.await_count == 2
+    assert not x.req.personal["audit"]["tools"]
+    for item in x.gpt.await_args_list:
+        assert item.kwargs["tools"] == []
+        assert "全部可用文字" in item.args[0][0]["content"]
+        assert len(json.loads(item.args[0][1]["content"])["原文节选"]) == 32
+
+
+async def test_layout_questions_can_still_render_a_page(selection):
+    x = selection
+    x.req.personal["question"] = "根据课程表格的版面分析如何选课"
+    x.s.multimodal_enabled = True
+    x.gpt.return_value = {"content": "先核对必修课安排 [1]。"}
+    assert "必修" in await x.call()
+    assert [t["function"]["name"] for t in x.gpt.await_args.kwargs["tools"]] == ["render_document_page"]

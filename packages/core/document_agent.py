@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import sys
+import time
 
 from packages.core import agent_mode, pdf_delivery
 from packages.core.agent_metrics import DOCUMENT_ATTEMPTS, GUARD, span
@@ -356,7 +357,8 @@ async def _decide(router, req, reader, query, matches, export, current):
     count = repairs = 0
     limit = min(6, lib.db.get_state("agent_limits", f"{s.bot_qq}:{s.owner_qq}", {}).get("per_run") or 6)
     guard = GUARD.set(current)
-    budget = DOCUMENT_ATTEMPTS.set([0, limit])
+    attempts = [0, limit]
+    budget = DOCUMENT_ATTEMPTS.set(attempts)
     try:
         for _ in range(limit):
             if not current():
@@ -392,6 +394,9 @@ async def _decide(router, req, reader, query, matches, export, current):
                 count += 1
                 fn = call.get("function") or {}
                 name = fn.get("name")
+                tick = time.monotonic()
+                action = dict(name=name if name in permitted else "invalid", ok=False)
+                req.personal["audit"]["tools"].append(action)
                 try:
                     if name not in permitted:
                         raise ValueError
@@ -403,14 +408,19 @@ async def _decide(router, req, reader, query, matches, export, current):
                     if name == "extract_pdf_pages":
                         if len(calls) != 1:
                             raise ValueError
-                        return _choose(reader, matches, args["sections"])
+                        picked = _choose(reader, matches, args["sections"])
+                        action["ok"] = True
+                        return picked
                     with span("tool"):
                         out = await reader.call(name, args)
+                    action["ok"] = bool(out)
                     if isinstance(out, dict) and "image_url" in out:
                         images.append({"type": "image_url", "image_url": {"url": out.pop("image_url")}})
                 except (ValueError, KeyError, TypeError, TimeoutError):
                     repairs += 1
                     out = "参数无效、章节不一致或范围未核准。请先读取目录和原文，再单独提交提取操作。"
+                finally:
+                    action["ms"] = round(1000 * (time.monotonic() - tick))
                 messages.append(dict(role="tool", tool_call_id=call.get("id"), content=packed(out)))
             if images:
                 messages.append(
@@ -423,6 +433,7 @@ async def _decide(router, req, reader, query, matches, export, current):
                 break
     finally:
         GUARD.reset(guard)
+        req.personal["audit"].update(requests=attempts[0], retries=repairs)
         DOCUMENT_ATTEMPTS.reset(budget)
     return (
         "未核实唯一可提取范围。请指定章节全名或 PDF 实际页码，原件不用重传。"
@@ -452,7 +463,11 @@ async def run(router, req, lib, doc):
         router.chat, ConversationScope(lib.s.bot_qq, "private", lib.s.owner_qq), False
     )
     turn.confirmed.set()
+    started = time.monotonic()
     outline = await outline_for(lib, doc)
+    req.personal["audit"] = dict(
+        requests=0, retries=0, tools=[], count=outline["page_count"], toc=outline["toc_pages"]
+    )
     specific = match_sections(outline, query)
     facts = (
         _identity(lib, req, doc)
@@ -503,7 +518,13 @@ async def run(router, req, lib, doc):
     try:
         with span("tool"):
             filename, body = await asyncio.to_thread(lib.raw, doc["id"], doc["version"])
+            begin = time.monotonic()
             result = await export_pdf(body, pages)
+            audit = req.personal["audit"]
+            audit["tools"].append(
+                dict(name="verify_artifact", ms=round((time.monotonic() - begin) * 1000), ok=True)
+            )
+            audit["elapsed"] = round((time.monotonic() - started) * 1000)
         if not current():
             return ""
         base = re.sub(r"[^\w（）() .-]", "", filename.rsplit(".", 1)[0]).strip(" .")[:40] or "资料"

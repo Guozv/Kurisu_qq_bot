@@ -6,7 +6,7 @@ window.KurisuAgent = (() => {
   const sourceLabels={direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
   const stages={turn:'收信至处理结束',send:'QQ 投递',judge:'接话判断',gpt:'GPT',gpt_attempt:'GPT 请求次数',
     deepseek:'DeepSeek',qwen:'Qwen',prepare:'准备上下文',query:'候选读取与脱敏',encode:'向量编码',rank:'结果排序',recall:'记忆召回',
-    planner:'GPT 规划',tool:'工具执行',fetch:'获取原文',queue:'会话排队',event_loop:'事件循环延迟（每 15 秒取峰值）',sqlite_wait:'数据库写锁',sqlite_tx:'写事务',route:'路由',memory:'记忆处理'};
+    connect_retry:'握手重连',planner:'GPT 规划',tool:'工具执行',fetch:'获取原文',queue:'会话排队',event_loop:'事件循环延迟（每 15 秒取峰值）',sqlite_wait:'数据库写锁',sqlite_tx:'写事务',route:'路由',memory:'记忆处理'};
   const actions={approve:'确认启动',pause:'暂停',resume:'恢复',cancel:'取消任务',retry:'重新执行',edit:'补充要求'};
   const api=(path,body)=>U.api('agent/'+path,body);
   const node=(tag,text,cls)=>U.node(tag,text,cls);
@@ -18,6 +18,50 @@ window.KurisuAgent = (() => {
     parent.append(box);
   }
   const link=(name,key)=>U.link(name,'#global/agent/'+key);
+  const outcomes={ok:'符合要求',incomplete:'有遗漏',wrong_scope:'选错资料',incorrect:'结论错误',delivery:'投递问题',undo:'撤销评价'};
+  const delivery={pending:'等待投递',sending:'投递中',sent:'QQ 已确认',uncertain:'请核对 QQ',failed:'投递失败',cancelled:'投递已取消',expired:'已过期'};
+  function feedback(d,kind,ref){
+    const area=U.card('这次执行符合要求吗？','只记录评价类别，不保存问题和文件正文。');
+    const choices=group();
+    for(const [choice,title] of Object.entries(outcomes))choices.append(U.button(title,async()=>{
+      await api('feedback',{kind,ref,choice});
+      area.replaceChildren(node('strong',choice==='undo'?'已撤销评价':'已记录 · '+title),choices);
+    }));
+    area.append(choices);d.body.append(area);
+  }
+  function pdfHistory(parent,items){
+    if(!items?.length)return;
+    const card=U.card('近期 PDF 摘选','只展示仍可访问的文件，选择「查看核验」核对原件页码和 QQ 投递状态。');
+    const tools={inspect_document:'检查文档',get_document_outline:'读取目录',read_document_pages:'阅读指定页',
+      find_document_sections:'定位章节',search_document:'换词检索',render_document_page:'查看页面',
+      extract_pdf_pages:'核对选取范围',verify_artifact:'复制并重新打开 PDF，校验页序、排版与文字'};
+    for(const f of items){
+      const status=delivery[f.status]||'待核对';
+      const row=U.row(f.name,'原件 #'+f.source+' · 第 '+f.pages+' 页 · '+f.count+' 页');
+      row.actions.append(U.badge(status,f.status==='sent'),U.button('查看核验',async()=>{
+        const d=U.dialog('PDF 摘选记录');
+        const header=U.card(f.name,'原件 #'+f.source+' · 原始页码 '+f.pages+' · 共 '+f.count+' 页');
+        if(f.total)txt(header,'原件共 '+f.total+' 页'+(f.toc.length?' · 目录位于 '+f.toc.join('、')+' 页':''));
+        if(f.requests!==null)txt(header,'GPT 请求 '+f.requests+' 次 · 调整 '+f.retries+' 次 · 处理耗时 '+(f.duration/1000).toFixed(2)+' 秒');
+        d.body.append(header);
+        for(const step of f.tools)d.body.append(U.row(tools[step.name]||'检查资料',(step.ok?'已完成':'待纠正')+' · '+step.ms+' ms').element);
+        d.body.append(U.row('QQ 私聊投递',status+' · 已尝试 '+f.attempts+' 次').element);
+        txt(d.body,'下载有效期至 '+stamp(f.expires));
+        if(['uncertain','failed'].includes(f.status)){
+          const retry=U.button('核对后补发',async()=>{
+            if(!confirm('请先检查 QQ。确认没有收到并重新发送一次？'))return;
+            await api('exports/'+f.id+'/retry',{confirmed_missing:true,attempts:f.attempts});
+            retry.remove();
+            txt(d.body,'已重新加入投递队列，请刷新查看状态。');
+          });
+          d.body.append(retry);
+        }
+        feedback(d,'pdf',f.id);
+      }),link('下载与管理','tools'));
+      card.append(row.element);
+    }
+    parent.append(card);
+  }
   function steps(d,result){
     const plan=result.workflow;
     if(plan){
@@ -37,6 +81,8 @@ window.KurisuAgent = (() => {
         d.body.append(node('h3','核验结果'),text);
       }
       if(result.error)txt(d.body,result.error);
+      if(result.state==='paused'&&result.requests>=plan.budget&&plan.budget===6)txt(d.body,'本轮 6 次请求已用完，恢复不会清零。请缩小范围重新委托。');
+      feedback(d,'workflow',result.id);
       return;
     }
     const names={analyse:'技术分析',counter:'反方核查',draft:'GPT 分析并起草',review:'GPT 独立反证核验',document:'读取公开原文',github:'核对仓库更新',evaluate:'判断变化',report:'核验并生成报告',
@@ -221,6 +267,16 @@ window.KurisuAgent = (() => {
       const range=group();
       for(const n of [1,7,30])range.append(U.button(n+' 天',async()=>{days=n;await refresh();},{primary:n===days}));
       top.append(range);
+      if(info.execution){
+        const x=info.execution,b=info.batches;
+        const grid=node('div',undefined,'agent-grid');
+        for(const [title,n] of [['已记录规划步骤',x.plans],['工具步骤',x.workflow_tools],['独立复核',x.checks],['重新规划',x.replans]])tile(grid,title,n);
+        top.append(grid);
+        txt(top,'多步任务与 PDF 投递 · '+(Object.entries(x.deliveries).map(([k,n])=>(delivery[k]||k)+' '+n).join('，')||'暂无记录'));
+        txt(top,'任务反馈 · '+(Object.entries(x.feedback).map(([k,n])=>(outcomes[k]||k)+' '+n).join('，')||'尚无评价'));
+        txt(top,'仍有效的 PDF · GPT 请求 '+x.active_pdf_requests+' 次，调整 '+x.active_pdf_corrections+' 次');
+        if(b)txt(top,'Qwen 重复工作 · 成功 '+b.completed+' / '+b.attempts+' 批，共 '+b.items+' 条，合批减少 '+b.combined+' 次辅助请求。');
+      }
       if(page==='usage'){
         txt(top,'今日后台请求 '+info.requests+' 次 · 服务商未上报的 Token 用量显示为 —');
         const f=node('div',undefined,'workspace-form');
@@ -287,6 +343,7 @@ window.KurisuAgent = (() => {
           count.previousElementSibling.textContent='需要我处理';
         }
       }
+      if(page==='jobs')pdfHistory(content,result.exports);
       if(page==='reports')reports(intro,result.reports);
       else{
         if(!result.items.length)U.empty(intro,page==='pending'?'暂无待确认的个人任务。':'还没有任务。');

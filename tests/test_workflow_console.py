@@ -103,7 +103,20 @@ def test_workflow_console(env, agent, monkeypatch, width):
         ):
             pw.expect(dialog).to_contain_text(caption)
         fits()
+        dialog.get_by_role("button", name="符合要求", exact=True).click()
+        pw.expect(dialog).to_contain_text("已记录 · 符合要求")
         dialog.get_by_role("button", name="关闭", exact=True).click()
+        page.get_by_role("button", name="查看核验", exact=True).click()
+        pw.expect(dialog).to_contain_text("原始页码 2–3")
+        pw.expect(dialog).to_contain_text("复制并重新打开 PDF")
+        dialog.get_by_role("button", name="有遗漏", exact=True).click()
+        pw.expect(dialog).to_contain_text("已记录 · 有遗漏")
+        dialog.get_by_role("button", name="撤销评价", exact=True).click()
+        pw.expect(dialog).to_contain_text("已撤销评价")
+        fits()
+        dialog.get_by_role("button", name="关闭", exact=True).click()
+        metric = client.get(api + "metrics?days=7").json()["execution"]
+        assert metric["feedback"] == {"ok": 1} and metric["plans"] == 1 and metric["checks"] == 1
         page.get_by_role("navigation", name="个人助手栏目").get_by_role("link", name="工具与权限").click()
         output = page.locator("article").filter(has_text="测试手册-摘选2页.pdf")
         pw.expect(output).to_contain_text("2 页 · 等待投递")

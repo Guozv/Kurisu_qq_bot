@@ -8,7 +8,8 @@ from datetime import datetime
 from fastapi import Depends, HTTPException
 from packages.core.agent_metrics import Metrics, ZONE
 from packages.core.agent_store import JobStore, LABELS, describe, reason_text
-from packages.core.private_hybrid import configured
+from packages.core import execution_audit
+from packages.core.private_hybrid import configured, private_scope, batch_stats
 from packages.core.private_memory import PrivateMemory
 from packages.core.personal_delivery import delivery_token, route
 
@@ -19,6 +20,7 @@ def install(app, settings, db, authenticated):
     store = JobStore(settings, db)
     memory = PrivateMemory(settings, db)
     metrics = Metrics(settings, db)
+    db.execute_script(execution_audit.SCHEMA)
     bot, owner = store.scope
     base = "/api/workspace/agent"
 
@@ -120,6 +122,9 @@ def install(app, settings, db, authenticated):
                 drafts=drafts,
                 tasks=tasks,
                 items=jobs[:20],
+                exports=execution_audit.files(c, settings, memory.library)
+                if view == "jobs" and offset == 0
+                else [],
                 more=len(jobs) > 20,
                 reports=reports[:20],
                 more_reports=len(reports) > 20,
@@ -180,12 +185,14 @@ def install(app, settings, db, authenticated):
             for b in branches:
                 if b["state"] == "running" and (row["state"] != "running" or b["run"] != row["run"]):
                     b["state"] = "stopped"
-            extra={}
-            if row["kind"]=="workflow":
+            extra = {}
+            if row["kind"] == "workflow":
                 from packages.core.workflow_state import detail as workflow_detail
-                extra["workflow"]=workflow_detail(c,settings,row)
+
+                extra["workflow"] = workflow_detail(c, settings, row)
             return dict(
-                public(row), **extra,
+                public(row),
+                **extra,
                 requests=usage[0] if usage else 0,
                 branches=branches,
                 steps=steps,
@@ -241,6 +248,67 @@ def install(app, settings, db, authenticated):
             c.execute("DELETE FROM personal_packages WHERE token=?", (token,))
         return {"ok": True}
 
+    @app.post(base + "/exports/{artifact}/retry", dependencies=auth)
+    def resend(artifact: str, body: dict):
+        # Only the owner can explicitly resolve an uncertain delivery as missing.
+        from packages.core import personal_delivery
+
+        if (
+            set(body) != {"confirmed_missing", "attempts"}
+            or body["confirmed_missing"] is not True
+            or type(body["attempts"]) is not int
+        ):
+            raise HTTPException(422, "请先在 QQ 核对是否已收到。")
+        with db.transaction() as c:
+            row = c.execute(
+                """SELECT o.* FROM outbox o JOIN owner_pdf_exports e ON o.dedupe_key='personal:'||e.token||':artifact'
+                 JOIN owner_artifacts a ON a.id=e.artifact
+                 WHERE a.scope=? AND e.artifact=? AND o.status IN ('uncertain','failed') AND o.attempts=?""",
+                (memory.scope, artifact, body["attempts"]),
+            ).fetchone()
+            if not row or not personal_delivery.lookup(c, settings, row):
+                raise HTTPException(409, "原件、权限或投递记录已变化，请刷新。")
+            c.execute(
+                "UPDATE outbox SET status='pending',next_attempt=?,last_error=NULL WHERE id=?",
+                (time.time(), row["id"]),
+            )
+        return {"ok": True}
+
+    @app.post(base + "/feedback", dependencies=auth)
+    def vote(body: dict):
+        if (
+            set(body) != {"ref", "kind", "choice"}
+            or any(not isinstance(v, str) for v in body.values())
+            or body["kind"] not in {"pdf", "workflow"}
+            or body["choice"] not in execution_audit.VOTES | {"undo"}
+        ):
+            raise HTTPException(422, "无效的反馈。")
+        ref = body["ref"]
+        with db.transaction() as c:
+            from packages.core.agent_quality import _enabled
+
+            if not _enabled(c, settings) or not route(c, settings):
+                raise HTTPException(403, "反馈记录已暂停。")
+            if body["kind"] == "pdf":
+                allowed = any(
+                    item["id"] == ref for item in execution_audit.files(c, settings, memory.library)
+                )
+            else:
+                allowed = c.execute(
+                    "SELECT 1 FROM agent_jobs WHERE bot=? AND owner=? AND id=? AND kind='workflow'",
+                    (*store.scope, ref),
+                ).fetchone()
+            if not allowed:
+                raise HTTPException(404, "未找到此任务。")
+            scope = private_scope(settings)
+            key = (scope, body["kind"], ref)
+            c.execute("DELETE FROM agent_task_votes WHERE scope=? AND kind=? AND ref=?", key)
+            if body["choice"] != "undo":
+                c.execute(
+                    "INSERT INTO agent_task_votes VALUES(?,?,?,?,?)", (*key, body["choice"], time.time())
+                )
+        return {"ok": True}
+
     @app.get(base + "/metrics", dependencies=auth)
     def statistics(days: int = 7):
         if days not in (1, 7, 30):
@@ -249,6 +317,8 @@ def install(app, settings, db, authenticated):
         data["team"] = {"enabled": True, "limit": 6, **db.get_state("agent_team", metrics.key, {})}
         data["runtime"] = db.get_state("agent_performance", metrics.key, {})
         with closing(db.connect()) as c:
+            data["execution"] = execution_audit.summary(c, settings, days)
+            data["batches"] = batch_stats(db, settings, days)
             data["tasks"] = {
                 k: n
                 for k, n in c.execute(

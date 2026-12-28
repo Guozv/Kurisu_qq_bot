@@ -80,6 +80,9 @@ def enqueue(lib, mid, doc, pages, name, data, *, context, conn=None):
                 cfg["active"],
             ),
         )
+        from packages.core.execution_audit import record
+
+        record(c, aid, context)
         if not db.enqueue(
             f"personal:{token}:artifact", "private", s.owner_qq, token, expiry, c, message_format="file"
         ):

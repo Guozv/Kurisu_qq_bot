@@ -207,6 +207,37 @@ window.KurisuGoals=(()=>{
     return panel;
   }
 
+  function nextPlan(data,goal){
+    const panel=card('巡查计划','每天北京时间 08:00 检查进度，有新证据或待解决事项时再调整计划。');
+    if(goal.next_plan)note(panel,goal.next_plan);
+    for(const item of goal.sources){
+      const row=U.row(sourceLabel(data,item));
+      row.actions.append(badge(item.status||'尚未检查',false,!!item.failures));
+      if(item.failures)note(row.main,'连续失败 '+item.failures+' 次');
+      panel.append(row.element);
+    }
+    if(!['expired','done','cancelled'].includes(goal.state)){
+      const actions=group();
+      actions.append(button('模拟下一轮',async()=>{
+        const result=await api('/simulate',selection(goal));
+        if(!panel.isConnected)return;
+        const d=U.dialog('模拟下一轮');
+        note(d.body,'不修改目标、写入 DDL 或发送 QQ 消息。实际模型调用计入用量。');
+        for(const [key,title] of [['tools','计划调用的工具'],['tasks','预计新建任务'],['notifications','可能产生的通知']]){
+          d.body.append(node('h3',title));
+          const list=node('ul');
+          for(const text of result[key])list.append(node('li',text));
+          if(!list.children.length)note(d.body,'暂无');
+          else d.body.append(list);
+        }
+        d.body.append(node('strong','下次巡查（北京） · '+stamp(result.next_at)));
+        note(d.body,result.reason);
+      },{disabled:!data.enabled}));
+      panel.append(actions);
+    }
+    return panel;
+  }
+
   function history(goal){
     const panel=card('执行过程','所有时间均为北京时间。');
     const statuses={ok:'已完成',partial:'部分完成',paused:'已暂停'};
@@ -340,7 +371,7 @@ window.KurisuGoals=(()=>{
         await api('/toggle',{enabled,revision:data.revision});await refresh();
       },'独立控制长期目标，原有巡查和定时任务保持原设置。'));
       const body=node('div',undefined,'goals');body.append(intro);
-      if(detail)body.append(summary(detail,data,refresh,true),history(detail));
+      if(detail)body.append(summary(detail,data,refresh,true),nextPlan(data,detail),history(detail));
       else{
         for(const goal of data.goals)body.append(summary(goal,data,refresh,false));
         if(!data.goals.length)U.empty(body,'还没有长期目标。新建目标后，预览并确认执行范围即可启动。');

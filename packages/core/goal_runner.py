@@ -12,6 +12,7 @@ from .agent_metrics import BudgetExceeded
 from .agent_store import Stale, packed
 from .goal_event_facts import extract
 from .goal_mail import MailExpired
+from .goal_reasoning import ask as _ask, plan as _plan
 from .goal_schedule import schedule
 from .goal_store import current, ddl_deadlines, stop
 from .site_reader import SiteExpired
@@ -19,14 +20,6 @@ from .site_reader import SiteExpired
 _LOGIN = "登录失效，请重新登录后手动检查"
 _RETRY = "暂时无法读取，将退避重试"
 _LIMIT = "本轮预算已用完，待后续补查"
-
-
-async def _ask(app, goal, *args, **kwargs):
-    raise BudgetExceeded("本轮只允许本地检查。")
-
-
-async def _plan(app, goal, indexes, ask):
-    return indexes
 
 
 def _require(c, app, g):
@@ -124,7 +117,8 @@ async def _read(app, g, i, previous, ask):
 async def _collect(app, g):
     with app.db.transaction() as c:
         now = _require(c, app, g)
-        pending = _pending(c, g, now)
+        # A morning review must not advance or consume a source's next slot.
+        pending = {} if g.get("review_only") else _pending(c, g, now)
         try:
             order = [i for i in goal_graph.sequence(c, g) if i in pending]
         except ValueError as exc:
@@ -145,6 +139,25 @@ def _commit(app, g, *, timed_out=False):
     gid, run = g["id"], g["run"]
     with app.db.transaction() as c:
         now = _require(c, app, g)
+        if c.execute(
+            "SELECT 1 FROM agent_goal_runs WHERE goal=? AND run=? AND inflight", (gid, run)
+        ).fetchone():
+            stop(c, g, "paused", "模型请求状态不明，请人工核对", now)
+            return
+        if g.get("review_only"):
+            from .goal_schedule import morning
+
+            c.execute(
+                """UPDATE agent_goal_runs SET elapsed=elapsed+max(0,?-charged_at),
+                   charged_at=0,finished=?,reason='早间进度核对' WHERE goal=? AND run=?""",
+                (now, now, gid, run),
+            )
+            c.execute(
+                """UPDATE agent_goals SET state='queued',lease='',until_at=0,run=run+1,
+                 review_at=max(review_at,?),updated=? WHERE id=?""",
+                (morning(now), now, gid),
+            )
+            return
         if timed_out:
             for i in _pending(c, g, now):
                 _stage(c, g, i, None, _LIMIT)
@@ -228,6 +241,7 @@ async def tick(app):
     try:
         with closing(app.db.connect()) as c:
             remaining = _remaining(c, g, _require(c, app, g))
+        g["review_only"] = g["next_at"] > app.goals.clock()
         if remaining <= 0:
             _commit(app, g, timed_out=True)
             return

@@ -180,7 +180,11 @@ async def before_gpt():
         return
     service, source, _, _ = ctx
     if source in {"agent", "briefing", "mail", "monitor", "maintenance"}:
-        await asyncio.to_thread(service.reserve)
+        # Goal calls reserve before entering the provider client. Only the first
+        # attempt can use that reservation. Provider fallbacks are billed anew.
+        job = RUN.get()
+        if not (job and job.get("kind") == "goal" and job.pop("_prepaid", False)):
+            await asyncio.to_thread(service.reserve)
         if guard and not guard():
             from packages.core.agent_store import Stale
 
@@ -241,11 +245,24 @@ class Metrics:
             if job:
                 from packages.core.agent_store import Stale
 
-                if not c.execute(
-                    """SELECT 1 FROM agent_jobs WHERE bot=? AND owner=? AND id=? AND run=?
-                       AND version=? AND lease=? AND state='running'""",
-                    (self.bot, self.owner, job["id"], job["run"], job["version"], job["lease"]),
-                ).fetchone():
+                args = (self.bot, self.owner, job["id"], job["run"], job["version"], job["lease"])
+                if job.get("kind") == "goal":
+                    # The mirrored goal job is deliberately inert in the legacy queue.
+                    valid = c.execute(
+                        """SELECT 1 FROM agent_jobs j JOIN agent_goals g ON j.id=g.id
+                        JOIN agent_goal_runs r ON r.goal=g.id AND r.run=g.run
+                        WHERE j.bot=? AND j.owner=? AND j.id=? AND j.run=? AND j.version=? AND j.lease=?
+                        AND j.kind='goal' AND j.state='goal' AND g.state='running' AND g.lease=j.lease
+                        AND g.epoch=? AND g.version=j.version AND g.run=j.run AND r.inflight=1""",
+                        (*args, job["epoch"]),
+                    ).fetchone()
+                else:
+                    valid = c.execute(
+                        """SELECT 1 FROM agent_jobs WHERE bot=? AND owner=? AND id=? AND run=?
+                        AND version=? AND lease=? AND state='running'""",
+                        args,
+                    ).fetchone()
+                if not valid:
                     raise Stale
                 count = c.execute(
                     "SELECT requests FROM agent_run_usage WHERE bot=? AND owner=? AND job=? AND run=?",
@@ -253,7 +270,9 @@ class Metrics:
                 ).fetchone()
                 used = count[0] if count else 0
                 cap = job.get("research_cap")
-                if cap:
+                if job.get("kind") == "goal":
+                    cap = 6
+                elif cap:
                     policy_row = c.execute(
                         "SELECT value FROM state WHERE namespace='agent_team' AND key=?", (self.key,)
                     ).fetchone()

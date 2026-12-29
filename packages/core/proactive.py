@@ -207,6 +207,10 @@ def _observations(c, settings, cfg, now, record):
                 "邮件改期待确认" if d["reminder"] else "邮件待办未确认"
             ) + f" · {_moment(d['due']):%m-%d %H:%M} {_line(d['title'])}"
             yield (d["id"], level), level, "draft", d["stamp"], text
+    if {"agent_goals", "agent_events", "agent_goal_drafts", "agent_goal_grants"} <= tables:
+        from packages.core.goal_progress import observations
+
+        yield from observations(c, settings, cfg, now)
     if "agent_jobs" in tables:
         for r in c.execute(
             """SELECT id,version,state,updated,title FROM agent_jobs

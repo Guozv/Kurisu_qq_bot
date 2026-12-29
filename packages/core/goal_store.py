@@ -177,7 +177,7 @@ class Goals:
         self.s, self.db, self.store = s, db, store
         self.scope = store.scope
         self.clock = store.clock
-        from . import goal_delivery
+        from . import goal_delivery, goal_dialogue
         from services.ddl_reminder import ReminderService
 
         db.execute_script(
@@ -188,6 +188,7 @@ class Goals:
             + goal_graph.SCHEMA
             + goal_events.SCHEMA
             + goal_delivery.SCHEMA
+            + goal_dialogue.SCHEMA
         )
         with closing(db.connect()) as c:
             if not c.execute("SELECT 1 FROM sqlite_master WHERE name='ddl_reminders'").fetchone():
@@ -492,11 +493,42 @@ class Goals:
             c.execute("BEGIN")
             return self.view(c, self.get(c, gid), full=True)
 
+    def simulate(self, gid, version):
+        # A conservative dry run can be computed from approved references alone.
+        # No mailbox reads, browser cookies, leases, LLM reservations or notifications.
+        with closing(self.db.connect()) as c:
+            c.execute("BEGIN")
+            g = self.get(c, gid, version)
+            now = self.clock()
+            if g["state"] in TERMINAL or g["ends"] <= now or not authorized(c, self.s, g):
+                raise ValueError("请先核对目标期限和来源授权。")
+            spec = g["spec"]
+            references = [
+                patrol.NAMES.get(src["kind"], "项目资料") + " · " + (src.get("target") or "已授权范围")
+                for src in spec["sources"]
+            ]
+            references.extend("独立任务 #" + x["id"] + " · 只读结果" for x in spec["links"])
+            tasks = ["核对来源与上轮检查点", "汇总新证据并比对时间和适用范围"]
+            if any(src["kind"] == "ddl" for src in spec["sources"]):
+                tasks.append("如有新截止时间或改期，核对 DDL 后生成待确认草稿")
+            at = g["next_at"] or max(now, g["starts"])
+            predicted, why, _ = schedule(spec, at, goal_events.deadlines(c, g, at))
+            from .patrol_schedule import stamp
+
+            reason = g["reason"] + "。按已有证据估计，本轮后 " + stamp(predicted) + " · " + why
+            return dict(
+                tools=references,
+                tasks=tasks,
+                notifications=["新通知、日期变动或待核对的分歧", "登录失效或连续三次来源失败"],
+                next_at=at,
+                reason=reason,
+            )
+
     def claim(self):
         now = self.clock()
         sql = """SELECT * FROM agent_goals WHERE bot=? AND owner=? AND
          ((state NOT IN ('expired','done','cancelled') AND ends<=?) OR
-          (state='queued' AND next_at<=?) OR (state='running' AND until_at<=?)) ORDER BY next_at LIMIT 1"""
+          (state='queued' AND min(next_at,coalesce(review_at,next_at))<=?) OR (state='running' AND until_at<=?)) ORDER BY next_at LIMIT 1"""
         args = (*self.scope, now, now, now)
         with closing(self.db.connect()) as c:
             if not c.execute(sql, args).fetchone():

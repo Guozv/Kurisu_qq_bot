@@ -121,3 +121,7 @@ def install_goals(app, settings, db, store, auth, base):
                 body.evidence_id,
             )
         }
+
+    @app.post(root + "/simulate", dependencies=auth)
+    def simulate(body: Selection):
+        return invoke(service.simulate, body.id, body.version)

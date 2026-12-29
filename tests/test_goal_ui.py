@@ -89,6 +89,17 @@ def test_goal_lifecycle(env, width):
             datetime.fromtimestamp(now + 3600, ZONE).strftime("%Y-%m-%d %H:%M")
         )
         fit()
+        with closing(env.db.connect()) as c:
+            before = tuple(c.execute("SELECT * FROM agent_goals").fetchone())
+        click("模拟下一轮")
+        expect(dialog).to_contain_text("计划调用的工具")
+        expect(dialog).to_contain_text("可能产生的通知")
+        expect(dialog).to_contain_text("下次巡查")
+        fit()
+        click("关闭", dialog)
+        with closing(env.db.connect()) as c:
+            assert tuple(c.execute("SELECT * FROM agent_goals").fetchone()) == before
+            assert not c.execute("SELECT 1 FROM outbox").fetchone()
         click("修改目标")
         dialog.get_by_label("完成条件").fill("持续追踪至学期结束")
         click("预览规则", dialog)

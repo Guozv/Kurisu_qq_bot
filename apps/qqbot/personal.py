@@ -76,6 +76,11 @@ class PersonalAgent:
     async def execute(self, req):
         if not self.enabled() or not owner(self.settings, req) or not req.message_id:
             return None
+        if not getattr(req, "goal_checked", False):
+            from packages.core import goal_dialogue
+            result = await goal_dialogue.handle(self, req)
+            if result is not None:
+                return result
         if not getattr(req, "management_checked", False) and getattr(self.router,"personal",None) is self:
             from apps.qqbot import bot_management
             managed = await bot_management.handle(self.router, req)
@@ -210,6 +215,8 @@ class PersonalAgent:
     def confirm_turn(self, req, result, started, *, learn):
         if getattr(result, "state", None) == "sent" and self.enabled():
             try:
+                from packages.core import goal_dialogue
+                goal_dialogue.confirm(self, req, result)
                 patrol_dialogue.confirm(self, req, result)
                 self.dialogue.confirm(req, result)
             except Exception as exc:

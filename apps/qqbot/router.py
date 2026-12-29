@@ -91,6 +91,7 @@ class Request:
     document_files: tuple[dict,...] = field(default=(),repr=False)
     retry_notice: bool = field(default=False, init=False, repr=False)
     explicit_at: bool = False
+    goal_checked: bool = field(default=False, init=False, repr=False)
     management_checked: bool = field(default=False, init=False, repr=False)
     management_receipt: str = field(default="", init=False, repr=False)
 
@@ -595,6 +596,7 @@ class Router:
         received = time.monotonic()
         req.personal = None
         req.retry_notice = False
+        req.goal_checked = False
         req.management_checked = False
         req.management_receipt = ""
         req.sticker_context = {}
@@ -762,6 +764,12 @@ class Router:
     async def _handle_authorized(self, req, *, defer_commit=False):
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
+        if owner and req.kind == "private" and getattr(self.personal, "goals", None) and not self.web.enabled:
+            from packages.core import goal_dialogue
+            req.goal_checked = True
+            proposal = await goal_dialogue.handle(self.personal, req)
+            if proposal is not None:
+                return proposal
         if owner and self.personal and not split_command(text)[0]:
             from apps.qqbot import bot_management
             req.management_checked = True

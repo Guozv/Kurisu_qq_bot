@@ -190,6 +190,7 @@ def test_catalog_covers_existing_plugins_and_rejects_command_injection(env):
         "linkreader": "link",
         "imagesearch": "image",
         "gptlang": "gptlang",
+        "quiz": "quiz",
         "example": "ping",
     }
     ids = [a["id"] for a in ACTIONS]

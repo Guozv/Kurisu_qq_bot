@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse
 from apps.qqbot.router import AGENT_UNAVAILABLE, Request, Router
 from apps.qqbot.document_chat import file_segments
 from apps.qqbot import personal
+from apps.qqbot.plugins import quiz
 from packages.core import ai_egress
 from packages.core.agent_metrics import span
 from apps.qqbot.transport import send_reply
@@ -219,14 +220,15 @@ def main():
                           share_cards=extract_share_cards(event.original_message),
                           has_quoted_share_card=bool(event.reply is not None and extract_share_cards(event.reply.message)),
                           quoted_text=plain_quote_text(event.reply.message) if event.reply is not None else "")
-            if group:
+            quiz_event = quiz.argument(router, req) is not None
+            if group and not quiz_event:
                 from packages.core.shared_posts import prepare_incoming
                 prepare_incoming(req, event.original_message)
                 try:
                     router.observe_group(req)
                 except Exception as exc:
                     logger.warning("Interaction observation failed: {}", type(exc).__name__)
-            if group and not req.feedback:
+            if group and not quiz_event and not req.feedback:
                 try:
                     router.group_context_archive.offer(req)
                 except Exception as exc:
@@ -244,7 +246,7 @@ def main():
                 if not router._can_handle(req):
                     owner_phase(db, settings, event, "no_reply")
                     return
-            result = (await router.personal.route(req,send) if router.personal
+            result = (await router.personal.route(req,send) if router.personal and not quiz_event
                       else await router.handle(req,send=send))
             if result is None:
                 owner_phase(db, settings, event, "no_reply")

@@ -108,7 +108,7 @@ def guide(router, req, argument):
             lines.extend(
                 [
                     "主人可私聊个人助手，群聊请 @机器人或回复它的消息。",
-                    "已允许群内，#help、-help、#gpt、#龙语、#gptlang、#steam、#bili、#pixiv、#pid、#表情、#sticker、#搜图、#imagesearch、#读链接、#read、#cs、#hltv 可直接发送；其他命令请 @机器人。",
+                    "已允许群内，#help、-help、#gpt、#龙语、#gptlang、#steam、#bili、#pixiv、#pid、#表情、#sticker、#搜图、#imagesearch、#读链接、#read、#cs、#hltv、#竞猜 可直接发送；其他命令请 @机器人。",
                 ]
             )
         lines.append("可用功能（按当前会话权限显示）：")
@@ -172,6 +172,9 @@ def guide(router, req, argument):
     if plugin is None:
         return "未找到此功能的可用指南。发送 -help 查看当前会话可用功能；私人功能请在私聊中查看。"
     prefix = "" if enabled(router, plugin.name) else "该功能当前已关闭；以下为使用指南。\n"
+    if plugin.name == "quiz":
+        from apps.qqbot.plugins.quiz import guide as quiz_guide
+        return prefix + quiz_guide(owner)
     if plugin.name == "hustrun":
         return prefix + campus_guide(owner)
     if plugin.name == "ddl":

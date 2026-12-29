@@ -69,6 +69,9 @@ class Dispatcher:
             return allowed(self.settings,self.db,row)
         if feature == "hustrun":
             return self.hustrun.notification_allowed(row)
+        if feature == "quiz":
+            from packages.core.quiz import delivery_allowed
+            return row["target_kind"] == "group" and delivery_allowed(self.settings, self.db, row)
         if feature == "cs":
             return self.cs_results is not None and self.cs_results.delivery_allowed(row)
         if feature == ai_daily_delivery.FEATURE:
@@ -202,7 +205,10 @@ class Dispatcher:
             pixiv_delivery = feature == "pixiv" and row["message_format"] in {"image", "image_forward", "file"}
             gemini_image = feature == 'geminimail' and row['message_format'] == 'image'
             poster = row['dedupe_key'].startswith('cs:top20:') and row['message_format']=='image'
-            if poster:
+            if feature == "quiz":
+                from packages.core.quiz_cards import prepare
+                prepared = await asyncio.to_thread(prepare, row)
+            elif poster:
                 from packages.core.top20_posters import asset
                 prepared = asset(self.cs_results.top20,row)
                 if not prepared:
@@ -233,8 +239,13 @@ class Dispatcher:
                 raise ValueError("Image delivery requires a scoped report or download job")
             await self._reserve_send()
             with self.db.transaction() as conn:
-                current = conn.execute("SELECT status,expires_at FROM outbox WHERE id=?", (row["id"],)).fetchone()
-                if current["status"] != "sending":
+                current = conn.execute("SELECT * FROM outbox WHERE id=?", (row["id"],)).fetchone()
+                if not current or current["status"] != "sending":
+                    return
+                if feature == "quiz" and any(
+                    current[k] != row[k] for k in ("dedupe_key", "body", "target_kind", "target_id", "message_format")
+                ):
+                    conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
                 if current["expires_at"] is not None and current["expires_at"] <= time.time():
                     conn.execute("UPDATE outbox SET status='expired' WHERE id=?", (row["id"],))
@@ -256,6 +267,13 @@ class Dispatcher:
                     with self.db.transaction() as conn:
                         conn.execute("UPDATE outbox SET status='cancelled' WHERE id=? AND status='sending'", (row["id"],))
                     return
+            elif feature == "quiz":
+                # Use the same strict acknowledgement path for text and image announcements.
+                receipt = await self.client._media_call(
+                    "send_group_msg", {"group_id": row["target_id"], "message": prepared}, timeout=60)
+                message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+                if not re.fullmatch(r"-?[1-9][0-9]{0,19}", str(message_id)):
+                    raise SendUncertain("Missing quiz announcement receipt")
             elif poster:
                 import base64
                 raw,poster_text = prepared
@@ -366,6 +384,9 @@ class Dispatcher:
         with self.db.transaction() as conn:
             updated = conn.execute("UPDATE outbox SET status=?,last_error=?,next_attempt=? WHERE id=? AND status='sending'",
                                    (status, error, next_attempt, row["id"]))
+            if status == "sent" and updated.rowcount and feature == "quiz":
+                from packages.core.quiz import acknowledge
+                acknowledge(conn, row, message_id)
             if updated.rowcount and feature == "personal":
                 if status == "sent":
                     personal_delivery.acknowledged(self.db,conn,row,message_id)

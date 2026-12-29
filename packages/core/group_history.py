@@ -80,10 +80,11 @@ def _text(message):
 
 
 class GroupHistoryClient:
-    def __init__(self, settings, db, *, napcat=None, clock=time.time, archive=None):
+    def __init__(self, settings, db, *, napcat=None, clock=time.time, archive=None, hidden=None):
         self.settings, self.db, self.clock = settings, db, clock
         self.napcat = napcat or NapCatClient(settings)
         self.archive = archive
+        self.hidden = hidden
 
     @property
     def configured(self):
@@ -111,7 +112,9 @@ class GroupHistoryClient:
         hidden = set()
         for i, message in enumerate(messages):
             command = split_command(message["text"])[0]
-            if command in {"reset", "清空记忆", "memory"} or forgotten(message["speaker_id"], i, message["time"]):
+            if (command in {"reset", "清空记忆", "memory"}
+                    or (self.hidden and self.hidden(scope.target_id, message))
+                    or forgotten(message["speaker_id"], i, message["time"])):
                 hidden.add(message["message_id"])
             elif message["role"] == "assistant" and any(
                     forgotten(uid, i, message["time"]) for uid in message["mentioned_speaker_ids"]):

@@ -7,6 +7,7 @@ window.KurisuGroupWorkspace=(()=>{
     if(route.tab==='settings')settings(data,gid,root);
     else if(route.tab==='reasoning')await window.KurisuReasoning.render(root,data,route,token);
     else if(route.tab==='runtime')await window.KurisuRuntime.render(root,data,route,token);
+    else if(route.tab==='quiz')await window.KurisuQuiz.render(root,gid,token);
     else if(route.tab==='interaction')await window.KurisuInteraction.render(root,data,route,token);
     else if(route.tab==='memories')await window.KurisuMemories.render(root,data,route,token);
     else if(route.tab==='members')await members(data,gid,root,token);

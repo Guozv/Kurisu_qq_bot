@@ -23,6 +23,7 @@ def add(identifier,category,label,template,fields=(),*,danger=False,effect="保�
 
 
 add("status","系统与权限","查看运行状态","#status",effect="仅查询")
+add("quiz.list","群聊竞猜","查看本群竞猜","#竞猜 群 {group}",[GROUP],effect="仅查询")
 add("group.list","系统与权限","允许的群","#group list",effect="仅查询")
 add("group.add","系统与权限","添加允许群","#group allow {group}",[GROUP])
 add("group.remove","系统与权限","移除允许群","#group remove {group}",[GROUP],danger=True,effect="移除群权限并清理该群配置和待发通知")

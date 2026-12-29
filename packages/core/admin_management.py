@@ -13,7 +13,7 @@ FEATURES={"chat":"聊天","gpt":"GPT 聊天","web":"网页桥接","autoreply":"�
           "websearch":"联网搜索","linkreader":"链接阅读","url_auto_summary":"链接自动概括","imagesearch":"图片搜索","multimodal":"多模态",
           "sticker":"表情库","gmail":"邮件通知","ddl":"私人提醒","aidaily":"AI 日报",
           "tibo":"Tibo 公告","steam":"Steam","cs":"赛事订阅","hltv":"HLTV 查询",
-          "bili":"B站下载","pixiv":"Pixiv 下载","hustrun":"校园跑","blacklist":"回复黑名单","gptlang":"龙语生成器","example":"扩展连通测试"}
+          "bili":"B站下载","pixiv":"Pixiv 下载","hustrun":"校园跑","blacklist":"回复黑名单","gptlang":"龙语生成器","quiz":"群聊竞猜","example":"扩展连通测试"}
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS admin_jobs (
  bot INTEGER NOT NULL,id TEXT NOT NULL,owner INTEGER NOT NULL,action TEXT NOT NULL,params TEXT NOT NULL,

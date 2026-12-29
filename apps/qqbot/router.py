@@ -50,6 +50,8 @@ from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
 from apps.qqbot.registry import load_plugins
+from apps.qqbot.plugins import quiz
+from packages.core.quiz import QuizStore
 from apps.qqbot.memory import GroupResets
 from apps.qqbot.transport import send_reply
 from apps.qqbot.response_tasks import ReplyTasks
@@ -164,6 +166,7 @@ class Router:
         self.chat.blacklist = self.blacklist
         self.web = web or WebChatClient(settings, db)
         self.hustrun = HustStore(settings, db)
+        self.quiz = QuizStore(settings, db)
         self.plugins = load_plugins()
         self.request_locks = {}
         self.reply_tasks = ReplyTasks(self)
@@ -179,7 +182,8 @@ class Router:
         self.link_reader = LinkReader(settings)
         self.chat.link_reader = self.link_reader
         self.group_context_archive = self.chat.group_archive
-        self.group_history = GroupHistoryClient(settings, db, archive=self.group_context_archive)
+        self.group_history = GroupHistoryClient(settings, db, archive=self.group_context_archive,
+                                                hidden=partial(quiz.hidden_from_history, self))
         self.profile_learner = ProfileLearner(self.chat.profiles.memory,self.llm)
         self.resets = GroupResets(self)
         self.hybrid = AuxiliaryModelRouter(settings, db)
@@ -233,6 +237,7 @@ class Router:
             with self.db.transaction() as c:
                 put(c, "access", "groups", groups)
                 xhs_reader.forget_group(c,self.settings,group)
+                self.quiz.revoke(c, group)
             self.reply_tasks.advance(f"{self.settings.bot_qq}:group:{group}")
             self.turns.clear(ConversationScope(self.settings.bot_qq, "group", group))
             self.resets.remove_group(group)
@@ -274,7 +279,8 @@ class Router:
             "steam", "bili", "pixiv", "pid", "sticker", "表情", "imagesearch", "搜图",
             "read", "读链接", "cs", "hltv", "gpt", "龙语", "gptlang",
         }
-        return (req.kind == "group" and req.target_id in self.groups and (req.addressed or explicit_command)
+        return (req.kind == "group" and req.target_id in self.groups
+                and (req.addressed or explicit_command or quiz.argument(self, req) is not None)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
 
     def _auto_reply_eligible(self, req: Request) -> bool:
@@ -607,7 +613,7 @@ class Router:
                 return report
 
     def observe_group(self, req):
-        if req.observed or req.kind != "group":
+        if req.observed or req.kind != "group" or quiz.argument(self, req) is not None:
             return
         req.observed = True
         if (req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id
@@ -631,6 +637,23 @@ class Router:
             return valid(self.settings, self.db, grant)
         return req.kind != "private" or req.personal is None or bool(self.personal and self.personal.valid(req))
 
+    async def _handle_quiz(self, req, argument, send):
+        # Keep the ledger independent of chat locks, agents, media and memory.
+        if not self._permitted(req):
+            return None
+        scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+        if send and self.chat.deliveries.seen(scope, req):
+            return None
+        plugin = next(p for p in self.plugins if p.name == "quiz")
+        if self.db.get_state("features", plugin.name, True):
+            answer = await plugin.handler(Context(self, req), "竞猜", argument)
+        else:
+            answer = "该功能已关闭。"
+        if not send or not answer:
+            return answer
+        return await send_reply(self.chat.deliveries, scope, req, "【竞猜】" + answer, send,
+                                lambda: self._permitted(req))
+
     async def handle(self, req: Request, *, send=None):
         received = time.monotonic()
         req.personal = None
@@ -642,6 +665,8 @@ class Router:
         req.management_receipt = ""
         req.sticker_context = {}
         req.turn = None
+        if (argument := quiz.argument(self, req)) is not None:
+            return await self._handle_quiz(req, argument, send)
         self.observe_group(req)
         direct = self._permitted(req)
         if req.feedback:

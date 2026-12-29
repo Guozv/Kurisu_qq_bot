@@ -149,7 +149,8 @@ class NapCatClient:
             if (data.get("status") != "ok" or data["retcode"] != 0
                     or not re.fullmatch(r"-?[1-9]\d*", str(message_id))):
                 raise SendUncertain("Missing private message receipt")
-        if not isinstance(data, dict) or data.get("status") != "ok" or data.get("retcode") != 0:
+        if (not isinstance(data, dict) or data.get("status") != "ok" or data.get("retcode") != 0
+                or (media and type(data.get("retcode")) is not int)):
             if media:
                 details = " ".join(value for key in ("message", "wording")
                                    if isinstance(data, dict) and isinstance(value := data.get(key), str))

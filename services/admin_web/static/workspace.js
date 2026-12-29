@@ -4,7 +4,7 @@ window.KurisuUI=(()=>{
   const node=(tag,value,cls)=>{const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n;};
   const state={generation:0,route:null,directory:null,group:null,global:null,oldHash:'',lastGroup:'',timers:new Set(),busy:new Set(),refreshing:new Set()};
   const globalTabs=[['connections','账号连接'],['devices','登录设备'],['agent','个人助手'],['projects','项目工作区'],['reasoning','推理分级'],['quality','质量与反馈'],['private-memory','私人记忆'],['documents','私人知识库'],['briefing','个人早报'],['mail','邮件中心'],['gemini','Gemini 邮件转发'],['settings','全局功能'],['runtime','运行分析'],['models','模型与私聊'],['reminders','私人提醒'],['tasks','主人下载任务'],['tools','查询工具'],['daily','日报与公告'],['stickers','共享表情库'],['accounts','校园跑账户'],['blacklist','全局黑名单'],['activity','操作记录'],['status','运行状态']];
-  const groupTabs=[['settings','聊天与配图'],['reasoning','推理分级'],['members','成员与画像'],['memories','三层记忆'],['interaction','互动与反馈'],['runtime','运行分析'],['subscriptions','订阅与推送'],['tasks','本群任务'],['stickers','本群表情']];
+  const groupTabs=[['settings','聊天与配图'],['reasoning','推理分级'],['members','成员与画像'],['memories','三层记忆'],['interaction','互动与反馈'],['quiz','竞猜中心'],['runtime','运行分析'],['subscriptions','订阅与推送'],['tasks','本群任务'],['stickers','本群表情']];
   const stamp=value=>value?new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'尚未读取';
   const api=async(path,body)=>(await request('/api/workspace/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
   function notice(text,error=false){showMessage(error?'workspace-error':'workspace-notice',text);if(error)showMessage('workspace-notice','');}
@@ -61,7 +61,7 @@ window.KurisuUI=(()=>{
     if(!authenticated)return;
     const token=++state.generation, route=parse(), shell=window.KurisuShell, target=el('workspace-content');
     state.route=route;state.group=null;state.global=null;park();
-    window.KurisuStickers?.clear();window.KurisuProfiles?.clear();
+    window.KurisuQuiz?.clear();window.KurisuStickers?.clear();window.KurisuProfiles?.clear();
     target.replaceChildren(node('p','正在读取当前状态…','directory-state'));
     el('workspace-heading').replaceChildren();
     shell.navigation(route);
@@ -131,7 +131,7 @@ window.KurisuUI=(()=>{
       c.append(top,node('p',(item.member_count==null?'成员数量待更新':item.member_count+' 位成员')+' · '+item.id,'muted'));
       if(item.allowed)c.append(node('p',(item.autoreply?'接话已开':'接话已关')+' · '+(item.backend==='gpt'?'GPT':'DeepSeek'),'muted'));
       c.append(link('管理这个群','#group/'+item.id+'/settings','button button-primary'));
-      if(item.allowed)c.append(link('订阅管理','#group/'+item.id+'/subscriptions'));
+      if(item.allowed)c.append(link('订阅管理','#group/'+item.id+'/subscriptions'),link('竞猜中心','#group/'+item.id+'/quiz'));
       grid.append(c);
     }
     const none=node('div',data.items.length?'没有匹配的群，请检查群名或群号。':'暂时没有群目录，请在机器人在线时刷新。','workspace-empty');
@@ -151,7 +151,7 @@ window.KurisuUI=(()=>{
   function quietRefresh(kind,group,token){const key=kind+':'+(group||'');if(state.refreshing.has(key))return;state.refreshing.add(key);const params={kind};if(group)params.group=group;job('ui.refresh',params,{label:'更新目录',refresh:false}).then(async()=>{if(live(token)){state.directory=null;await render();}}).catch(()=>{}).finally(()=>state.refreshing.delete(key));}
   async function reload(directory=false){if(directory)state.directory=null;await render();}
   async function navigate(){if(!authenticated)return;if(state.oldHash&&location.hash!==state.oldHash){if(window.KurisuProfiles?.canLeave&&!window.KurisuProfiles.canLeave()){history.replaceState(null,'',state.oldHash);return;}if(window.KurisuStickers?.canLeave&&!window.KurisuStickers.canLeave()){history.replaceState(null,'',state.oldHash);return;}}document.querySelectorAll('dialog.workspace-dialog[open]').forEach(d=>d.close());showMessage('workspace-notice','');showMessage('workspace-error','');await render();window.scrollTo({top:0});}
-  function clear(){document.title='Kurisu · QQ 管理';state.generation++;state.lastGroup='';state.route=null;state.directory=null;state.group=null;state.global=null;state.oldHash='';state.busy.clear();state.refreshing.clear();for(const timer of state.timers)clearTimeout(timer);state.timers.clear();park();window.KurisuStickers?.clear();for(const id of ['workspace-sidebar','workspace-heading','workspace-tabs','workspace-content'])el(id)?.replaceChildren();showMessage('workspace-error','');showMessage('workspace-notice','');document.querySelectorAll('.workspace-dialog').forEach(d=>d.remove());}
+  function clear(){document.title='Kurisu · QQ 管理';state.generation++;state.lastGroup='';state.route=null;state.directory=null;state.group=null;state.global=null;state.oldHash='';state.busy.clear();state.refreshing.clear();for(const timer of state.timers)clearTimeout(timer);state.timers.clear();park();window.KurisuQuiz?.clear();window.KurisuStickers?.clear();for(const id of ['workspace-sidebar','workspace-heading','workspace-tabs','workspace-content'])el(id)?.replaceChildren();showMessage('workspace-error','');showMessage('workspace-notice','');document.querySelectorAll('.workspace-dialog').forEach(d=>d.remove());}
   window.addEventListener('hashchange',navigate);
   return {el,node,api,state,live,globalTabs,groupTabs,heading,notice,button,link,card,badge,row,field,select,toggle,segments,stepper,job,dialog,stamp,empty,render,reload,refreshDirectory,quietRefresh,mountExisting,clear,activate:navigate};
 })();

@@ -15,6 +15,30 @@ def install(app, settings, db, authenticated):
     from .shell import install as install_shell
 
     install_shell(app, settings, db, authenticated)
+    from packages.core.quiz import QuizError, QuizStore
+
+    quiz = QuizStore(settings, db)
+
+    @app.get("/api/workspace/groups/{gid}/quiz", dependencies=[Depends(authenticated)])
+    def quiz_view(gid: str, uid: str | None = None, qid: str | None = None, board: str = "wealth",
+                  query: str = "", offset: int = 0, members_offset: int = 0):
+        try:
+            return quiz.view(gid, uid=uid, qid=qid, board=board, query=query, offset=offset,
+                             members_offset=members_offset, admin=True)
+        except QuizError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+
+    @app.post("/api/workspace/groups/{gid}/quiz", dependencies=[Depends(authenticated)])
+    def quiz_action(gid: str, body: dict):
+        op = body.get("operation_id")
+        if (set(body) != {"operation_id", "action", "payload"} or not isinstance(op, str)
+                or not 8 <= len(op) <= 96 or not op.isascii() or not op.isprintable()):
+            raise HTTPException(422, "请检查操作编号和请求格式。")
+        try:
+            return quiz.manage(gid, settings.owner_qq, body["action"], body["payload"], "web:"+op)
+        except QuizError as exc:
+            raise HTTPException(exc.status, str(exc)) from None
+
     store = WorkspaceStore(settings, db)
     group_memory = GroupMemoryStore(settings, db)
     group_archive = GroupContextArchive(settings, db, memory_store=group_memory)

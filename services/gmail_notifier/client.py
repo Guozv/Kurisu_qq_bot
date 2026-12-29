@@ -164,6 +164,13 @@ class GmailClient:
         data = await self._get("messages", {"q": query, "maxResults": 10, "includeSpamTrash": "false"})
         return data.get("messages", [])
 
+    async def patrol_page(self, query: str, token: str) -> dict:
+        """Independent from interactive search and ordinary forwarding/history state."""
+        params = {"q": query, "maxResults": 10, "includeSpamTrash": "false"}
+        if token:
+            params["pageToken"] = token
+        return await self._get("messages", params)
+
     async def metadata(self, message_id: str) -> dict:
         return await self._get(
             f"messages/{message_id}", {"format": "metadata", "metadataHeaders": ["From", "Subject"]}

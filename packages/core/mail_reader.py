@@ -43,7 +43,7 @@ def current(c, s):
     return cfg["bot"], cfg["owner"], account_for(c, s)
 
 
-def read(c, s, rid, now=None):
+def read(c, s, rid, now=None, *, internal=False):
     scope = current(c, s)
     if not scope:
         return
@@ -51,6 +51,8 @@ def read(c, s, rid, now=None):
         "SELECT * FROM mail_reads WHERE bot=? AND owner=? AND account=? AND id=? AND expires>?",
         (*scope, rid, time.time() if now is None else now),
     ).fetchone()
+    if row and not internal and row["nonce"].startswith(("patrol:", "preview:")):
+        return None
     return dict(row) if row else None
 
 
@@ -227,7 +229,7 @@ class Queue:
 
             if not mail_authorized(c, self.settings, job):
                 return False
-        current_row = read(c, self.settings, job["id"])
+        current_row = read(c, self.settings, job["id"], internal=True)
         return bool(
             current_row
             and current_row["lease"] == job["lease"]

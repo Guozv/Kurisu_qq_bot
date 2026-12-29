@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-import hashlib
 import hmac
 import os
 import re
@@ -115,7 +114,30 @@ def admitted(request, manual):
     )
 
 
-def table_data(target, tables, salt, local=False):
+SCHEDULE = {"timetable", "exam"}
+SECTION = {"教学班", "教学班号", "课程号", "课程编号", "班序号", "课次", "课次号", "场次号"}
+TERM = re.compile(
+    r"(?:19|20)\d{2}(?:[-—/至](?:19|20)\d{2})?(?:学年)?(?:[|—/\-]?第?[一二三上下春秋夏冬123](?:季)?(?:学期)?)"
+)
+
+
+def _fingerprint(salt, value):
+    return hmac.digest(salt, value.encode(), "sha256").hex()
+
+
+def _term(values, proof):
+    period = values.get("学年学期") or values.get("学年", "") + values.get("学期", "")
+    period = re.sub(r"\s+", "", period)
+    visible = proof.get("term", "")
+    if not period:
+        period = visible
+    if not TERM.fullmatch(period) or (visible and visible != period):
+        return ""
+    return period
+
+
+def table_data(target, tables, salt, local=False, *, proof=None):
+    proof = proof or {}
     keys, fields = LABELS[target]
     candidates = []
     for table in tables:
@@ -131,8 +153,19 @@ def table_data(target, tables, salt, local=False):
         if target == "timetable" and FIELD["exam"].intersection(head):
             continue
         rows = []
+        terms = set()
+        if len(head) != len(set(head)) and target in SCHEDULE:
+            raise Rejected("changed")
         if len(table) > 501:
             raise Rejected("changed")
+        if (
+            target in SCHEDULE
+            and len(table) == 2
+            and proof.get("empty")
+            and proof.get("total") == 0
+            and re.fullmatch(r"暂无数据|暂无记录|暂无课程|暂无考试|无数据", "".join(table[1]).strip())
+        ):
+            table = table[:1]
         for cells in table[1:]:
             if len(cells) != len(head):
                 raise Rejected("changed")
@@ -160,20 +193,48 @@ def table_data(target, tables, salt, local=False):
                     + "记录 · "
                     + hmac.digest(salt, (item + "|" + line).encode(), "sha256").hex()[:18]
                 )
-            rows.append(dict(key=ref, title=title, text=line or title, url=HOME, date=""))
+            record = dict(key=ref, title=title, text=line or title, url=HOME, date="")
+            if target in SCHEDULE:
+                values = {
+                    k: "".join(v.split()) for k, v in zip(head, cells, strict=True) if k in IDENTITY | SECTION
+                }
+                period = _term(values, proof)
+                terms.add(period)
+                # Include section/lesson references only inside the grant-keyed hash.
+                # Never expose class IDs, student identifiers or transcripts.
+                section = "|".join(f"{k}={values[k]}" for k in sorted(SECTION & values.keys()))
+                record["key"] = _fingerprint(salt, "|".join((target, period, title, section)))
+            rows.append(record)
+        if target in SCHEDULE:
+            if not rows and proof.get("total") == 0 and proof.get("empty") is True:
+                terms.add(_term({}, proof))
+                rows.append(dict(key="empty", empty=True, title="当前列表为空", text="", url=HOME, date=""))
+            period = next(iter(terms)) if len(terms) == 1 else None
+            complete = bool(period and proof.get("full") is True and len(table) - 1 == proof.get("total"))
+            grouped = {}
+            for row in rows:
+                row.update(
+                    column=target,
+                    term=_fingerprint(salt, target + "|" + period) if period else "",
+                    complete=complete,
+                )
+                grouped.setdefault(row["key"], []).append(row)
+            # Repeated meetings without an explicit lesson number are assigned
+            # stable slots in display-independent order. Other courses are unaffected.
+            for keyval, group in grouped.items():
+                group.sort(key=lambda r: r["text"])
+                for number, entry in enumerate(group):
+                    if number and group[number - 1]["text"] == entry["text"]:
+                        raise Rejected("changed")
+                    entry["course"] = keyval
+                    entry["key"] = _fingerprint(salt, f"{keyval}|{number}")
         if rows:
             candidates.append(rows)
     if len(candidates) != 1:
         raise Rejected("changed")
     results = candidates[0]
     if not local and len({r["key"] for r in results}) != len(results):
-        # A course can meet multiple times per week. Preserve each occurrence.
-        if target not in ("timetable", "exam"):
-            raise Rejected("changed")
-        for row in results:
-            row["key"] = hashlib.sha256(row["text"].encode()).hexdigest()
-        if len({r["key"] for r in results}) != len(results):
-            raise Rejected("changed")
+        raise Rejected("changed")
     return results
 
 
@@ -188,11 +249,26 @@ async def inspect_page(page, target, salt, local):
         ):
             raise Rejected("expired") from None
         raise Rejected("changed") from None
-    tables = await page.locator(
-        "table:visible"
-    ).evaluate_all("""tables=>tables.slice(0,20).map(t=>
-        Array.from(t.rows).slice(0,502).map(row=>Array.from(row.cells).slice(0,32).map(c=>c.innerText.slice(0,251))))""")
-    return table_data(target, tables, salt, local)
+    # Compute evidence in the very same DOM snapshot as the table. A new
+    # term loaded during a separate await cannot be bound to the old rows.
+    tables, proof = await page.locator("table:visible").evaluate_all(
+        r"""(tables,scheduled)=>{
+        const rows=tables.slice(0,20).map(t=>Array.from(t.rows).slice(0,502).map(row=>
+            Array.from(row.cells).slice(0,32).map(c=>c.innerText.slice(0,251))));
+        if(!scheduled)return [rows,{}];
+        const text=document.body.innerText;
+        const totals=Array.from(text.matchAll(/(?:共|总计|合计)\s*(\d+)\s*(?:条|项|门|条记录)/g),m=>Number(m[1]));
+        const terms=Array.from(text.matchAll(/(?:19|20)\d{2}(?:[-—/至](?:19|20)\d{2})?学年\s*第?[一二三上下春秋夏冬123](?:季)?学期/g),m=>m[0].replace(/\s+/g,""));
+        const blocked=/加载中|正在加载|请稍候|登录超时|请先登录|重新登录|系统异常|加载失败|第\s*\d+\s*页\s*共\s*(?:[2-9]|\d{2,})\s*页/.test(text)
+            || Array.from(document.querySelectorAll('[aria-busy=true],button,a,input[type=password]')).some(n=>
+                n.getClientRects().length && (n.getAttribute('aria-busy')==='true' || n.type==='password' ||
+                /下一页|下页|加载更多/.test(n.innerText) && !n.disabled && n.getAttribute('aria-disabled')!=='true'));
+        return [rows,{total:totals[0],term:terms[0]||'',empty:/暂无数据|暂无记录|暂无课程|暂无考试|无数据/.test(text),
+            full:!blocked && tables.length<=20 && totals.length===1 && new Set(terms).size<=1}];
+    }""",
+        target in SCHEDULE,
+    )
+    return table_data(target, tables, salt, local, proof=proof)
 
 
 async def resolve():

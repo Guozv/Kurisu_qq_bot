@@ -9,7 +9,7 @@ from contextlib import closing
 
 from fastapi import HTTPException
 
-from packages.core import patrol, patrol_schedule as timing
+from packages.core import patrol, patrol_schedule as timing, personal_delivery
 from packages.core.agent_store import packed
 
 DELIVERY = {
@@ -29,6 +29,7 @@ def install(app, settings, db, store, auth, base):
     @app.get(root, dependencies=auth)
     def listing():
         with closing(db.connect()) as c:
+            simulation = bool(personal_delivery.state(c, "features", "patrol_simulation", True))
             jobs = []
             for row in c.execute(
                 "SELECT * FROM agent_jobs WHERE bot=? AND owner=? AND kind='patrol' ORDER BY updated DESC",
@@ -43,27 +44,50 @@ def install(app, settings, db, store, auth, base):
                     if row["state"] in ("queued", "awaiting", "running")
                     else []
                 )
+                valid = patrol.authorized(c, settings, db, spec) and row["state"] not in (
+                    "cancelled",
+                    "paused",
+                )
+                baseline = json.loads(row["baseline"] or "{}")
                 history = []
                 for h in c.execute(
-                    """SELECT h.*,o.status as sending,p.brief,p.expires FROM patrol_history h
+                    """SELECT h.*,p.brief,p.detail as full_text,p.expires FROM patrol_history h
                  LEFT JOIN personal_packages p ON p.token=h.token AND p.kind='patrol' AND p.bot=? AND p.owner=?
-                 LEFT JOIN outbox o ON h.token!='' AND o.dedupe_key='personal:'||h.token||':brief'
                  WHERE h.job=? ORDER BY at DESC LIMIT 30""",
                     (*store.scope, row["id"]),
                 ):
+                    visible = bool(
+                        valid and h["brief"] and h["expires"] > time.time() and h["version"] == row["version"]
+                    )
+                    attempt = None
+                    if h["token"]:
+                        attempt = c.execute(
+                            "SELECT * FROM outbox WHERE dedupe_key IN (?,?,?) AND target_kind='private' AND target_id=? ORDER BY id DESC LIMIT 1",
+                            (
+                                *(
+                                    "personal:" + h["token"] + ":" + part
+                                    for part in ("brief", "detail", "fallback")
+                                ),
+                                settings.owner_qq,
+                            ),
+                        ).fetchone()
+                    sending = attempt["status"] if attempt else ""
+                    can_act = (
+                        visible
+                        and sending in ("failed", "uncertain")
+                        and personal_delivery.lookup(c, settings, attempt)
+                    )
                     history.append(
                         dict(
                             at=h["at"],
                             status=h["status"],
-                            summary=h["brief"]
-                            if h["brief"]
-                            and h["expires"] > time.time()
-                            and h["version"] == row["version"]
-                            and row["state"] not in ("cancelled", "paused")
-                            and patrol.authorized(c, settings, db, spec)
-                            else "",
+                            summary=(h["full_text"] or h["brief"]) if visible else "",
                             detail=h["detail"],
-                            delivery=DELIVERY.get(h["sending"], "已归档" if h["token"] else ""),
+                            delivery=DELIVERY.get(sending, "已归档" if h["token"] else ""),
+                            delivery_id=attempt["id"] if can_act else None,
+                            delivery_status=sending,
+                            attempts=attempt["attempts"] if attempt else 0,
+                            phase=attempt["dedupe_key"].rsplit(":", 1)[-1] if attempt else "",
                         )
                     )
                 jobs.append(
@@ -73,9 +97,10 @@ def install(app, settings, db, store, auth, base):
                         description=patrol.describe(spec),
                         times=times,
                         history=history,
+                        stats=list(baseline.get("stats", {}).values()) if valid else [],
                     )
                 )
-        return dict(jobs=jobs, accounts=patrol.accounts(settings, db))
+        return dict(jobs=jobs, accounts=patrol.accounts(settings, db), simulation=simulation)
 
     @app.post(root + "/save", dependencies=auth)
     def save(body: dict):
@@ -109,6 +134,10 @@ def install(app, settings, db, store, auth, base):
                 if op == "preview":
                     return patrol.preview(spec, time.time())
                 body = {"spec": spec}
+            elif op == "simulate" and set(body) == {"id", "version"}:
+                with closing(db.connect()) as c:
+                    job = patrol.simulation_job(c, settings, db, body)
+                body = dict(body, run=job["run"], spec=json.loads(job["spec"]))
             elif op == "query" and set(body) == {"question", "urls"}:
                 if not isinstance(body["urls"], list) or not all(isinstance(u, str) for u in body["urls"]):
                     raise ValueError("请核对网址。")
@@ -157,6 +186,11 @@ def install(app, settings, db, store, auth, base):
                             raise HTTPException(422, result["error"])
                         if op == "trial" and not patrol.authorized(c, settings, db, spec):
                             raise HTTPException(403, "授权已变更。")
+                        if op == "simulate":
+                            try:
+                                patrol.simulation_job(c, settings, db, body)
+                            except ValueError:
+                                raise HTTPException(409, "规则或权限已变更，请刷新。") from None
                         return result
         except TimeoutError:
             raise HTTPException(504, "查询超时，请检查机器人连接。") from None

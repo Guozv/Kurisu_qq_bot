@@ -7,10 +7,11 @@ import re
 from datetime import datetime, timedelta
 
 from .agent_metrics import ZONE
+from .patrol_timing import mask_mail
 from .agent_schedule import number, WEEK, NUM, cadence
 
 CLOCK = re.compile(
-    rf"(凌晨|早上|上午|下午|晚上|中午|傍晚|早晨)?\s*({NUM})\s*(?:[:：]\s*(\d{{2}})|[点时](?:\s*({NUM})分?|(半))?)"
+    rf"(凌晨|早上|上午|下午|晚上|中午|傍晚|早晨|早|晚)?\s*({NUM})\s*(?:[:：]\s*(\d{{2}})|[点时](?:\s*({NUM})分?|(半))?)"
 )
 DATE = re.compile(
     r"今天|今晚|明天|明早|明晚|后天|(?:本|下|这)周[一二三四五六日天]|(?:(\d{4})[年/-])?(\d{1,2})[月/-](\d{1,2})[日号]?"
@@ -121,7 +122,7 @@ def _date(m, base):
 def _clock(m, text):
     h = number(m[2])
     period = m[1] or ("晚上" if re.search("今晚|明晚", text[: m.start()]) else "")
-    if h < 12 and period in ("下午", "晚上", "中午", "傍晚"):
+    if h < 12 and period in ("下午", "晚上", "中午", "傍晚", "晚"):
         h += 12
     if period == "凌晨" and h == 12:
         h = 0
@@ -137,7 +138,11 @@ def _minutes(m):
 
 def parse(text, now, default=30):
     """Only accept explicit times. Never silently replace an unparsed time by 08:00."""
-    text = re.sub(r"https?://[^\s，。；、]+", " ", text)
+    text = re.sub(r"https?://[^\s，。；、]+", " ", mask_mail(text))
+    text = re.sub(r"每(?=早|晚)", "每天", text)
+    text = re.sub(rf"早晚\s*({NUM}\s*(?:[点时](?:半|{NUM}分?)?|[:：]\d\d))", r"早\1、晚\1", text)
+    if "早晚" in text:
+        raise ValueError("请指定早晚的执行时间，例如每天早八点和晚六点。")
     # Separate day numbers from adjacent hours before parsing 一9点 or 周四八点.
     text = re.sub(r"((?:周|星期|礼拜)[一二三四五六日天1-7])(?=[0-9零一二三四五六七八九十])", r"\1 ", text)
     base = datetime.fromtimestamp(now, ZONE)
@@ -187,3 +192,26 @@ def parse(text, now, default=30):
     else:
         out["minutes"] = default
     return normalize(out, now)
+
+
+def ddl_target(text, now, schedule):
+    """Only a day qualifying DDL is a filter. A task's execution day is independent."""
+    text = re.sub(r"https?://[^\s，。；、]+", " ", mask_mail(text))
+    # Strip the actual execution date + time (e.g. 明天早八点查后天的DDL).
+    text = re.sub("(?:" + DATE.pattern + r")\s*(?:" + CLOCK.pattern + ")", "", text)
+    found = []
+    for match in DATE.finditer(text):
+        left, right = text[: match.start()], text[match.end() :]
+        if re.match(
+            r"\s*(?:到期|截止|要做|要交)?的?\s*(?:个人|我的)?\s*(?:DDL|待办|日程|截止事项)", right, re.I
+        ) or re.search(r"(?:DDL|待办|日程|截止事项)\s*(?:中|里|在|截止于|仅看|只看|仅限)+\s*$", left, re.I):
+            found.append(match)
+    if not found:
+        return ""
+    if len(found) > 1:
+        raise ValueError("请为每个 DDL 来源指定一个查询日。")
+    day = found[0]
+    relative = {"今天": "today", "明天": "tomorrow", "后天": "day_after"}
+    if not schedule["once"] and day[0] in relative:
+        return relative[day[0]]
+    return _date(day, datetime.fromtimestamp(now, ZONE)).date().isoformat()

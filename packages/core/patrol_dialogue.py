@@ -9,15 +9,17 @@ import time
 from contextlib import closing
 
 from . import site_reader, agent_mode, patrol, patrol_public, patrol_run, patrol_schedule as timing
+from .agent_metrics import PREVIEW
 from .agent_research import decode_object
 from .agent_store import offline, packed, Stale
 from .link_reader import LinkReadUnavailable
 from .personal_tools import LINK, GITHUB
+from .patrol_timing import MAIL_QUERY, MAIL_SUBJECT, MAIL_OPERATOR, mask_mail
 from .private_hybrid import clean
 from .personal_delivery import put, state
 
 REPEAT = re.compile(
-    r"每(?:个?工作日|个?礼拜|天|日|隔|半|周|星期|月|年|个?小时|\d|[一二两三四五六七八九十])|工作日|定时|定期"
+    r"每(?:个?工作日|个?礼拜|天|日|早|晚|隔|半|周|星期|月|年|个?小时|\d|[一二两三四五六七八九十])|工作日|定时|定期"
 )
 WATCH = re.compile(
     "盯着|盯一下|关注|巡查|巡检|监控|跟踪|追踪|订阅|有.{0,20}(?:变化|更新|通知|公告).{0,10}(?:提醒|告诉|通知)"
@@ -52,12 +54,13 @@ def target_site(app, target):
 
 
 def explicit(text):
+    text = mask_mail(text)
     if DENY.search(text) or offline(text):
         return False
     body = LINK.sub("", text).strip()
     if re.search("^(?:查看|列出|我的).{0,4}(?:监控|巡查|定时)任务", body):
         return False
-    command = r"(?:监控|巡查|巡检|跟踪|追踪|订阅|盯着|盯一下|关注|检查|查询|查看|查一下|查查|查找|搜|汇总|整理|看看|调研|总结|提醒我|叫我|通知我|发给我|给我发)"
+    command = r"(?:监控|巡查|巡检|跟踪|追踪|订阅|盯着|盯一下|关注|检查|查询|查看|查一下|查查|查找|查|对比|比较|分析|搜|汇总|整理|看看|调研|总结|提醒我|叫我|通知我|发给我|给我发)"
     prefix = r"^(?:麻烦|请|你|帮我|给我|替我|在|从|持续|定时|定期|后台|\s)*"
     if REPEAT.search(body):
         return bool(
@@ -89,8 +92,9 @@ async def plan(app, text, *, allowed):
     ):
         raise ValueError("请说明只读目标和执行时间，例如「每天八点汇总今天的课表」。")
     now = app.store.clock()
-    addr = urls(text)
-    intent = LINK.sub("", text)
+    masked = mask_mail(text)
+    addr = urls(masked)
+    intent = LINK.sub("", masked)
     sources = []
     watch = bool(WATCH.search(intent) or re.search("有.{0,12}才|变化时|只在|异常时", intent))
     if not re.search("汇总|整理|报告|总结|每次都|定时发", intent) and re.search(
@@ -108,7 +112,7 @@ async def plan(app, text, *, allowed):
         mode = "remind"
     condition = ""
     if mode != "remind":
-        repos = list(GITHUB.finditer(text))
+        repos = list(GITHUB.finditer(masked))
         for repo in repos:
             event = next(
                 (
@@ -119,7 +123,7 @@ async def plan(app, text, *, allowed):
                         ("大版本", "major"),
                         ("不兼容", "breaking"),
                     ]
-                    if re.search(k, text, re.I)
+                    if re.search(k, intent, re.I)
                 ),
                 "release",
             )
@@ -134,21 +138,37 @@ async def plan(app, text, *, allowed):
         if re.search("DDL|待办|日程|截止事项", intent, re.I):
             sources.append(dict(kind="ddl", target=""))
         if re.search("(机器人|服务|GPT|bot|容器).{0,12}(健康|运行|状态|积压|异常|连接|网络)", intent, re.I):
-            sources.append(dict(kind="health", target=""))
+            only_bad = re.search(
+                r"异常(?:时|了|才|再|就|提醒|通知|告诉|发)|(?:只有|只在|只报|仅在|只提醒|仅提醒|只通知|仅通知).{0,6}异常",
+                intent,
+            ) and not re.search("恢复(?:时|也|和|都|均)|异常和恢复", intent)
+            sources.append(dict(kind="health", target="abnormal" if only_bad else ""))
         if re.search("Gmail|邮箱|邮件", intent, re.I):
             if "附件" in intent:
                 raise ValueError("定时邮件查询只读标题、时间和发件人。")
-            match = re.search(r"(?:Gmail|邮箱|邮件)\s*[:：]\s*([^，。；]+)", intent, re.I)
-            subject = re.search(r"(?:主题包含|主题为|有关|关于)[「“‘]?([^”’」,，。；]{1,60})[」”’]", intent)
+            match = MAIL_QUERY.search(text)
+            subject = MAIL_SUBJECT.search(text)
+            operators = MAIL_OPERATOR.findall(text)
             query = (
                 match[1].strip()
                 if match
                 else 'in:inbox subject:"' + subject[1] + '"'
                 if subject
+                else " ".join(operators)
+                if operators
                 else "in:inbox"
             )
+            if query.count('"') % 2 or any(
+                query.count(a) != query.count(b) for a, b in (("“", "”"), ("「", "」"), ("‘", "’"))
+            ):
+                raise ValueError("请补全 Gmail 筛选条件的引号。")
             sources.append(dict(kind="gmail", target=query))
-            if not match and not subject and re.search("有关|关于|主题|来自|包含|发件人", intent):
+            if (
+                not match
+                and not subject
+                and not operators
+                and re.search("有关|关于|主题|来自|包含|发件人", intent)
+            ):
                 raise ValueError("请在 Gmail 后用冒号给出筛选条件，例如「每小时巡查 Gmail: subject:选课」。")
         for key, token in SCHOOL.items():
             if re.search(token, intent, re.I) and (
@@ -188,6 +208,9 @@ async def plan(app, text, *, allowed):
             condition = result.get("condition", "")
     default = min((patrol.DEFAULT[src["kind"]] for src in sources), default=30)
     schedule = timing.parse(text, now, default)
+    for source in sources:
+        if source["kind"] == "ddl":
+            source["target"] = timing.ddl_target(masked, now, schedule)
     if schedule["once"]:
         mode = "report" if mode != "remind" else mode
     if (
@@ -205,7 +228,7 @@ async def plan(app, text, *, allowed):
             sources=sources,
             condition=condition,
             schedule=schedule,
-            immediate=bool(re.search("立即|立刻|马上|随时|第一时间", text)),
+            immediate=bool(re.search("立即|立刻|马上|随时|第一时间", intent)),
         ),
         now,
     )
@@ -268,7 +291,7 @@ async def handle(app, req, mid):
     ):
         return
     text = req.text.strip()
-    if not text or offline(text) or DENY.search(text):
+    if not text or offline(text) or DENY.search(mask_mail(text)):
         return
     if re.fullmatch(
         r"(?:查看|列出|我的|看看|有哪些)?(?:巡查|定时|监控)(?:任务)?(?:列表|有哪些|状态)?[？?]?", text
@@ -370,6 +393,9 @@ async def safe_handle(app, req, mid):
 
 
 async def console(app):
+    if getattr(app, "_purge_patrol_at", 0) <= time.monotonic():
+        patrol.purge_pending(app.settings, app.db)
+        app._purge_patrol_at = time.monotonic() + 60
     if not app.enabled():
         return
     with closing(app.db.connect()) as c:
@@ -399,6 +425,7 @@ async def console(app):
             )
 
     op, args = row["op"], json.loads(row["args"])
+    preview = PREVIEW.set(op in ("preview", "trial", "simulate"))
     try:
         with app.metrics.track("agent"):
             async with asyncio.timeout(270):
@@ -406,6 +433,8 @@ async def console(app):
                     result = await query(app, args["question"], args["urls"], allowed=guard)
                 elif op == "preview":
                     result = patrol.preview(await plan(app, args["text"], allowed=guard), time.time())
+                elif op == "simulate":
+                    result = await patrol_run.simulate(app, args, guard, rid)
                 else:
                     result = await patrol_run.trial(app, args["spec"], guard, rid)
                 if not guard():
@@ -416,6 +445,8 @@ async def console(app):
             if type(exc) is ValueError or isinstance(exc, (LinkReadUnavailable, site_reader.SiteUnavailable))
             else "查询失败，请检查来源和授权。"
         )
+    finally:
+        PREVIEW.reset(preview)
     with app.db.transaction() as c:
         c.execute(
             "UPDATE patrol_requests SET result=?,args='{}',status='done' WHERE id=?", (packed(result), rid)

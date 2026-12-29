@@ -4,6 +4,7 @@ window.KurisuPatrol = (() => {
   const modes={watch:'变化时通知',report:'每次发报告',remind:'定时提醒'};
   const kinds={web:'指定网页',search:'公开关键词',github:'GitHub',papers:'arXiv 论文',gmail:'Gmail',ddl:'个人 DDL',health:'服务健康',site:'登录网站'};
   const columns={notice:'教务通知',timetable:'个人课表',exam:'考试安排',grade:'成绩',credit:'学分'};
+  const scopes={today:'执行当天',tomorrow:'执行次日',day_after:'执行后天',abnormal:'仅异常'};
   const events={release:'发行版',tag:'标签',commit:'仓库提交',major:'主版本',breaking:'不兼容更新',file:'文件提交',keyword:'发布关键词'};
   const states={running:'执行中',awaiting:'待确认',queued:'已排队',paused:'已暂停',done:'已完成',failed:'失败',cancelled:'已取消'};
   const actions={approve:'确认启动',run_now:'立即检查',pause:'暂停',resume:'恢复',cancel:'取消任务',retry:'重新执行'};
@@ -36,7 +37,7 @@ window.KurisuPatrol = (() => {
   }
   function sourceName(item,accounts){
     const target=item.kind==='site'?
-      [accounts.find(a=>a.id===item.account)?.name,columns[item.target]].filter(Boolean).join(' · '):item.target;
+      [accounts.find(a=>a.id===item.account)?.name,columns[item.target]].filter(Boolean).join(' · '):(scopes[item.target]||item.target);
     return [kinds[item.kind],target,item.event&&events[item.event],item.path,item.keyword].filter(Boolean).join(' · ');
   }
   function showTimes(parent,times=[]){
@@ -185,12 +186,29 @@ window.KurisuPatrol = (() => {
           account.onchange();
           note(fields,'成绩和学分分别授权。试运行仅列课程名，查看具体分数或学分请在主人私聊发送「查成绩」或「查学分」。');
           if(!choices.length)note(fields,'暂无有效账号，请关闭表单后前往「网站与账号」登录。');
-        }else note(fields,type==='ddl'?'读取本人的在办日程和截止时间。':'检查服务可用性、模型状态和队列积压。');
+        }else if(type==='ddl'){
+          const day=select(fields,'查询哪天的 DDL','',[
+            ['','全部在办'],['today','执行当天'],['tomorrow','执行次日'],['day_after','执行后天'],['date','指定日期']
+          ],current.target&&!scopes[current.target]?'date':current.target||'');
+          const area=node('div');fields.append(area);
+          day.onchange=()=>{
+            area.replaceChildren();
+            day.name=day.value==='date'?'':'target';
+            if(day.value==='date')field(area,'查询日期（北京时间）','target',current.target||'','date').required=true;
+          };
+          day.onchange();
+        }else{
+          select(fields,'通知条件','target',[['','全部运行状态'],['abnormal','仅异常，不报恢复']],current.target||'');
+          note(fields,'检查服务可用性、模型状态和队列积压。');
+        }
       }
       kind.onchange=change;change();
       inputs.set(row,()=>{
         const source={kind:kind.value,target:''};
-        for(const el of fields.querySelectorAll('[name]'))if(el.value.trim())source[el.name]=el.value.trim();
+        for(const el of fields.querySelectorAll('[name]')){
+          if(!el.checkValidity())throw new Error('请填写完整的查询条件。');
+          if(el.name&&el.value.trim())source[el.name]=el.value.trim();
+        }
         if((!source.target&&!['ddl','health'].includes(source.kind))||(source.kind==='site'&&!source.account))throw new Error('请补全来源，登录网站需要选择账号和栏目。');
         return source;
       });
@@ -202,7 +220,15 @@ window.KurisuPatrol = (() => {
   }
 
   function evidence(parent,result,choose,watch){
+    if(result.decision)parent.append(node('h3',result.decision));
     parent.append(node('p',result.answer,'agent-body'));
+    if(result.detail)note(parent,result.detail);
+    if(result.skipped?.length){
+      const panel=node('details');
+      panel.append(node('summary','已过滤的项目和原因（最多 60 项）'));
+      for(const item of result.skipped)note(panel,[item.source,item.title,item.reason].filter(Boolean).join(' · '));
+      parent.append(panel);
+    }
     for(const [i,item] of (result.sources||[]).entries()){
       if(!/^https?:\/\//i.test(item.url))continue;
       const row=U.row('['+(i+1)+'] '+item.title);
@@ -277,7 +303,7 @@ window.KurisuPatrol = (() => {
       status.replaceChildren();
       if(body!==JSON.stringify(get()))throw new Error('内容已经修改，请重新预览。');
       if(trial){
-        status.append(node('h3','试运行结果'));
+        status.append(node('h3','检查来源 · 仅展示样例'));
         evidence(status,result);
       }else{
         form.hidden=true;
@@ -337,13 +363,28 @@ window.KurisuPatrol = (() => {
         item.main.append(summary);
       }
       if(r.delivery)item.main.append(badge(r.delivery,/已送达|已发送|已确认/.test(r.delivery),/核对|失败/.test(r.delivery)));
-      if(single)item.actions.remove();else item.actions.append(link('任务详情','patrol/'+r.job.id));
+      if(r.phase==='detail')note(item.main,'合并转发全文');
+      if(r.phase==='fallback')note(item.main,'全文转发失败，已改用管理页入口。');
+      if(r.delivery_id){
+        const resolve=async action=>{
+          const message=action==='received'?'确认已经收到这条通知？':'请先核对 QQ。确定未收到，再补发这条通知。';
+          if(!confirm(message))return;
+          await U.api('agent/digest/delivery/'+r.delivery_id,{action,confirmed:true,status:r.delivery_status,attempts:r.attempts});
+          item.element.closest('dialog')?.close();
+          U.notice(action==='received'?'已确认送达。':'已加入发送队列。');
+          await U.render();
+        };
+        item.actions.append(button('确认已收到',()=>resolve('received')),button('未收到，补发',()=>resolve('retry')));
+      }
+      if(single&&!r.delivery_id)item.actions.remove();
+      if(!single)item.actions.append(link('任务详情','patrol/'+r.job.id));
       parent.append(item.element);
     }
   }
 
   function calendar(parent,jobs){
-    const events=jobs.filter(j=>j.state==='queued'||j.state==='running').flatMap(j=>
+    const scopes={today:'执行当天',tomorrow:'执行次日',day_after:'执行后天',abnormal:'仅异常'};
+  const events=jobs.filter(j=>j.state==='queued'||j.state==='running').flatMap(j=>
       (j.times?.length?j.times:j.next_at?[j.next_at]:[]).map(at=>({job:j,at}))).sort((a,b)=>a.at-b.at);
     const days=node('div',undefined,'patrol-week'),agenda=node('div');
     const start=now(),first=events.find(e=>e.at<start+7*86400)?.at;
@@ -371,7 +412,7 @@ window.KurisuPatrol = (() => {
 
   async function render(root,route,live){
     const page=route.page;
-    const {jobs,accounts=[]}=await list();
+    const {jobs,accounts=[],simulation=true}=await list();
     if(!live())return;
     root.classList.add('patrol');
     root.replaceChildren();
@@ -419,6 +460,11 @@ window.KurisuPatrol = (() => {
       item.prepend(status);
       if(last)note(item,'最近执行 · '+stamp(last.at)+' · '+last.status);
       if(!selected&&job.state!=='awaiting')note(item,job.description.split('\n')[0]);
+      for(const source of job.stats||[]){
+        const summary=source.name+' · '+source.state+' · '+source.items+' 项，变化 '+source.changes+
+          '，待处理 '+source.pending+(source.mail_more?'，有后续邮件页':'');
+        note(item,summary+' · '+(source.baseline_at?'基线 '+stamp(source.baseline_at):'待完整建档'));
+      }
       const desc=node('details');desc.open=!!selected||job.state==='awaiting';
       desc.append(node('summary','来源与执行规则'));details(desc,job,accounts);item.append(desc);
       const tools=group();
@@ -430,15 +476,18 @@ window.KurisuPatrol = (() => {
       },{primary:action==='approve',danger:action==='cancel'});
       const enabled={awaiting:['approve'],queued:job.spec.schedule.once?['pause']:['run_now','pause'],running:['pause'],paused:['resume'],failed:['retry']}[job.state];
       if(enabled){
-        tools.append(...enabled.map(control),button('试运行',async()=>{
+        const inspect=async simulate=>{
           if(job.spec.sources.some(x=>x.kind==='site'&&['grade','credit'].includes(x.target))&&!confirm('确认读取本人的成绩或学分记录并在窗口中展示课程名？'))return;
-          const d=U.dialog('试运行 · '+job.title);
+          const d=U.dialog((simulate?'模拟本轮巡查':'检查来源')+' · '+job.title);
           note(d.body,'正在读取并核验。不会发送 QQ 或更新巡查基线。');
           try{
-            const result=await post('trial',{spec:job.spec});
+            const result=simulate?await post('simulate',{id:job.id,version:job.version}):await post('trial',{spec:job.spec});
             if(live()&&d.element.open){d.body.replaceChildren();evidence(d.body,result);}
           }catch(e){d.error.textContent=e.message;}
-        }),button('修改',()=>edit(job.spec,accounts,live,job)),control('cancel'));
+        };
+        tools.append(...enabled.map(control),button('检查来源',()=>inspect(false)));
+        if(job.state==='queued'&&simulation)tools.append(button('模拟本轮巡查',()=>inspect(true)));
+        tools.append(button('修改',()=>edit(job.spec,accounts,live,job)),control('cancel'));
       }
       tools.append(button('查看变化',()=>{
         const d=U.dialog('执行记录 · '+job.title);

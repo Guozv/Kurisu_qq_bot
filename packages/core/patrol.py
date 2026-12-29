@@ -7,6 +7,7 @@ import re
 import secrets
 import time
 from contextlib import closing
+from datetime import date
 
 from . import agent_mode, mail_reader, owner_tools, patrol_schedule as timing
 from .agent_store import packed, offline
@@ -20,7 +21,17 @@ CREATE TABLE IF NOT EXISTS patrol_history(
 CREATE TABLE IF NOT EXISTS patrol_requests(
  id TEXT PRIMARY KEY,bot INTEGER,owner INTEGER,expires REAL,op TEXT,args TEXT,status TEXT,result TEXT);
 CREATE INDEX IF NOT EXISTS patrol_pending ON patrol_requests(bot,owner,status,expires);
+CREATE TABLE IF NOT EXISTS patrol_pending_events(
+ job TEXT NOT NULL REFERENCES agent_jobs(id) ON DELETE CASCADE,
+ version INTEGER NOT NULL,source INTEGER NOT NULL,event TEXT NOT NULL,
+ expires REAL NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(job,version,source,event));
+CREATE INDEX IF NOT EXISTS patrol_event_expiry ON patrol_pending_events(expires);
+CREATE TRIGGER IF NOT EXISTS patrol_drop_events AFTER UPDATE OF version,state ON agent_jobs
+WHEN OLD.kind='patrol' AND (OLD.version!=NEW.version OR NEW.state IN ('cancelled','paused','done'))
+BEGIN DELETE FROM patrol_pending_events WHERE job=OLD.id; END;
+
 """
+DDL_DAYS = {"today": "执行当天", "tomorrow": "执行次日", "day_after": "执行后天"}
 MODES = {"report": "定时汇总", "watch": "变化巡查", "remind": "定时提醒"}
 NAMES = {
     "gmail": "Gmail",
@@ -152,8 +163,23 @@ def validate(s, db, params, now=None):
                 if not box or not box[2] or not query or re.search(r"[\x00-\x1f]|https?://", query, re.I):
                     raise ValueError("请确认 Gmail 只读授权并填写筛选条件。")
                 item = dict(kind=k, target=query, mailbox=box[2])
+            elif k == "ddl":
+                day = field(src.get("target", ""), 10)
+                if (
+                    day
+                    and day not in DDL_DAYS
+                    and (
+                        not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)
+                        or date.fromisoformat(day).isoformat() != day
+                    )
+                ):
+                    raise ValueError("请选择有效的 DDL 查询日期。")
+                item = dict(kind=k, target=day)
             else:
-                item = dict(kind=k, target="")
+                status = src.get("target", "")
+                if status not in ("", "abnormal"):
+                    raise ValueError("请选择有效的健康状态条件。")
+                item = dict(kind=k, target=status)
             if item not in sources:
                 sources.append(item)
         spec = dict(
@@ -183,6 +209,10 @@ def describe(spec):
     for src in spec["sources"]:
         k = src["kind"]
         target = src["target"]
+        if k == "ddl":
+            target = DDL_DAYS.get(target, target) or "全部在办"
+        if k == "health" and target == "abnormal":
+            target = "仅异常"
         if k == "site":
             target = SITES[target] + " · " + src["account"][-5:]
         items.append(
@@ -298,4 +328,48 @@ def delivery(c, s, db, pkg):
         "SELECT spec FROM agent_jobs WHERE id=? AND bot=? AND owner=? AND version=? AND kind='patrol' AND state IN ('queued','running','done','failed')",
         (pkg["source"], s.bot_qq, s.owner_qq, pkg["version"]),
     ).fetchone()
-    return bool(r and authorized(c, s, db, json.loads(r[0])))
+    if not r:
+        return False
+    spec = json.loads(r[0])
+    until = spec["schedule"].get("until")
+    return bool((not until or until > time.time()) and authorized(c, s, db, spec))
+
+
+def simulation_job(c, s, db, args):
+    """Simulation must use exactly the approved, currently queued rule and checkpoint."""
+    if not state(c, "features", "patrol_simulation", True):
+        raise ValueError("规则预演已关闭。")
+    if type(args.get("version")) is not int or not isinstance(args.get("id"), str):
+        raise ValueError("请提供任务和版本。")
+    row = c.execute(
+        "SELECT * FROM agent_jobs WHERE id=? AND bot=? AND owner=? AND kind='patrol' AND state='queued' AND version=?",
+        (args["id"], s.bot_qq, s.owner_qq, args["version"]),
+    ).fetchone()
+    if not row or row["run"] != args.get("run", row["run"]):
+        raise ValueError("任务已变更，请刷新。")
+    spec = json.loads(row["spec"])
+    until = spec["schedule"]["until"]
+    if (until and until <= time.time()) or not authorized(c, s, db, spec) or spec != args.get("spec", spec):
+        raise ValueError("巡查已到期或授权已改变。")
+    return dict(row)
+
+
+def purge_pending(s, db):
+    """Discard temporary content on expiry, account revocation or policy revision."""
+    with closing(db.connect()) as c:
+        jobs = c.execute(
+            """SELECT DISTINCT j.id,j.spec,j.version FROM patrol_pending_events p
+                JOIN agent_jobs j ON j.id=p.job WHERE j.bot=? AND j.owner=?""",
+            (s.bot_qq, s.owner_qq),
+        ).fetchall()
+        revoked = [(r["id"], r["version"]) for r in jobs if not authorized(c, s, db, json.loads(r["spec"]))]
+        if (
+            not revoked
+            and not c.execute(
+                "SELECT 1 FROM patrol_pending_events WHERE expires<=? LIMIT 1", (time.time(),)
+            ).fetchone()
+        ):
+            return
+    with db.transaction() as c:
+        c.execute("DELETE FROM patrol_pending_events WHERE expires<=?", (time.time(),))
+        c.executemany("DELETE FROM patrol_pending_events WHERE job=? AND version=?", revoked)

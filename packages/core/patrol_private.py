@@ -17,7 +17,7 @@ from packages.core.personal_delivery import route, state
 from packages.core.private_hybrid import clean
 
 
-def mail_authorized(c, settings, row):
+def _mail_context(c, settings, row):
     """Shared queue fence checked at claim, on each upstream request and on completion."""
     scope = mail_reader.current(c, settings)
     if not scope or (row["bot"], row["owner"], row["account"]) != scope or not scope[2]:
@@ -31,23 +31,32 @@ def mail_authorized(c, settings, row):
         return False
     if m := re.fullmatch(r"patrol:([a-f0-9]{10}):(\d+):(\d+):([0-4])", row["nonce"]):
         job = c.execute(
-            """SELECT spec FROM agent_jobs WHERE bot=? AND owner=? AND kind='patrol'
+            """SELECT * FROM agent_jobs WHERE bot=? AND owner=? AND kind='patrol'
             AND state='running' AND id=? AND version=? AND run=? AND until_at>?""",
             (*scope[:2], m[1], m[2], m[3], now),
         ).fetchone()
         if not job:
             return False
-        spec = json.loads(job[0])
+        spec = json.loads(job["spec"])
         index = int(m[4])
     elif m := re.fullmatch(r"preview:([a-f0-9]+):([0-4])", row["nonce"]):
         request = c.execute(
-            """SELECT args FROM patrol_requests WHERE bot=? AND owner=? AND id=?
-            AND op='trial' AND status='running' AND expires>?""",
+            """SELECT args,op FROM patrol_requests WHERE bot=? AND owner=? AND id=?
+            AND op IN ('trial','simulate') AND status='running' AND expires>?""",
             (*scope[:2], m[1], now),
         ).fetchone()
         if not request:
             return False
-        spec = json.loads(request[0]).get("spec", {})
+        args = json.loads(request["args"])
+        spec = args.get("spec", {})
+        job = None
+        if request["op"] == "simulate":
+            from .patrol import simulation_job
+
+            try:
+                job = simulation_job(c, s, None, args)
+            except ValueError:
+                return False
         index = int(m[2])
     else:
         return False
@@ -60,13 +69,54 @@ def mail_authorized(c, settings, row):
         ):
             return False
         source = spec["sources"][index]
-        return (
+        if (
             source["kind"] == "gmail"
             and source.get("mailbox") == scope[2]
             and source["target"].strip() == json.loads(row["args"])["query"]
-        )
+        ):
+            return job, spec, index
     except (KeyError, TypeError, IndexError, ValueError, AttributeError):
         return False
+
+
+def mail_authorized(c, settings, row):
+    return bool(_mail_context(c, settings, row))
+
+
+def mail_window(c, settings, row):
+    context = _mail_context(c, settings, row)
+    if not context:
+        raise Stale
+    job, spec, index = context
+    if not job:
+        return dict(initial=True, stop=[], token="")
+    records = json.loads(job["baseline"] or "{}").get("records", {}).get(str(index))
+    watch = spec.get("mode") == "watch"
+    prior = c.execute(
+        "SELECT payload FROM patrol_pending_events WHERE job=? AND version=? AND source=? AND event='gmail' AND expires>?",
+        (job["id"], job["version"], index, time.time()),
+    ).fetchone()
+    if prior:
+        return json.loads(prior[0])
+    stop = [key for key in records or {} if not key.startswith("@")] if watch else []
+    if watch and records:
+        stop = list(dict.fromkeys(records.get("@mail_head", []) + stop))
+    if watch and records and "@mail_stop" in records:
+        # Safe restart after a cursor expires. The old scan boundary remains valid.
+        stop = records["@mail_stop"]
+    return dict(initial=watch and records is None, stop=stop, token="")
+
+
+def mail_fingerprint(box, mid):
+    return hashlib.sha256(f"{box}:{mid}".encode()).hexdigest()
+
+
+class MailRows(list):
+    """Only opaque page state crosses from the Gmail queue into the durable checkpoint."""
+
+    def __init__(self, rows, cursor):
+        super().__init__(rows)
+        self.cursor = cursor
 
 
 def _stamp(ts):
@@ -92,7 +142,7 @@ def _messages(c, s, mailbox, items):
         date = _stamp(item["stamp"])
         rows.append(
             dict(
-                key=hashlib.sha256(f"{mailbox}:{mid}".encode()).hexdigest(),
+                key=mail_fingerprint(mailbox, mid),
                 title=title,
                 text=f"{date} 收到邮件 · {sender}",
                 url="",
@@ -116,13 +166,14 @@ async def _mail(app, src, allowed, nonce):
         while allowed():
             with closing(app.db.connect()) as c:
                 c.execute("BEGIN")
-                row = mail_reader.read(c, s, key)
+                row = mail_reader.read(c, s, key, internal=True)
                 if not row or not mail_authorized(c, s, row):
                     raise Stale
                 if row["status"] == "failed":
                     raise ValueError("Gmail 只读查询失败。")
                 if row["status"] == "ready":
-                    return _messages(c, s, box, json.loads(row["result"])["items"])
+                    data = json.loads(row["result"])
+                    return MailRows(_messages(c, s, box, data["items"]), data.get("cursor"))
             await asyncio.sleep(0.6)
     raise Stale
 
@@ -195,14 +246,20 @@ async def _health(app):
     containers = "、".join(f"{k} {v}" for k, v in sorted(data["containers"].items()))
     models = "、".join(f"{k} {'成功' if v['ok'] else '失败'}" for k, v in sorted(data["last_24h"].items()))
     return [
-        dict(key=k, title=k, text=value, date="", url="")
-        for k, value in [
-            ("应用容器", containers or "缺少容器状态，待核对"),
-            ("GPT 线路", network),
-            ("模型最近结果", models or "近一天没有记录"),
+        dict(key=k, title=k, text=value, date="", url="", abnormal=bad)
+        for k, value, bad in [
+            (
+                "应用容器",
+                containers or "缺少容器状态，待核对",
+                not containers
+                or any(status not in ("healthy", "running") for status in data["containers"].values()),
+            ),
+            ("GPT 线路", network, network in ("已暂停", "异常或探测过期")),
+            ("模型最近结果", models or "近一天没有记录", any(not v["ok"] for v in data["last_24h"].values())),
             (
                 "消息与任务队列",
                 "投递" + bucket(data["backlog"]["delivery"]) + "，调度" + bucket(data["backlog"]["waiting"]),
+                max(data["backlog"]["delivery"], data["backlog"]["waiting"]) >= 5,
             ),
         ]
     ]

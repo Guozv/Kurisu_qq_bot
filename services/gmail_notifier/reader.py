@@ -16,6 +16,7 @@ from packages.core.mail_reader import Queue
 from packages.core.mail_queue import bind_account
 from packages.core.personal_delivery import put
 from .service import clean_body, header
+from .client import GmailError
 
 LIMIT = 20 * 1024 * 1024
 LOG = logging.getLogger(__name__)
@@ -93,9 +94,62 @@ class ReadWorker(Queue):
             if not self.valid(c, job):
                 raise ValueError("Stale request")
 
+    async def patrol_search(self, job, query):
+        from packages.core.patrol_private import mail_fingerprint, mail_window
+
+        with closing(self.db.connect()) as c:
+            window = mail_window(c, self.settings, job)
+        stop = set(window["stop"])
+        token = window["token"]
+        items = []
+        pages = set()
+        seen = set()
+        for _ in range(3):
+            if token in pages:
+                raise ValueError("Invalid Gmail page")
+            pages.add(token)
+            self.check(job)
+            try:
+                page = await self.api.patrol_page(query, token)
+            except GmailError as exc:
+                if not token or str(exc) != "Gmail HTTP 400" or "" in pages:
+                    raise
+                # A paging token can expire between runs. Revisit the head
+                # against the *original* stop set, never the partial result.
+                self.check(job)
+                pages.add("")
+                page = await self.api.patrol_page(query, "")
+            for row in page.get("messages", []):
+                mid = identifier(row["id"])
+                identity = hashlib.sha256(mail_fingerprint(job["account"], mid).encode()).hexdigest()
+                if identity in stop:
+                    return {"items": items}
+                if mid in seen:
+                    continue
+                self.check(job)
+                message = await self.api.metadata(mid)
+                if not message or message.get("id") != mid:
+                    raise ValueError("Missing message metadata")
+                if info := metadata(message):
+                    items.append(info)
+                seen.add(mid)
+            token = page.get("nextPageToken", "")
+            if window["initial"] or not token:
+                return {"items": items}
+            if not isinstance(token, str) or len(token) > 2048 or token in pages:
+                raise ValueError("Invalid Gmail cursor")
+        # Keep the *original* checkpoint as the stop boundary. Newly
+        # processed pages must not be mistaken for the end of this scan.
+        return {
+            "items": items,
+            "cursor": dict(initial=False, token=token, stop=window["stop"], expires=time.time() + 86400),
+        }
+
     async def get(self, job, args):
         kind = job["kind"]
         if kind == "search":
+            if job.get("nonce", "").startswith(("patrol:", "preview:")):
+                return await self.patrol_search(job, args["query"])
             rows = await self.api.search(args["query"])
             items = []
             for item in rows[:10]:

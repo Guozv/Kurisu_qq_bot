@@ -57,7 +57,8 @@ def install(app, settings, db, authenticated):
                     mail_reader.output(r, summary=True)
                     for r in c.execute(
                         "SELECT id,created,expires,kind,args,status,'{}' AS result FROM mail_reads WHERE "
-                        "bot=? AND owner=? AND account=? AND expires>? ORDER BY created DESC LIMIT 20",
+                        "bot=? AND owner=? AND account=? AND expires>? "
+                        "AND nonce NOT LIKE 'patrol:%' AND nonce NOT LIKE 'preview:%' ORDER BY created DESC LIMIT 20",
                         (*target, time.time()),
                     )
                 ]

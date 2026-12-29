@@ -18,6 +18,7 @@ ZONE = ZoneInfo("Asia/Shanghai")
 RUN = ContextVar("agent_run", default=None)
 GUARD = ContextVar("agent_request_guard", default=None)
 TRACE = ContextVar("agent_trace", default=None)
+PREVIEW = ContextVar("agent_preview", default=False)
 SQL = """
 CREATE TABLE IF NOT EXISTS agent_samples(
  bot INTEGER, owner INTEGER, at REAL, turn TEXT, source TEXT, stage TEXT,
@@ -276,7 +277,9 @@ class Metrics:
                 "SELECT requests FROM agent_usage WHERE bot=? AND owner=? AND day=?",
                 (self.bot, self.owner, day),
             ).fetchone()[0]
-            if n >= config.get("warn", 40):
+            # A dry run is billed, but cannot enqueue QQ messages. The next
+            # regular reservation still checks >=, with the same daily dedupe key.
+            if n >= config.get("warn", 40) and not PREVIEW.get():
                 self.db.enqueue(
                     f"agentquota:{self.key}:{day}",
                     "private",

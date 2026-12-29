@@ -108,6 +108,10 @@ def admitted(request, manual):
     if u.netloc == academic.PORTAL and u.path == "/base/ui/json/shuchu.json" and not u.query:
         return request.resource_type in {"xhr", "fetch"}
     if u.netloc == academic.EXAM_HOST:
+        # Only the verified, manually opened exam flow can perform this
+        # additional SSO step. An unattended read can never start a login.
+        if manual and request.resource_type=="document" and request.url==academic.EXAM_LOGIN:
+            return True
         if BLOCK.search(unquote(request.url)):
             return False
         if request.resource_type in STATIC:

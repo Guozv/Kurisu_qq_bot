@@ -2,7 +2,7 @@
 window.KurisuSites=(()=>{
   const U=window.KurisuUI;
   const labels={notice:'教务通知',timetable:'个人课表',exam:'考试安排',grade:'成绩',credit:'学分'};
-  const targets=Object.keys(labels);
+  const allTargets=Object.keys(labels);
   const names={active:'已授权',expired:'需要重新扫码',revoked:'已停止读取，待删除会话'};
   const api=async body=>body ? (await request('/api/workspace/agent/sites',{
     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),timeoutMs:50000
@@ -17,6 +17,9 @@ window.KurisuSites=(()=>{
       const head=U.card('华中科技大学 · HUB','使用企业微信扫码一次，分别验证教务通知、个人课表、考试安排、成绩和学分。');
       const bar=U.node('div',undefined,'control-actions');
       bar.append(U.button('扫码登录',()=>start(null),{primary:true,disabled:!info.available}),U.button('刷新状态',refresh));
+      if(info.accounts.some(a=>a.status==='active')&&!info.accounts.some(a=>a.status==='active'&&a.targets.includes('exam'))){
+        bar.append(U.button('仅补授权考试安排',()=>start(null,['exam']),{disabled:!info.available}));
+      }
       head.append(bar);
       if(!info.available)U.empty(head,'教务读取服务尚未连接，请稍后刷新。');
       head.append(U.node('p','仅查询，不提交修改。成绩与学分只在本地核对。其余栏目的必要脱敏内容可由 GPT 整理。','muted'));
@@ -48,9 +51,9 @@ window.KurisuSites=(()=>{
       root.replaceChildren(head,list);
     }
 
-    async function start(prior){
+    async function start(prior,targets=allTargets){
       const d=U.dialog('HUB · 企业微信扫码');
-      const note=U.node('p','扫码后逐项检查以下五个只读栏目，只保存验证通过的栏目。学校首页未提供的入口可跳过。');
+      const note=U.node('p',targets.length===1?'仅验证考试安排。扫码后通过学校统一认证进入移动考试系统，不会重验或替换其他栏目。':'扫码后逐项检查以下五个只读栏目，只保存验证通过的栏目。学校首页未提供的入口可跳过。');
       const phase=U.node('p','请确认授权范围。','hub-phase');
       phase.setAttribute('role','status');
       const box=U.node('div',undefined,'hub-code');

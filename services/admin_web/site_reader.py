@@ -241,9 +241,9 @@ def install(app, settings, db, authenticated):
         ):
             raise HTTPException(422, "请选择页面提供的操作。")
         if act in ("start", "refresh") and (
-            data["approved"] is not True or data["targets"] != list(site.TARGETS)
+            data["approved"] is not True or data["targets"] not in (list(site.TARGETS), ["exam"])
         ):
-            raise HTTPException(422, "请确认企业微信扫码后只读访问全部五个栏目。")
+            raise HTTPException(422, "请确认本次扫码的只读栏目。")
         key = sha256(session.csrf_token.encode()).hexdigest()
         with closing(db.connect()) as c:
             require(c, act in ("close", "revoke"))

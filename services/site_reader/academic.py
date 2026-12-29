@@ -13,6 +13,8 @@ TIMETABLE = "/basicInformation/scheduleInformation/index"
 EXAM = "/ksapController/urlUserKs"
 EXAM_HOST = "mhub.hust.edu.cn"
 PORTAL = "hubs.hust.edu.cn"
+EXAM_LOGIN = f"https://{EXAM_HOST}/cas/login"
+EXAM_PAGE = f"https://{EXAM_HOST}{EXAM}"
 VIEWS = {"grade": GRADE, "credit": GRADE, "exam": EXAM, "timetable": TIMETABLE}
 TILES = {"grade": "成绩查询", "credit": "成绩查询", "exam": "考试查询", "timetable": "课表查询"}
 

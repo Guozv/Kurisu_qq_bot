@@ -344,7 +344,8 @@ def test_login_browser_ui(env, width):
                     act = body["action"]
                     calls.append(act)
                     if act in ("start", "refresh"):
-                        assert body["targets"] == list(site.TARGETS) and body["approved"]
+                        expected = list(site.TARGETS) if calls.count("start") == 1 else ["exam"]
+                        assert body["targets"] == expected and body["approved"]
                         return route.fulfill(json=fixture)
                     assert act in {"poll", "verify", "check", "revoke", "close"}
                     if act == "poll":
@@ -390,6 +391,13 @@ def test_login_browser_ui(env, width):
         expect(dialog).to_contain_text("已验证 5 / 5")
         assert calls.count("verify") == 6
         expect(dialog.locator("img")).to_have_count(0)
+        dialog.get_by_role("button", name="完成").click()
+        page.get_by_role("button", name="仅补授权考试安排").click()
+        expect(dialog).to_contain_text("仅验证考试安排")
+        expect(dialog.locator(".hub-field")).to_have_count(1)
+        dialog.get_by_role("button", name="确认授权并获取二维码").click()
+        expect(dialog).to_contain_text("已验证 1 / 1")
+        assert calls.count("verify") == 7
         dialog.get_by_role("button", name="完成").click()
         page.get_by_role("button", name="只读检查").click()
         expect(dialog).to_contain_text("成绩 93")

@@ -159,12 +159,7 @@ async def destination(ctx, page, target):
             # Do not fire the portal's "save favorite" action. Enter the
             # read-only exam view directly in this same SSO browser context.
             dest = await ctx.new_page()
-            res = await dest.goto(
-                "https://" + academic.EXAM_HOST + academic.EXAM, wait_until="domcontentloaded", timeout=10000
-            )
-            if res and res.ok and academic.view(dest.url, "exam"):
-                return dest
-            raise Rejected("page")
+            return await open_exam(dest)
     selector = "a,[role=menuitem],.el-menu-item,button"
     pattern = re.compile(r"^\s*(?:" + "|".join(re.escape(x) for x in LINKS[target]) + r")\s*$")
     options = page.locator(selector).filter(has_text=pattern)
@@ -219,3 +214,34 @@ async def destination(ctx, page, target):
                 eligible_url(frame.url)
                 return frame
     return dest
+
+
+async def open_exam(page):
+    """The mobile exam site has a separate session, established by the school's CAS.
+
+    Its unauthenticated landing page redirects to cleartext /login. Start instead
+    at its verified HTTPS service entry, using only the owner's current, interactive
+    browser context. Never copy main-site cookies or repeat a service ticket.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        await page.goto(academic.EXAM_LOGIN, wait_until="domcontentloaded", timeout=10000)
+    except Exception:
+        # Chromium may replace an HTTP destination (denied by the TLS-only
+        # forwarder) with its internal error page after setting the HTTPS cookie.
+        if page.url != "chrome-error://chromewebdata/":
+            raise Rejected("exam_login") from None
+    u = urlsplit(page.url)
+    if u.hostname in SSO:
+        raise Rejected("exam_login")
+    if page.url != "chrome-error://chromewebdata/" and not (
+        u.scheme in {"https", "http"} and u.netloc == academic.EXAM_HOST
+    ):
+        raise Rejected("destination")
+    # Some CAS completions return a transient page before changing location.
+    # A new fixed HTTPS GET is safe regardless of the final landing location.
+    result = await page.goto(academic.EXAM_PAGE, wait_until="domcontentloaded", timeout=10000)
+    if not result or not result.ok or not academic.view(page.url, "exam"):
+        raise Rejected("exam_login")
+    return page

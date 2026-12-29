@@ -70,6 +70,7 @@ class Service:
         self.portal = None
         self.finished = set()
         self.instance = None
+        self.targets = tuple(TARGETS)
         self.shape = Shape()
         self.callback = ReturnToHub()
 
@@ -83,7 +84,7 @@ class Service:
 
     async def start(self, d):
         if (
-            d.get("targets") != list(TARGETS)
+            d.get("targets") not in (list(TARGETS), ["exam"])
             or d.get("approved") is not True
             or not KEY.fullmatch(d.get("flow", ""))
         ):
@@ -95,6 +96,7 @@ class Service:
             if not KEY.fullmatch(instance) or instance == self.instance:
                 raise Rejected("busy")
             await self.close()
+        self.targets = tuple(d["targets"])
         self.instance = instance
         self.bound = (d["scope"], d["session"], d["flow"])
         self.until = time.monotonic() + 600
@@ -127,7 +129,7 @@ class Service:
 
     async def prepare(self, d):
         target = d.get("target")
-        if not self.portal or target not in TARGETS or target in self.finished:
+        if not self.portal or target not in self.targets or target in self.finished:
             raise Rejected("closed")
         if not KEY.fullmatch(d.get("account", "")):
             raise Rejected("blocked")
@@ -280,6 +282,8 @@ class Service:
             await self.close()
             return {}
         if act == "refresh":
+            if d.get("targets") != list(self.targets):
+                raise Rejected("blocked")
             await self.close()
             return await self.start({**d, "flow": d["next_flow"]})
         if self.page.is_closed():

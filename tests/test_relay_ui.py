@@ -185,9 +185,13 @@ def test_relay_center(env, width):
         elif action == "probe":
             state["probe"] = dict(available=True, vision=True, detail="已探测")
         elif action == "blind_start":
-            if width == 375:
+            if width == 375 or state["blind"]["ready"]:
                 assert body == {"history_source": "103", "confirmed": True}
-            state["blind"].update(running=True, ready=19, voted=19)
+            else:
+                assert body == {}
+            state["blind"].update(running=True, history_source=body.get("history_source"))
+            if not state["blind"]["ready"]:
+                state["blind"].update(ready=19, voted=19, pool=dict(available=0, waiting=0, history=4))
         elif action == "vote":
             assert body == {"id": "round20", "vote": "a"}
             metric = dict(wins=8, ms=201, p95=450, errors=0, tokens=None, calls=20, daily=80)
@@ -322,11 +326,65 @@ def test_relay_center(env, width):
             click("开始对比")
             click("确认开始", d)
         pw.expect(app).to_contain_text("已生成 19 组")
+        pw.expect(app).to_contain_text("当前范围暂无可用素材")
+        pw.expect(app).to_contain_text("范围外未用历史 4 条")
+        pw.expect(app).not_to_contain_text("恢复对比")
+        pw.expect(app).not_to_contain_text("继续对比")
+        if width == 375:
+            pw.expect(app).to_contain_text("选课互助 · 103 的暂存和新消息")
+            state["blind"].update(running=False)
+            page.clock.fast_forward(5100)
+            click("继续对比")
+            pw.expect(d).to_contain_text("选课互助")
+            click("确认开始", d)
+            pw.expect(app).to_contain_text("每 5 秒自动更新")
+        else:
+            pw.expect(app).to_contain_text("所有已授权来源群的新消息")
+        state["blind"]["pool"]["settling"] = 3
+        page.clock.fast_forward(5100)
+        pw.expect(app).to_contain_text("3 条新素材未满 30 秒")
+        pw.expect(app).not_to_contain_text("当前范围暂无可用素材")
+        state["blind"].update(
+            report="模型忙", retry_at=1800000000, pool=dict(available=0, waiting=2, history=4)
+        )
+        page.clock.fast_forward(5100)
+        pw.expect(app).to_contain_text("模型忙")
+        pw.expect(app).to_contain_text("等待重试 2 条")
+        pw.expect(app).to_contain_text("北京时间）起自动重试")
+        pw.expect(app).not_to_contain_text("当前范围暂无可用素材")
+        state["blind"].update(retry_at=0)
         current = dict(id="round20", a={"items": items[:1]}, b={"items": items[2:]}, items=items[::2])
-        state["blind"].update(ready=20, current=current)
+        if width == 375:
+            current.update(a={"items": []}, b={"items": []}, images_omitted=True)
+        state["blind"].update(
+            ready=20, current=current, report="已生成全部对比组", pool=dict(available=2, waiting=0, history=4)
+        )
         page.clock.fast_forward(5100)
         pw.expect(app).to_contain_text("第 20 组")
+        if width == 375:
+            pw.expect(app).to_contain_text("双方均跳过本组全部素材")
+            pw.expect(app).to_contain_text("本组只比较文字，图片未发送给模型")
+            pw.expect(app.locator("details").get_by_text("明早的课程几点开始？")).to_be_visible()
+        else:
+            pw.expect(app).not_to_contain_text("双方均跳过")
         fit("blind")
+        click("从暂存库取样")
+        pw.expect(d).to_contain_text("保留已投票")
+        if width == 1360:
+            click("确认取样", d)
+            pw.expect(app).to_contain_text("选课互助 · 103 的暂存和新消息")
+            pw.expect(app).to_contain_text("已投票 19 / 20")
+            pw.expect(app).to_contain_text("第 20 组")
+            app.locator("summary").click()
+        else:
+            click("关闭", d)
+        vote = app.get_by_role("button", name="选 A")
+        vote.focus()
+        state["blind"].update(report="等待投票")
+        page.clock.fast_forward(5100)
+        pw.expect(app).to_contain_text("等待投票")
+        pw.expect(vote).to_be_focused()
+        pw.expect(app.locator("details")).to_have_attribute("open", "")
         click("选 A")
         pw.expect(app).to_contain_text("盲测结果")
         pw.expect(app).to_contain_text("Token 用量未返回")

@@ -136,7 +136,7 @@ window.KurisuRelay = (() => {
     bar.value = blind.voted;
     bar.setAttribute('aria-label','盲测投票进度');
     return box('relay-progress', box('relay-head',node('strong','已投票 ' + blind.voted + ' / ' + blind.total),
-      note('已生成 ' + blind.ready + ' 组')), bar);
+      note('已生成 ' + blind.ready + ' 组 · 待投 ' + (blind.ready-blind.voted) + ' 组')), bar);
   };
   function deliveries(data, limit) {
     const list = card('');
@@ -553,7 +553,13 @@ window.KurisuRelay = (() => {
         finally { votes.inert = false; }
       }));
     }
-    panel.append(node('h2','第 '+(data.blind.voted+1)+' 组'),columns,all,votes);
+    panel.append(node('h2','第 '+(data.blind.voted+1)+' 组'));
+    if (round.images_omitted) panel.append(note('本组只比较文字，图片未发送给模型。'));
+    if (!round.a.items.length && !round.b.items.length) {
+      all.open = true;
+      panel.append(node('strong','双方均跳过本组全部素材。请查看候选，判断是否赞同两边的取舍。'));
+    }
+    panel.append(columns,all,votes);
     return panel;
   }
   function results(data) {
@@ -595,35 +601,65 @@ window.KurisuRelay = (() => {
     }
     return panel;
   }
-  function blind(data) {
+  const historySources = data => data.sources.filter(s => s.enabled && s.models);
+  function sampleHistory(data) {
+    const d = modal('使用已有素材盲测');
+    const group = select(d.body,'选一个来源群','source',
+      historySources(data).map(s => [s.gid,groupLabel(data,s.gid)]),data.blind.history_source);
+    d.body.append(note('保留已投票和已生成的组。后续只将选定群的暂存和新增素材（含手动补拉）提交给 Qwen 和 GPT。历史素材不会自动投递。'),
+      note(modelScope));
+    d.action('确认取样',() => data.act('blind_start',{history_source:group.value,confirmed:true},d),primary);
+  }
+  function blindPanel(data) {
     const {blind,probe} = data;
+    const {pool,history_source:gid,running,current,results} = blind;
+    const sources = historySources(data);
+    const authorized = gid ? sources.some(s => s.gid===gid) : sources.length>0;
+    const scope = gid ? groupLabel(data,gid)+' 的暂存和新消息（含手动补拉）' : '所有已授权来源群的新消息';
     const panel = card('');
     panel.classList.add('relay-stack');
-    panel.append(head('Qwen 与 GPT',badge(available(data)?'已选 '+models[blind.model]:blind.running?'盲测中':'未选择模型',available(data))),
-      progress(blind),note(blind.report || (blind.results?'盲测已完成。':'比较同一组素材的两份匿名精选结果。完成 20 组投票后可选择正式模型。')),
-      note(blind.results?'选择或更换模型会停用自动规则并取消待发消息。':
-        '盲测会先探测 Qwen 能力，期间禁止所有投递。只有授权模型处理的来源群才会参与。'));
-    if (!blind.results) panel.append(note('请比较选材和分类。截图看上下文是否完整，插画看画面质量。两份都不合适时，选「都不好」。'),note(standard));
-    panel.append(note(modelScope));
-    const tools = actions(button('重新探测',() => data.act('probe',{})));
-    if (!blind.results && !blind.current) tools.append(button(blind.ready || blind.running?'恢复对比':'开始对比',
-      () => confirmAction('启动盲测','将授权素材提交给 Qwen 和 GPT 进行比较，期间不投递消息。',
-        '确认开始',d => data.act('blind_start',{},d)),primary));
-    const historySources = data.sources.filter(s => s.enabled && s.models);
-    if (!blind.results && !blind.current && historySources.length) {
-      tools.append(button('从暂存库取样',() => {
-        const d = modal('使用已有素材盲测');
-        const group = select(d.body,'选一个来源群','source',historySources.map(s => [s.gid,groupLabel(data,s.gid)]));
-        d.body.append(note('仅比较选定群的暂存和新增素材，包含手动补拉的内容。盲测样本不计入正式精选，历史素材不会自动投递。'));
-        d.body.append(note(modelScope));
-        d.action('确认取样',() => data.act('blind_start',{history_source:group.value,confirmed:true},d),primary);
-      }));
+    const state = available(data)?'已选 '+models[blind.model]:results?'待选模型':current?'请投票':running?'盲测中':blind.ready?'已暂停':'未开始';
+    panel.append(head('Qwen 与 GPT',badge(state,available(data))),progress(blind));
+    if (results) {
+      panel.append(note(blind.report || '盲测已完成。'),note('选择或更换模型会停用自动规则并取消待发消息。'));
+    } else {
+      panel.append(node('strong','取样范围 · '+scope));
+      if (pool) {
+        panel.append(note('范围内可筛选 '+pool.available+' 条 · 等待重试 '+pool.waiting+' 条 · 范围外未用历史 '+pool.history+' 条'));
+        if (pool.settling) panel.append(note('另有 '+pool.settling+' 条新素材未满 30 秒，稍后可筛选。'));
+      }
+      if (blind.report) panel.append(note(blind.report));
+      if (current) panel.append(node('strong','请在下方投票。更改取样范围不影响本组。'));
+      const tools = actions();
+      if (blind.ready<blind.total) {
+        if (!authorized) {
+          panel.append(note('请先在「来源群」开启采集并授权模型筛选。'));
+        } else if (running) {
+          if (blind.retry_at) panel.append(note('系统将在 '+stamp(blind.retry_at)+'（北京时间）起自动重试。'));
+          if (pool && !pool.available && !pool.waiting && !pool.settling && !blind.retry_at) {
+            panel.append(note('当前范围暂无可用素材。等待新消息，或'+(gid?'在「来源群」补拉本群历史。':'从暂存库取样。')));
+          }
+        } else {
+          tools.append(button(blind.ready || gid?'继续对比':'开始对比',
+            () => confirmAction('启动盲测','将'+scope+'中的授权素材提交给 Qwen 和 GPT。保留已投票，期间不投递消息。',
+              '确认开始',d => data.act('blind_start',gid?{history_source:gid,confirmed:true}:{},d)),primary));
+        }
+      }
+      if (sources.length) tools.append(button('从暂存库取样',() => sampleHistory(data)));
+      if (blind.ready<blind.total) tools.append(more('sources','管理来源群与补拉历史'));
+      if (tools.childElementCount) panel.append(tools);
+      if (running) panel.append(note('每 5 秒自动更新进度，盲测期间不投递消息。'));
+      panel.append(note('比较同组素材的两份匿名精选，完成 '+blind.total+' 组投票后可选择正式模型。'),
+        note('请比较选材和分类。截图看上下文是否完整，插画看画面质量。两份都不合适时，选「都不好」。'),note(standard));
     }
-    if (blind.history_source && !blind.results) panel.append(note('当前仅比较 '+groupName(data,blind.history_source)+' 的新增和已补拉素材。'));
-    panel.append(box('relay-head',note(probe.detail || '尚未探测模型能力'),tools));
-    if (blind.running) panel.append(note('每 5 秒自动更新进度'));
+    panel.append(note(modelScope),box('relay-head',note(probe.detail || '尚未探测模型能力'),
+      button('重新探测',() => data.act('probe',{}))));
     if (probe.available) panel.append(note(probe.vision?'Qwen 支持图片':'Qwen 仅支持文字'));
-    const sections = box('relay-stack',panel);
+    return panel;
+  }
+  function blind(data) {
+    const {blind} = data;
+    const sections = box('relay-stack',blindPanel(data));
     if (blind.current) sections.append(compare(data,blind.current));
     if (blind.results) sections.append(results(data));
     sections.append(jobs(data));
@@ -669,10 +705,13 @@ window.KurisuRelay = (() => {
         try {
           const next = await api('relay');
           if (!canPoll()) return schedule();
-          if (page==='blind' && data.blind.current && data.blind.current.id===next.blind.current?.id) {
+          if (page==='blind' && !data.blind.results && !next.blind.results &&
+              data.blind.current?.id===next.blind.current?.id && data.blind.voted===next.blind.voted) {
             Object.assign(data,next);
-            root.querySelector('.relay-progress').replaceWith(progress(data.blind));
-            root.firstElementChild.lastElementChild.replaceWith(jobs(data));
+            const sections = root.firstElementChild;
+            const panel = blindPanel(data), tasks = jobs(data);
+            if (!sections.firstElementChild.isEqualNode(panel)) sections.firstElementChild.replaceWith(panel);
+            if (!sections.lastElementChild.isEqualNode(tasks)) sections.lastElementChild.replaceWith(tasks);
           } else {
             Object.assign(data,next);
             root.replaceChildren(page==='blind'?blind(data):deliveries(data));

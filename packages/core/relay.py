@@ -9,6 +9,7 @@ from datetime import datetime
 
 from .profile_memory import ProfileError, number, packed, state, text
 from .relay_cache import RelayCache
+from .relay_pool import totals
 from .relay_delivery import active, anonymous, enqueue, fingerprint, material
 from .relay_state import (
     BJ,
@@ -60,7 +61,11 @@ def _comparison(c, s, cache, trial):
                     409,
                 )
     return dict(
-        id=trial["id"], items=[_snapshot(i) for i in rows], a=_selection(rows, a), b=_selection(rows, b)
+        id=trial["id"],
+        items=[_snapshot(i) for i in rows],
+        a=_selection(rows, a),
+        b=_selection(rows, b),
+        images_omitted=bool(a.get("images_omitted")),
     )
 
 
@@ -144,6 +149,24 @@ class RelayStore:
                     example[first] = view["a"]
                     example[json.loads(row["second"])["model"]] = view["b"]
                     result["examples"].append(example)
+        if blind["running"] and blind["ready"] < 20:
+            counts, retry = totals(c, self.s, self.cache, cfg, now)
+            blind["pool"] = counts
+            if blind.get("retry_at", 0) <= now:
+                blind["retry_at"] = 0
+                if not counts["available"]:
+                    if counts["settling"]:
+                        blind["report"] = "正在等待新素材满 30 秒。"
+                    elif counts["waiting"]:
+                        blind.update(report="其余候选在等待重试，新素材会优先处理。", retry_at=retry)
+                    elif counts["history"]:
+                        blind["report"] = "新消息已筛完，可以从暂存库取样或等待新消息。"
+                    elif cfg["probe"].get("available") and not cfg["probe"].get("vision"):
+                        blind["report"] = "Qwen 暂时只支持文字，正在等待可比较的合并转发。"
+                    else:
+                        blind["report"] = "暂无新的合格素材，收到新素材后会自动继续。"
+        elif blind["ready"] == 20 and not result:
+            blind.update(report="已生成全部 20 组，请完成剩余投票。", retry_at=0)
         return blind
 
     def view(self):
@@ -327,9 +350,9 @@ class RelayStore:
                         403,
                     )
                     blind["history_source"] = g
-                else:
+                elif "history_source" in data:
                     blind.pop("history_source", None)
-                blind.update(running=True, report="等待同一批候选素材，盲测期间不发群。")
+                blind.update(running=True, retry_at=0, report="等待同一批候选素材，盲测期间不发群。")
                 msg = "已开始对比，将先用合成图片探测 Qwen。"
             elif action == "vote":
                 vote = data.get("vote")

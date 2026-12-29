@@ -51,7 +51,8 @@ _COMMON = (
     "每个编号对应整份聊天记录或同一消息的全部图片。至多选择一个编号。不能拼接、拆分、改写或补写。"
     "每份记录的发言人编号独立。图片按图号顺序附后，panels 标记同一长图的连续视图，动图仅提供首帧。"
     "未见实际图片时只评可见的打包文字，严禁猜图。"
-    "仅返回JSON，字段为 ids、score、category、reason。score 为0到100的整数，分类与理由必须按规定配对。"
+    "仅返回一个JSON对象，不加代码围栏或解释。字段为 ids、score、category、reason。"
+    "score 为0到100的整数，分类与理由必须按规定配对。"
     '没有合适材料则返回 {"ids":[],"score":0,"category":"跳过","reason":"不推荐"}。'
 )
 _RULES = {
@@ -70,12 +71,38 @@ _RISK = re.compile(
 )
 _BUSY = "聊天或后台模型正忙，请稍后再试。"
 _REVOKED = "授权已变化，本次筛选已取消。"
-_INVALID = "模型返回的编号或评分格式无效。"
+_INVALID = "模型返回的编号、评分或分类格式无效。"
 _UNAVAILABLE = "模型暂不可用，本次筛选已停止。"
+_JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.I | re.S)
 
 
 class RelayAIError(Exception):
-    pass
+    def __init__(self, message, *, deferred=False, retry_at=0):
+        super().__init__(message)
+        self.deferred = deferred
+        self.retry_at = retry_at
+
+
+def _qwen_error(aux, task, reason):
+    _, until = aux.circuits.get(task, (0, 0))
+    if reason in ("busy", "foreground"):
+        return RelayAIError(_BUSY, deferred=True)
+    if reason == "paused":
+        seconds = max(1, math.ceil(until - aux.clock()))
+        return RelayAIError(f"Qwen 处于冷却期，约 {seconds} 秒后重试。", deferred=True, retry_at=until)
+    if reason in ("auth", "model", "unconfigured"):
+        return RelayAIError("Qwen 鉴权或模型配置异常，请检查分流设置。", deferred=True)
+    if reason == "rate_limit":
+        return RelayAIError("Qwen 请求受限，稍后重试。", deferred=True, retry_at=until)
+    if reason in ("bad_shape", "invalid_json", "invalid", "empty"):
+        message = "Qwen 探测回复格式无效。" if task == "relay_probe" else _INVALID
+    elif reason in ("thinking_limit", "truncated", "incomplete_stream"):
+        message = "Qwen 返回的内容不完整，本次筛选已停止。"
+    elif reason.endswith("_timeout"):
+        message = "Qwen 请求超时，本次筛选已停止。"
+    else:
+        message = _UNAVAILABLE
+    return RelayAIError(message, retry_at=until)
 
 
 def _part(data, mime):
@@ -123,10 +150,37 @@ def _unique(pairs):
     return dict(pairs)
 
 
+def _response_format(index):
+    # Use only the projected ordinals, never opaque cache keys. _decode remains authoritative
+    # for the matching kind, lane, context requirement, and permitted category/reason pairs.
+    properties = {
+        "ids": {"type": "array", "items": {"type": "integer", "enum": list(index)}, "maxItems": 1},
+        "score": {"type": "integer", "minimum": 0, "maximum": 100},
+        "category": {
+            "type": "string",
+            "enum": ["合并转发", *_IMAGE_CATEGORIES, "上下文截图", "插画", "跳过"],
+        },
+        "reason": {"type": "string", "enum": [*_REASONS, "需要上下文", "插画", "不推荐"]},
+    }
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(properties),
+        "properties": properties,
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {"name": "relay_selection", "strict": True, "schema": schema},
+    }
+
+
 def _decode(raw, index, lane="fun", context_only=()):
     try:
         if not isinstance(raw, str) or len(raw) > 1024:
             raise ValueError()
+        # Accept one complete fenced JSON response, never extract an object from prose.
+        if fence := _JSON_FENCE.fullmatch(raw.strip()):
+            raw = fence[1]
         result = json.loads(raw, object_pairs_hook=_unique)
         if not isinstance(result, dict) or set(result) != {"ids", "score", "reason", "category"}:
             raise ValueError()
@@ -313,14 +367,22 @@ class RelayAI:
     def vision_ready(self):
         return self._vision is not None and self._vision == self._qwen()
 
+    def _qwen_wait(self, task):
+        aux = self.app.hybrid
+        if reason := aux._bypass(task):
+            return _qwen_error(aux, task, reason)
+        if aux.active or (self.metrics and self.metrics.foreground):
+            return RelayAIError(_BUSY, deferred=True)
+        return None
+
     async def probe(self):
         """A fresh color permutation detects servers that silently ignore image parts."""
         aux = self.app.hybrid
         identity = self._qwen()
         if not identity:
             return dict(available=False, vision=False, detail="Qwen 尚未配置或已暂停。")
-        if aux.active or aux._bypass("relay_probe") or (self.metrics and self.metrics.foreground):
-            return dict(available=False, vision=False, detail=_BUSY)
+        if wait := self._qwen_wait("relay_probe"):
+            return dict(available=False, vision=False, detail=str(wait), retry_at=wait.retry_at)
         self._vision = None
         for challenge, detail in [
             (_challenge, "Qwen 已正确识别随机六色图，可筛选图文。"),
@@ -329,32 +391,24 @@ class RelayAI:
                 "Qwen 读对了随机数字图，色块顺序未通过验证。可比较图文，注意空间判断可能出错。",
             ),
         ]:
-            if (
-                identity != self._qwen()
-                or aux.active
-                or aux._bypass("relay_probe")
-                or (self.metrics and self.metrics.foreground)
-            ):
-                return dict(available=False, vision=False, detail=_BUSY)
             messages, answer = challenge()
             call = LocalCall("", {}, 256, lambda s, expected=answer: s.strip() == expected, temperature=0)
             seen, reason, _, _ = await aux._request("relay_probe", call, messages)
-            if not reason and seen and identity == self._qwen():
+            if identity != self._qwen():
+                return dict(available=False, vision=False, detail=_REVOKED)
+            if not reason and seen:
                 self._vision = identity
                 return dict(available=True, vision=True, detail=detail)
-        if (
-            identity == self._qwen()
-            and not aux.active
-            and not aux._bypass("relay_probe")
-            and not (self.metrics and self.metrics.foreground)
-        ):
-            ping = LocalCall("Reply with just OK.", {"ping": "OK"}, 256, lambda s: s == "OK" or None)
-            _, reason, _, _ = await aux._request("relay_probe", ping, ping.messages())
-            if not reason and identity == self._qwen():
-                return dict(
-                    available=True, vision=False, detail="Qwen 文本可用，视觉未通过验证，仅筛选文字。"
-                )
-        return dict(available=False, vision=False, detail="Qwen 探测未通过，请检查模型配置和连接。")
+            if wait := self._qwen_wait("relay_probe"):
+                return dict(available=False, vision=False, detail=str(wait), retry_at=wait.retry_at)
+        ping = LocalCall("Reply with just OK.", {"ping": "OK"}, 256, lambda s: s == "OK" or None)
+        _, reason, _, _ = await aux._request("relay_probe", ping, ping.messages())
+        if identity != self._qwen():
+            return dict(available=False, vision=False, detail=_REVOKED)
+        if reason:
+            error = _qwen_error(aux, "relay_probe", reason)
+            return dict(available=False, vision=False, detail=str(error), retry_at=error.retry_at)
+        return dict(available=True, vision=False, detail="Qwen 文本可用，视觉未通过验证，仅筛选文字。")
 
     async def pick(self, model, groups, standard, vision, allowed, *, compare=None, lane="fun"):
         try:
@@ -362,9 +416,9 @@ class RelayAI:
         except RelayAIError:
             raise
         except agent_metrics.BudgetExceeded:
-            raise RelayAIError("后台 GPT 请求已达到限额。") from None
+            raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True) from None
         except Revoked:
-            raise RelayAIError(_REVOKED) from None
+            raise RelayAIError(_REVOKED, deferred=True) from None
         except Exception:
             raise RelayAIError(_UNAVAILABLE) from None
 
@@ -386,11 +440,11 @@ class RelayAI:
             raise RelayAIError("后台计量服务不可用。")
         identity = self._qwen() if model == "qwen" else None
         if model == "qwen" and (not identity or vision and self._vision != identity):
-            raise RelayAIError("Qwen 未启用或视觉能力未验证。")
+            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True)
         if model == "gpt":
             client = self.app.chat.gpt_llm
             if not client or not client.configured:
-                raise RelayAIError("GPT 未配置。")
+                raise RelayAIError("GPT 未配置。", deferred=True)
 
         def authorized():
             if not allowed() or self.metrics is not metrics:
@@ -402,12 +456,10 @@ class RelayAI:
         def ready():
             if not authorized():
                 raise Revoked()
-            if (
-                metrics.foreground
-                or metrics.bg_slots.locked()
-                or (model == "qwen" and (aux.active or aux._bypass("relay")))
-            ):
-                raise RelayAIError(_BUSY)
+            if metrics.foreground or metrics.bg_slots.locked():
+                raise RelayAIError(_BUSY, deferred=True)
+            if model == "qwen" and (wait := self._qwen_wait("relay")):
+                raise wait
 
         ready()
         call, messages, index = await asyncio.to_thread(
@@ -418,6 +470,8 @@ class RelayAI:
             digest = hashlib.sha256(json.dumps((messages, index), ensure_ascii=False).encode()).digest()
             if compare.setdefault("projection", digest) != digest:
                 raise RelayAIError("盲测材料已变化，已停止本组对比。")
+            compare["ids"] = [v[0] for v in index.values()]
+            compare["images_omitted"] = any(g[0].get("images_omitted") for g in call.payload["groups"])
         ready()
         if not call.payload["groups"]:
             return dict(ids=[], score=0, category="跳过", reason="没有可安全筛选的材料", tokens=0, ms=0)
@@ -432,7 +486,11 @@ class RelayAI:
                     raise Revoked()
                 if model == "qwen":
                     result, reason, elapsed, usage = await aux._request(
-                        "relay", call, messages, trace={"allowed": current}
+                        "relay",
+                        call,
+                        messages,
+                        trace={"allowed": current},
+                        relay_format=_response_format(index),
                     )
                     if not authorized():
                         raise Revoked()
@@ -454,9 +512,7 @@ class RelayAI:
                         output_tokens=usage[1] if usage else None,
                     )
                     if reason:
-                        raise RelayAIError(
-                            _INVALID if reason in ("bad_shape", "invalid_json") else _UNAVAILABLE
-                        )
+                        raise _qwen_error(aux, "relay", reason)
                     tokens = sum(usage) if usage else None
                 else:
                     token = agent_metrics.GUARD.set(current)

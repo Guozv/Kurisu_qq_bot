@@ -197,6 +197,9 @@ def detach(c, s, cfg, gid, *, remove=False):
     for r in cfg["rules"].values():
         if gid in r["sources"] or gid in r["targets"]:
             r.update(enabled=False, rev=r["rev"] + 1)
+    if cfg["blind"].get("history_source") == gid:
+        cfg["blind"].pop("history_source")
+        cfg["blind"].update(running=False, retry_at=0, report="取样来源授权已变化，请重新确认范围。")
     if remove:
         cfg["sources"].pop(gid, None)
         c.execute("DELETE FROM relay_decisions WHERE scope=? AND gid=?", (scope(s), gid))

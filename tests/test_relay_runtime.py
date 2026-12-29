@@ -468,3 +468,117 @@ async def test_forward_with_embedded_picture_can_only_be_judged_without_vision_d
     else:
         assert not lab.models.calls
     assert not lab.outbox()
+
+
+async def test_resume_history_preserves_existing_votes_and_rechecks_source(lab):
+    lab.source()
+    lab.action("blind_start")
+    lab.add("已有的一组")
+    old = lab.add("只在确认后使用的暂存", historical=True)
+    await lab.tick(35)
+    blind = lab.runtime.view()["blind"]
+    lab.action("vote", id=blind["current"]["id"], vote="a")
+    await lab.tick()
+    blind = lab.runtime.view()["blind"]
+    assert blind["pool"] == dict(available=0, history=1, waiting=0, settling=0)
+    assert "暂存库" in blind["report"] and "正忙" not in blind["report"]
+    lab.action("blind_start", history_source="101")
+    lab.action("blind_start")
+    blind = lab.runtime.view()["blind"]
+    assert blind["history_source"] == "101" and blind["pool"]["available"] == 1
+    await lab.tick()
+    blind = lab.runtime.view()["blind"]
+    assert (blind["voted"], blind["ready"]) == (1, 2)
+    assert blind["current"]["items"][0]["id"] == old
+    lab.action("clear", gid="101", rev=lab.runtime.source(101)["rev"])
+    lab.source()
+    blind = lab.runtime.view()["blind"]
+    assert not blind.get("history_source") and not blind["running"] and blind["voted"] == 1
+    assert not lab.outbox()
+
+
+async def test_transient_model_wait_does_not_consume_or_retry_too_early(lab):
+    lab.source()
+    lab.action("blind_start")
+    key = lab.add("等待恢复")
+    original = lab.models.pick
+    calls = []
+
+    async def busy(*args, **kw):
+        calls.append(args[0])
+        raise RelayAIError("Qwen 处于冷却期。", deferred=True, retry_at=lab.now + 12)
+
+    lab.models.pick = busy
+    await lab.tick(30)
+    blind = lab.runtime.view()["blind"]
+    assert blind["ready"] == 0 and blind["retry_at"] == lab.now + 12
+    assert "冷却" in blind["report"] and blind["pool"]["available"] == 1
+    await lab.tick(11)
+    assert calls == ["qwen"]
+    lab.models.pick = original
+    await lab.tick(1)
+    blind = lab.runtime.view()["blind"]
+    assert blind["ready"] == 1 and not blind["retry_at"]
+    assert blind["current"]["items"][0]["id"] == key and not lab.outbox()
+
+
+async def test_new_candidates_precede_retries_after_a_long_pause(lab):
+    lab.source()
+    lab.action("blind_start")
+    old = [lab.add("失败批" + str(n)) for n in range(2)]
+    lab.models.fail = "qwen"
+    await lab.tick(35)
+    blind = lab.runtime.view()["blind"]
+    assert not blind["current"] and blind["pool"]["waiting"] == 2
+    await lab.tick(6)
+    blind = lab.runtime.view()["blind"]
+    assert "等待重试" in blind["report"] and blind["retry_at"] == lab.now + 594
+    fresh = [lab.add("新素材" + str(n)) for n in range(2)]
+    lab.models.fail = None
+    await lab.tick(900)
+    assert {p["id"] for p in lab.runtime.view()["blind"]["current"]["items"]} == set(fresh)
+    await lab.tick()
+    assert {g[0] for g in lab.models.calls[-1][1]} == set(old)
+    assert lab.runtime.view()["blind"]["ready"] == 2 and not lab.outbox()
+
+
+async def test_blind_round_only_contains_candidates_seen_by_both_models(lab):
+    lab.source()
+    lab.action("blind_start")
+    lab.add("超出预算的候选")
+    projected = lab.add("实际送模的内容", image=True, kind="forward")
+    original = lab.models.pick
+
+    async def filtered(*args, **kw):
+        result = await original(*args, **kw)
+        kw["compare"].update(ids=[projected], images_omitted=True)
+        return dict(result, ids=[projected])
+
+    lab.models.pick = filtered
+    await lab.tick(35)
+    blind = lab.runtime.view()["blind"]
+    current = blind["current"]
+    assert current["images_omitted"] and [r["id"] for r in current["items"]] == [projected]
+    assert blind["pool"]["available"] == 1 and not lab.outbox()
+
+
+async def test_gpt_slot_wait_does_not_repeat_the_first_model(lab):
+    lab.source()
+    lab.action("blind_start")
+    lab.add("同一组不重复调用")
+    original = lab.models.pick
+    attempted = []
+
+    async def wait_once(model, *args, **kw):
+        attempted.append(model)
+        if attempted == ["qwen", "gpt"]:
+            raise RelayAIError("前台正在使用模型", deferred=True)
+        return await original(model, *args, **kw)
+
+    lab.models.pick = wait_once
+    await lab.tick(35)
+    assert lab.runtime.view()["blind"]["ready"] == 0
+    await lab.tick(5)
+    assert attempted == ["qwen", "gpt", "gpt"]
+    assert lab.runtime.view()["blind"]["ready"] == 1
+    assert not lab.runtime._first_pick and not lab.outbox()

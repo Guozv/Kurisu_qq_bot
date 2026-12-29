@@ -442,14 +442,18 @@ class AuxiliaryModelRouter:
             if reason in {"auth","model"}:
                 self.blocked = reason
             failures += 1
-            if failures >= 3:
+            # A malformed selection can be specific to one batch. Don't back off unrelated
+            # batches for minutes or carry the formatting streak into a later outage.
+            if task == "relay" and failures >= 3 and reason in {"bad_shape", "invalid_json", "invalid", "empty"}:
+                failures, pause = 0, now + 5
+            elif failures >= 3:
                 pause = now + (60, 120, 300, 900)[min(failures-3, 3)]
             else:
                 pause = now + 5 if reason == "rate_limit" else 0
         self.circuits[task] = (failures, pause)
         self.paused_until = max(p for _,p in self.circuits.values())
 
-    async def _request(self, task, call, messages, *, config=None, trace=None):
+    async def _request(self, task, call, messages, *, config=None, trace=None, relay_format=None):
         self.active += 1
         if task in self.half_open:
             self.trials.add(task)
@@ -466,13 +470,19 @@ class AuxiliaryModelRouter:
         if task not in llama_tasks.TASKS and task not in ("relay", "relay_probe"):
             mode = "default"
         count = len(call.payload.get("candidates", []))
-        constrained = (self.capabilities.get(task) and self.identity == (self.local.url, self.local.model)
-                       and mode == self.llama_mode)
+        verified = self.identity == (self.local.url, self.local.model) and mode == self.llama_mode
+        constrained = task in llama_tasks.TASKS and self.capabilities.get(task) and verified
+        # The synthetic URL probe tests JSON Schema support. Relay has a different decoder.
+        relay_schema = (task == "relay" and relay_format and verified and self.capabilities.get("url")
+                        and self.capabilities.get("relay", True))
         try:
             async with asyncio.timeout(seconds):
+                constraint = llama_tasks.constraints(task, count) if constrained else None
+                if relay_schema:
+                    constraint = {"response_format": relay_format}
                 raw, usage = await self.local.request(
-                    messages, max_tokens=call.max_tokens, temperature=call.temperature, trace=trace, mode=mode,
-                    constraint=llama_tasks.constraints(task, count) if constrained else None)
+                    messages, max_tokens=min(call.max_tokens, 128) if relay_schema else call.max_tokens,
+                    temperature=call.temperature, trace=trace, mode=mode, constraint=constraint)
                 if (
                     _PRIVATE_DATA.search(raw)
                     or _CREDENTIAL.search(raw)
@@ -512,6 +522,9 @@ class AuxiliaryModelRouter:
             self.active -= 1
         elapsed = self.mono() - start
         self._outcome(task, reason, elapsed)
+        if relay_schema and reason == "http":
+            # Drop this constraint until re-probed. Do not replay a batch of private media.
+            self.capabilities["relay"] = False
         if task in llama_tasks.TASKS:
             if task == "sticker":
                 first = trace.get("first")

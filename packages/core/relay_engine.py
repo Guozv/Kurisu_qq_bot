@@ -18,7 +18,8 @@ from .relay_capture import RelayCapture
 from .relay_context import related
 from .relay_delivery import WEEK, active, available, enqueue, material
 from .relay_state import config, ident, in_hours, require, save, targets
-from .relay_topics import cluster, eligible, text_candidate
+from .relay_pool import pool
+from .relay_topics import cluster, eligible
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +57,10 @@ def _triggers(r, rows, repeats):
     return False
 
 
-def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered, blind_history=False, blind=False):
+def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered):
     relevant = []
     for row in rows:
-        if not eligible(row) or (row["historical"] and not (trial or blind_history)):
+        if not eligible(row) or (row["historical"] and not trial):
             continue
         if rule:
             if (rule["include"] and row["uid"] not in rule["include"]) or (
@@ -70,11 +71,10 @@ def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered, blind_
                 continue
             if not trial and (row["at"] < rule["since"] or not in_hours(rule, row["at"])):
                 continue
-        if not vision and _image(row) and not (blind and text_candidate(row)):
+        if not vision and _image(row):
             continue
         relevant.append(row)
     repeats = Counter(r["fingerprint"] for r in relevant)
-    # Do not fill several blind slots with reposts of the same bundle.
     seen = {r["fingerprint"] for r in relevant if r["id"] in used}
     unique = []
     for r in relevant:
@@ -103,12 +103,16 @@ class RelayRuntime(RelayStore):
         self.ai = RelayAI(app, self.cache)
         self.next_cleanup = self.blocked_until = self.probed = 0
         self.cursor = 0
+        self._first_pick = None
 
-    def _report(self, message):
+    def _report(self, message, *, retry_at=0):
         with self.db.transaction() as c:
             cfg = config(c, self.s)
-            if cfg["blind"].get("running") and cfg["blind"].get("report") != message:
-                cfg["blind"]["report"] = message
+            blind = cfg["blind"]
+            if blind.get("running") and (
+                blind.get("report") != message or blind.get("retry_at", 0) != retry_at
+            ):
+                blind.update(report=message, retry_at=retry_at)
                 save(c, self.s, cfg)
 
     def _allowed(self, gid, rev, rule, mode, keys):
@@ -118,7 +122,7 @@ class RelayRuntime(RelayStore):
                 if not active(c, self.s, cfg, gid, rev=rev) or not cfg["sources"][gid]["models"]:
                     return False
                 if mode == "blind":
-                    if not cfg["blind"].get("running"):
+                    if not cfg["blind"].get("running") or cfg["blind"].get("history_source", gid) != gid:
                         return False
                 elif rule != cfg["rules"].get(rule["id"]) or rule["model"] != cfg["blind"].get("model"):
                     return False
@@ -139,15 +143,15 @@ class RelayRuntime(RelayStore):
     def _groups(self, gid, rule, mode, vision, pictures_only=False, blind_history=False):
         now = self.clock()
         trial = mode == "trial"
+        if mode == "blind":
+            with closing(self.db.connect()) as c:
+                ready, _, _ = pool(c, self.s, self.cache, gid, now, history=blind_history, vision=vision)
+            # Never pair a previously failing sample with a new sample ahead of other new material.
+            return [[r] for r in ready[:2]], {r["id"] for r in ready[:2]}
         since = 0 if mode != "auto" else max(rule["since"], now - 900 - rule["delay"])
         rows, _ = self.cache.list(int(gid), limit=500, since=since)
         used = set()
         with closing(self.db.connect()) as c:
-            if mode == "blind":
-                for r in c.execute(
-                    "SELECT candidates FROM relay_trials WHERE scope=? AND gid=?", (self.key, gid)
-                ):
-                    used.update(json.loads(r[0]))
             if not trial:
                 label = rule["id"] if rule else ""
                 previously_filtered = set()
@@ -173,8 +177,6 @@ class RelayRuntime(RelayStore):
             now=now,
             anchors=anchors,
             filtered=filtered,
-            blind_history=blind_history,
-            blind=mode == "blind",
         ):
             if (
                 pictures_only
@@ -185,7 +187,7 @@ class RelayRuntime(RelayStore):
             if sum(len(i) for i in groups) + len(g) > 40:
                 break
             groups.append(g)
-            if len(groups) == (2 if mode == "blind" else 4):
+            if len(groups) == 4:
                 break
         if not trial:
             filtered.difference_update(previously_filtered)
@@ -236,7 +238,11 @@ class RelayRuntime(RelayStore):
             cfg["probe"] = await self._probe()
         if blind and not cfg["probe"].get("available"):
             self.probed = 0
-            raise RelayAIError("Qwen 不可用，稍后重试，不计入盲测。")
+            raise RelayAIError(
+                cfg["probe"].get("detail") or "Qwen 不可用，稍后重试，不计入盲测。",
+                deferred=True,
+                retry_at=cfg["probe"].get("retry_at", 0),
+            )
         fallback = bool(
             not local
             and rule
@@ -298,10 +304,22 @@ class RelayRuntime(RelayStore):
 
         if not guard():
             return False
+        if blind:
+            self._report("正在用同一批候选生成两份结果，不会发群。")
         lane = "blind" if blind else rule.get("lane", "fun")
         pair = []
         compare = {} if blind else None
-        for chosen in ["qwen", "gpt"] if blind else [model]:
+        # A busy GPT slot must not cause the same pictures to be sent to Qwen every
+        # five seconds. Keep just the validated verdict and projection hash briefly.
+        batch = (gid, src["rev"], tuple(keys), vision)
+        if blind and self._first_pick:
+            previous, until, verdict, digest = self._first_pick
+            if previous == batch and until > self.clock():
+                pair.append(verdict)
+                compare["projection"] = digest
+            else:
+                self._first_pick = None
+        for chosen in ["qwen", "gpt"][len(pair) :] if blind else [model]:
             try:
                 # Count usage and enforce hard limits even in a silent trial. Never enqueue a quota DM.
                 silent = PREVIEW.set(blind or trial)
@@ -318,7 +336,9 @@ class RelayRuntime(RelayStore):
                 finally:
                     PREVIEW.reset(silent)
             except RelayAIError as exc:
-                if guard() and "正忙" not in str(exc):
+                if blind and chosen == "gpt" and not exc.deferred:
+                    self._first_pick = None
+                if guard() and not exc.deferred:
                     with self.db.transaction() as c:
                         self._record(c, gid, rule_id, keys, None, chosen + "_error")
                 raise
@@ -328,8 +348,14 @@ class RelayRuntime(RelayStore):
                 with self.db.transaction() as c:
                     self._record(c, gid, rule_id, keys, None, "skipped")
                 return False
-            require(len(pick["ids"]) <= 1 and set(pick["ids"]) <= set(keys), "模型返回的素材编号无效。")
+            projected = compare.get("ids", keys) if blind else keys
+            require(projected and set(projected) <= set(keys), "本次送模素材已发生变化。")
+            require(len(pick["ids"]) <= 1 and set(pick["ids"]) <= set(projected), "模型返回的素材编号无效。")
             pair.append(dict(pick, model=chosen, lane=lane))
+            if blind and chosen == "qwen" and compare.get("projection"):
+                self._first_pick = (batch, self.clock() + 120, pair[0], compare["projection"])
+        if blind:
+            self._first_pick = None
 
         # Neither model sees any surrounding conversation. Only look up a screenshot
         # after selection, once per ID even if both blind candidates chose it.
@@ -370,13 +396,29 @@ class RelayRuntime(RelayStore):
                 ]
                 if count >= 20:
                     return False
+                # Only materials seen by both models belong on the ballot. Leave a
+                # budget-trimmed candidate available to be screened on its own.
+                projected = compare.get("ids", keys)
+                if compare.get("images_omitted"):
+                    for side in pair:
+                        side["images_omitted"] = True
                 if secrets.randbits(1):
                     pair.reverse()
                 c.execute(
                     "INSERT INTO relay_trials(scope,id,gid,at,candidates,first,second) VALUES(?,?,?,?,?,?,?)",
-                    (self.key, ident(), gid, self.clock(), packed(keys), packed(pair[0]), packed(pair[1])),
+                    (
+                        self.key,
+                        ident(),
+                        gid,
+                        self.clock(),
+                        packed(projected),
+                        packed(pair[0]),
+                        packed(pair[1]),
+                    ),
                 )
-                current["blind"]["report"] = f"已生成 {count + 1}/20 组同输入对比，请在管理页投票。"
+                current["blind"].update(
+                    retry_at=0, report=f"已生成 {count + 1}/20 组同输入对比，请在管理页投票。"
+                )
                 save(c, self.s, current)
                 return True
             pick = pair[0]
@@ -451,6 +493,8 @@ class RelayRuntime(RelayStore):
                     (status, message, job["op"], self.key),
                 )
             return
+        if self._first_pick and (not cfg["blind"].get("running") or now >= self._first_pick[1]):
+            self._first_pick = None
         if now < self.blocked_until:
             return
         blind = cfg["blind"].get("running") and blind_count < 20
@@ -480,9 +524,14 @@ class RelayRuntime(RelayStore):
                     return
             except (ProfileError, RelayAIError) as exc:
                 self.cursor = i + 1
-                self.blocked_until = now + 60
+                # Wait from the actual end of the call. Busy and preflight deferrals
+                # do not consume a candidate or put the whole pool on a minute-long hold.
                 if blind:
-                    self._report(str(exc))
+                    delay = 5 if isinstance(exc, RelayAIError) else 30
+                    self.blocked_until = max(self.clock() + delay, getattr(exc, "retry_at", 0))
+                    self._report(str(exc), retry_at=self.blocked_until)
+                else:
+                    self.blocked_until = self.clock() + 60
                 return
 
     def cleanup(self):

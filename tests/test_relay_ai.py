@@ -114,6 +114,7 @@ async def env(tmp_path):
     e = SimpleNamespace(
         settings=s,
         db=db,
+        bodies=[],
         requests=[],
         answers=[],
         active=True,
@@ -121,7 +122,9 @@ async def env(tmp_path):
     )
 
     async def handle(req):
-        messages = json.loads(req.content)["messages"]
+        body = json.loads(req.content)
+        e.bodies.append(body)
+        messages = body["messages"]
         e.requests.append(messages)
         answer = e.answers.pop(0)
         if isinstance(answer, httpx.Response):
@@ -266,8 +269,165 @@ async def test_real_ocr_on_synthetic_number(env):
     ],
 )
 def test_strict_ordinals(raw):
+    for response in (raw, f"```json\n{raw}\n```"):
+        with pytest.raises(RelayAIError):
+            _decode(response, {1: ("first", "forward", False), 2: ("other-group", "forward", False)})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"说明\n```json\n{SELECT}\n```",
+        f"```json\n{SELECT}\n```\n说明",
+        f"```json\n{SELECT}\n```\n```json\n{SELECT}\n```",
+        f"```python\n{SELECT}\n```",
+        f"```json\n{SELECT}",
+        f"{SELECT}\n```",
+        f"```json\n{SELECT}{SELECT}\n```",
+        f"```json\n{' ' * 1024}{SELECT}\n```",
+    ],
+)
+def test_fence_cannot_hide_extra_output(raw):
     with pytest.raises(RelayAIError):
-        _decode(raw, {1: ("first", "forward", False), 2: ("other-group", "forward", False)})
+        _decode(raw, {1: ("first", "forward", False)})
+
+
+async def test_both_models_accept_a_single_fenced_json_skip_or_selection(env):
+    skip = '```json\n{"ids":[],"score":0,"category":"跳过","reason":"不推荐"}\n```'
+    for raw, ids in [(skip, []), (f" ```JSON\r\n{SELECT}\r\n``` ", ["opaque-1"])]:
+        env.gpt_answer = raw
+        env.answers.append(raw)
+        for model in ("qwen", "gpt"):
+            result = await env.run(model)
+            assert result["ids"] == ids
+            assert result["score"] == (85 if ids else 0)
+        assert env.requests[-1] == env.gpt.complete.call_args.args[0]
+        assert env.hybrid.circuits["relay"] == (0, 0)
+        assert "response_format" not in env.bodies[-1]
+
+
+def verified_schema(env):
+    aux = env.hybrid
+    aux.identity = (aux.local.url, aux.local.model)
+    aux.llama_mode = "template"
+    aux.capabilities["url"] = True
+
+
+@pytest.mark.parametrize("finish", ["stop", "length"])
+async def test_streamed_skip_requires_a_complete_response(env, finish):
+    verified_schema(env)
+    pieces = ["``", "`json\n", '{"ids":[],"score":0,"category":"跳过",', '"reason":"不推荐"}', "\n```"]
+    frames = [{"choices": [{"delta": {"content": piece}}]} for piece in pieces]
+    frames.append({"choices": [{"delta": {}, "finish_reason": finish}]})
+    frames.append({"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 23}})
+    env.answers = [
+        httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n",
+        )
+    ]
+    if finish == "stop":
+        result = await env.run()
+        assert all(result[k] == v for k, v in SKIP.items())
+        assert result["tokens"] == 143
+    else:
+        with pytest.raises(RelayAIError, match="不完整"):
+            await env.run()
+        assert env.hybrid.last_error == "truncated"
+    assert len(env.bodies) == 1 and not env.gpt.complete.called
+
+
+async def test_verified_schema_uses_only_projected_ordinals_and_checks_output_locally(env):
+    verified_schema(env)
+    env.answers = [_answer, SELECT, SELECT.replace("[1]", "[2]")]
+    assert (await env.ai.probe())["vision"]
+    assert "response_format" not in env.bodies[-1]
+    groups = [[item(1, "密码藏在这里")], [item(2, "合格的文字")]]
+    compare = {}
+    for model in ("qwen", "gpt"):
+        result = await env.ai.pick(model, groups, "", True, lambda: True, compare=compare, lane="blind")
+        assert result["ids"] == ["opaque-2"]
+    assert compare["ids"] == ["opaque-2"] and compare["images_omitted"] is False
+    body = env.bodies[-1]
+    assert body["messages"] == env.gpt.complete.call_args.args[0]
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["max_tokens"] == 128 and body["stream"]
+    assert "opaque-" not in str(body) and "密码藏在这里" not in str(body)
+    assert body["response_format"]["type"] == "json_schema"
+    spec = body["response_format"]["json_schema"]
+    schema = spec["schema"]
+    assert spec["strict"] and not schema["additionalProperties"]
+    assert set(schema["required"]) == set(schema["properties"]) == set(SKIP)
+    fields = schema["properties"]
+    assert fields["ids"] == {"type": "array", "items": {"type": "integer", "enum": [1]}, "maxItems": 1}
+    assert fields["score"] == {"type": "integer", "minimum": 0, "maximum": 100}
+    assert {"跳过", "插画", "上下文截图", "合并转发"} <= set(fields["category"]["enum"])
+    assert {"不推荐", "需要上下文", "神回复"} <= set(fields["reason"]["enum"])
+    with pytest.raises(RelayAIError, match="格式无效"):
+        await env.run()
+
+
+async def test_rejected_relay_schema_not_repeated_or_reused_across_models(env):
+    verified_schema(env)
+    env.answers = [httpx.Response(400), SELECT, SELECT]
+    with pytest.raises(RelayAIError):
+        await env.run()
+    assert len(env.bodies) == 1 and "response_format" in env.bodies[0]
+    assert not env.gpt.complete.called and env.hybrid.capabilities["url"]
+    assert (await env.run())["ids"] and "response_format" not in env.bodies[1]
+    env.hybrid.capabilities.pop("relay")
+    env.hybrid.local.model = "Qwen-next"
+    assert (await env.run())["ids"] and "response_format" not in env.bodies[2]
+    assert "chat_template_kwargs" not in env.bodies[2]
+
+
+async def test_format_cooldown_and_busy_are_distinct_and_do_not_make_requests(env):
+    now = [1000]
+    env.hybrid.clock = lambda: now[0]
+    env.answers = ["bad output"] * 3 + [SELECT]
+    for deadline in (0, 0, 1005):
+        with pytest.raises(RelayAIError, match="格式无效") as error:
+            await env.run()
+        assert not error.value.deferred and error.value.retry_at == deadline
+    with pytest.raises(RelayAIError, match="冷却期") as error:
+        await env.run()
+    assert error.value.deferred and error.value.retry_at == 1005
+    assert "忙" not in str(error.value)
+    now[0] = 1005
+    with env.personal.metrics.track("direct"):
+        with pytest.raises(RelayAIError, match="正忙") as error:
+            await env.run()
+        assert error.value.deferred and error.value.retry_at == 0
+    assert len(env.bodies) == 3 and not env.gpt.complete.called
+    assert (await env.run())["ids"] == ["opaque-1"]
+
+
+async def test_service_failure_and_nonrelay_backoff_still_apply(env):
+    env.hybrid.clock = lambda: 1000
+    for task, reason in [("relay", "server"), ("url", "bad_shape"), ("relay_probe", "bad_shape")]:
+        for _ in range(3):
+            env.hybrid._outcome(task, reason, 0)
+        assert env.hybrid.circuits[task] == (3, 1060)
+    probe = await env.ai.probe()
+    assert not probe["available"] and "冷却期" in probe["detail"] and probe["retry_at"] == 1060
+    with pytest.raises(RelayAIError, match="冷却期") as error:
+        await env.run()
+    assert error.value.deferred and error.value.retry_at == 1060
+    assert not env.bodies
+
+
+@pytest.mark.parametrize("status,label", [(401, "鉴权"), (404, "模型配置"), (429, "请求受限")])
+async def test_service_block_is_deferred_and_never_labeled_busy(env, status, label):
+    env.hybrid.clock = lambda: 1000
+    env.answers = [httpx.Response(status)]
+    with pytest.raises(RelayAIError, match=label) as error:
+        await env.run()
+    assert error.value.deferred and error.value.retry_at == (1005 if status == 429 else 0)
+    with pytest.raises(RelayAIError) as error:
+        await env.run()
+    assert error.value.deferred and "正忙" not in str(error.value)
+    assert len(env.bodies) == 1 and not env.gpt.complete.called
 
 
 async def test_revocation_busy_quota_and_no_fallback(env):
@@ -355,6 +515,7 @@ async def test_blind_text_projection_only_and_no_guessing(env):
         result = await env.ai.pick(model, rows, "", False, lambda: True, compare=compare, lane="blind")
         assert result["ids"] == ["opaque-1"]
     assert env.requests[0] == env.gpt.complete.call_args.args[0]
+    assert compare["ids"] == ["opaque-1"] and compare["images_omitted"] is True
     [[record]] = json.loads(env.requests[0][1]["content"])["groups"]
     assert record["images_omitted"] is True
     assert [node["speaker"] for node in record["nodes"]] == [1, 2, 1]

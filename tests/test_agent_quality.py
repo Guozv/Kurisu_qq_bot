@@ -131,6 +131,25 @@ async def test_weekly_execution_outcomes_retry_and_corrections(agent, env):
     assert report["advice"]
 
 
+async def test_quality_trends_origin_revision_and_owner(env, agent):
+    mount(env)
+    path = BASE + "-trends"
+    async with client(env) as c:
+        assert (await c.get(path)).status_code == 401
+        hdr = await login(c)
+        data = (await c.get(path)).json()
+        assert data["controls"]["workflow_combinations"] is True
+        change = dict(key="workflow_combinations", value=False, revision=data["controls"]["revision"])
+        assert (await c.post(path, json=change)).status_code == 403
+        assert (await c.post(path, json={**change, "key":"gmail"}, headers=hdr)).status_code == 422
+        assert (await c.post(path, json=change, headers=hdr)).status_code == 200
+        assert (await c.post(path, json=change, headers=hdr)).status_code == 409
+        assert not (await c.get(path)).json()["controls"]["workflow_combinations"]
+        env.s.owner_qq = 902
+        assert (await c.get(path)).status_code == 403
+        assert (await c.post(path, json=change, headers=hdr)).status_code == 403
+
+
 async def test_authenticated_owner_only_review_and_undo(env, agent):
     mount(env)
     assert "已记录" in await agent.execute(q("以后报告短一点"))
@@ -196,6 +215,10 @@ def test_quality_browser(env, agent, width):
                 "async()=>{const root=document.getElementById('workspace-content');await KurisuQuality.render(root,{}, {}, KurisuUI.state.generation);}"
             )
         page.get_by_text("本周质量概览", exact=True).wait_for()
+        page.get_by_text("运行质量与版本对照", exact=True).wait_for()
+        retry = page.get_by_role("switch", name="正文发送前等待重连")
+        retry.click()
+        pw.expect(retry).to_have_attribute("aria-checked", "false")
         toggle = page.get_by_role("switch", name="每周保存内部统计")
         toggle.click()
         pw.expect(toggle).to_have_attribute("aria-checked", "false")

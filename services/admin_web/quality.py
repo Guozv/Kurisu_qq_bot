@@ -23,6 +23,35 @@ def install(app, settings, db, authenticated):
         if scope != (settings.bot_qq, settings.owner_qq) or not route(c, settings):
             raise HTTPException(403, "私人助手身份已变更。")
 
+    switches = ("chat_preflight_retry", "workflow_combinations", "patrol_simulation")
+
+    @app.get(base + "-trends", dependencies=[Depends(authenticated)])
+    def trends():
+        from packages.core.quality_trends import dashboard
+
+        with closing(db.connect()) as c:
+            check(c)
+            controls = {key: state(c, "features", key, True) is True for key in switches}
+            controls["revision"] = state(c, "quality_rollout", "revision", 0)
+        data = dashboard(settings, db)
+        if not data:
+            raise HTTPException(403, "当前主人身份已变化。")
+        return dict(data, controls=controls)
+
+    @app.post(base + "-trends", dependencies=[Depends(authenticated)])
+    def configure(body: dict):
+        if (set(body) != {"key", "value", "revision"} or body["key"] not in switches
+                or type(body["value"]) is not bool or type(body["revision"]) is not int):
+            raise HTTPException(422, "开关或版本无效。")
+        with db.transaction() as c:
+            check(c)
+            revision = state(c, "quality_rollout", "revision", 0)
+            if revision != body["revision"]:
+                raise HTTPException(409, "设置已有变化，请刷新后重试。")
+            put(c, "features", body["key"], body["value"])
+            put(c, "quality_rollout", "revision", revision + 1)
+        return {"revision": revision + 1}
+
     @app.get(base, dependencies=[Depends(authenticated)])
     def show(offset: int = 0):
         if not 0 <= offset <= 1000000:

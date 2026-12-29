@@ -46,6 +46,7 @@ window.KurisuQuality=(()=>{
       weekly(summary,model.current);
       summary.append(U.toggle('每周保存内部统计',model.settings.weekly_quality,v=>update('weekly_quality',v),'在网页查看，不发 QQ，不更改推理策略。'));
       root.append(summary);
+      window.KurisuQualityTrends?.render(root,token);
       const test=U.card('小样本评测','只沿用已有人工标注，日常纠错单独汇总。');
       if(model.benchmark){
         const b=model.benchmark;

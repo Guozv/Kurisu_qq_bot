@@ -214,7 +214,7 @@ class JobStore:
 
     def _job(self, c, identifier):
         row = c.execute(
-            "SELECT * FROM agent_jobs WHERE bot=? AND owner=? AND id=?", (*self.scope, identifier)
+            "SELECT * FROM agent_jobs WHERE bot=? AND owner=? AND id=? AND kind!='goal'", (*self.scope, identifier)
         ).fetchone()
         if not row:
             raise ValueError("任务不存在。")

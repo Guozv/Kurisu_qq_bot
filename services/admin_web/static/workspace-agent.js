@@ -2,7 +2,7 @@
 window.KurisuAgent = (() => {
   const U=window.KurisuUI, stamp=U.stamp;
   const labels={research:'深度研究',read:'网页与 PDF',watch:'变化监控',github:'GitHub 项目',schedule:'定时研究'};
-  const links={home:'今日概览',jobs:'任务中心',pending:'待我确认',query:'网页查询',patrol:'巡查中心',calendar:'定时任务',sites:'网站与账号',history:'执行记录',notifications:'通知中心',monitor:'定时与监控',reports:'研究报告',usage:'模型用量',perf:'性能分析',network:'网络健康',tools:'工具与权限'};
+  const links={home:'今日概览',goals:'长期目标',jobs:'任务中心',pending:'待我确认',query:'网页查询',patrol:'巡查中心',calendar:'定时任务',sites:'网站与账号',history:'执行记录',notifications:'通知中心',monitor:'定时与监控',reports:'研究报告',usage:'模型用量',perf:'性能分析',network:'网络健康',tools:'工具与权限'};
   const sourceLabels={private:'主人私聊',direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
   const stages={turn:'收信至处理结束',send:'QQ 投递',judge:'接话判断',gpt:'GPT 传输尝试',gpt_call:'GPT 模型调用',gpt_attempt:'GPT 请求预留',
     deepseek:'DeepSeek',qwen:'Qwen',prepare:'准备上下文',query:'候选读取与脱敏',encode:'向量编码',rank:'结果排序',recall:'记忆召回',
@@ -468,6 +468,7 @@ window.KurisuAgent = (() => {
       content.append(top);
     }
     async function refresh(){
+      if(page==='goals')return window.KurisuGoals.render(content,route,live);
       if(page==='sites')return window.KurisuSites.render(content,live);
       if(['query','patrol','calendar','history','notifications'].includes(page)){
         await window.KurisuPatrol.render(content,route,live);

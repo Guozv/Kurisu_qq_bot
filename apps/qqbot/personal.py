@@ -32,6 +32,8 @@ class PersonalAgent:
         db = self.db = router.db
         self.metrics = Metrics(s, db)
         self.store = JobStore(s, db)
+        from packages.core.goal_store import Goals
+        self.goals = Goals(s, db, self.store)
         self.memory = PrivateMemory(s, db, router.turns.semantic, router.hybrid, router.llm)
         self.dialogue = Dialogue(self)
         self.questions = QuestionRetry(self)
@@ -331,6 +333,11 @@ class PersonalAgent:
             one.cancel()
             await asyncio.gather(watch, one, return_exceptions=True)
 
+    async def goal_once(self):
+        from packages.core.goal_runner import tick
+        if self.enabled() and not self.metrics.foreground:
+            await tick(self)
+
     async def work_once(self):
         if self.enabled() and not self.metrics.foreground and (job := self.store.claim()):
             await self.run(job)
@@ -527,6 +534,7 @@ class PersonalAgent:
     def start(self, tasks):
         for fn, delay in (
             (self.continue_files, 2),
+            (self.goal_once, 5),
             (self.questions.tick, 2),
             (lambda: patrol_dialogue.console(self), 1),
             (self.work_once, 3),

@@ -76,6 +76,8 @@ def install(app, settings, db, authenticated):
     auth = [Depends(authenticated), Depends(require)]
     from .patrol import install as install_patrol
     install_patrol(app,settings,db,store,auth,base)
+    from .goals import install_goals
+    install_goals(app,settings,db,store,auth,base)
 
     @app.get(base + "/stability", dependencies=auth)
     def stability(hours: int = 24):
@@ -220,7 +222,7 @@ def install(app, settings, db, authenticated):
             counts = {
                 k: n
                 for k, n in c.execute(
-                    "SELECT state,count(*) FROM agent_jobs WHERE bot=? AND owner=? GROUP BY state",
+                    "SELECT state,count(*) FROM agent_jobs WHERE bot=? AND owner=? AND kind!='goal' GROUP BY state",
                     store.scope,
                 )
             }
@@ -252,7 +254,7 @@ def install(app, settings, db, authenticated):
             jobs = [
                 public(row)
                 for row in c.execute(
-                    "SELECT * FROM agent_jobs WHERE bot=? AND owner=?"
+                    "SELECT * FROM agent_jobs WHERE bot=? AND owner=? AND kind!='goal'"
                     + where
                     + " ORDER BY updated DESC,id LIMIT 21 OFFSET ?",
                     (*store.scope, *(_REASONS if view == "recovery" else ()), offset),

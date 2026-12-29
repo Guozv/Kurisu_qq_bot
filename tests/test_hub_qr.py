@@ -396,3 +396,38 @@ async def test_admin_restart_replaces_orphan_qr_but_not_another_session(tmp_path
     with pytest.raises(hub.Rejected, match="closed"):
         await service.handle(dict(d, action="close"), True)
     await service.close()
+
+
+@pytest.mark.parametrize("mode", ["initial_timeout", "both_time_out", "blocked", "after_open"])
+async def test_one_safe_retry_only_before_any_qr_is_visible(tmp_path, monkeypatch, mode):
+    service = runtime.Service(None, runtime.Vault(tmp_path, Fernet.generate_key()), "test")
+
+    @asynccontextmanager
+    async def fake_browser(pw):
+        from types import SimpleNamespace
+        yield None, SimpleNamespace(is_closed=lambda: False), set(), set()
+
+    monkeypatch.setattr(runtime, "browser", fake_browser)
+    failures = {
+        "initial_timeout": [runtime.BrowserTimeout("fixture"), None],
+        "both_time_out": [TimeoutError(), TimeoutError()],
+        "blocked": [hub.Rejected("blocked")],
+        "after_open": [None],
+    }
+    opening = AsyncMock(side_effect=failures[mode])
+    monkeypatch.setattr(qr, "open_page", opening)
+    read = AsyncMock(return_value={"phase": "waiting", "qr": fixture_image()})
+    if mode == "after_open":
+        read.side_effect = TimeoutError()
+    monkeypatch.setattr(qr, "status", read)
+    if mode == "initial_timeout":
+        assert (await service.handle(START, True))["phase"] == "waiting"
+        assert opening.await_count == 2
+        assert (await service.handle(dict(START, action="poll"), True))["phase"] == "waiting"
+        assert opening.await_count == 2
+        await service.close()
+    else:
+        with pytest.raises((hub.Rejected, TimeoutError)):
+            await service.handle(START, True)
+        assert opening.await_count == (2 if mode == "both_time_out" else 1)
+        assert service.login is None

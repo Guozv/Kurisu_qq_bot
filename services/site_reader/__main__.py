@@ -10,7 +10,7 @@ import secrets
 import time
 
 from cryptography.fernet import Fernet
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, TimeoutError as BrowserTimeout
 
 from packages.core.site_reader import KEY, TARGETS
 from . import qr
@@ -97,9 +97,19 @@ class Service:
         self.login = browser(self.pw)
         self.portal = None
         self.finished = set()
+        started = time.monotonic()
         try:
             self.ctx, self.page, self.observed, _ = await self.login.__aenter__()
-            await qr.open_page(self.page)
+            try:
+                await qr.open_page(self.page)
+            except (BrowserTimeout, TimeoutError):
+                # The initial QR has never been exposed. Retry only that read;
+                # never refresh a visible code or repeat a verification.
+                remaining = 37 - (time.monotonic() - started)
+                if remaining < 6:
+                    raise
+                async with asyncio.timeout(remaining):
+                    await qr.open_page(self.page)
             return await qr.status(self.page)
         except BaseException:
             await self.close()

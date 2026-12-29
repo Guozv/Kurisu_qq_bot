@@ -20,6 +20,14 @@ window.KurisuGlobalWorkspace = (() => {
   async function render(data, route, token) {
     const root = U.el('workspace-content'); root.replaceChildren();
     switch (route.tab) {
+      case 'connections':
+        if(window.KurisuConnections)await window.KurisuConnections.render(root,()=>U.live(token));
+        else window.KurisuShell.connections(root);
+        break;
+      case 'devices':
+        if(window.KurisuDevices)await window.KurisuDevices.render(root,()=>U.live(token));
+        else root.append(U.card('设备管理','退出当前设备请点击右上角「退出登录」。'));
+        break;
       case 'gemini': await window.KurisuGeminiMail(root); break;
       case 'settings': settings(data, root); break;
       case 'quality': await window.KurisuQuality.render(root,data,route,token); break;

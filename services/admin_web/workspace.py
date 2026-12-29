@@ -12,6 +12,9 @@ from services.admin_web.memories import install_memory_routes, memory_view
 
 
 def install(app, settings, db, authenticated):
+    from .shell import install as install_shell
+
+    install_shell(app, settings, db, authenticated)
     store = WorkspaceStore(settings, db)
     group_memory = GroupMemoryStore(settings, db)
     group_archive = GroupContextArchive(settings, db, memory_store=group_memory)

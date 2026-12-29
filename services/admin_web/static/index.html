@@ -12,7 +12,7 @@
     <link rel="stylesheet" href="/static/sticker-notes.css" />
     <script src="/static/sticker-notes.js?v=review2" defer></script>
     <script src="/static/profiles.js?v=pa41" defer></script>
-    <script src="/static/workspace.js?v=owner434" defer></script>
+    <script src="/static/workspace.js?v=481" defer></script>
     <script src="/static/workspace-hybrid.js?v=471" defer></script>
     <script src="/static/workspace-memories.js?v=owner434" defer></script>
     <script src="/static/workspace-owner-tools.js?v=owner434" defer></script>
@@ -23,17 +23,19 @@
     <script src="/static/site-reader.js?v=46" defer></script>
     <script src="/static/patrol.js?v=474" defer></script>
     <script src="/static/stability.js?v=472" defer></script>
-    <script src="/static/workspace-agent.js?v=473" defer></script>
+    <script src="/static/workspace-agent.js?v=481" defer></script>
     <script src="/static/workspace-digest.js?v=owner434" defer></script>
     <script src="/static/workspace-private-memory.js?v=owner434" defer></script>
     <script src="/static/workspace-documents.js?v=owner434" defer></script>
     <script src="/static/workspace-reasoning.js?v=owner434" defer></script>
     <script src="/static/workspace-runtime.js?v=471" defer></script>
     <script src="/static/workspace-interaction.js?v=owner434" defer></script>
-    <script src="/static/workspace-groups.js?v=owner434" defer></script>
-    <script src="/static/workspace-global.js?v=owner45" defer></script>
+    <script src="/static/workspace-groups.js?v=481" defer></script>
+    <script src="/static/workspace-global.js?v=481" defer></script>
     <script src="/static/gemini-mail.js" defer></script>
-    <script src="/static/app.js?v=top20-manual2" defer></script>
+    <link rel="stylesheet" href="/static/shell.css?v=481" />
+    <script src="/static/shell.js?v=481" defer></script>
+    <script src="/static/app.js?v=481" defer></script>
   </head>
   <body>
     <div class="ambient" aria-hidden="true"></div>
@@ -45,8 +47,10 @@
             >Kurisu<span class="brand-caption">QQ BOT CONSOLE</span></span
           ></a
         >
-        <span class="header-note">你的机器人，随时在这里</span>
-        <a href="/sports/" class="button button-quiet">校园跑个人管理</a>
+        <button type="button" id="shell-search" aria-label="搜索功能、群和任务" aria-keyshortcuts="Control+k Meta+k" hidden>
+          <span>搜索功能、群和任务</span><kbd>Ctrl K</kbd>
+        </button>
+        <a href="/sports/" class="button button-quiet sports-entry">校园跑个人管理</a>
         <button id="logout" class="button button-quiet" type="button" hidden>
           退出登录
         </button>
@@ -72,7 +76,7 @@
         <div class="panel login-panel">
           <div class="panel-kicker">管理员入口</div>
           <h2>欢迎回来</h2>
-            <p class="muted">输入管理密码，选择群后直接管理当前设置。</p>
+            <p class="muted">登录后可查看运行状态、处理待办和管理群聊。</p>
           <form id="login-form">
             <label for="password">管理密码</label>
             <input
@@ -100,19 +104,23 @@
       </section>
 
       <section id="dashboard" hidden>
-        <nav class="console-tabs" aria-label="管理范围">
-          <a href="#groups" data-workspace-nav="groups">群管理</a>
-          <a href="#global/agent">个人助手</a>
-          <a href="#global/settings" data-workspace-nav="global">全局管理</a>
-          <a href="#global/status" data-workspace-nav="status">运行状态</a>
-        </nav>
         <section id="workspace" class="workspace-layout">
-          <aside id="workspace-sidebar" class="panel workspace-sidebar"></aside>
+          <div class="shell-rail">
+            <nav class="console-tabs" aria-label="管理范围">
+              <a href="#home" data-workspace-nav="home">首页</a>
+              <a href="#groups" data-workspace-nav="groups">群管理</a>
+              <a href="#global/agent" data-workspace-nav="agent">个人助手</a>
+              <a href="#global/connections" data-workspace-nav="connections">账号连接</a>
+              <a href="#global/settings" data-workspace-nav="system">系统设置</a>
+            </nav>
+            <button type="button" id="shell-fold" aria-expanded="true" aria-label="折叠导航"></button>
+            <aside id="workspace-sidebar" class="workspace-sidebar"></aside>
+          </div>
           <div class="workspace-main">
             <div id="workspace-heading" class="workspace-heading"></div>
+            <nav id="workspace-tabs" class="workspace-tabs" aria-label="管理项目"></nav>
             <p id="workspace-notice" class="workspace-notice" role="status" hidden></p>
             <p id="workspace-error" class="error-banner" role="alert" hidden></p>
-            <nav id="workspace-tabs" class="workspace-tabs" aria-label="管理项目"></nav>
             <div id="workspace-content"></div>
           </div>
         </section>
@@ -264,7 +272,7 @@
           <div class="panel-kicker">CAMPUS ACCOUNTS</div>
           <h2 id="sports-admin-title">校园跑账户</h2>
           <p class="muted">你和好友各自使用QQ号与独立网页密码管理本人校园跑。此处只管理网页访问授权，不查看好友的校园资料。</p>
-          <p><a href="/sports/" class="button button-quiet">打开校园跑个人管理 →</a></p>
+          <p><a href="/sports/" class="button button-quiet sports-entry">打开校园跑个人管理 →</a></p>
           <button id="sports-feature" class="button button-quiet" type="button">正在读取功能开关…</button>
           <form id="sports-invite-form">
             <label for="sports-qq">本人或受邀好友的QQ号</label><input id="sports-qq" inputmode="numeric" maxlength="20" autocomplete="off" required>

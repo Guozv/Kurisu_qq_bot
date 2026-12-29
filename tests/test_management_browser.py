@@ -303,7 +303,7 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             page.get_by_role("button", name="取消任务", exact=True).click()
             playwright.expect(page.locator(".status-tag")).to_contain_text("已取消")
             assert router.bili.get(job_id)["state"] == "cancelled"
-            page.get_by_role("link", name="全局管理", exact=True).click()
+            page.get_by_role("link", name="系统设置", exact=True).click()
             page.get_by_role("link", name="模型与私聊", exact=True).click()
             page.get_by_role("button", name="全部停用", exact=True).click()
             master = page.get_by_role("switch", name="全局允许分流", exact=True)
@@ -324,6 +324,7 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
                 "正在使用"
             )
             assert model_state["model"] == "synthetic-b"
+            page.get_by_role("link", name="个人助手", exact=True).click()
             page.get_by_role("link", name="私人提醒", exact=True).click()
             page.get_by_role("button", name="新增提醒", exact=True).click()
             page.get_by_label("提醒内容", exact=True).fill("网页创建的提醒")
@@ -332,6 +333,7 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             playwright.expect(page.locator(".entity-row")).to_contain_text("网页创建的提醒")
             page.get_by_role("button", name="标记完成", exact=True).click()
             playwright.expect(page.locator(".status-tag")).to_contain_text("已完成")
+            page.get_by_role("link", name="系统设置", exact=True).click()
             page.get_by_role("link", name="查询工具", exact=True).click()
             page.get_by_label("要查询的内容", exact=True).select_option("image_search")
             page.get_by_label("图片关键词", exact=True).fill("合成测试")
@@ -388,6 +390,7 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             playwright.expect(page.locator(".sticker-message")).to_contain_text("已安排")
             artifacts = Path("/tmp/kurisu-workspace-browser")
             artifacts.mkdir(exist_ok=True)
+            page.get_by_role("link", name="个人助手", exact=True).click()
             page.get_by_role("link", name="Gemini 邮件转发", exact=True).click()
             page.get_by_role("button", name="选用此发件人", exact=True).click()
             playwright.expect(page.get_by_label("Gemini 发件邮箱（可从样例选择）", exact=True)).to_have_value(
@@ -401,6 +404,7 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             page.locator(".workspace-dialog").get_by_role("button", name="关闭", exact=True).click()
             page.get_by_role("button", name="补发到我的 QQ", exact=True).click()
             playwright.expect(page.locator("#workspace-notice")).to_contain_text("已处理补发")
+            page.get_by_role("link", name="系统设置", exact=True).click()
             page.get_by_role("link", name="共享表情库", exact=True).click()
             page.set_viewport_size({"width": 390, "height": 844})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

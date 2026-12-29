@@ -74,6 +74,7 @@ function showLogin() {
   element("sports-link-panel").hidden = true;
   element("dashboard").hidden = true;
   element("logout").hidden = true;
+  element("shell-search").hidden = true;
   element("loading").hidden = true;
   element("login-view").hidden = false;
 }
@@ -84,6 +85,7 @@ function showDashboard() {
   element("loading").hidden = true;
   element("dashboard").hidden = false;
   element("logout").hidden = false;
+  element("shell-search").hidden = false;
   element("password").value = "";
   showMessage("login-error", "");
   window.KurisuConsole?.activate();
@@ -240,6 +242,7 @@ function renderStatus(data) {
     "maintenance",
   ].includes(status);
   element("connection-status").textContent = states[status] || "状态待确认";
+  window.KurisuShell?.status(data);
   element("status-indicator").className =
     `status-indicator ${online ? "online" : warning ? "warning" : "offline"}`;
   element("bot-account").textContent = data.bot_qq ? String(data.bot_qq) : "—";
@@ -330,6 +333,7 @@ async function refreshStatus() {
     if (data.protocol_backend === "neronet" && data.qr_available && element("qr-container").hidden &&
         Date.now() >= nextNeroNetQr) void loadQr(false);
   } catch (error) {
+    window.KurisuShell?.status(null);
     if (lastStatus?.protocol_backend === "neronet") {
       lastStatus = {...lastStatus, qr_available: false};
       clearQr();

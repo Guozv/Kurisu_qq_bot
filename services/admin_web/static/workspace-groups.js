@@ -52,7 +52,7 @@ window.KurisuGroupWorkspace=(()=>{
       !data.flags.chat?'全局聊天已关闭，当前不会接话。':!data.flags.autoreply?'全局自动接话已关闭，本群设置暂不生效。':'关闭后仍可通过 @ 机器人进行正常对话。'));
     auto.append(U.segments('接话积极度',[['low','低'],['normal','标准'],['high','高']],data.autoreply.level,value=>U.job('ui.group.autoreply',{group:gid,changes:{level:value}},{label:'更新接话档位'})));
     auto.append(U.stepper('两次自动回复之间至少间隔',data.autoreply.cooldown,data.limits.cooldown,value=>U.job('ui.group.autoreply',{group:gid,changes:{cooldown:value}},{label:'更新回复冷却'})));
-    auto.append(U.stepper('接话判断间隔',data.autoreply.check_interval,data.limits.check_interval,value=>U.job('ui.group.autoreply',{group:gid,changes:{check_interval:value}},{label:'更新判断间隔'})));root.append(auto);
+    auto.append(U.stepper('接话判断间隔',data.autoreply.check_interval,data.limits.check_interval,value=>U.job('ui.group.autoreply',{group:gid,changes:{check_interval:value}},{label:'更新判断间隔'})));chat.before(auto);
     const urlCfg=data.url_auto_summary||{enabled:false,cooldown:30,include_share_cards:true,blocked_domains:[]};
     const urlStats=data.url_auto_summary_stats||{};
     const urlCard=U.card('群内链接自动概括','独立于自动接话。默认使用 DeepSeek，混合模式可先用 Qwen 概括。失败、重复或冷却时静默跳过。');
@@ -77,13 +77,14 @@ window.KurisuGroupWorkspace=(()=>{
     const stickers=U.card('聊天配图','只给已经发出的闲聊回复配图，不增加接话次数。'),override=data.stickers.override;
     stickers.append(U.toggle('本群允许自动配图',override.enabled??true,value=>U.job('ui.group.stickers',{group:gid,enabled:value,level:override.level||'default'},{label:'更新本群配图'}),
       '当前生效：'+(data.stickers.effective.enabled&&data.flags.sticker?'开启':'关闭（请同时留意全局开关）')));
-    stickers.append(U.segments('配图频率',[['default','跟随全局'],['restrained','克制'],['normal','适中'],['active','活跃']],override.level||'default',value=>U.job('ui.group.stickers',{group:gid,enabled:override.enabled??true,level:value},{label:'更新本群配图频率'})));root.append(stickers);
+    stickers.append(U.segments('配图频率',[['default','跟随全局'],['restrained','克制'],['normal','适中'],['active','活跃']],override.level||'default',value=>U.job('ui.group.stickers',{group:gid,enabled:override.enabled??true,level:value},{label:'更新本群配图频率'})));auto.after(stickers);
     const profiles=U.card('群友画像');profiles.append(U.toggle('在回复中使用本群画像',data.profiles.enabled,value=>U.job('ui.group.profiles',{group:gid,enabled:value},{label:'更新画像开关'})));
     profiles.append(U.toggle('自动学习本群新消息',data.profiles.learning,value=>U.job('ui.group.learning',{group:gid,enabled:value},{label:'更新画像学习'}),data.flags.group_profile_learning?'人工底稿保留，动态信息单独记录。':'全局画像学习已暂停。'));
     profiles.append(U.link('查看群成员与画像','#group/'+gid+'/members'));root.append(profiles);
     const danger=U.card('记忆与授权','清空记忆与移除授权会影响群资料，请核对目标。');
     danger.append(U.link('查看三层记忆','#group/'+gid+'/memories'),U.button('管理共享摘要与长期记忆',()=>memories(gid,data.group.name)));
-    danger.append(U.button('清空本群聊天与动态画像',()=>U.job('ui.group.reset',{group:gid},{label:'清空本群记忆',confirm:'清空「'+data.group.name+'」的聊天记忆、动态画像和图片缓存？人工底稿保留。'}),{danger:true}),U.node('p','移除授权会清理本群配置、画像、订阅和待发通知；暂停主动接话请使用上面的开关。','muted'),U.button('移除此群授权',()=>U.job('ui.group.access',{group:gid,enabled:false},{label:'移除群授权',confirm:'从允许名单移除「'+data.group.name+'」？该群配置、人工与动态画像、订阅和待发通知将被清理。'}),{danger:true}));danger.append(U.button('清空本群全部画像',()=>U.job('ui.group.clear_profiles',{group:gid},{label:'清空本群画像',confirm:'删除「'+data.group.name+'」所有人工底稿与动态画像，并关闭本群画像？聊天记忆仍保留。'}),{danger:true}));root.append(danger);
+    danger.append(U.button('清空本群聊天与动态画像',()=>U.job('ui.group.reset',{group:gid},{label:'清空本群记忆',confirm:'清空「'+data.group.name+'」的聊天记忆、动态画像和图片缓存？人工底稿保留。'}),{danger:true}),U.node('p','移除授权会清理本群配置、画像、订阅和待发通知；暂停主动接话请使用上面的开关。','muted'),U.button('移除此群授权',()=>U.job('ui.group.access',{group:gid,enabled:false},{label:'移除群授权',confirm:'从允许名单移除「'+data.group.name+'」？该群配置、人工与动态画像、订阅和待发通知将被清理。'}),{danger:true}));danger.append(U.button('清空本群全部画像',()=>U.job('ui.group.clear_profiles',{group:gid},{label:'清空本群画像',confirm:'删除「'+data.group.name+'」所有人工底稿与动态画像，并关闭本群画像？聊天记忆仍保留。'}),{danger:true}));const advanced=U.node('details',undefined,'workspace-card danger-area');
+    advanced.append(U.node('summary','危险操作 · 记忆与授权'),danger);root.append(advanced);
   }
   async function memories(gid,groupName){
     const d=U.dialog('群聊记忆 · '+groupName);

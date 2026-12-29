@@ -157,15 +157,8 @@ window.KurisuAgent = (() => {
   }
   async function render(root,data,route,token){
     const page=Object.hasOwn(links,route.page)?route.page:'home';
-    const menu=node('nav',undefined,'agent-links');
-    menu.setAttribute('aria-label','个人助手栏目');
-    for(const [key,title] of Object.entries(links)) {
-      const a=link(title,key);
-      if(key===page)a.setAttribute('aria-current','page');
-      menu.append(a);
-    }
     const content=node('section',undefined,'agent-section');
-    root.replaceChildren(menu,content);
+    root.replaceChildren(content);
     let seq=0,offset=0,days=7,recovering=false;
     const live=()=>U.live(token);
     function dialogButton(d,name,run){
@@ -545,6 +538,7 @@ window.KurisuAgent = (() => {
       }
     }
     await refresh();
+    if(live() && page==='jobs' && /^[a-zA-Z0-9_-]{1,80}$/.test(route.item||''))await showSteps(route.item);
   }
-  return {render};
+  return {render,links};
 })();

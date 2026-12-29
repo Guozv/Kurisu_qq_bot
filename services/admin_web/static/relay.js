@@ -164,12 +164,16 @@ window.KurisuRelay = (() => {
     const stats = data.stats, blind = data.blind;
     const metrics = box('relay-metrics');
     for (const [label,value,key] of [
-      ['今日采集',stats.today_collected,'library'], ['今日评分',stats.today_scored,'picks'],
-      ['今日发送',stats.today_sent,'deliveries'], ['今日跳过',stats.today_skipped,'picks']
+      ['今日采集',stats.today_collected,'library'], ['今日筛选',stats.today_scored,'picks'],
+      ['今日发送',stats.today_sent,'deliveries'], ['今日跳过',stats.today_skipped,'']
     ]) {
-      const a = link('',href(key),'');
-      a.append(note(label),node('strong',Number(value).toLocaleString('zh-CN')));
-      metrics.append(a);
+      const metric = key ? link('',href(key),'') : node('button');
+      if (!key) {
+        metric.type = 'button';
+        metric.onclick = () => decisionHistory(data);
+      }
+      metric.append(node('span',label,'relay-note'),node('strong',Number(value).toLocaleString('zh-CN')));
+      metrics.append(metric);
     }
     metrics.append(note('本地预筛跳过 '+Number(stats.prefiltered ?? 0).toLocaleString('zh-CN')+' 条候选'));
     const sources = data.sources.filter(s => s.enabled).length;
@@ -455,6 +459,40 @@ window.KurisuRelay = (() => {
     },primary);
   }
   const imagesAllowed = (data,ids) => ids.every(id => data.sources.some(s => s.gid===id && s.models && s.images));
+  const decisionLabels = {
+    skipped:'已跳过', queued:'已入队', prefiltered:'本地预筛跳过', qwen_error:'Qwen 出错', gpt_error:'GPT 出错'
+  };
+  function decisionRow(data,item,latest=false) {
+    const {status,model,score,threshold} = item;
+    const title = latest ? '最近筛选' : item.rule;
+    const result = badge(decisionLabels[status] || status,status==='queued',status!=='queued');
+    const info = [stamp(item.at),groupName(data,item.gid),'本批 '+item.count+' 条'];
+    if (model && !status.endsWith('_error')) info.push(models[model]);
+    info.push(item.code==='legacy'?'评分未记录':score==null?'未评分':score+' 分');
+    if (threshold!=null) info.push('当时门槛 '+threshold+' 分');
+    const heading = actions(result,node('strong',title));
+    if (!latest) heading.append(note(lanes[item.lane]));
+    return box('relay-decision',heading,node('p',item.reason),note(info.join(' · ')));
+  }
+  function decisionHistory(data,id='') {
+    const d = modal('筛选记录'), rows = data.decisions || [];
+    const rules = new Map(data.rules.map(r => [r.id,r.name]));
+    for (const row of rows) {
+      if (!rules.has(row.rule_id)) rules.set(row.rule_id,row.rule);
+    }
+    const filter = select(d.body,'按规则查看','rule',[['','全部规则'],...rules],id);
+    const list = box('relay-history'), summary = note('');
+    summary.setAttribute('role','status');
+    d.body.append(summary,list);
+    function update() {
+      const matches = rows.filter(item => !filter.value || item.rule_id===filter.value);
+      summary.textContent = '显示 '+matches.length+' 批 · 仅查最近 100 批正式筛选（北京时间）。实际发送结果见「投递记录」。';
+      list.replaceChildren(...matches.map(item => decisionRow(data,item)));
+      if (!matches.length) empty(list,'暂无正式筛选记录。启用规则后等待新素材，试运行和盲测不计入这里。');
+    }
+    filter.onchange = update;
+    update();
+  }
   function rules(data) {
     const panel = card('');
     panel.append(head('转发规则',button('新建规则',() => ruleEditor(data),primary)),
@@ -471,9 +509,13 @@ window.KurisuRelay = (() => {
         d => data.act('rule',{rule:{...r,enabled:!r.enabled},confirmed:true},d)),{
           disabled:!r.enabled && (!available(data) || r.model!==data.blind.model || (r.lane==='art' && !imagesAllowed(data,r.sources)))
         });
+      const latest = data.decisions?.find(item => item.rule_id===r.id);
+      const recent = latest ? decisionRow(data,latest,true) : note(r.enabled?
+        '近期暂无正式筛选记录，等待符合条件的新素材。':'近期暂无正式筛选记录，启用后才会自动筛选。');
       panel.append(box('relay-row',desc,actions(run,button('编辑',() => ruleEditor(data,r)),toggle,
         button('删除',() => confirmAction('删除规则','删除「'+r.name+'」？','确认删除',
-          d => data.act('remove',{...ref,confirmed:true},d),dangerous),dangerous))));
+          d => data.act('remove',{...ref,confirmed:true},d),dangerous),dangerous)),
+        box('relay-latest',recent,button('筛选记录',() => decisionHistory(data,r.id)))));
     }
     if (!data.rules.length) empty(panel,'还没有规则。同一来源可分别新建搞笑精选和瑟图规则，为两类内容各自勾选目标群。');
     return panel;
@@ -504,8 +546,11 @@ window.KurisuRelay = (() => {
         item.append(head(rule?.name || pick.rule || lanes[lane],badge(outcome[pick.status] || statuses[pick.status] || pick.status,pick.status==='queued')),
           actions(badge(pick.category || kinds[material.kind]),note(stamp(pick.at)+' · '+(pick.score==null?'未评分':pick.score+' 分'))),
           node('p',pick.reason),content(material));
-        item.append(actions(button('预览发送',() => preview(data,material,pick),{disabled:!pick.id || !canSend(data,pick.items)}),
-          button('排除素材',() => data.act('exclude',{ids:pick.ids,excluded:true}))));
+        const controls = actions();
+        if (['trial','picked','queued'].includes(pick.status)) controls.append(button('预览发送',() => preview(data,material,pick),
+          {disabled:!pick.id || !canSend(data,pick.items)}));
+        controls.append(button('排除素材',() => data.act('exclude',{ids:pick.ids,excluded:true})));
+        item.append(controls);
         list.append(item);
       }
       if (!list.childElementCount) empty(list,lane==='art'?artScope:'暂无搞笑精选。可用暂存素材试运行，或启用规则后等待新素材。');
@@ -530,7 +575,8 @@ window.KurisuRelay = (() => {
     choose('fun');
     return box('relay-stack',head('AI 精选',more('rules','管理规则')),
       note('两类内容分别设置目标群。试运行和已跳过的素材不会自动投递。'),
-      more('deliveries','查看实际投递结果'),tabs,list,jobs(data));
+      box('relay-head',button('筛选记录与跳过原因',() => decisionHistory(data)),
+        more('deliveries','查看投递结果')),tabs,list,jobs(data));
   }
   function compare(data,round) {
     const panel = card('');

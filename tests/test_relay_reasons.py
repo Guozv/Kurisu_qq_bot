@@ -1,0 +1,265 @@
+"""Offline relay decisions, independent of the sendable picks and blind ballots."""
+
+import json
+import re
+from unittest.mock import AsyncMock
+
+import pytest
+
+from packages.core.profile_memory import ProfileError
+from test_relay_runtime import lab as lab
+
+
+def verdict(lab, **fields):
+    original = lab.models.pick
+
+    async def pick(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        return {**result, **fields}
+
+    lab.models.pick = pick
+
+
+@pytest.mark.parametrize(
+    "fields,code,score",
+    [
+        (dict(skip_code="category_mismatch", reported_score=85), "category_mismatch", 85),
+        (dict(skip_code="model_skip"), "model_skip", None),
+        (dict(reason="没有可安全筛选的材料", skip_code="privacy"), "privacy", None),
+        (dict(reason="没有可安全筛选的材料", skip_code="precheck"), "precheck", None),
+    ],
+)
+async def test_rejected_image_explains_the_veto_without_exposing_content(lab, fields, code, score):
+    lab.source()
+    rule = lab.live()
+    key = lab.add("", image=True)
+    verdict(lab, ids=[], score=0, category="跳过", **({"reason": "不推荐"} | fields))
+    await lab.tick(60)
+    view = lab.runtime.view()
+    [row] = view["decisions"]
+    assert row == dict(
+        id=row["id"],
+        at=lab.now,
+        rule_id=rule["id"],
+        rule=rule["name"],
+        lane="fun",
+        gid="101",
+        count=1,
+        status="skipped",
+        code=code,
+        reason=row["reason"],
+        score=score,
+        threshold=75,
+        model="" if code in ("privacy", "precheck") else "qwen",
+    )
+    assert row["id"] and re.search("[一-龥]", row["reason"])
+    assert key not in json.dumps(row) and not view["picks"] and not lab.outbox()
+    with pytest.raises(ProfileError):
+        lab.action("preview", ids=[key], targets=["202"], pick_id=row["id"])
+
+
+@pytest.mark.parametrize(
+    "category,score,code",
+    [
+        ("聊天截图", 74, "below_threshold"),
+        ("聊天截图", 75, "queued"),
+        ("聊天截图", 85, "queued"),
+        ("上下文截图", 85, "missing_context"),
+    ],
+)
+async def test_screenshot_threshold_and_context_remain_independent(lab, category, score, code):
+    lab.source()
+    assert lab.live()["threshold"] == 75
+    lab.runtime.capture.napcat.call = history = AsyncMock(return_value={"messages": []})
+    key = lab.add("", image=True)
+    verdict(lab, category=category, score=score, reason="需要上下文" if category == "上下文截图" else "反转")
+    await lab.tick(60)
+    view = lab.runtime.view()
+    [row] = view["decisions"]
+    assert (row["code"], row["score"], row["threshold"]) == (code, score, 75)
+    assert bool(history.await_count) == (code == "missing_context")
+    if code == "queued":
+        [pick] = view["picks"]
+        [outbound] = lab.outbox()
+        assert row["status"] == "queued" and pick["id"] == row["id"]
+        assert json.loads(outbound["ids"]) == pick["ids"] == [key]
+    else:
+        assert row["status"] == "skipped" and not view["picks"] and not lab.outbox()
+
+
+@pytest.mark.parametrize("unauthorized_code", ["任意文本", "queued"])
+async def test_only_whitelisted_diagnostics_survive_a_model_veto(lab, unauthorized_code):
+    lab.source()
+    lab.live()
+    lab.add("不应写入筛选原因的对话")
+    marker = "不应保存的任意模型输出"
+    verdict(lab, ids=[], score=0, category=marker, reason=marker, skip_code=unauthorized_code, extra=marker)
+    await lab.tick(60)
+    [row] = lab.runtime.view()["decisions"]
+    assert row["status"] == "skipped" and row["reason"] and not lab.outbox()
+    assert row["code"] == "model_skip"
+    assert marker not in str(row) and "不应写入筛选原因的对话" not in str(row)
+    with lab.db.transaction() as c:
+        record = c.execute(
+            "SELECT * FROM relay_decisions JOIN relay_decision_details USING(scope,id) WHERE id=?",
+            (row["id"],),
+        ).fetchone()
+        assert marker not in str(dict(record)) and unauthorized_code not in str(dict(record))
+
+
+@pytest.mark.parametrize("model", ["qwen", "gpt"])
+async def test_failed_trial_is_invisible_and_does_not_consume_a_live_batch(lab, model):
+    lab.source()
+    rule = lab.live(model=model, lane="art")
+    lab.add("", image=True)
+    lab.models.fail = model
+    lab.action("trial", id=rule["id"], rev=rule["rev"])
+    await lab.tick()
+    assert not lab.runtime.view()["decisions"]
+    await lab.tick(60)
+    view = lab.runtime.view()
+    [row] = view["decisions"]
+    assert len(lab.models.calls) == 2
+    assert (row["status"], row["model"], row["lane"]) == (model + "_error", model, "art")
+    assert row["code"] == "model_error" and row["score"] is None and row["reason"]
+    assert not view["picks"] and not lab.outbox()
+
+
+async def test_blind_failures_and_local_trials_stay_out_of_live_decisions(lab):
+    lab.source()
+    rule = lab.rule()
+    lab.add("盲测素材")
+    lab.action("trial", id=rule["id"], rev=rule["rev"])
+    await lab.tick()
+    lab.action("blind_start")
+    lab.models.fail = "gpt"
+    await lab.tick(35)
+    view = lab.runtime.view()
+    assert len(lab.models.calls) == 2 and view["picks"][0]["status"] == "trial"
+    assert not view["decisions"] and not lab.outbox()
+
+
+async def test_prefilter_counts_batch_without_a_model_verdict(lab):
+    lab.source()
+    lab.live(keywords=["需要命中的词"])
+    lab.add("第一份合并转发")
+    lab.add("另一份合并转发")
+    await lab.tick(60)
+    [row] = lab.runtime.view()["decisions"]
+    assert (row["status"], row["count"], row["score"]) == ("prefiltered", 2, None)
+    assert row["code"] == "trigger" and row["reason"] and not lab.models.calls and not lab.outbox()
+
+
+async def test_legacy_skip_stays_consumed_and_only_fresh_material_is_enqueued(lab):
+    lab.source()
+    rule = lab.live()
+    old = lab.add("", image=True)
+    with lab.db.transaction() as c:
+        c.execute(
+            "INSERT INTO relay_decisions(scope,id,gid,at,rule,batch,pick,status) "
+            "VALUES(?, 'old', '101', ?, ?, ?, '', 'skipped')",
+            (lab.runtime.key, lab.now, rule["id"], json.dumps([old])),
+        )
+    await lab.runtime.capture.close()
+    lab.restart()
+    lab.add("补拉的旧记录", historical=True)
+    fresh = lab.add("只有这份新消息允许自动转发")
+    await lab.tick(60)
+    await lab.tick(60)
+    assert [call[1] for call in lab.models.calls] == [((fresh,),)]
+    [outbound] = lab.outbox()
+    assert json.loads(outbound["ids"]) == [fresh]
+    current, previous = lab.runtime.view()["decisions"]
+    assert current["code"] == "queued" and previous["code"] == "legacy"
+    assert previous["reason"] and previous["score"] is None
+
+
+async def test_upgrade_skips_unprocessed_old_image_but_next_restart_keeps_new_image(lab):
+    lab.source()
+    lab.live()
+    scope = lab.runtime.key
+    lab.add("", image=True)
+    # Emulate a running installation before this version recorded a cutoff.
+    with lab.db.transaction() as c:
+        c.execute("DELETE FROM state WHERE namespace='relay_cutover' AND key=?", (scope,))
+    await lab.runtime.capture.close()
+    lab.now += 90
+    lab.restart()
+    cutoff = lab.db.get_state("relay_cutover", scope)
+    assert cutoff is not None
+    await lab.tick()
+    assert not lab.models.calls and not lab.outbox()
+
+    lab.now += 1
+    fresh = lab.add("", image=True)
+    await lab.runtime.capture.close()
+    lab.now += 30
+    lab.restart()
+    assert lab.db.get_state("relay_cutover", scope) == cutoff
+    verdict(lab, category="聊天截图", score=85)
+    await lab.tick(29)
+    assert not lab.models.calls
+    await lab.tick(1)
+    assert [call[1] for call in lab.models.calls] == [((fresh,),)]
+    [outbound] = lab.outbox()
+    assert json.loads(outbound["ids"]) == [fresh]
+
+
+async def test_recent_skips_do_not_evict_an_older_usable_pick(lab):
+    lab.source()
+    lab.live()
+    chosen = lab.add("仍能预览的精选")
+    await lab.tick(60)
+    lab.models.score = 74
+    lab.add("未达到阈值")
+    await lab.tick(60)
+    [skip, queued] = lab.runtime.view()["decisions"]
+    with lab.db.transaction() as c:
+        c.executemany(
+            "INSERT INTO relay_decisions(scope,id,gid,at,rule,batch,pick,status) "
+            "SELECT scope,?,gid,?,rule,batch,pick,status FROM relay_decisions WHERE id=?",
+            [(f"copy-{n}", lab.now + n, skip["id"]) for n in range(1, 101)],
+        )
+    lab.now += 100
+    view = lab.runtime.view()
+    assert [row["at"] for row in view["decisions"]] == list(range(lab.now, lab.now - 100, -1))
+    [pick] = view["picks"]
+    assert pick["id"] == queued["id"]
+    preview = lab.action("preview", ids=[chosen], targets=["202"], pick_id=pick["id"])
+    assert preview["items"] and len(lab.outbox()) == 1
+
+
+@pytest.mark.parametrize("code", ["hourly_limit", "duplicate"])
+async def test_destination_veto_preserves_the_qualifying_score(lab, code):
+    lab.source()
+    lab.live(hourly=1)
+    verdict(lab, category="合并转发", score=85)
+    first = lab.add("第一份素材")
+    await lab.tick(60)
+    if code == "duplicate":
+        # Outside the hourly quota and candidate window, still inside delivery deduplication.
+        lab.now += 3601
+        lab.add("第一份素材")
+    else:
+        lab.add("完全不同的新素材")
+    await lab.tick(60)
+    rejected, queued = lab.runtime.view()["decisions"]
+    assert queued["code"] == "queued"
+    assert (rejected["status"], rejected["code"], rejected["score"]) == ("skipped", code, 85)
+    [outbound] = lab.outbox()
+    assert json.loads(outbound["ids"]) == [first]
+
+
+async def test_threshold_is_a_snapshot_and_clearing_a_source_removes_diagnostics(lab):
+    lab.source()
+    rule = lab.live()
+    lab.models.score = 74
+    lab.add("按当时的规则低于门槛")
+    await lab.tick(60)
+    lab.rule(previous=rule, threshold=90)
+    [row] = lab.runtime.view()["decisions"]
+    assert (row["score"], row["threshold"]) == (74, 75)
+    lab.action("clear", gid="101", rev=lab.runtime.source(101)["rev"])
+    assert not lab.runtime.view()["decisions"]
+    with lab.db.transaction() as c:
+        assert not c.execute("SELECT 1 FROM relay_decision_details WHERE id=?", (row["id"],)).fetchone()

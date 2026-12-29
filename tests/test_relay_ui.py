@@ -595,3 +595,138 @@ def test_relay_local_actions(env):
         store.ai.pick.assert_not_awaited()
         assert not store.view()["deliveries"]
         fit("local")
+
+
+@pytest.mark.parametrize("width", [375, 1360])
+def test_relay_screening_history(env, width):
+    pw = pytest.importorskip("playwright.sync_api")
+    rule = dict(
+        id="r1",
+        name="聊天反转",
+        lane="fun",
+        model="qwen",
+        threshold=80,
+        delay=60,
+        hourly=6,
+        sources=["103"],
+        targets=["101"],
+        enabled=True,
+        rev=2,
+    )
+    decision = dict(
+        id="s1",
+        rule_id="r1",
+        rule="聊天反转",
+        lane="fun",
+        gid="103",
+        count=3,
+        model="qwen",
+        at=1800000000,
+        status="skipped",
+        score=61,
+        threshold=75,
+        reason="评分低于转发门槛",
+    )
+    state = dict(
+        groups=[dict(id="103", name="选课互助"), dict(id="101", name="资料分享")],
+        rules=[rule, dict(rule, id="r2", name="画集", lane="art", enabled=False)],
+        blind=dict(model="qwen", running=False, total=20, voted=20, ready=20),
+        stats=dict(today_collected=3, today_sent=0, today_scored=2, today_skipped=1, count=3, bytes=500),
+        sources=[dict(gid="103", enabled=True, images=True, models=True)],
+        jobs=[],
+        deliveries=[],
+        picks=[dict(id="s1", rule="r1", status="skipped", items=[material(0)], at=1800000000)],
+        decisions=[
+            decision,
+            dict(
+                decision,
+                id="s2",
+                at=1799999999,
+                rule_id="r2",
+                rule="画集",
+                lane="art",
+                status="prefiltered",
+                model="",
+                score=None,
+                threshold=None,
+                reason="素材类型不在规则范围内",
+            ),
+            dict(decision, id="s3", at=1799999998, status="queued", score=90, reason="已进入待发队列"),
+            dict(decision, id="s4", at=1799999997, status="qwen_error", score=None, reason="模型超时"),
+            dict(
+                decision,
+                id="s5",
+                at=1799999996,
+                status="gpt_error",
+                model="gpt",
+                score=None,
+                reason="图片处理失败 <b>原文</b>",
+            ),
+            dict(
+                decision,
+                id="s6",
+                at=1799999995,
+                score=None,
+                threshold=None,
+                model="",
+                reason="旧版未记录具体原因",
+                code="legacy",
+            ),
+        ],
+    )
+
+    def no_writes(action, body):
+        pytest.fail(action)
+
+    with console(env, width, no_writes, state) as (page, app, d, tab, click, fit):
+        tab("搬屎中心")
+        app.get_by_role("button", name="今日跳过").click()
+        pw.expect(d.locator(".relay-decision")).to_have_count(6)
+        click("关闭", d)
+        tab("转发规则")
+        first = app.locator(".relay-row").filter(has_text="聊天反转")
+        recent = first.locator(".relay-latest")
+        for text in (
+            "最近筛选",
+            "已跳过",
+            decision["reason"],
+            "本批 3 条",
+            "61 分",
+            "当时门槛 75 分",
+            "16:00:00",
+        ):
+            pw.expect(recent).to_contain_text(text)
+        pw.expect(recent).not_to_contain_text("模型超时")
+        pw.expect(app.locator(".relay-latest").last).to_contain_text("本地预筛跳过")
+        fit("recent")
+        click("筛选记录", first)
+        selector = d.get_by_label("按规则查看")
+        pw.expect(selector).to_have_value("r1")
+        rows = d.locator(".relay-decision")
+        pw.expect(rows).to_have_count(5)
+        pw.expect(rows.last).to_contain_text("旧版未记录具体原因")
+        pw.expect(rows.last).to_contain_text("评分未记录")
+        pw.expect(rows.last).not_to_contain_text("0 分")
+        for text in ("已入队", "Qwen 出错", "GPT 出错", "<b>原文</b>"):
+            pw.expect(d).to_contain_text(text)
+        pw.expect(d.locator("b")).to_have_count(0)
+        pw.expect(d.locator(".relay-history button")).to_have_count(0)
+        fit("history")
+        selector.select_option("r2")
+        pw.expect(rows).to_have_count(1)
+        pw.expect(rows).to_contain_text("素材类型不在规则范围内")
+        pw.expect(rows).to_contain_text("未评分")
+        selector.select_option("")
+        pw.expect(rows).to_have_count(6)
+        click("关闭", d)
+        tab("AI 精选")
+        pw.expect(app).to_contain_text("已跳过 · 未投递")
+        pw.expect(app.get_by_role("button", name="预览发送")).to_have_count(0)
+        click("筛选记录与跳过原因")
+        pw.expect(rows).to_have_count(6)
+        click("关闭", d)
+        state["decisions"] = []
+        tab("转发规则")
+        pw.expect(first).to_contain_text("近期暂无正式筛选记录")
+        click("筛选记录", first)
+        pw.expect(d).to_contain_text("试运行和盲测不计入这里")

@@ -72,11 +72,12 @@
 }
 
 .relay-metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-radius:16px; border:1px solid var(--hairline); background:var(--panel); padding:16px 0 }
+.relay-metrics button { font:inherit; text-align:left; background:none; border:0; cursor:pointer }
 .relay-metrics>.relay-note { grid-column:1/-1; border-top:1px solid var(--hairline); margin:14px 20px 0; padding-top:12px }
-.relay-metrics a { padding:0 22px; text-decoration:none; color:var(--text) }
-.relay-metrics a+a { border-left:1px solid var(--hairline) }
+.relay-metrics :is(a,button) { padding:0 22px; text-decoration:none; color:var(--text) }
+.relay-metrics a+:is(a,button) { border-left:1px solid var(--hairline) }
 .relay-metrics strong { display:block; font-size:25px; line-height:1.4; margin-top:3px }
-.relay-metrics a:nth-child(2) strong,.relay-metrics a:hover p { color:var(--accent) }
+.relay-metrics a:nth-child(2) strong,.relay-metrics :is(a,button):hover .relay-note { color:var(--accent) }
 .relay-metrics a:nth-child(3) strong { color:var(--green) }
 .relay-step { display:grid; grid-template-columns:1fr auto; padding:15px 0; text-decoration:none; gap:4px 12px }
 .relay-step+.relay-step { border-top:1px solid var(--hairline) }
@@ -115,7 +116,7 @@
   .relay-columns { grid-template-columns:minmax(0,1fr) }
   .relay-filters { grid-template-columns:repeat(2,minmax(0,1fr)) }
   .relay-filters .button { min-height:50px }
-  .relay-metrics a { padding:0 8px; text-align:center }
+  .relay-metrics :is(a,button) { padding:0 8px; text-align:center }
   .relay-metrics strong { font-size:20px }
   .relay-metrics .relay-note { font-size:12px }
   .relay-tools { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; padding:8px }
@@ -135,3 +136,9 @@
 .relay-context>.relay-note { color:var(--accent) }
 .relay-context .relay-part { margin-top:8px }
 .relay-content:has(.relay-context) { max-height:none; overflow:visible }
+
+.relay-latest { flex:1 0 100%; min-width:0; display:flex; gap:10px; align-items:center; justify-content:space-between; flex-wrap:wrap; background:var(--input); padding:12px; border-radius:10px }
+.relay-latest>:first-child { flex:1 1 260px; min-width:0 }
+.relay-decision { display:grid; gap:5px; font-size:14px }
+.relay-decision .status-tag { white-space:nowrap }
+.relay-history .relay-decision+.relay-decision { margin-top:15px; padding-top:15px; border-top:1px solid var(--hairline) }

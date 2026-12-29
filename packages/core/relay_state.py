@@ -25,6 +25,12 @@ CREATE TABLE IF NOT EXISTS relay_decisions (
  PRIMARY KEY(scope,id)
 );
 CREATE INDEX IF NOT EXISTS relay_decisions_time ON relay_decisions(scope,at);
+CREATE TABLE IF NOT EXISTS relay_decision_details (
+ scope TEXT NOT NULL, id TEXT NOT NULL, lane TEXT NOT NULL, model TEXT NOT NULL,
+ code TEXT NOT NULL, score INTEGER, threshold INTEGER NOT NULL,
+ PRIMARY KEY(scope,id),
+ FOREIGN KEY(scope,id) REFERENCES relay_decisions(scope,id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS relay_deliveries (
  scope TEXT, id TEXT, gid TEXT, target TEXT, at REAL, ids TEXT, rule TEXT, revision INTEGER, source_rev INTEGER,
  fingerprint TEXT, hashes TEXT, receipt TEXT, attempted REAL, PRIMARY KEY(scope,id)

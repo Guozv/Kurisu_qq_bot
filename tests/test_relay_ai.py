@@ -21,6 +21,8 @@ from packages.core.relay_topics import cluster
 
 SELECT = '{"ids":[1],"score":85,"reason":"反转","category":"合并转发"}'
 SKIP = dict(ids=[], score=0, reason="不推荐", category="跳过")
+IMAGE_CHOICES = {"聊天截图", "帖子神评论", "搞笑新闻", "搞笑长图", "漫画", "整活拼图", "上下文截图"}
+FUN_REASONS = {"完整故事", "反转", "铺垫与笑点", "神回复"}
 
 
 def item(n, text, *, uid="81239123", reply="", image=False, **kw):
@@ -236,6 +238,8 @@ async def test_ocr_rejects_or_fails_closed(env, monkeypatch, detected):
     monkeypatch.setattr(document_text, "_ocr", ocr)
     result = await env.run("gpt", [item(1, "", image=True)], vision=True)
     assert not result["ids"] and not env.gpt.complete.called
+    assert result["skip_code"] == ("media" if detected is None else "privacy")
+    assert "reported_score" not in result and (detected is None or detected not in str(result))
 
 
 @pytest.mark.skipif(not shutil.which("tesseract"), reason="no offline OCR")
@@ -301,6 +305,8 @@ async def test_both_models_accept_a_single_fenced_json_skip_or_selection(env):
             result = await env.run(model)
             assert result["ids"] == ids
             assert result["score"] == (85 if ids else 0)
+            assert result.get("skip_code") == (None if ids else "model_skip")
+            assert "reported_score" not in result
         assert env.requests[-1] == env.gpt.complete.call_args.args[0]
         assert env.hybrid.circuits["relay"] == (0, 0)
         assert "response_format" not in env.bodies[-1]
@@ -362,10 +368,85 @@ async def test_verified_schema_uses_only_projected_ordinals_and_checks_output_lo
     fields = schema["properties"]
     assert fields["ids"] == {"type": "array", "items": {"type": "integer", "enum": [1]}, "maxItems": 1}
     assert fields["score"] == {"type": "integer", "minimum": 0, "maximum": 100}
-    assert {"跳过", "插画", "上下文截图", "合并转发"} <= set(fields["category"]["enum"])
-    assert {"不推荐", "需要上下文", "神回复"} <= set(fields["reason"]["enum"])
+    assert set(fields["category"]["enum"]) == {"跳过", "合并转发"}
+    assert set(fields["reason"]["enum"]) == FUN_REASONS | {"不推荐"}
     with pytest.raises(RelayAIError, match="格式无效"):
         await env.run()
+
+
+@pytest.mark.parametrize(
+    "lane,ocr,choices,reasons,category,reason",
+    [
+        ("fun", "", IMAGE_CHOICES, FUN_REASONS | {"需要上下文"}, "聊天截图", "神回复"),
+        ("art", "", {"插画"}, {"插画"}, "插画", "插画"),
+        ("blind", "", IMAGE_CHOICES | {"插画"}, FUN_REASONS | {"需要上下文", "插画"}, "漫画", "反转"),
+        ("fun", "判决书", {"上下文截图"}, {"需要上下文"}, "上下文截图", "需要上下文"),
+        ("blind", "判决书", {"上下文截图"}, {"需要上下文"}, "上下文截图", "需要上下文"),
+    ],
+)
+async def test_projected_image_choices_match_lane_and_ocr(
+    env, monkeypatch, lane, ocr, choices, reasons, category, reason
+):
+    verified_schema(env)
+    monkeypatch.setattr(document_text, "_ocr", lambda _: ocr)
+    env.gpt_answer = classified(category, reason)
+    env.answers = [_answer, env.gpt_answer]
+    assert (await env.ai.probe())["vision"]
+    groups = [[item(1, "密码")], [item(2, "", image=True)]]
+    compare = {}
+    for model in ("qwen", "gpt"):
+        result = await env.ai.pick(model, groups, "", True, lambda: True, lane=lane, compare=compare)
+        assert result["ids"] == ["opaque-2"] and result["category"] == category
+        assert "skip_code" not in result and "reported_score" not in result
+    body = env.bodies[-1]
+    assert body["messages"] == env.gpt.complete.call_args.args[0]
+    assert '"category":"合并转发"' not in body["messages"][0]["content"]
+    text, image = body["messages"][1]["content"]
+    [[record]] = json.loads(text["text"])["groups"]
+    assert record["kind"] == "image" and image["type"] == "image_url"
+    assert set(record["allowed_categories"]) == choices
+    fields = body["response_format"]["json_schema"]["schema"]["properties"]
+    assert fields["ids"]["items"]["enum"] == [1]
+    assert set(fields["category"]["enum"]) == choices | {"跳过"}
+    assert set(fields["reason"]["enum"]) == reasons | {"不推荐"}
+
+
+async def test_batch_union_does_not_allow_another_candidates_category(env, monkeypatch):
+    verified_schema(env)
+    monkeypatch.setattr(document_text, "_ocr", lambda _: "")
+    env.gpt_answer = SELECT
+    env.answers = [_answer, SELECT]
+    assert (await env.ai.probe())["vision"]
+    groups = [[item(1, "", image=True)], [bundle(2)], [item(3, "", image=True, context_required=True)]]
+    for model in ("qwen", "gpt"):
+        result = await env.ai.pick(model, groups, "", True, lambda: True)
+        assert all(result[k] == v for k, v in SKIP.items())
+        assert result["skip_code"] == "category_mismatch" and result["reported_score"] == 85
+    body = env.bodies[-1]
+    assert body["messages"] == env.gpt.complete.call_args.args[0]
+    fields = body["response_format"]["json_schema"]["schema"]["properties"]
+    assert set(fields["category"]["enum"]) == IMAGE_CHOICES | {"合并转发", "跳过"}
+    payload = json.loads(body["messages"][1]["content"][0]["text"])
+    assert [set(g[0]["allowed_categories"]) for g in payload["groups"]] == [
+        IMAGE_CHOICES,
+        {"合并转发"},
+        {"上下文截图"},
+    ]
+
+
+async def test_image_only_wrong_class_without_schema_keeps_valid_score_for_diagnosis(env, monkeypatch):
+    monkeypatch.setattr(document_text, "_ocr", lambda _: "")
+    rows = [item(1, "", image=True)]
+    env.answers = [_answer, SELECT]
+    assert (await env.ai.probe())["vision"]
+    result = await env.run(rows=rows, vision=True)
+    assert "response_format" not in env.bodies[-1]
+    assert all(result[k] == v for k, v in SKIP.items())
+    assert result["skip_code"] == "category_mismatch" and result["reported_score"] == 85
+    for score in ("101", "-1", "true", "85.0"):
+        env.gpt_answer = SELECT.replace("85", score)
+        with pytest.raises(RelayAIError, match="格式无效"):
+            await env.run("gpt", rows, vision=True)
 
 
 async def test_rejected_relay_schema_not_repeated_or_reused_across_models(env):
@@ -496,6 +577,7 @@ async def test_direct_ai_rejects_legacy_cache_kinds_before_reading_media(env, ki
     row = item(1, "普通聊天", kind=kind, image=kind in ("sticker", "mixed"))
     result = await env.run("gpt", [row], vision=True)
     assert result["ids"] == [] and not env.cache.image.called and not env.gpt.complete.called
+    assert result["skip_code"] == "precheck" and "reported_score" not in result
 
 
 async def test_multi_item_group_rejected_before_call_and_secrets_rejected(env):
@@ -546,7 +628,8 @@ async def test_picture_set_and_animated_gif_are_one_choice(env, monkeypatch):
         r, g, b = image.getpixel((10, 10))
         assert r > 240 and g < 10 and b < 10
     env.cache.image.side_effect = [_image(), None]
-    assert not (await env.run("gpt", [row], vision=True))["ids"]
+    rejected = await env.run("gpt", [row], vision=True)
+    assert not rejected["ids"] and rejected["skip_code"] == "media"
     assert env.gpt.complete.await_count == 1
 
 
@@ -563,7 +646,8 @@ async def test_long_forward_remains_whole_or_is_skipped(env):
     text = "完整铺垫" * 320 + "结尾的反转"
     await env.run("gpt", [item(1, text)])
     assert text in str(env.gpt.complete.call_args.args[0])
-    assert not (await env.run("gpt", [item(2, text * 10)]))["ids"]
+    rejected = await env.run("gpt", [item(2, text * 10)])
+    assert not rejected["ids"] and rejected["skip_code"] == "input_limit"
     assert env.gpt.complete.await_count == 1
 
 
@@ -604,6 +688,8 @@ async def test_high_score_reaction_caption_is_vetoed_for_both_models(env, monkey
             lane="blind",
         )
         assert all(result[k] == v for k, v in SKIP.items())
+        assert result["skip_code"] == "category_mismatch" and result["reported_score"] == 100
+        assert "反应表情" not in str(result)
     assert env.requests[-1] == env.gpt.complete.call_args.args[0]
     assert "你怎么又搬屎" in env.requests[-1][0]["content"]
 

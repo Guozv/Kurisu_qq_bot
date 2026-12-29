@@ -126,7 +126,7 @@ def _quota(c, s, target, limit, now, *, omit=""):
     return count < limit
 
 
-def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None):
+def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None):
     require(len(rows) == 1 and eligible(rows[0]), "一次只能发送一份原生合并转发或一条纯图片消息。")
     source = rows[0]["gid"]
     require(active(c, s, cfg, source), "请先启用采集。", 409)
@@ -148,24 +148,23 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None):
     snapshot = fingerprint(rows)
     queued = []
     for target in destinations:
-        try:
-            require(
-                _quota(c, s, target, rule["hourly"] if rule else 6, now), "目标群已达每小时发送上限。", 409
-            )
-            previous = c.execute(
-                "SELECT d.hashes FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id "
-                "WHERE d.scope=? AND d.target=? AND d.at>? AND o.status IN ('pending','sending','sent','uncertain')",
-                (scope(s), target, now - WEEK),
-            )
-            require(
-                not any(_duplicate(hashes, json.loads(r[0])) for r in previous),
-                "目标群近七天已有相同或相似内容。",
-                409,
-            )
-        except ProfileError:
-            if rule:
-                continue
-            raise
+        if not _quota(c, s, target, rule["hourly"] if rule else 6, now):
+            if not rule:
+                raise ProfileError("目标群已达每小时发送上限。", 409)
+            if skipped is not None:
+                skipped.add("hourly_limit")
+            continue
+        previous = c.execute(
+            "SELECT d.hashes FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id "
+            "WHERE d.scope=? AND d.target=? AND d.at>? AND o.status IN ('pending','sending','sent','uncertain')",
+            (scope(s), target, now - WEEK),
+        )
+        if any(_duplicate(hashes, json.loads(r[0])) for r in previous):
+            if not rule:
+                raise ProfileError("目标群近七天已有相同或相似内容。", 409)
+            if skipped is not None:
+                skipped.add("duplicate")
+            continue
         key = ident()
         c.execute(
             "INSERT INTO relay_deliveries(scope,id,gid,target,at,ids,rule,revision,source_rev,fingerprint,hashes)"

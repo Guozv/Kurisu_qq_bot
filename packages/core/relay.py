@@ -9,6 +9,7 @@ from datetime import datetime
 
 from .profile_memory import ProfileError, number, packed, state, text
 from .relay_cache import RelayCache
+from .relay_decisions import recent
 from .relay_pool import totals
 from .relay_delivery import active, anonymous, enqueue, fingerprint, material
 from .relay_state import (
@@ -182,8 +183,8 @@ class RelayStore:
             ]
             stats = self.cache.stats()
             scored, skipped = c.execute(
-                "SELECT count(*) FILTER (WHERE status IN ('trial','picked','skipped','queued')), "
-                "count(*) FILTER (WHERE status='skipped') FROM relay_decisions WHERE scope=? AND at>=?",
+                "SELECT count(*) FILTER (WHERE status IN ('picked','skipped','queued')), "
+                "count(*) FILTER (WHERE status='skipped') FROM relay_decisions WHERE scope=? AND rule!='' AND at>=?",
                 (self.key, today),
             ).fetchone()
             sent = c.execute(
@@ -193,7 +194,7 @@ class RelayStore:
             ).fetchone()[0]
             filtered = c.execute(
                 "SELECT coalesce(sum(json_array_length(batch)),0) FROM relay_decisions "
-                "WHERE scope=? AND at>=? AND status='prefiltered'",
+                "WHERE scope=? AND rule!='' AND at>=? AND status='prefiltered'",
                 (self.key, today),
             ).fetchone()[0]
             stats.update(today_scored=scored, today_sent=sent, today_skipped=skipped, prefiltered=filtered)
@@ -244,6 +245,7 @@ class RelayStore:
                 rules=list(cfg["rules"].values()),
                 jobs=jobs,
                 picks=picks,
+                decisions=recent(c, self.key, cfg),
                 deliveries=deliveries,
                 stats=stats,
                 blind=self._blind(c, cfg, now),

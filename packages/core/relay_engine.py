@@ -16,6 +16,7 @@ from .relay import RelayStore, _comparison
 from .relay_ai import RelayAI, RelayAIError
 from .relay_capture import RelayCapture
 from .relay_context import related
+from .relay_decisions import MODEL_SKIPS, record_details
 from .relay_delivery import WEEK, active, available, enqueue, material
 from .relay_state import config, ident, in_hours, require, save, targets
 from .relay_pool import pool
@@ -63,15 +64,19 @@ def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered):
         if not eligible(row) or (row["historical"] and not trial):
             continue
         if rule:
-            if (rule["include"] and row["uid"] not in rule["include"]) or (
-                rule["kinds"] and row["kind"] not in rule["kinds"]
-            ):
-                continue
-            if row["uid"] in rule["exclude"] or any(w.casefold() in _body(row) for w in rule["blocked"]):
-                continue
             if not trial and (row["at"] < rule["since"] or not in_hours(rule, row["at"])):
                 continue
+            if (rule["include"] and row["uid"] not in rule["include"]) or row["uid"] in rule["exclude"]:
+                filtered[row["id"]] = "sender"
+                continue
+            if rule["kinds"] and row["kind"] not in rule["kinds"]:
+                filtered[row["id"]] = "kind"
+                continue
+            if any(w.casefold() in _body(row) for w in rule["blocked"]):
+                filtered[row["id"]] = "blocked"
+                continue
         if not vision and _image(row):
+            filtered[row["id"]] = "vision"
             continue
         relevant.append(row)
     repeats = Counter(r["fingerprint"] for r in relevant)
@@ -81,7 +86,7 @@ def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered):
         if r["id"] in used:
             continue
         if r["fingerprint"] in seen:
-            filtered.add(r["id"])
+            filtered[r["id"]] = "repost"
             continue
         seen.add(r["fingerprint"])
         unique.append(r)
@@ -90,7 +95,7 @@ def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered):
             continue
         triggers = {r["id"] for r in group if _triggers(rule, [r], repeats)}
         if not triggers:
-            filtered.update(r["id"] for r in group)
+            filtered.update({r["id"]: "trigger" for r in group})
             continue
         anchors.update(triggers)
         yield group
@@ -102,6 +107,18 @@ class RelayRuntime(RelayStore):
         self.capture = RelayCapture(app, self.cache, self.source)
         self.ai = RelayAI(app, self.cache)
         self.next_cleanup = self.blocked_until = self.probed = 0
+        # Do not reconsider material captured before this classifier was introduced.
+        # A normal restart must not advance this boundary or reset the owner's rules.
+        with self.db.transaction() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO state(namespace,key,value) VALUES('relay_cutover',?,?)",
+                (self.key, packed(self.clock())),
+            )
+            self._auto_since = float(
+                c.execute(
+                    "SELECT value FROM state WHERE namespace='relay_cutover' AND key=?", (self.key,)
+                ).fetchone()[0]
+            )
         self.cursor = 0
         self._first_pick = None
 
@@ -148,7 +165,7 @@ class RelayRuntime(RelayStore):
                 ready, _, _ = pool(c, self.s, self.cache, gid, now, history=blind_history, vision=vision)
             # Never pair a previously failing sample with a new sample ahead of other new material.
             return [[r] for r in ready[:2]], {r["id"] for r in ready[:2]}
-        since = 0 if mode != "auto" else max(rule["since"], now - 900 - rule["delay"])
+        since = 0 if mode != "auto" else max(rule["since"], self._auto_since, now - 900 - rule["delay"])
         rows, _ = self.cache.list(int(gid), limit=500, since=since)
         used = set()
         with closing(self.db.connect()) as c:
@@ -167,7 +184,7 @@ class RelayRuntime(RelayStore):
             senders = {r["uid"] for r in rows}
             permitted = {uid for uid in senders if available(c, self.s, gid, uid)}
             rows = [r for r in reversed(rows) if r["uid"] in permitted]
-        groups, anchors, filtered = [], set(), set()
+        groups, anchors, filtered = [], set(), {}
         for g in _eligible(
             rows,
             rule,
@@ -189,11 +206,13 @@ class RelayRuntime(RelayStore):
             groups.append(g)
             if len(groups) == 4:
                 break
-        if not trial:
-            filtered.difference_update(previously_filtered)
         if filtered and not trial:
-            with self.db.transaction() as c:
-                self._record(c, gid, rule["id"] if rule else "", list(filtered), None, "prefiltered")
+            fresh = filtered.keys() - previously_filtered
+            if fresh:
+                with self.db.transaction() as c:
+                    for code in sorted({filtered[k] for k in fresh}):
+                        keys = [k for k in fresh if filtered[k] == code]
+                        self._record(c, gid, rule["id"], keys, None, "prefiltered", rule=rule, code=code)
         return groups, anchors
 
     async def _probe(self):
@@ -205,12 +224,13 @@ class RelayRuntime(RelayStore):
             save(c, self.s, cfg)
         return outcome
 
-    def _record(self, c, gid, rule_id, keys, pick, status):
+    def _record(self, c, gid, rule_id, keys, pick, status, *, rule=None, code=None, model="", score=None):
+        identifier = ident()
         c.execute(
             "INSERT INTO relay_decisions VALUES(?,?,?,?,?,?,?,?)",
             (
                 self.key,
-                ident(),
+                identifier,
                 gid,
                 self.clock(),
                 rule_id,
@@ -219,6 +239,9 @@ class RelayRuntime(RelayStore):
                 status,
             ),
         )
+
+        if rule and code and status != "trial":
+            record_details(c, self.key, identifier, rule, code, model, score)
 
     async def _screen(self, gid, src, cfg, *, rule=None, mode="blind"):
         trial = mode == "trial"
@@ -338,15 +361,29 @@ class RelayRuntime(RelayStore):
             except RelayAIError as exc:
                 if blind and chosen == "gpt" and not exc.deferred:
                     self._first_pick = None
-                if guard() and not exc.deferred:
+                if not trial and guard() and not exc.deferred:
                     with self.db.transaction() as c:
-                        self._record(c, gid, rule_id, keys, None, chosen + "_error")
+                        self._record(
+                            c,
+                            gid,
+                            rule_id,
+                            keys,
+                            None,
+                            chosen + "_error",
+                            rule=rule,
+                            code="model_error",
+                            model=chosen,
+                        )
                 raise
             if not guard():
                 return False
             if pick.get("reason") == "没有可安全筛选的材料":
-                with self.db.transaction() as c:
-                    self._record(c, gid, rule_id, keys, None, "skipped")
+                if not trial:
+                    code = pick.get("skip_code")
+                    if code not in ("precheck", "privacy", "media", "input_limit"):
+                        code = "precheck"
+                    with self.db.transaction() as c:
+                        self._record(c, gid, rule_id, keys, None, "skipped", rule=rule, code=code)
                 return False
             projected = compare.get("ids", keys) if blind else keys
             require(projected and set(projected) <= set(keys), "本次送模素材已发生变化。")
@@ -361,9 +398,18 @@ class RelayRuntime(RelayStore):
         # after selection, once per ID even if both blind candidates chose it.
         by_id = {r["id"]: r for g in groups for r in g}
         attached = {}
+        # The validated score is for diagnostics only. A veto still clears the sendable ID.
+        score = None
+        code = "model_skip"
         for pick in pair:
             if not pick["ids"]:
+                if not blind:
+                    why = pick.get("skip_code")
+                    code = why if isinstance(why, str) and why in MODEL_SKIPS else "model_skip"
+                    if code == "category_mismatch":
+                        score = pick.get("reported_score")
                 continue
+            score = pick["score"]
             key = pick["ids"][0]
             item = by_id[key]
             art = pick.get("category") == "插画"
@@ -372,8 +418,12 @@ class RelayRuntime(RelayStore):
                 (not blind and art != (lane == "art"))
                 or ((art or needs) and (item["kind"] != "image" or not vision))
                 or (art and needs)
-                or (not trial and not blind and (pick["score"] < rule["threshold"] or key not in anchors))
             ):
+                code = "category_mismatch"
+                pick.update(ids=[], score=0, category="跳过", reason="不推荐")
+                continue
+            if mode == "auto" and (score < rule["threshold"] or key not in anchors):
+                code = "below_threshold" if key in anchors else "trigger"
                 pick.update(ids=[], score=0, category="跳过", reason="不推荐")
                 continue
             if needs:
@@ -383,6 +433,7 @@ class RelayRuntime(RelayStore):
                         return False
                     attached[key] = await asyncio.to_thread(self.cache.attach_context, item, context)
                 if not attached[key]:
+                    code = "missing_context"
                     pick.update(ids=[], score=0, category="跳过", reason="缺少可靠上下文")
                 else:
                     pick.update(category="上下文截图", reason="需要上下文")
@@ -423,18 +474,40 @@ class RelayRuntime(RelayStore):
                 return True
             pick = pair[0]
             status = "trial" if trial else "skipped"
-            if pick["ids"] and not anchors.intersection(pick["ids"]):
-                self._record(c, gid, rule_id, keys, None, "skipped")
-                return True
-            if pick["ids"] and not trial and pick["score"] >= rule["threshold"]:
+            if pick["ids"] and not trial:
                 selected = material(c, self.s, self.cache, pick["ids"], automatic=True)
-                # Respect the configured minimum delay even if a batch spans several messages.
-                if all(self.clock() - r["at"] >= rule["delay"] for r in selected):
-                    dispatched = enqueue(
-                        c, self.s, self.db, current, selected, rule["targets"], self.clock(), rule=rule
-                    )
-                    status = "queued" if dispatched else "skipped"
-            self._record(c, gid, rule_id, keys, pick if pick["ids"] else None, status)
+                # Revalidate against the same material immediately before queueing.
+                if any(self.clock() - r["at"] < rule["delay"] for r in selected):
+                    return False
+                skips = set()
+                dispatched = enqueue(
+                    c,
+                    self.s,
+                    self.db,
+                    current,
+                    selected,
+                    rule["targets"],
+                    self.clock(),
+                    rule=rule,
+                    skipped=skips,
+                )
+                if dispatched:
+                    status = "queued"
+                    code = "partial" if skips else "queued"
+                else:
+                    code = next(iter(skips)) if len(skips) == 1 else "target_filtered"
+            self._record(
+                c,
+                gid,
+                rule_id,
+                keys,
+                pick if pick["ids"] else None,
+                status,
+                rule=rule,
+                code=code,
+                model=model,
+                score=score,
+            )
             return True
 
     async def _job(self, job, cfg):

@@ -34,6 +34,10 @@ class SyntheticModels:
         self.vision_ready = self.available and self.vision
         return dict(available=self.available, vision=self.vision_ready, detail="模拟合成图探测")
 
+    async def review(self, rows, allowed, *, image_ocr):
+        assert allowed()
+        return {}, {}
+
     async def pick(
         self, model, groups, standard, vision, allowed, *, compare=None, lane="fun", image_ocr=True
     ):

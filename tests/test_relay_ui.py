@@ -59,7 +59,16 @@ def console(env, width, answer=None, state=None, items=None):
                 if action == "items":
                     query = parse_qs(url.query)
                     matched = [i for i in items if not query.get("kind") or i["kind"] == query["kind"][0]]
-                    return r.fulfill(json={"items": matched, "total": len(matched)})
+                    if category := query.get("category"):
+                        matched = [i for i in matched if i.get("review", {}).get("category") == category[0]]
+                    assert req.method == "GET"
+                    scored = [item for item in matched if item.get("review", {}).get("score") is not None]
+                    order = query["sort"][0]
+                    assert order in ("score_desc", "score_asc", "recent")
+                    if order != "recent":
+                        scored.sort(key=lambda item: item["review"]["score"], reverse=order == "score_desc")
+                        matched = scored + [item for item in matched if item not in scored]
+                    return r.fulfill(json={"items": matched, "total": len(matched), "reviewed": len(scored)})
                 if action == "image/103/sketch":
                     return r.fulfill(
                         content_type="image/svg+xml",
@@ -106,7 +115,7 @@ def console(env, width, answer=None, state=None, items=None):
             assert page.evaluate("""Array.from(document.querySelectorAll('dialog[open],.relay,.relay-item'))
                 .every(e=>e.scrollWidth<=e.clientWidth)""")
             if folder := os.getenv("KURISU_RELAY_SCREENSHOTS"):
-                if name in ("library", "blind", "results"):
+                if name in ("library", "blind", "results", "review"):
                     height = page.evaluate("document.documentElement.scrollHeight")
                     page.set_viewport_size({"width": width, "height": height})
                     page.evaluate("window.scrollTo(0,0)")
@@ -256,11 +265,15 @@ def test_relay_center(env, width):
         pw.expect(d.get_by_role("button", name="确认开启")).to_be_disabled()
         d.get_by_label("我已告知").check()
         d.get_by_label("允许向 Qwen 与 GPT 发送脱敏文字").check()
+        pw.expect(d).to_contain_text("新采集和手动补拉的素材会自动评分，不调用 GPT")
+        pw.expect(d).to_contain_text("每条最多发送 5 张预览图")
+        pw.expect(d).to_contain_text("评分仅供审阅")
         fit("consent")
         click("确认开启", d)
         pw.expect(source).to_contain_text("采集中")
         assert state["sources"][0]["models"] and not state["sources"][0]["images"]
         click("补拉历史", source)
+        pw.expect(d).to_contain_text("手动补拉的素材会自动评分")
         d.get_by_label("消息数量").select_option("500")
         click("开始补拉", d)
         d.wait_for(state="hidden")
@@ -730,3 +743,69 @@ def test_relay_screening_history(env, width):
         pw.expect(first).to_contain_text("近期暂无正式筛选记录")
         click("筛选记录", first)
         pw.expect(d).to_contain_text("试运行和盲测不计入这里")
+
+
+@pytest.mark.parametrize("width", [375, 1360])
+def test_relay_library_reviews(env, width):
+    pw = pytest.importorskip("playwright.sync_api")
+    state = dict(groups=[dict(id="103", name="选课互助")], sources=[], blind=dict(model=""))
+    review = dict(status="scored", score=0, category="插画", reason="画面普通", views=2, at=1800000000)
+    items = [
+        material(0),
+        dict(material(1), excluded=True, review=review),
+        dict(material(2), review=dict(review, score=94, category="反转", reason="妙答 <b>原文</b>", views=0)),
+        dict(
+            material(0),
+            id="3",
+            excluded=True,
+            review=dict(review, status="excluded", score=None, category="", reason="本地跳过"),
+        ),
+        dict(
+            material(0),
+            id="4",
+            review=dict(review, status="unavailable", score=None, category="", reason="模型超时"),
+        ),
+    ]
+
+    def no_writes(action, body):
+        pytest.fail(action)
+
+    with console(env, width, no_writes, state, items) as (page, app, d, tab, click, fit):
+        page.evaluate("location.hash = '#groups/relay/library'")
+        app.wait_for()
+        pw.expect(app).to_contain_text("Qwen 已评分 2 / 5 条")
+        pw.expect(app).to_contain_text("评分仅供审阅")
+        app.get_by_text("自动评分与素材管理说明", exact=True).click()
+        pw.expect(app.get_by_text("选定 Qwen 并授权来源群", exact=False)).to_be_visible()
+        pw.expect(app).to_contain_text("插画单独看画面质量")
+        pw.expect(app).to_contain_text("未评分的不会再送给模型")
+        app.get_by_text("自动评分与素材管理说明", exact=True).click()
+        lines = app.locator(".relay-review")
+        sort = app.get_by_label("排序", exact=True)
+        pw.expect(sort).to_have_value("recent")
+        pw.expect(lines.first).to_have_text("未评分")
+        sort.select_option("score_desc")
+        pw.expect(lines).to_have_count(5)
+        for text in ("94 分", "反转", "妙答 <b>原文</b>", "预览 0 张"):
+            pw.expect(lines.first).to_contain_text(text)
+        pw.expect(lines.first.locator("b")).to_have_count(0)
+        for text in ("0 分", "插画", "画面普通", "预览 2 张"):
+            pw.expect(lines.nth(1)).to_contain_text(text)
+        pw.expect(app.locator(".relay-item").nth(1)).to_contain_text("已排除")
+        pw.expect(lines.nth(2)).to_have_text("未评分")
+        pw.expect(lines.nth(3)).to_contain_text("已跳过评分")
+        pw.expect(lines.last).to_contain_text("评分不可用")
+        pw.expect(lines.last).not_to_contain_text("0 分")
+        fit("review")
+        sort.select_option("score_asc")
+        pw.expect(lines.first).to_contain_text("0 分")
+        review["score"] = 3
+        click("重新加载")
+        pw.expect(lines.first).to_contain_text("3 分")
+        sort.select_option("recent")
+        pw.expect(lines.first).to_have_text("未评分")
+        app.get_by_label("评分分类").select_option("插画")
+        click("筛选")
+        pw.expect(app).to_contain_text("Qwen 已评分 1 / 1 条")
+        pw.expect(lines.first).to_contain_text("3 分")
+        pw.expect(lines).to_have_count(1)

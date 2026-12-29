@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -35,6 +36,15 @@ CREATE TABLE IF NOT EXISTS attachments(
  item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
  body TEXT, expires REAL NOT NULL, deps TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reviews(
+ item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+ owner TEXT NOT NULL, body TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS count_review AFTER INSERT ON reviews
+ BEGIN UPDATE items SET size=size+length(CAST(new.body AS BLOB)) WHERE id=new.item_id; END;
+CREATE TRIGGER IF NOT EXISTS change_review AFTER UPDATE OF body ON reviews
+ BEGIN UPDATE items SET size=size+length(CAST(new.body AS BLOB))-length(CAST(old.body AS BLOB))
+ WHERE id=new.item_id; END;
 CREATE TRIGGER IF NOT EXISTS count_context AFTER INSERT ON attachments
  BEGIN UPDATE items SET size=size+coalesce(length(CAST(new.body AS BLOB)),0) WHERE id=new.item_id; END;
 CREATE TRIGGER IF NOT EXISTS change_context AFTER UPDATE OF body ON attachments
@@ -84,6 +94,7 @@ def fingerprint(nodes, digests):
 class RelayCache:
     def __init__(self, settings, *, clock=time.time):
         self.clock = clock
+        self.owner = str(getattr(settings, "owner_qq", None) or "")
         self.zone = ZoneInfo(getattr(settings, "timezone", "Asia/Hong_Kong"))
         self.path = settings.data_dir / "relay" / f"{int(settings.bot_qq)}.sqlite3"
         self._ready = False
@@ -175,12 +186,12 @@ class RelayCache:
                 ).fetchone()
             )
 
-    def list(self, gid=None, *, query="", kind="", offset=0, limit=40, since=0):
+    def _filters(self, gids, query, kind, since):
         cutoff = self.clock() - TTL
         where, args = " WHERE i.kind IN ('image','forward') AND i.at>? AND i.at>=?", [cutoff, since]
-        if gid is not None:
-            where += " AND i.gid=?"
-            args.append(str(gid))
+        if gids is not None:
+            where += " AND i.gid IN (" + ",".join("?" for _ in gids) + ")"
+            args.extend(str(gid) for gid in gids)
         if kind:
             where += " AND i.kind=?"
             args.append(kind)
@@ -190,6 +201,10 @@ class RelayCache:
               OR EXISTS (SELECT 1 FROM json_each(i.payload,'$.nodes') n
                          WHERE instr(lower(json_extract(n.value,'$.text')),lower(?))))"""
             args += [query] * 4
+        return where, args
+
+    def list(self, gid=None, *, query="", kind="", offset=0, limit=40, since=0):
+        where, args = self._filters(None if gid is None else [gid], query, kind, since)
         with self._db() as conn:
             total = conn.execute("SELECT count(*) FROM items i" + where, args).fetchone()[0]
             rows = conn.execute(
@@ -197,6 +212,119 @@ class RelayCache:
                 [*args, max(0, limit), max(0, offset)],
             )
             return [_item(row, self.clock()) for row in rows], total
+
+    def review_items(self, gids, *, query="", kind="", offset=0, limit=40, sort="recent", category=""):
+        """Only the owner library may join review metadata. Keep get/list isolated."""
+        where, args = self._filters(tuple(gids), query, kind, 0)
+        join = " LEFT JOIN reviews r ON r.item_id=i.id AND r.owner=?"
+        args.insert(0, self.owner)
+        if category:
+            where += " AND json_extract(r.body,'$.category')=?"
+            args.append(category)
+        score = "json_extract(r.body,'$.score')"
+        order = {
+            "recent": "",
+            "score_desc": f"{score} DESC NULLS LAST,",
+            "score_asc": f"{score} ASC NULLS LAST,",
+        }[sort]
+        with self._db() as conn:
+            total, reviewed = conn.execute(
+                f"SELECT count(*), count({score}) FROM items i" + join + where, args
+            ).fetchone()
+            rows = conn.execute(
+                "SELECT i.payload,i.excluded,a.expires,a.body AS related,r.body AS review "
+                "FROM items i LEFT JOIN attachments a ON a.item_id=i.id"
+                + join
+                + where
+                + f" ORDER BY {order}i.at DESC,i.collected DESC,i.rowid DESC LIMIT ? OFFSET ?",
+                [*args, max(0, limit), max(0, offset)],
+            )
+            items = []
+            for row in rows:
+                item = _item(row, self.clock())
+                if row["review"]:
+                    item["review"] = json.loads(row["review"])
+                items.append(item)
+            return items, total, reviewed
+
+    def pending_reviews(self, gid, *, images: bool, before: float, retry_before: float, limit: int = 16):
+        """Return unreviewed material first, then failures eligible for another attempt."""
+        if not self.owner:
+            return []
+        query = (
+            _SELECT
+            + """
+            LEFT JOIN reviews r ON r.item_id=i.id AND r.owner=?
+            WHERE i.gid=? AND i.kind IN ('image','forward') AND i.excluded=0
+              AND i.at>? AND i.collected<=?
+              AND (r.item_id IS NULL OR json_extract(r.body,'$.status')='excluded'
+                   OR (json_extract(r.body,'$.status')='unavailable' AND json_extract(r.body,'$.at')<=?))
+              AND NOT coalesce(json_extract(i.payload,'$.incomplete'),0)"""
+        )
+        if not images:
+            query += """
+              AND i.kind='forward' AND NOT EXISTS (SELECT 1 FROM images m WHERE m.item_id=i.id)
+              AND NOT EXISTS (SELECT 1 FROM json_each(i.payload,'$.nodes') n
+                              WHERE json_array_length(n.value,'$.images')>0)"""
+        # A previously excluded record may have been restored by the owner.
+        query += " ORDER BY coalesce(json_extract(r.body,'$.status')='unavailable',0),i.at,i.collected,i.rowid LIMIT ?"
+        with self._db() as conn:
+            args = (self.owner, str(gid), self.clock() - TTL, before, retry_before, max(0, limit))
+            return [_item(row, self.clock()) for row in conn.execute(query, args)]
+
+    def save_review(self, item, review, allowed, *, review_excluded=False):
+        """Save a bounded owner review only while the original snapshot is still authorized."""
+        if not self.owner or set(review) != {"score", "category", "reason", "at", "views", "status"}:
+            return False
+        score, status, views, at = review["score"], review["status"], review["views"], review["at"]
+        if not (
+            type(views) is int
+            and 0 <= views <= 5
+            and type(at) in (int, float)
+            and math.isfinite(at)
+            and at >= 0
+            and all(isinstance(review[k], str) and 1 <= len(review[k]) <= 12 for k in ("category", "reason"))
+        ):
+            return False
+        if status == "scored":
+            if (
+                type(score) is not int
+                or not 0 <= score <= 100
+                or (item["excluded"] and review_excluded is not True)
+            ):
+                return False
+        elif (
+            score is not None
+            or status not in ("excluded", "unavailable")
+            or (status == "excluded" and not item["excluded"])
+        ):
+            return False
+        body = json.dumps(review, ensure_ascii=False, separators=(",", ":"))
+        with self._db(write=True) as conn:
+            if not allowed():
+                return False
+            now = self.clock()
+            row = conn.execute(
+                _SELECT + " WHERE i.id=? AND i.gid=? AND i.mid=? AND i.kind IN ('image','forward') "
+                "AND i.excluded=? AND i.at>?",
+                (item["id"], item["gid"], item["mid"], item["excluded"], now - TTL),
+            ).fetchone()
+            if _item(row, now) != item:
+                return False
+            conn.execute(
+                "INSERT INTO reviews(item_id,owner,body) VALUES (?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
+                "owner=excluded.owner,body=excluded.body",
+                (item["id"], self.owner, body),
+            )
+            # Owner review must never evict material used by the bot.
+            if (
+                conn.execute("SELECT bytes FROM usage WHERE id=1").fetchone()[0] > MAX_BYTES
+                or not allowed()
+                or item["at"] <= self.clock() - TTL
+            ):
+                conn.rollback()
+                return False
+            return True
 
     def get(self, item_id):
         cutoff = self.clock() - TTL

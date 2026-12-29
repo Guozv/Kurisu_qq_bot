@@ -506,6 +506,81 @@ class RelayAI:
             return dict(available=False, vision=False, detail=str(error), retry_at=error.retry_at)
         return dict(available=True, vision=False, detail="Qwen 文本可用，视觉未通过验证，仅筛选文字。")
 
+    async def _request_qwen(self, gid, call, messages, response_format, authorized):
+        aux = self.app.hybrid
+        result, reason, elapsed, usage = await aux._request(
+            "relay",
+            call,
+            messages,
+            trace={"allowed": authorized},
+            relay_format=response_format,
+        )
+        if not authorized():
+            raise Revoked()
+        aux.store.record(gid, "relay", elapsed=elapsed, reason=reason, usage=usage)
+        chat_runtime.event(
+            self.app.db,
+            self.app.settings.bot_qq,
+            gid,
+            "qwen_relay",
+            reason or "success",
+            ms=elapsed * 1000,
+            usage=usage,
+        )
+        agent_metrics.measure(
+            "qwen",
+            elapsed * 1000,
+            outcome="failed" if reason else "ok",
+            input_tokens=usage[0] if usage else None,
+            output_tokens=usage[1] if usage else None,
+        )
+        if reason:
+            raise _qwen_error(aux, "relay", reason)
+        return result, usage
+
+    async def review(self, rows, allowed, *, image_ocr):
+        """Return individual library ratings. This path has no GPT provider or delivery tool."""
+        from .relay_review import review_request
+
+        metrics = self.metrics
+        identity = self._qwen()
+        vision = any(n["images"] for row in rows for n in row["nodes"])
+
+        def authorized():
+            return (
+                metrics is not None
+                and metrics is self.metrics
+                and identity
+                and self._qwen() == identity
+                and (not vision or self.vision_ready)
+                and allowed()
+            )
+
+        def ready():
+            if not authorized() or metrics.foreground or metrics.bg_slots.locked():
+                raise RelayAIError(_BUSY, deferred=True)
+            if wait := self._qwen_wait("relay"):
+                raise wait
+
+        ready()
+        call, messages, fmt, keys, rejected = await asyncio.to_thread(
+            review_request, self.app, self.cache, rows, image_ocr=image_ocr
+        )
+        ready()
+        if not keys:
+            return {}, rejected
+
+        def current():
+            return not metrics.foreground and authorized()
+
+        async with metrics.bg_slots:
+            with metrics.track("maintenance"):
+                try:
+                    result, _ = await self._request_qwen(int(rows[0]["gid"]), call, messages, fmt, current)
+                except Revoked:
+                    raise RelayAIError(_REVOKED, deferred=True) from None
+        return result, rejected
+
     async def pick(
         self, model, groups, standard, vision, allowed, *, compare=None, lane="fun", image_ocr=True
     ):
@@ -533,7 +608,7 @@ class RelayAI:
         ):
             raise RelayAIError("候选内容不符合分组要求。")
         gid = int(rows[0]["gid"])
-        metrics, aux = self.metrics, self.app.hybrid
+        metrics = self.metrics
         if not metrics:
             raise RelayAIError("后台计量服务不可用。")
         identity = self._qwen() if model == "qwen" else None
@@ -605,39 +680,18 @@ class RelayAI:
                 if not current():
                     raise Revoked()
                 if model == "qwen":
-                    result, reason, elapsed, usage = await aux._request(
-                        "relay",
+                    result, usage = await self._request_qwen(
+                        gid,
                         call,
                         messages,
-                        trace={"allowed": current},
-                        relay_format=_response_format(
+                        _response_format(
                             index,
                             lane,
                             _context_ids(call.payload["groups"]),
                             _animation_ids(call.payload["groups"]),
                         ),
+                        current,
                     )
-                    if not authorized():
-                        raise Revoked()
-                    aux.store.record(gid, "relay", elapsed=elapsed, reason=reason, usage=usage)
-                    chat_runtime.event(
-                        self.app.db,
-                        self.app.settings.bot_qq,
-                        gid,
-                        "qwen_relay",
-                        reason or "success",
-                        ms=elapsed * 1000,
-                        usage=usage,
-                    )
-                    agent_metrics.measure(
-                        "qwen",
-                        elapsed * 1000,
-                        outcome="failed" if reason else "ok",
-                        input_tokens=usage[0] if usage else None,
-                        output_tokens=usage[1] if usage else None,
-                    )
-                    if reason:
-                        raise _qwen_error(aux, "relay", reason)
                     tokens = sum(usage) if usage else None
                 else:
                     token = agent_metrics.GUARD.set(current)

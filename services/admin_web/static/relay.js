@@ -15,6 +15,9 @@ window.KurisuRelay = (() => {
   const standards = {fun:standard,art:'只选非露骨的二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除真人照片、露骨内容、聊天截图和表情包。'};
   const artScope = '瑟图只收非露骨二次元插画。请为每个来源群开启图片外发授权，使用支持视觉的模型，并单独选择目标群。';
   const staging = '素材库暂存候选，入库不代表入选。反应表情、普通照片和壁纸也可能暂存，由模型在正式筛选时判断。';
+  const autoReview = '选定 Qwen 并授权来源群使用模型后，新采集和手动补拉的素材会自动评分，不调用 GPT。图片需另行授权，每条最多发送 5 张预览图。';
+  const reviewPolicy = '搞笑素材看笑点，插画单独看画面质量、构图和创意。排除素材后，已有分数会保留，未评分的不会再送给模型。';
+  const reviewScope = '评分仅供审阅，与转发规则的筛选结果独立，不会触发发送。';
   const modelScope = '文字盲测只使用已打包的聊天记录。图片筛选还需来源群授权图片外发，且模型支持视觉处理。';
   const models = {qwen:'Qwen', gpt:'GPT'};
   const box = (cls, ...children) => {
@@ -212,7 +215,8 @@ window.KurisuRelay = (() => {
       if (!text.checked) images.checked = false;
     };
     text.onchange();
-    d.body.append(note('图片可能包含可识别的昵称、头像和水印，无法保证自动去除。'));
+    d.body.append(note('图片可能包含可识别的昵称、头像和水印，无法保证自动去除。'),
+      node('strong','素材库自动评分'),note(autoReview),note(reviewPolicy),note(reviewScope));
     const save = d.action(s?.enabled?'保存授权':'确认开启', () => data.act('source',{
       gid,rev:s?.rev || 0,enabled:true,models:text.checked,images:images.checked,confirmed:consent.checked
     },d),primary);
@@ -221,7 +225,7 @@ window.KurisuRelay = (() => {
   }
   function backfill(data,gid) {
     const d = modal('补拉历史消息');
-    d.body.append(node('strong',groupLabel(data,gid)),note(scope),note('补拉只暂存候选，可用于盲测和试运行，不触发自动转发。'));
+    d.body.append(node('strong',groupLabel(data,gid)),note(scope),note('补拉素材可用于盲测和试运行，不触发自动转发。'),note(autoReview));
     const count = select(d.body,'消息数量','count',[50,100,200,500].map(n => [String(n),'最近 '+n+' 条']));
     d.action('开始补拉',() => data.act('backfill',{gid,count:Number(count.value)},d),primary);
   }
@@ -296,26 +300,49 @@ window.KurisuRelay = (() => {
       d.action('确认发送',() => data.act('send',{token:result.token,confirmed:true},d),primary);
     },primary);
   }
+  function reviewLine(review) {
+    const scored = review?.status==='scored' && Number.isFinite(review.score);
+    const status = review?.status==='excluded' ? '已跳过评分' :
+      review?.status==='unavailable' ? '评分不可用' : '未评分';
+    const line = box('relay-review',scored ? node('strong',review.score+' 分') : badge(status));
+    if (review) {
+      if (review.category) line.append(node('span',review.category));
+      if (review.reason) line.append(note(review.reason));
+      if (Number.isInteger(review.views)) line.append(note('预览 '+review.views+' 张'));
+      if (review.at) line.title = '本轮审阅时间（北京时间） '+stamp(review.at);
+    }
+    return line;
+  }
   async function library(data) {
     const filters = card('');
     filters.classList.add('relay-stack');
     const controls = box('relay-filters');
     const gid = select(controls,'来源群','gid',[['','全部来源'],...data.sources.map(s => [s.gid,groupLabel(data,s.gid)])]);
     const kind = select(controls,'消息类型','kind',[['','全部类型'],...Object.entries(kinds)]);
+    const categories = ['聊天截图','梗图','上下文截图','插画','反应表情','普通图片','合并转发'];
+    const category = select(controls,'评分分类','category',[['','全部分类'],...categories.map(c => [c,c])]);
     const query = field(controls,'关键词','query','','search');
     query.maxLength = 80;
     query.placeholder = '内容或昵称';
+    const sort = select(controls,'排序','sort',[
+      ['recent','最新优先'],['score_desc','分数从高到低'],['score_asc','分数从低到高']
+    ],'recent');
+    const summary = node('strong');
+    summary.setAttribute('role','status');
     const panel = box('relay-list');
     const tools = box('relay-tools');
     const nav = box('relay-head');
     let seq = 0;
     async function load(offset) {
       const request = ++seq;
-      const params = new URLSearchParams({gid:gid.value,kind:kind.value,query:query.value.trim(),offset,limit:40});
-      const {items:rows,total} = await api('relay/items?'+params);
+      const params = new URLSearchParams({
+        gid:gid.value,kind:kind.value,category:category.value,query:query.value.trim(),sort:sort.value,offset,limit:40
+      });
+      const {items:rows,total,reviewed=0} = await api('relay/items?'+params);
       const items = rows.filter(supported);
       if (!live(data.token) || request!==seq) return;
       if (offset && !items.length) return load(0);
+      summary.textContent = 'Qwen 已评分 '+reviewed+' / '+total+' 条';
       panel.replaceChildren();
       let anchor = -1;
       const boxes = items.map((item,index) => {
@@ -332,7 +359,7 @@ window.KurisuRelay = (() => {
           anchor = index;
           update();
         };
-        row.append(meta,content(item));
+        row.append(meta,reviewLine(item.review),content(item));
         panel.append(row);
         return input;
       });
@@ -357,18 +384,21 @@ window.KurisuRelay = (() => {
           button('预览发送',() => preview(data,picked[0]),{primary:true,disabled:!canSend(data,picked)}));
       }
       update();
-      if (!items.length) empty(panel,gid.value || kind.value || query.value.trim()
-        ? '没有匹配的素材。请更改来源群、类型或关键词。'
+      if (!items.length) empty(panel,gid.value || kind.value || category.value || query.value.trim()
+        ? '没有匹配的素材。请更改来源群、类型、评分分类或关键词。'
         : '暂无暂存素材。请先在来源群开启采集，等待新的合并转发或图片，也可手动补拉。');
       nav.replaceChildren(button('上一页',() => load(offset-40),{disabled:!offset}),
         note('第 '+(offset/40+1)+' 页 · 共 '+total+' 条'),button('下一页',() => load(offset+40),{disabled:offset+40>=total}));
       data.reload = () => load(offset);
     }
     const search = button('筛选',() => load(0),primary);
-    controls.append(search);
+    controls.append(search,button('重新加载',() => data.reload()));
+    sort.onchange = () => load(0).catch(e => { if (live(data.token)) U.notice(e.message,true); });
     query.onkeydown = e => { if (e.key==='Enter' && !e.isComposing) search.click(); };
-    filters.append(head('素材库',more('sources','管理来源群')),controls,
-      note(staging),note('一次只能预览发送一件素材。勾选首尾后点「连续选择」可批量排除、恢复或删除。'));
+    const help = node('details');
+    help.append(node('summary','自动评分与素材管理说明'),box('relay-stack',note(autoReview),note(reviewPolicy),
+      note(staging),note('一次只能预览发送一件素材。勾选首尾后点「连续选择」可批量排除、恢复或删除。')));
+    filters.append(head('素材库',more('sources','管理来源群')),controls,actions(summary,note(reviewScope)),help);
     if (!available(data)) filters.append(more('blind','完成盲测并选定模型后可发送'));
     await load(0);
     return box('relay-stack',filters,tools,panel,nav);

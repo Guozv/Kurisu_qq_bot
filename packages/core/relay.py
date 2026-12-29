@@ -94,7 +94,8 @@ class RelayStore:
             detach(c, self.s, cfg, str(gid), remove=True)
             save(c, self.s, cfg)
 
-    def items(self, gid="", kind="", query="", offset=0, limit=40):
+    def items(self, gid="", kind="", query="", offset=0, limit=40, sort="recent", category=""):
+        require(sort in ("recent", "score_desc", "score_asc"))
         require(kind in KINDS or not kind)
         require(0 <= offset <= 10000000 and 1 <= limit <= 80)
         cfg = self.db.get_state("relay", self.key, {})
@@ -103,10 +104,18 @@ class RelayStore:
             require(gid in sources, "未登记的来源。", 403)
         if not sources:
             return {"items": [], "total": 0}
-        rows, total = self.cache.list(
-            gid or None, query=text(query, 80), kind=kind, offset=offset, limit=limit
+        rows, total, reviewed = self.cache.review_items(
+            [gid] if gid else sources,
+            query=text(query, 80),
+            kind=kind,
+            offset=offset,
+            limit=limit,
+            sort=sort,
+            category=text(category, 12),
         )
-        return dict(items=[r for r in rows if r["gid"] in sources], total=total)
+        if not total:
+            return {"items": [], "total": 0}
+        return dict(items=rows, total=total, reviewed=reviewed)
 
     def image(self, gid, key):
         require(self.configured(gid), "来源已移除。", 403)

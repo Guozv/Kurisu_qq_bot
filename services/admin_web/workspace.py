@@ -48,8 +48,18 @@ def install(app, settings, db, authenticated):
         return call(relay.view)
 
     @app.get("/api/workspace/relay/items", dependencies=[Depends(authenticated)])
-    def relay_library(gid: str = "", kind: str = "", query: str = "", offset: int = 0, limit: int = 40):
-        return call(relay.items, gid, kind, query, offset, limit)
+    def relay_library(
+        gid: str = "",
+        kind: str = "",
+        query: str = "",
+        offset: int = 0,
+        limit: int = 40,
+        sort: str = "recent",
+        category: str = "",
+    ):
+        result = call(relay.items, gid, kind, query, offset, limit, sort, category)
+        result.setdefault("reviewed", 0)
+        return result
 
     @app.get("/api/workspace/relay/image/{gid}/{key}", dependencies=[Depends(authenticated)])
     def relay_image(gid: str, key: str):

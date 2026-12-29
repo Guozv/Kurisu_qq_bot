@@ -122,6 +122,7 @@ class RelayRuntime(RelayStore):
                 ).fetchone()[0]
             )
         self.cursor = 0
+        self.review_cursor = self.review_after = 0
         self._first_pick = None
 
     def _report(self, message, *, retry_at=0):
@@ -580,6 +581,118 @@ class RelayRuntime(RelayStore):
             else "暂无符合条件且已获授权的素材。"
         )
 
+    @staticmethod
+    def _review_policy(cfg, gid):
+        # A disabled OCR rule for another group cannot lower this source's protection.
+        rules = [r for r in cfg["rules"].values() if r["enabled"] and gid in r["sources"]]
+        return not rules or any(r.get("image_ocr", True) is not False for r in rules)
+
+    async def _review_library(self, cfg):
+        """One low-priority batch, independent of relay decisions and delivery."""
+        now = self.clock()
+        if now < self.review_after or cfg["blind"].get("running") or cfg["blind"].get("model") != "qwen":
+            return
+        sources = [gid for gid, src in cfg["sources"].items() if src["enabled"] and src["models"]]
+        for offset in range(len(sources)):
+            position = (self.review_cursor + offset) % len(sources)
+            gid = sources[position]
+            src = cfg["sources"][gid]
+            rev = src["rev"]
+            ocr = self._review_policy(cfg, gid)
+            if not self.source(gid):
+                continue
+            if src["images"] and not self.ai.vision_ready and now >= self.next_probe:
+                await self._probe()
+            images = src["images"] and self.ai.vision_ready
+            rows = await asyncio.to_thread(
+                self.cache.pending_reviews,
+                gid,
+                images=images,
+                before=now - 5,
+                retry_before=now - 600,
+                limit=4,
+            )
+            if not rows:
+                continue
+            self.review_cursor = position + 1
+
+            await self._review_batch(gid, rev, ocr, images, rows)
+            return
+
+    async def _review_batch(self, gid, rev, ocr, images, rows):
+        def policy(items):
+            with closing(self.db.connect()) as c:
+                current = config(c, self.s)
+                if (
+                    current["blind"].get("running")
+                    or current["blind"].get("model") != "qwen"
+                    or not active(c, self.s, current, gid, rev=rev)
+                    or self._review_policy(current, gid) != ocr
+                ):
+                    return False
+                source = current["sources"][gid]
+                return source["models"] and all(
+                    (not _image(row) or (images and source["images"] and self.ai.vision_ready))
+                    and available(c, self.s, gid, row["uid"])
+                    for row in items
+                )
+
+        def unavailable(row, reason):
+            self.cache.save_review(
+                row,
+                dict(
+                    status="unavailable",
+                    at=self.clock(),
+                    views=0,
+                    score=None,
+                    category="未评分",
+                    reason=reason,
+                ),
+                lambda: policy([]),
+            )
+
+        batch = []
+        for row in rows:
+            if not policy([row]):
+                unavailable(row, "成员或来源限制")
+            elif eligible(row):
+                batch.append(row)
+            else:
+                unavailable(row, "素材不完整")
+        if not batch:
+            return
+
+        def allowed():
+            return policy(batch) and all(self.cache.get(r["id"]) == r for r in batch)
+
+        if not allowed():
+            return
+        try:
+            scores, rejected = await self.ai.review(batch, allowed, image_ocr=ocr)
+        except RelayAIError as exc:
+            if exc.deferred:
+                self.review_after = max(self.clock() + 5, exc.retry_at)
+            elif allowed():
+                # A malformed multi-item answer cannot block the rest of the queue.
+                for row in batch:
+                    unavailable(row, "模型暂不可用")
+            return
+        if not allowed():
+            return
+        for row in batch:
+            key = row["id"]
+            if key in scores:
+                self.cache.save_review(row, scores[key], lambda row=row: policy([row]))
+            elif key in rejected:
+                unavailable(
+                    row,
+                    {
+                        "privacy": "本地隐私检查",
+                        "input_limit": "超出输入预算",
+                        "media": "图片无法读取",
+                    }.get(rejected[key], "本地检查未通过"),
+                )
+
     async def tick(self):
         now = self.clock()
         with closing(self.db.connect()) as c:
@@ -653,6 +766,13 @@ class RelayRuntime(RelayStore):
                 else:
                     self.blocked_until = self.clock() + 60
                 return
+
+        try:
+            await self._review_library(cfg)
+        except Exception as exc:
+            # Review failures must never pause the elected live relay or a blind comparison.
+            logger.warning("Library review deferred (%s)", type(exc).__name__)
+            self.review_after = self.clock() + 30
 
     def cleanup(self):
         now = self.clock()

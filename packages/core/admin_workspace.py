@@ -1083,9 +1083,9 @@ async def execute(app, action, params, operation_id):
         raise ProfileError(BRIDGE_BLOCKED, 409)
     elif action == "ui.web.enabled":
         if app.web.set_enabled(params["enabled"]) is False:
-            raise ProfileError("专用线路启用期间不可打开网页聊天通道。", 409)
+            raise ProfileError("专用线路启用期间不可打开网页桥接。", 409)
         store.cached("web", {**(store.cache("web")["items"] or {}), "enabled": app.web.enabled})
-        return {"message": "主人私聊通道已更新。", "data": {"enabled": app.web.enabled}}
+        return {"message": "网页桥接设置已更新。主人私聊仍由个人助手处理。", "data": {"enabled": app.web.enabled}}
     elif action in {"ui.web.new", "ui.web.bind", "ui.web.status"}:
         result = (
             await app.web.new()
@@ -1108,7 +1108,7 @@ async def execute(app, action, params, operation_id):
             },
         }
         if result.get("status") not in expected[action]:
-            raise ProfileError("网页会话操作未完成，请刷新通道状态后重试。", 409)
+            raise ProfileError("网页会话操作未完成，请刷新桥接状态后重试。", 409)
         store.cached(
             "web",
             {

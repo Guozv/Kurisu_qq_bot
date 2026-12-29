@@ -16,7 +16,7 @@ window.KurisuOwnerTools=(()=>{
       if(info.execution)switches.append(U.toggle('GPT 规划与多步执行',info.execution.enabled,async enabled=>{
         await api('/execution',{enabled,revision:info.execution.revision});
         await refresh();
-      },'仅影响主人私聊。关闭后恢复原有问答路径，正在执行的新版操作将停止。'));
+      },'关闭后，个人助手会停止私聊问答、看图和多步委托。重新开启即可恢复问答。群聊不受影响。'));
       for(const tool of info.tools) {
         const active=tool.enabled&&!tool.available?' · 依赖功能已停用':'';
         const control=U.toggle(tool.label,tool.enabled,async value=>{

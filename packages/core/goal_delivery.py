@@ -55,6 +55,27 @@ def _later(c, s, ref, now):
     return wake if wake > now else 0
 
 
+def unsent_contests(c, goal):
+    """Replace a queued first alert only if dispatch has never been attempted.
+
+    An obsolete version is rejected by _valid. Never replay an attempted,
+    uncertain or delivered alert when a later scan changes only its details.
+    """
+    return [
+        row[0]
+        for row in c.execute(
+            """SELECT e.id FROM agent_events e
+            JOIN agent_goal_notices n ON n.goal=e.goal AND n.goal_version=e.goal_version AND n.event=e.id
+            JOIN outbox o ON o.dedupe_key='personal:'||n.token||':brief'
+            WHERE e.goal=? AND e.goal_version=? AND n.epoch=? AND e.kind='赛事' AND e.status='verified'
+            AND n.version<e.version AND o.status='pending' AND o.attempts=0
+            AND NOT EXISTS(SELECT 1 FROM agent_goal_notices newer
+              WHERE newer.event=e.id AND newer.version>n.version)""",
+            (goal["id"], goal["version"], goal["epoch"]),
+        )
+    ]
+
+
 def enqueue(c, app, g, notices, now):
     s = app.settings
     if not notices or not goal_store.current(c, s, g, now):
@@ -120,7 +141,12 @@ def _valid(c, s, pkg, now):
     goal = c.execute("SELECT * FROM agent_goals WHERE id=?", (ref["goal"],)).fetchone()
     if not goal or ref["event"] in goal_store.blocked_events(c, s, goal_store.decode(goal)):
         return None
-    if not _event(c, ref):
+    event = _event(c, ref)
+    if not event:
+        return None
+    if event["kind"] == "赛事" and (
+        event["status"] != "verified" or not event["proof"] or 0 < event["due"] <= now
+    ):
         return None
     if (
         ref["draft"]

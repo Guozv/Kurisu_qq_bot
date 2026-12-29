@@ -107,7 +107,7 @@ def guide(router, req, argument):
         else:
             lines.extend(
                 [
-                    "聊天：私聊主人直接发消息；群聊请 @机器人或回复它的消息。",
+                    "主人可私聊个人助手，群聊请 @机器人或回复它的消息。",
                     "已允许群内，#help、-help、#gpt、#龙语、#gptlang、#steam、#bili、#pixiv、#pid、#表情、#sticker、#搜图、#imagesearch、#读链接、#read、#cs、#hltv 可直接发送；其他命令请 @机器人。",
                 ]
             )
@@ -130,11 +130,11 @@ def guide(router, req, argument):
     if req.kind == "private" and not owner and topic != "hustrun":
         return "当前私聊仅开放校园跑指南，请发送 -help 校园跑。"
     if topic == "chat":
-        reset = "#web new 开始新对话" if private_owner and router.web.enabled else "#reset 清空当前会话记忆"
+        reset = "#web new 开始新对话" if private_owner and router.web_private else "#reset 清空当前会话记忆"
         if req.kind == "group":
             reset = "#memory reset me 仅清空自己的本群记忆。主人或本群获授权者可用 #reset 发起整群重置，需要再次确认"
         return (
-            "聊天使用指南\n私聊主人可直接发送文字，群里请 @机器人或回复它的消息。\n"
+            "聊天使用指南\n主人可直接私聊个人助手，群里请 @机器人或回复它的消息。\n"
             "各群和私聊分别保存上下文；图片可以直接发送、引用原消息，或继续询问本会话历史图片。\n"
             f"{reset}。\n时效问题可直接提问，需要来源时请说明。"
             "\n#gpt 你的问题 — 单次使用 GPT 回复（群内可直接发送，不改默认）。"
@@ -178,7 +178,7 @@ def guide(router, req, argument):
         example = (datetime.now(ZoneInfo(router.settings.timezone)) + timedelta(days=1)).strftime("%Y-%m-%d")
         return prefix + (
             "私人DDL指南\n"
-            "自然对话（推荐）：在私聊（API 模式）直接告诉红莉栖，例如「明天晚上八点提醒我交报告」「我还有哪些 DDL」「把报告改到周日十点」，她会调用提醒工具自动保存或修改。\n"
+            "自然对话（推荐）：在私聊中直接告诉个人助手，例如「明天晚上八点提醒我交报告」「我还有哪些 DDL」「把报告改到周日十点」，她会调用提醒工具自动保存或修改。\n"
             "手动命令：#ddl add 日期 时间 | 任务名 | 提前分钟\n"
             f"例如 #ddl add {example} 20:00 | 交报告 | 1440,60,0\n"
             "草稿模式：#ddl 下周五晚上八点交报告，提前一天提醒；核对日期后按提示确认。\n"

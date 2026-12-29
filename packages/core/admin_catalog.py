@@ -37,7 +37,7 @@ for cmd,label in (("status","模型与授权状态"),("models","可用 GPT 模�
     add("gpt."+cmd.replace(" ","."),"聊天与模型",label,"#gpt "+cmd,effect="仅查询")
 add("gpt.model","聊天与模型","选择 GPT 模型","#gpt model {model}",[field("model","模型名称")])
 add("gpt.default","聊天与模型","全局默认后端","#gpt default {backend}",[field("backend","后端","select",["deepseek","gpt"])])
-add("gpt.private","聊天与模型","主人私聊后端","#gpt private {backend}",[BACKEND])
+add("gpt.private","聊天与模型","主人私聊的个人助手模型","#gpt private {backend}",[BACKEND])
 add("gpt.group","聊天与模型","群聊天后端","#gpt group {group} {backend}",[GROUP,BACKEND])
 add("autoreply.status","聊天与模型","自动接话状态","#自动回复 状态",effect="仅查询")
 add("profiles.status","聊天与模型","画像功能状态","#画像 状态",effect="仅查询")
@@ -49,8 +49,9 @@ for cmd,label,extra in (("开启","开启群自动接话",[]),("关闭","关闭�
                         ("间隔","接话判断间隔",[field("value","间隔秒数","integer")]),
                         ("频率","接话积极度",[field("value","频率","select",["低","标准","高"])])):
     add("autoreply."+cmd,"聊天与模型",label,"#自动回复 "+cmd+" {group}"+(" {value}" if extra else ""),[GROUP,*extra])
-for cmd,label in (("status","网页会话状态"),("on","私聊使用网页通道"),("off","私聊使用 API 通道"),("new","新建网页会话")):
-    add("web."+cmd,"聊天与模型",label,"#web "+cmd,danger=cmd=="new",effect="仅查询" if cmd=="status" else "切换会话配置")
+for cmd,label in (("status","网页会话状态"),("on","启用网页桥接"),("off","关闭网页桥接"),("new","新建网页会话")):
+    effect = {"status": "仅查询", "new": "新建独立网页会话"}.get(cmd, "仅改变网页桥接开关，私聊仍由个人助手处理")
+    add("web."+cmd,"聊天与模型",label,"#web "+cmd,danger=cmd=="new",effect=effect)
 add("web.bind","聊天与模型","绑定网页会话","#web bind {url}",[field("url","ChatGPT 会话链接","url")])
 add("web.result","聊天与模型","查询网页请求结果","#web result {request}",[field("request","请求编号")],effect="仅查询")
 for cmd,label in (("状态","Tibo 监控状态"),("最近","最近公告"),("检查","立即检查公告"),("补发今天","补发今天公告")):

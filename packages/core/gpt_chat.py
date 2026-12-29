@@ -416,6 +416,11 @@ async def run_gpt_chat(
         if scope.kind == "private"
         else group_system_prompt(chat.settings, image_turn=group_images)
     )
+    if personal:
+        from .goal_intent import prompt as agent_prompt
+        system_prompt += agent_prompt(chat,scope,user_id)
+        if tier.route == "ordinary":
+            tier.route = "agent"
     if not auto_reply:
         system_prompt += "\n认真提问先给明确结论，再按问题需要说明依据、条件和限制；复杂问题不要为了凑短句而省略关键步骤。不确定时核实或明确说明，不用段子代替答案。"
     request_messages = [{"role": "system", "content": system_prompt}]

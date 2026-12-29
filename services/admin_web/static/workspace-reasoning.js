@@ -4,13 +4,14 @@ window.KurisuReasoning = (() => {
   const levels = [['low','Low'],['medium','Medium'],['high','High'],['xhigh','XHigh'],['max','Max']];
   const modes = [['smart','智能分级'],['original','原有模式'],['fixed','固定档位']];
   const labels = {question:'求问', casual:'闲聊', operation:'操作'};
-  const routes = {local:'本地操作',ordinary:'普通档回答',tool:'模型申请升档',explicit:'明确分析',image:'图片分析',
+  const routes = {agent:'个人助手',local:'本地操作',ordinary:'普通档回答',tool:'模型申请升档',explicit:'明确分析',image:'图片分析',
     followup:'延续追问',fixed:'固定档位',original:'原有模式'};
   const rate = (x,n) => n ? (100*x/n).toFixed(1)+'%' : '暂无样本';
 
   function settings(config, custom, group, audience, save) {
     const card = U.card('GPT 推理策略', (audience==='default' ? '设置全局默认值。' : custom ? '已单独设置。' : '当前跟随全局默认值。')+
-      '只影响 GPT 聊天。明确分析可直接使用求问档，其他消息由模型决定是否升档。');
+      (audience==='private' ? '各档位均由个人助手处理私聊。智能分级下，短问和闲聊从闲聊档开始，明确分析和看图排错可直接使用求问档。' :
+        '只影响 GPT 聊天。明确分析可直接使用求问档，其他消息由模型决定是否升档。'));
     const form = U.node('div',undefined,'workspace-form');
     const mode = U.select(form,'推理模式','mode',modes,config.mode);
     const fields = {};

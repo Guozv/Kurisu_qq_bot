@@ -269,6 +269,7 @@ class _Pages:
             self.rows[page.url] = row
             self.visited.add(page.url)
             if page.truncated:
+                row["truncated"] = True
                 self.partial.add(page.url)
             for name, address in page.links:
                 if urlsplit(address)[:2] != urlsplit(page.url)[:2]:

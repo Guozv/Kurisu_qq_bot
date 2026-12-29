@@ -2,7 +2,7 @@ from apps.qqbot.registry import PluginSpec
 
 
 HELP = ("ChatGPT 网页桥接：\n#web status — 检查登录和当前对话\n"
-        "#web on — 私聊使用 ChatGPT 网页\n#web off — 私聊切回模型 API\n"
+        "#web on | off — 开启或关闭网页桥接，主人私聊由个人助手处理\n"
         "#web new — 新建对话，保留原对话\n#web bind https://chatgpt.com/c/… — 绑定已有对话\n"
         "#web result 请求编号 — 查询未取回的回复")
 
@@ -21,9 +21,13 @@ async def handle(ctx, command, argument):
         if client.set_enabled(True) is False:
             from packages.core.webchat import BRIDGE_BLOCKED
             return BRIDGE_BLOCKED
+        if ctx.router.agent_private:
+            return "网页桥接已开启。主人私聊仍由个人助手处理。发送 #web status 可检查网页登录。"
         return "私聊已切换到 ChatGPT 网页。请用 #web status 检查登录，再用 #web new 或 #web bind 选择对话。"
     if action == "off" and not value:
         client.set_enabled(False)
+        if ctx.router.agent_private:
+            return "网页桥接已关闭。主人私聊仍由个人助手处理。"
         return "网页桥接已关闭，私聊已切回模型 API。"
     if action == "status" and not value:
         result = await client.status()
@@ -44,6 +48,6 @@ async def handle(ctx, command, argument):
     return HELP
 
 
-PLUGIN = PluginSpec("web", "ChatGPT 网页私聊", {"web": "选择网页对话、登录检查及私聊切换"}, handle,
+PLUGIN = PluginSpec("web", "ChatGPT 网页桥接", {"web": "选择网页对话、登录检查及桥接开关"}, handle,
                     owner_only=True, private_only=True,
                     config_keys=("CHATGPT_WEB_ENABLED", "CHATGPT_WEB_URL", "CHATGPT_WEB_TOKEN"))

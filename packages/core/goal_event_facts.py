@@ -162,7 +162,6 @@ def extract(s, goal, item, now):
     body = item.get("text")
     if not isinstance(body, str):
         return
-    body = " ".join(unicodedata.normalize("NFKC", body[:60000]).split())
     at = item.get("at")
     at = at if type(at) in {int, float} and 0 < at < 4_102_444_800 else 0
     if not at and isinstance(item.get("date"), str):
@@ -183,6 +182,14 @@ def extract(s, goal, item, now):
         origin=origin,
     )
     objective = spec.get("objective", "")
+    if kind in {"search", "web"}:
+        from . import goal_contests
+
+        if goal_contests.accepts(objective):
+            if not item.get("truncated"):
+                yield from goal_contests.extract(s, objective, evidence, body, now)
+            return
+    body = " ".join(unicodedata.normalize("NFKC", body[:60000]).split())
     interests = set(_TOPIC.findall(objective))
     if item.get("attachment_only"):
         yield dict(

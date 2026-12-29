@@ -4,6 +4,7 @@ import time
 import asyncio
 from urllib.parse import urlsplit
 import json
+import logging
 from dataclasses import dataclass, field, replace
 
 from packages.core.chat import ChatService, ConversationScope, PreparedTurn
@@ -64,6 +65,10 @@ from apps.qqbot.plugins.linkreader import reply as read_webpage
 from packages.core.hustrun import HustStore
 
 
+log = logging.getLogger(__name__)
+AGENT_UNAVAILABLE = "个人助手暂时不可用，请稍后再试。"
+
+
 @dataclass
 class Request:
     bot_id: int
@@ -91,6 +96,7 @@ class Request:
     document_files: tuple[dict,...] = field(default=(),repr=False)
     retry_notice: bool = field(default=False, init=False, repr=False)
     explicit_at: bool = False
+    agent_turn: bool = field(default=False, init=False, repr=False)
     goal_checked: bool = field(default=False, init=False, repr=False)
     management_checked: bool = field(default=False, init=False, repr=False)
     management_receipt: str = field(default="", init=False, repr=False)
@@ -159,7 +165,10 @@ class Router:
         self.plugins = load_plugins()
         self.request_locks = {}
         self.reply_tasks = ReplyTasks(self)
-        self.personal = None
+        # Standalone routers can be embedded without the QQ agent runtime.
+        # Once started, losing the coordinator must never reopen browser chat.
+        self.personal_required = False
+        self._personal = None
         db.execute_script(reasoning_turn.SCHEMA)
         self.turns = self.chat.group_turns = GroupTurns(self.chat)
         self.message_images = MessageImageResolver(settings)
@@ -176,6 +185,24 @@ class Router:
         self.profile_learner.hybrid = self.hybrid
         self.stickers.auto.hybrid = self.hybrid
         self.stickers.interactions = self.chat.interactions
+
+    @property
+    def personal(self):
+        return self._personal
+
+    @personal.setter
+    def personal(self, agent):
+        self._personal = self.chat.personal = agent
+        if agent is not None and hasattr(agent, "answer"):
+            self.personal_required = True
+
+    @property
+    def agent_private(self):
+        return self.personal_required or self.personal is not None
+
+    @property
+    def web_private(self):
+        return not self.agent_private and self.web.enabled
 
     @property
     def groups(self):
@@ -236,7 +263,7 @@ class Router:
         command, _ = split_command(req.text)
         help_requested = parse_help(req.text) is not None
         if req.kind == "private":
-            return owner or command in {"hustrun", "校园跑"} or help_requested
+            return req.target_id == req.user_id and (owner or command in {"hustrun", "校园跑"} or help_requested)
         explicit_command = help_requested or command in {
             "steam", "bili", "pixiv", "pid", "sticker", "表情", "imagesearch", "搜图",
             "read", "读链接", "cs", "hltv", "gpt", "龙语", "gptlang",
@@ -325,7 +352,7 @@ class Router:
         backends = getattr(self.chat, "backends", None)
         resolved = backends.resolve(ConversationScope(req.bot_id, req.kind, req.target_id)) if backends else "deepseek"
         if oneshot or resolved == "gpt":
-            if req.kind == "private" and self.web.enabled and not oneshot:
+            if req.kind == "private" and self.web_private and not oneshot:
                 return 0
             if self.settings.websearch_auto or self.settings.cs_enabled or self.settings.linkreader_enabled:
                 return (
@@ -339,14 +366,14 @@ class Router:
             return 0
         if req.kind == "group" and self.settings.group_chat_thinking == "enabled":
             return self.settings.group_research_seconds
-        if req.kind == "private" and self.settings.private_chat_thinking == "enabled" and not self.web.enabled:
+        if req.kind == "private" and self.settings.private_chat_thinking == "enabled" and not self.web_private:
             return self.settings.private_research_seconds
         return 0
 
     def _direct_gpt(self, req):
         oneshot, _ = parse_gpt_oneshot(req.text, has_media=bool(req.attachments or req.reply_message_id or req.forward_ids))
         selected = self.chat.backends.resolve(ConversationScope(req.bot_id, req.kind, req.target_id))
-        return (oneshot or selected == "gpt") and not (req.kind == "private" and self.web.enabled and not oneshot)
+        return (oneshot or selected == "gpt") and not (req.kind == "private" and self.web_private and not oneshot)
 
     def _turn_timeout(self, req, *, automatic=False):
         if not automatic and self._direct_gpt(req):
@@ -590,12 +617,13 @@ class Router:
         if grant := getattr(req, "_site_grant", None):
             from packages.core.site_reader import valid
             return valid(self.settings, self.db, grant)
-        return req.kind != "private" or not self.personal or req.personal is None or self.personal.valid(req)
+        return req.kind != "private" or req.personal is None or bool(self.personal and self.personal.valid(req))
 
     async def handle(self, req: Request, *, send=None):
         received = time.monotonic()
         req.personal = None
         req.retry_notice = False
+        req.agent_turn = False
         req.goal_checked = False
         req.management_checked = False
         req.management_receipt = ""
@@ -643,7 +671,7 @@ class Router:
         api_turn = (parse_help(text) is None
                     and command not in {"status", "状态", "feature", "group", "reset", "清空记忆", "memory"}
                     and (gpt_oneshot or not any(command in plugin.commands for plugin in self.plugins)))
-        timed = api_turn and (gpt_oneshot or not (req.kind == "private" and self.web.enabled))
+        timed = api_turn and (gpt_oneshot or not (req.kind == "private" and self.web_private))
         seconds = self._turn_timeout(req) if timed else None
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
@@ -702,7 +730,7 @@ class Router:
                             needed = turn.confirmed if direct_gpt and turn.config["mode"] == "smart" else None
                             progress = asyncio.create_task(self.reply_tasks.progress(req, scope, send, started, needed=needed))
                         async with asyncio.timeout(budget):
-                            answer = await self._handle_authorized(req, **kwargs)
+                            answer = await self._dispatch(req, **kwargs)
                 except TimeoutError:
                     answer = "这次没能在时限内完成，请稍后再试。"
                     if (
@@ -723,7 +751,7 @@ class Router:
                         await asyncio.gather(progress, return_exceptions=True)
                     observe("turn", time.monotonic() - started)
             else:
-                answer = await self._handle_authorized(req, **kwargs)
+                answer = await self._dispatch(req, **kwargs)
             if not self._personal_current(req):
                 return None
             if not send:
@@ -761,10 +789,26 @@ class Router:
         finally:
             lock.release()
 
+    async def _dispatch(self, req, **kwargs):
+        try:
+            return await self._handle_authorized(req, **kwargs)
+        except (TimeoutError, BudgetExceeded, Revoked):
+            raise
+        except Exception as exc:
+            if not (self.agent_private and req.kind == "private" and req.user_id == self.settings.owner_qq):
+                raise
+            # Do not log private text or ask another backend to repeat a failed action.
+            log.warning("Personal agent unavailable (%s)", type(exc).__name__)
+            req.personal = None
+            req.agent_turn = False
+            req.sticker_context = {}
+            return AGENT_UNAVAILABLE
+
     async def _handle_authorized(self, req, *, defer_commit=False):
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
-        if owner and req.kind == "private" and getattr(self.personal, "goals", None) and not self.web.enabled:
+        private_owner = owner and req.kind == "private"
+        if private_owner and getattr(self.personal, "goals", None):
             from packages.core import goal_dialogue
             req.goal_checked = True
             proposal = await goal_dialogue.handle(self.personal, req)
@@ -776,8 +820,13 @@ class Router:
             managed = await bot_management.handle(self, req)
             if managed is not None:
                 return managed
-        if owner and req.kind=="private" and (req.document_files or getattr(self.personal,"memory",None)):
-            if getattr(self.personal, "memory", None) and not self.web.enabled and not split_command(text)[0]:
+        if private_owner and self.agent_private and not split_command(text)[0] and parse_help(text) is None:
+            if self.personal is None:
+                return AGENT_UNAVAILABLE
+            if getattr(self.personal, "answer_disabled", None) and (reason := self.personal.answer_disabled()):
+                return reason
+        if private_owner and (req.document_files or getattr(self.personal,"memory",None)):
+            if getattr(self.personal, "memory", None) and not split_command(text)[0]:
                 from packages.core import workflow_dialogue, patrol_dialogue
                 if len(text) > 6000:
                     return "消息过长，请控制在 6,000 字符以内。"
@@ -794,7 +843,7 @@ class Router:
             if getattr(self.personal, "memory", None):
                 from packages.core import file_context
                 file_context.begin(self.personal, req)
-            if getattr(self.personal,"memory",None) and not self.web.enabled:
+            if getattr(self.personal, "memory", None):
                 from packages.core.workflow_private import route as private_workflow
                 if response:=private_workflow(self.personal, req):
                     return response
@@ -812,10 +861,9 @@ class Router:
         ctx = Context(self, req, defer_commit=defer_commit)
         command, argument = split_command(text)
         command = {"帮助": "help", "状态": "status", "清空记忆": "reset"}.get(command, command)
-        private_owner = owner and req.kind == "private"
         has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
         gpt_oneshot, _ = parse_gpt_oneshot(text, has_media=has_media)
-        web_private = private_owner and self.web.enabled and not gpt_oneshot
+        web_private = private_owner and self.web_private and not gpt_oneshot
         help_topic = parse_help(text)
         if help_topic is not None:
             return usage_guide(self, req, help_topic)
@@ -887,14 +935,35 @@ class Router:
                 return "参数不正确，请查看 #help。"
             except LLMUnavailable as exc:
                 return str(exc)
-        if (self.personal and private_owner and req.target_id == req.user_id and not web_private
-                and not command and self.db.get_state("features", "chat", self.settings.chat_enabled)):
-            answer = await self.personal.handle(req)
-            if answer is not None:
-                return answer
+        if private_owner and self.agent_private:
+            return await self._agent_answer(req, text=text, defer_commit=defer_commit)
         return await self._chat_turn(req, text=text, defer_commit=defer_commit)
 
-    async def _chat_turn(
+    async def _agent_answer(self, req, *, text, defer_commit=False, forced_backend=None):
+        app = self.personal
+        if app is None:
+            return AGENT_UNAVAILABLE
+        if not self.personal_required and not hasattr(app, "answer"):
+            # Embedders may supply a context-only adapter without running QQ.
+            result = await app.handle(req)
+            if result is not None:
+                return result
+            if req.personal is None or not app.valid(req):
+                return AGENT_UNAVAILABLE
+            return await self._model_turn(req, text=text, defer_commit=defer_commit, forced_backend=forced_backend)
+        result = await app.answer(req, text=text, defer_commit=defer_commit, forced_backend=forced_backend)
+        if result is None and self._personal_current(req):
+            req.agent_turn = False
+            req.personal = None
+            return AGENT_UNAVAILABLE
+        return result
+
+    async def _chat_turn(self, req, **kwargs):
+        if req.kind == "private" and self.agent_private:
+            return await self._agent_answer(req, **kwargs)
+        return await self._model_turn(req, **kwargs)
+
+    async def _model_turn(
         self,
         req,
         *,
@@ -908,7 +977,7 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         private_owner = owner and req.kind == "private"
-        web_private = private_owner and self.web.enabled and not forced_backend
+        web_private = private_owner and self.web_private and not forced_backend
         gpt_turn = not web_private and (forced_backend or self.chat.backends.resolve(scope)) == "gpt"
         if req.share_cards and not text.strip():
             text = "看看这条分享卡片。"
@@ -1154,7 +1223,7 @@ class Router:
         enabled = self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
         text_quote = req.reply_message_id is not None and not (
             req.attachments or req.forward_ids or req.has_nonchat_segments)
-        web_private = req.kind == "private" and self.web.enabled and not allow_api
+        web_private = req.kind == "private" and self.web_private and not allow_api
         map_reply = req.kind == "group" and match_map_question(req.text, (req.quoted_text,))
         if (not req.attachments and not (enabled and self.settings.vision_enabled)
                 and (req.has_quoted_share_card or req.forward_ids)):
@@ -1254,11 +1323,15 @@ class Router:
         gpt_model = _active_model(self.chat.gpt_llm, gpt_st)
         gpt_ready = bool(gpt_st.get("connected") and gpt_st.get("plan") and gpt_model)
         lines.append("聊天默认后端：" + backend_label(default_backend))
-        if self.web.enabled:
+        if self.web_private:
             lines.append("私聊通道：ChatGPT 网页")
         else:
             detail = backend_label(private_backend) + (f" / {gpt_model}" if private_backend == "gpt" and gpt_model else "")
-            lines.append(f"私聊通道：模型 API（{detail}）")
+            if self.agent_private:
+                reason = self.personal.answer_disabled() if self.personal else AGENT_UNAVAILABLE
+                lines.append(f"私聊通道：{reason or f'个人助手（{detail}）'}")
+            else:
+                lines.append(f"私聊通道：模型 API（{detail}）")
         lines.append("GPT 授权：" + (f"已连接（{gpt_model}）" if gpt_ready else "未连接"))
         overrides = self.chat.backends.group_overrides(self.groups)
         if overrides:

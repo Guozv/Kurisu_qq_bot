@@ -184,7 +184,7 @@ class ReasoningTurn:
 
     @property
     def can_upgrade(self):
-        return self.route == "ordinary" and DEPTHS.index(self.requested) < DEPTHS.index(self.config["deep"])
+        return self.route in {"ordinary", "agent"} and DEPTHS.index(self.requested) < DEPTHS.index(self.config["deep"])
 
     def upgrade(self):
         if not self.can_upgrade:

@@ -4,7 +4,7 @@
 [![Python 3.12–3.14](https://img.shields.io/badge/Python-3.12–3.14-3776ab)](pyproject.toml)
 [![Docker Compose](https://img.shields.io/badge/Docker-Compose-2463eb)](compose.yaml)
 
-基于 NoneBot2 和 NeroNet 的自托管 QQ 助手。用它在群里读链接、聊比赛、订阅资讯，在私聊里收邮件和截止日期提醒。网页管理台按群展示开关、成员画像和订阅，日常管理可以直接点按钮。
+基于 NoneBot2 和 NeroNet 的自托管 QQ 助手。用它在群里读链接、聊比赛、订阅资讯，在主人私聊里向个人助手提问、闲聊、发图或委托长期跟进。网页管理台按群展示开关、成员画像和订阅，日常管理可以直接点按钮。
 
 [快速开始](#快速开始) · [个人助手](docs/personal-agent.md) · [命令速查](docs/commands.md) · [网页管理](docs/operations.md#网页管理与扫码恢复) · [升级与回滚](docs/operations.md#升级与回滚) · [安全反馈](SECURITY.md)
 
@@ -100,6 +100,7 @@ docker compose ps
 | --- | --- |
 | 私聊机器人，发送 `#help` | 收到可用命令列表 |
 | 私聊机器人，发送 `#status` | 看到服务与通知状态 |
+| 用主人账号直接问「你能帮我做什么？」 | 配好模型后，[个人助手](docs/personal-agent.md)直接回答，无需先发命令 |
 | 先让机器人加入测试群，再私聊发送 `#group allow 123456`（把 `123456` 换成实际群号），最后在群里 @机器人并提问 | 配好模型后，机器人在该群回复 |
 
 没有收到回复时，先核对登录的 QQ 号与 `BOT_QQ`、`OWNER_QQ` 是否对应。只有群聊没有回复时，再检查群授权和模型配置。需要排查日志时，运行 `docker compose logs --tail=80 qqbot`。分享日志前请去掉令牌、二维码和个人信息。

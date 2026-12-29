@@ -85,9 +85,11 @@ class QuestionRetry:
         a = self.app
         r, s = a.router, a.settings
         if (
-            not a.valid(req)
+            r.personal is not a
+            or getattr(r.chat, "personal", None) is not a
+            or not req.agent_turn
+            or not a.valid(req)
             or not r._permitted(req)
-            or r.web.enabled
             or r.chat.backends.resolve(scope) != "gpt"
             or not a.db.get_state("features", "chat", s.chat_enabled)
             or not a.db.get_state("features", "gpt", s.chatgpt_chat_enabled)

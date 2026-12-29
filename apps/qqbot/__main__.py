@@ -9,7 +9,7 @@ from nonebot.message import event_preprocessor
 from nonebot.exception import IgnoredException
 from starlette.responses import JSONResponse
 
-from apps.qqbot.router import Request, Router
+from apps.qqbot.router import AGENT_UNAVAILABLE, Request, Router
 from apps.qqbot.document_chat import file_segments
 from apps.qqbot import personal
 from packages.core import ai_egress
@@ -261,7 +261,7 @@ def main():
             if not attempted and req is not None and is_owner(settings, event) and req.kind == "private":
                 try:
                     scope = ConversationScope(req.bot_id, req.kind, req.target_id)
-                    await send_reply(router.chat.deliveries, scope, req, "处理失败，请稍后重试。",
+                    await send_reply(router.chat.deliveries, scope, req, AGENT_UNAVAILABLE,
                                      send, lambda: router._permitted(req))
                     owner_phase(db, settings, event, "handler_failed", error_type=error)
                 except Exception as send_exc:

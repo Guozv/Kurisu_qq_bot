@@ -17,7 +17,7 @@ from packages.core.agent_schedule import cadence
 from packages.core.personal_tools import CONTROL, CURRENT, proposal
 from packages.core.personal_delivery import delivery_token, install
 from packages.core.mail_queue import MailQueue, can_process
-from packages.core import patrol_dialogue, patrol_run, agent_quality, workflow, workflow_mail, workflow_private, gpt_recovery, private_reliability
+from packages.core import agent_mode, patrol_dialogue, patrol_run, agent_quality, workflow, workflow_mail, workflow_private, gpt_recovery, private_reliability
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.profile_memory import ProfileError
 from packages.core.reasoning_policy import NS, key_for
@@ -57,7 +57,7 @@ class PersonalAgent:
     def valid(self, req):
         return (
             owner(self.settings, req)
-            and self.enabled()
+            and (not self.answer_disabled() if getattr(req, "agent_turn", False) else self.enabled())
             and self.memory.valid(req.personal)
             and self.dialogue.valid(req.personal)
         )
@@ -164,6 +164,13 @@ class PersonalAgent:
                 if project is None:
                     return "这条委托涉及多个项目。请先在私人记忆中选定项目，或从任务中心指定归属。"
                 return self.store.create(spec, epoch=self.memory.epoch(), mid=mid, project=project)
+            from packages.core import goal_intent, goal_store
+
+            if goal_intent.unresolved(text):
+                with closing(self.db.connect()) as c:
+                    if not goal_store.settings(c, self.settings)["enabled"]:
+                        return "长期目标已关闭，未启动追踪。请先在管理页开启。"
+                return goal_intent.clarify(text)
         except (ProfileError, ValueError) as e:
             return (
                 str(e)[:170]
@@ -182,8 +189,47 @@ class PersonalAgent:
             return response
         req.personal = await self.memory.prepare(req)
         self.dialogue.enrich(req)
-        CURRENT.set(req)
         return None
+
+    def answer_disabled(self):
+        if self.router.personal is not self or getattr(self.router.chat, "personal", None) is not self:
+            from apps.qqbot.router import AGENT_UNAVAILABLE
+            return AGENT_UNAVAILABLE
+        if not self.enabled():
+            return "个人助手已关闭，请先在管理页开启。"
+        if not self.db.get_state("features", "chat", self.settings.chat_enabled):
+            return "聊天功能已关闭。发送 #feature chat on 可恢复个人助手问答。"
+        if not agent_mode.enabled(self.settings, self.db):
+            return "个人助手的 GPT 规划与多步执行已关闭，请先在「工具与权限」中开启。"
+        return None
+
+    async def answer(self, req, *, text, defer_commit=False, forced_backend=None):
+        """One owner entry point for actions, memory, media and model answers."""
+        from apps.qqbot.router import AGENT_UNAVAILABLE
+
+        if not owner(self.settings, req):
+            return None
+        if disabled := self.answer_disabled():
+            return disabled
+        if forced_backend:
+            # A one-shot model command does not grant new private actions.
+            req.personal = {}
+        else:
+            result = await self.handle(req)
+            if result is not None:
+                return result
+        req.agent_turn = True
+        if req.personal is None or not self.valid(req):
+            req.agent_turn = False
+            req.personal = None
+            return AGENT_UNAVAILABLE
+        token = CURRENT.set(None if forced_backend else req)
+        try:
+            return await self.router._model_turn(
+                req, text=text, defer_commit=defer_commit, forced_backend=forced_backend
+            )
+        finally:
+            CURRENT.reset(token)
 
     def recovery_scope(self, key):
         with closing(self.db.connect()) as c:
@@ -207,7 +253,7 @@ class PersonalAgent:
                 if req.retry_notice:
                     self.questions.acknowledge(req, result, send)
                     return result
-                self.confirm_turn(req, result, started, learn=CURRENT.get() is req)
+                self.confirm_turn(req, result, started, learn=req.agent_turn)
                 return result
         finally:
             CURRENT.reset(token)
@@ -574,11 +620,20 @@ def private_trial(settings, db):
 
 
 def start(router, tasks):
-    private_trial(router.settings, router.db)
-    if (
-        router.settings.bot_qq
-        and router.settings.owner_qq
-        and router.settings.bot_qq != router.settings.owner_qq
-    ):
-        agent = router.personal = router.chat.personal = PersonalAgent(router)
-        agent.start(tasks)
+    router.personal_required = True
+    added = []
+    try:
+        private_trial(router.settings, router.db)
+        if (
+            router.settings.bot_qq
+            and router.settings.owner_qq
+            and router.settings.bot_qq != router.settings.owner_qq
+        ):
+            agent = router.personal = PersonalAgent(router)
+            agent.start(added)
+    except Exception as exc:
+        router.personal = None
+        for task in added:
+            task.cancel()
+        log.warning("Personal agent startup failed (%s)", type(exc).__name__)
+    tasks.extend(added)

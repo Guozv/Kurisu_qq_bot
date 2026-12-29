@@ -22,6 +22,8 @@ def observations(c, s, cfg, now):
         (s.bot_qq, s.owner_qq, now - DAY, now, now),
     ):
         goal = goal_store.decode(row)
+        if "仅推送有原文证据的新赛事" in goal["spec"].get("condition", ""):
+            continue
         if not goal_store.authorized(c, s, goal, allow_expired=True):
             continue
         blocked = goal_store.blocked_events(c, s, goal)

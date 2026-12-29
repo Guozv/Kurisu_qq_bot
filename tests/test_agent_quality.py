@@ -182,6 +182,13 @@ def test_quality_browser(env, agent, width):
     mount(env)
     directory(env)
     quality.feedback(agent, q("以后报告短一点", 80))
+    env.db.execute_script(SCHEMA)
+    with env.db.transaction() as c:
+        for identifier, route in enumerate(("agent", "ordinary"), 1):
+            c.execute(
+                """INSERT INTO gpt_tier_corrections VALUES(800,900,?,?,?,0,'casual','question',?,'medium')""",
+                (private_scope(env.s), identifier, time.time(), route),
+            )
     quality.collect_week(env.s, env.db)
     errors = []
     with TestClient(env.app, base_url=ORIGIN) as api, pw.sync_playwright() as p:
@@ -215,6 +222,8 @@ def test_quality_browser(env, agent, width):
                 "async()=>{const root=document.getElementById('workspace-content');await KurisuQuality.render(root,{}, {}, KurisuUI.state.generation);}"
             )
         page.get_by_text("本周质量概览", exact=True).wait_for()
+        page.get_by_text("个人助手 · 1 次", exact=True).wait_for()
+        page.get_by_text("普通档 · 1 次", exact=True).wait_for()
         page.get_by_text("运行质量与版本对照", exact=True).wait_for()
         retry = page.get_by_role("switch", name="正文发送前等待重连")
         retry.click()
@@ -225,6 +234,13 @@ def test_quality_browser(env, agent, width):
         page.on("dialog", lambda dlg: dlg.accept())
         page.get_by_role("button", name="撤销反馈", exact=True).click()
         page.get_by_text("还没有保留的反馈。", exact=True).wait_for()
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        page.get_by_role("link", name="查看分类评测与纠错", exact=True).click()
+        page.get_by_text("个人助手 · medium").wait_for()
+        page.get_by_text("普通档回答 · medium").wait_for()
+        page.evaluate("location.hash='#global/models'")
+        page.get_by_text("启用后，主人私聊仍由个人助手处理").wait_for()
+        page.get_by_role("switch", name="启用网页桥接").wait_for()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
         assert not errors
         browser.close()

@@ -49,7 +49,7 @@ def _candidate(c, goal, fact):
     same = c.execute(sql + " AND identity=?", (*args, fact["identity"])).fetchone()
     if same:
         return dict(same)
-    if fact["kind"] in {"进展", "附件"}:
+    if fact["kind"] in {"进展", "附件", "赛事"}:
         return None
     # Incomplete forwards must identify one specific event. Distinct batches,
     # semesters or course codes always remain separate, even at the same time.
@@ -103,7 +103,7 @@ def _revise(c, event, changes, now):
     event["updated"] = now
     c.execute(
         """UPDATE agent_events SET version=:version,updated=:updated,published=:published,
-        title=:title,url=:url,start=:start,due=:due,status=:status,digest=:digest,
+        title=:title,notice=:notice,url=:url,start=:start,due=:due,status=:status,digest=:digest,
         history=:history,conflict_since=:conflict_since WHERE id=:id""",
         event,
     )
@@ -127,6 +127,9 @@ def _changes(event, fact, same_source):
     )
     if event["kind"] in {"进展", "附件"}:
         return dict(changes, title=fact["title"])
+    if event["kind"] == "赛事" and event["status"] != "conflict":
+        if same_source or (not event["due"] and fact["due"]):
+            return dict(changes, notice=fact["notice"])
     official = source["kind"] == "site" and (
         fact["change"] or (same_source and source["at"] > event["published"])
     )
@@ -173,7 +176,13 @@ def _record(c, goal, fact, now, changes):
             )
         update = {} if historical else _changes(event, fact, same_source)
         if update:
-            changes.setdefault(event["id"], event["due"])
+            # Keep the latest facts even for new-contest-only subscriptions.
+            # A disagreement in this round also invalidates a first announcement.
+            if event["kind"] == "赛事" and "仅推送有原文证据的新赛事" in goal["spec"].get("condition", ""):
+                if update["status"] != "verified":
+                    changes.pop(event["id"], None)
+            else:
+                changes.setdefault(event["id"], event["due"])
             _revise(c, event, update, now)
     else:
         event = _insert(c, goal, fact, now)
@@ -200,11 +209,13 @@ def _record(c, goal, fact, now, changes):
     )
 
 
-def _notification(c, s, goal, identifier, old_due, now):
+def notification(c, s, goal, identifier, old_due, now):
     event = dict(c.execute("SELECT * FROM agent_events WHERE id=?", (identifier,)).fetchone())
     draft, hint = goal_drafts.propose(c, s, goal, event, now)
     lines = [event["title"]]
     status = event["status"]
+    if event["kind"] == "赛事" and status != "conflict":
+        lines.append(event["notice"])
     if status == "cancelled":
         lines.append("公告已取消，已有私人 DDL 保持不变。")
     elif status == "conflict":
@@ -227,12 +238,12 @@ def _notification(c, s, goal, identifier, old_due, now):
         lines.append("邮件仅包含附件，请单独确认读取。")
     elif status == "unclear":
         lines.append("未找到明确截止时间，待核对。")
-    elif old_due and old_due != event["due"]:
+    elif old_due and event["due"] and old_due != event["due"]:
         direction = "提前" if event["due"] < old_due else "延期"
         lines.append(f"截止{direction} · {stamp(old_due)} → {stamp(event['due'])}")
     elif event["due"]:
         lines.append("截止 " + stamp(event["due"]))
-    else:
+    elif event["kind"] != "赛事":
         lines.append("发现新进展。")
     if hint:
         lines.append(hint)
@@ -256,7 +267,7 @@ def consolidate(c, s, goal, facts, now):
     # while this very round contains a superseding or contradictory source.
     for fact in sorted(facts, key=lambda f: f["evidence"]["at"]):
         _record(c, goal, fact, now, changes)
-    return [_notification(c, s, goal, key, old, now) for key, old in changes.items()]
+    return [notification(c, s, goal, key, old, now) for key, old in changes.items()]
 
 
 def deadlines(c, goal, now):
@@ -342,6 +353,7 @@ def resolve(c, s, goal, event_id, version, evidence_id, now):
             url=evidence["url"],
             status="verified",
             digest=fingerprint(evidence["start"], evidence["due"], "verified", event["title"]),
+            notice=evidence["notice"] if event["kind"] == "赛事" else event["notice"],
         ),
         now,
     )

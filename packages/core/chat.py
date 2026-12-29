@@ -612,6 +612,9 @@ class ChatService:
                                 or turn.knowledge or turn.detailed))
             if not group_view and reminder and turn.company:
                 system_prompt = KURISU_COMPANY_PROMPT
+            if scope.kind == "private" and getattr(self, "personal", None):
+                from .goal_intent import prompt as agent_prompt
+                system_prompt += agent_prompt(self,scope,user_id)
             messages = [{"role": "system", "content": system_prompt}]
             if group_view and self.profiles.feature_enabled() and self.profiles.enabled(scope.target_id):
                 messages.append({"role":"system","content":WRITE_POLICY})

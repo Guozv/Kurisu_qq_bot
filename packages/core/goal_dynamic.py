@@ -110,6 +110,7 @@ async def collect(app, source, current, ask):
             rows.append(
                 dict(
                     key=row["key"],
+                    truncated=bool(row.get("truncated")),
                     title=row["title"],
                     text=row["text"],
                     url=row["url"],

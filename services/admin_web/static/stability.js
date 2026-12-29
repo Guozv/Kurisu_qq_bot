@@ -22,7 +22,7 @@ window.KurisuStability = (() => {
     }
   }
   function notifications(card,data,reload){
-    card.append(U.row('普通聊天',describe(data.chat.counts)||'暂无记录').element);
+    card.append(U.row('私聊与群聊回复',describe(data.chat.counts)||'暂无记录').element);
     if(describe(data.chat.errors))card.append(U.node('p',describe(data.chat.errors),'muted'));
     for(const [key,values] of Object.entries(data.outbox.totals)){
       card.append(U.row(labels[key],describe(values)).element);
@@ -56,7 +56,7 @@ window.KurisuStability = (() => {
         if(!live()||!block.isConnected||seq!==request)return;
         const card=U.card(net?'GPT 分业务表现':'QQ 投递与核对',net?
           '展示各阶段的中位数 / P95。连接复用时无需重新握手。':
-          '按投递分段统计，仅可补发仍有效的持久通知。普通聊天不保存未确认的正文。');
+          '按投递分段统计，仅可补发仍有效的持久通知。未确认送达的聊天正文不会保存。');
         const bar=U.node('div',undefined,'control-actions');
         for(const h of [24,168])bar.append(U.button(h===24?'近 24 小时':'近 7 天',()=>load(h),{primary:hours===h}));
         card.append(bar);

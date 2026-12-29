@@ -7,7 +7,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 import re
 
-from . import agent_mode, goal_delivery, goal_store, patrol, patrol_dialogue, patrol_run
+from . import agent_mode, goal_delivery, goal_intent, goal_store, patrol, patrol_dialogue, patrol_run
 from . import patrol_schedule as timing
 from .agent_metrics import PREVIEW, ZONE
 from .agent_research import decode_object
@@ -70,6 +70,7 @@ def _enabled(app):
         return bool(
             route(c, s)
             and app.enabled()
+            and app.db.get_state("features", "chat", s.chat_enabled)
             and agent_mode.enabled(s, app.db)
             and goal_store.settings(c, s)["enabled"]
         )
@@ -283,7 +284,9 @@ def _summary(app, req, g):
         scope["objective"],
         "完成条件 · " + scope["condition"],
         "北京时间 " + timing.stamp(scope["starts"]) + " 至 " + timing.stamp(scope["ends"]) + "，到期停止。",
-        f"每 {scope['normal_minutes']} 分钟检查，截止前 48 小时每 {scope['fast_minutes']} 分钟检查。",
+        (f"每 {scope['normal_minutes']} 分钟检查。"
+         if scope["fast_minutes"] == scope["normal_minutes"]
+         else f"每 {scope['normal_minutes']} 分钟检查，截止前 48 小时每 {scope['fast_minutes']} 分钟检查。"),
         "仅允许以下只读来源",
         *["• " + _scope(src) for src in scope["sources"]],
     ]
@@ -359,13 +362,52 @@ async def handle(app, req):
     quote = req.reply_message_id and text in ("确认", "确认启动", "忽略")
     action = _CONTROL.fullmatch(text)
     listing = _LIST.fullmatch(text)
-    if not (quote or action or listing or _PREFIX.match(text)):
+    watch = goal_intent.wants_tracking(text)
+    capability = goal_intent.capability_question(text)
+    if not (quote or action or listing or _PREFIX.match(text) or watch or capability):
         return
     if not _enabled(app):
+        if (
+            watch
+            and not _PREFIX.match(text)
+            and not (req.reply_message_id or goal_intent.conditional(text))
+        ):
+            return None
         return None if quote else "长期目标或多步执行已关闭，未执行。"
     try:
         if quote:
             return _quoted(app, req, text)
+        if capability:
+            return "可以持续追踪、定时巡查，有符合条件的新消息时主动私聊你。告诉我追踪主题和筛选条件，我会先生成待确认计划。已安排的可发「查看长期目标」核对。"
+        if watch:
+            matched, params = goal_intent.reference(app, req)
+            if matched:
+                if not params:
+                    return goal_intent.clarify(text)
+                now = app.goals.clock()
+                schedule = re.sub(r"\s+", "", text)
+                bounds = _period(schedule, now)
+                if len(timing.INTERVAL.findall(schedule)) < 2:
+                    bounds["fast_minutes"] = bounds["normal_minutes"]
+                params.update(bounds)
+                # Repeated corrections must show the actual state, not create another watcher.
+                for goal in app.goals.overview()["goals"]:
+                    rule = goal["spec"]
+                    if (
+                        goal["state"] in {"queued", "running", "awaiting", "paused"}
+                        and rule["ends"] > now
+                        and (goal["state"] != "awaiting" or now - goal["updated"] < 86400)
+                        and rule["sources"] == params["sources"]
+                        and rule["objective"] == params["objective"]
+                        and rule["normal_minutes"] == params["normal_minutes"]
+                        and rule["fast_minutes"] == params["fast_minutes"]
+                        and not re.search(_PERIOD, text)
+                    ):
+                        return _summary(app, req, goal)
+                g = app.goals.create(params, "qq:" + str(req.message_id))
+                return _summary(app, req, g)
+            if not _PREFIX.match(text):
+                return None
         if req.reply_message_id or req.quoted_text:
             return "请单独发送目标要求，引用内容不会授予权限。"
         if action:

@@ -3,7 +3,7 @@ window.KurisuQuality=(()=>{
   const U=window.KurisuUI;
   const types={casual:'闲聊',question:'求问',operation:'操作',research:'研究'};
   const categories={depth:'深度反馈',report:'报告格式',reply:'回复偏好',quiet:'提醒方式',source:'来源反馈'};
-  const routes={explicit:'明确提问',image:'图片分析',ordinary:'普通档',followup:'继续追问',tool:'工具升档',fixed:'固定档位',original:'原有模式'};
+  const routes={agent:'个人助手',explicit:'明确提问',image:'图片分析',ordinary:'普通档',followup:'继续追问',tool:'工具升档',fixed:'固定档位',original:'原有模式'};
   const pct=v=>v==null?'—':(100*v).toFixed(1)+'%';
   const note=(box,t)=>box.append(U.node('p',t,'muted'));
 

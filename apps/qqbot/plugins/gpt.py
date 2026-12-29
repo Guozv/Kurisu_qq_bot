@@ -74,6 +74,10 @@ async def handle(ctx, command, argument):
     if oneshot:
         if not ctx.db.get_state("features", "gpt", ctx.settings.chatgpt_chat_enabled):
             return "GPT 聊天功能已关闭。"
+        if req.kind == "private" and ctx.router.agent_private:
+            return await ctx.router._agent_answer(
+                req, text=oneshot_text, forced_backend="gpt", defer_commit=ctx.defer_commit
+            )
         return await ctx.router._chat_turn(
             req, text=oneshot_text, forced_backend="gpt", defer_commit=ctx.defer_commit
         )
@@ -93,7 +97,7 @@ async def handle(ctx, command, argument):
     ready = bool(st.get("connected") and st.get("plan") and _active_model(gpt_llm, st))
     web_note = (
         "\n提示：当前 #web 网页通道已开启，私聊仍优先走网页；发送 #web off 后即可切到模型 API 通道。"
-        if ctx.web.enabled
+        if ctx.router.web_private
         else ""
     )
     auth_note = "" if ready else "\n注意：ChatGPT 尚未完成授权，请先在连接管理页登录。"
@@ -117,7 +121,7 @@ async def handle(ctx, command, argument):
             (
                 f"主人私聊：{label(private_effective)}"
                 + ("（独立覆盖）" if private_override else "（跟随默认）")
-                + (" [当前被 #web 网页通道接管]" if ctx.web.enabled else "")
+                + (" [当前被 #web 网页通道接管]" if ctx.router.web_private else "")
             ),
         ]
         if ctx.allowed_groups:

@@ -12,6 +12,8 @@ from .agent_metrics import BudgetExceeded
 from .agent_store import Stale, packed
 from .goal_event_facts import extract
 from .goal_mail import MailExpired
+from .link_reader import LinkReadUnavailable
+from .websearch import SearchUnavailable
 from .goal_reasoning import ask as _ask, plan as _plan
 from .goal_schedule import schedule
 from .goal_store import blocked_events, current, ddl_deadlines, stop
@@ -103,7 +105,7 @@ async def _read(app, g, i, previous, ask):
         facts, mark = None, _LIMIT
     except PermissionError:
         raise
-    except (ValueError, OSError, Stale):
+    except (ValueError, OSError, Stale, LinkReadUnavailable, SearchUnavailable):
         facts, mark = None, _RETRY
     with app.db.transaction() as c:
         now = _require(c, app, g)
@@ -194,7 +196,7 @@ def _commit(app, g, *, timed_out=False):
             for i in _pending(c, g, now):
                 _stage(c, g, i, None, _LIMIT)
         results = c.execute(
-            """SELECT s.idx,s.failures,t.facts,t.checkpoint FROM agent_goal_stage t
+            """SELECT s.idx,s.failures,s.checked,t.facts,t.checkpoint FROM agent_goal_stage t
             JOIN agent_goal_sources s ON s.goal=t.goal AND s.idx=t.idx
             WHERE t.goal=? AND t.run=? ORDER BY t.rowid""",
             (gid, run),
@@ -214,6 +216,24 @@ def _commit(app, g, *, timed_out=False):
         notices = goal_events.consolidate(c, app.settings, g, facts, now)
         blocked = blocked_events(c, app.settings, g)
         notices = [n for n in notices if n["event"] not in blocked]
+        # Establish each search's baseline only after a verified read. A failed
+        # source may establish its own baseline later without silencing its peers.
+        initial = set()
+        new_contests = "仅推送有原文证据的新赛事" in g["spec"]["condition"]
+        if new_contests and "首轮仅建立基线" in g["spec"]["condition"]:
+            initial = {r["idx"] for r in results if r["idx"] in successes and not r["checked"]}
+            if initial:
+                existing = {
+                    r[0]
+                    for r in c.execute(
+                        """SELECT e.id FROM agent_events e
+                    JOIN agent_event_evidence p ON p.event=e.id
+                    WHERE e.goal=? AND e.goal_version=? AND e.kind='赛事'
+                    GROUP BY e.id HAVING min(p.source IN (SELECT value FROM json_each(?)))=1""",
+                        (gid, g["version"], packed(sorted(initial))),
+                    )
+                }
+                notices = [n for n in notices if n["event"] not in existing]
         followups = goal_followups.sync(c, g, now, blocked=blocked)
         deadlines = ddl_deadlines(c, g, now)
         if blocked:
@@ -250,6 +270,8 @@ def _commit(app, g, *, timed_out=False):
                 (gid, g["version"], run, f"source:{i}", now, packed(message)),
             )
         progress = f"已核查 {len(successes)} 个来源，发现 {len(notices)} 项变化"
+        if initial:
+            progress += f"，已为 {len(initial)} 个来源建立基线"
         if followups:
             progress += "，" + followups
         c.execute(
@@ -262,7 +284,11 @@ def _commit(app, g, *, timed_out=False):
         if missing:
             progress += f"，{missing} 个来源待补查"
         login = any(reason == _LOGIN for reason, _ in errors.values())
-        if login or any(reason == _RETRY and count == 3 for reason, count in errors.values()):
+        if new_contests:
+            for event in goal_delivery.unsent_contests(c, g):
+                if event not in blocked:
+                    notices.append(goal_events.notification(c, app.settings, g, event, 0, now))
+        elif login or any(reason == _RETRY and count == 3 for reason, count in errors.values()):
             notices.append(dict(event="fault", version=run, text=_LOGIN if login else _RETRY, draft=""))
         goal_delivery.enqueue(c, app, g, notices, now)
         c.execute("DELETE FROM agent_goal_stage WHERE goal=? AND run=?", (gid, run))

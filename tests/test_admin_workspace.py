@@ -277,6 +277,18 @@ def test_subscription_names_come_from_saved_match_data(env):
     assert len(store.cs_directory()["teams"]) == 2
 
 
+async def test_bridge_toggle_preserves_owner_model_and_explains_private_routing(env):
+    store = directory(env)
+    env.router.chat.backends.set_private("gpt")
+    before = store.global_view()["backend"]
+    for enabled in (True, False):
+        result = await run(env, "ui.web.enabled", {"enabled": enabled}, f"toggle-bridge-{enabled}")
+        assert result["state"] == "done"
+        assert "网页桥接" in result["result"] and "个人助手" in result["result"]
+        assert store.global_view()["web"]["items"]["enabled"] is enabled
+        assert store.global_view()["backend"] == before
+
+
 async def test_web_requests_keep_metadata_only_and_require_owned_selection(env):
     directory(env)
     env.router.web._request = AsyncMock(return_value={"status": "completed", "reply": "synthetic-reply"})

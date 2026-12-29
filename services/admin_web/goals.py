@@ -35,6 +35,17 @@ class Control(Selection):
     confirmed_unknown: bool = False
 
 
+class Decision(Selection):
+    draft_id: GoalId
+    action: Literal["confirm", "ignore"]
+
+
+class Resolution(Selection):
+    event_id: GoalId
+    event_version: Version
+    evidence_id: GoalId
+
+
 class Toggle(Input):
     enabled: bool
     revision: int = Field(ge=0, lt=2**63)
@@ -72,16 +83,41 @@ def install_goals(app, settings, db, store, auth, base):
         if (body.id is None) != (body.version is None):
             raise HTTPException(422, "请选择当前目标版本。")
         return invoke(
-            service.create, body.spec, "goal-web:" + body.request_id, goal_id=body.id, version=body.version
+            service.create,
+            body.spec,
+            "goal-web:" + body.request_id,
+            goal_id=body.id,
+            version=body.version,
         )
 
     @app.post(root + "/control", dependencies=auth)
     def control(body: Control):
         return invoke(
-            service.control, body.id, body.version, body.action, confirmed_unknown=body.confirmed_unknown
+            service.control,
+            body.id,
+            body.version,
+            body.action,
+            confirmed_unknown=body.confirmed_unknown,
         )
 
     @app.post(root + "/toggle", dependencies=auth)
     def toggle(body: Toggle):
         invoke(service.toggle, body.enabled, body.revision)
         return {"ok": True}
+
+    @app.post(root + "/decide", dependencies=auth)
+    def decide(body: Decision):
+        return {"receipt": invoke(service.decide, body.id, body.version, body.draft_id, body.action)}
+
+    @app.post(root + "/resolve", dependencies=auth)
+    def resolve(body: Resolution):
+        return {
+            "receipt": invoke(
+                service.resolve,
+                body.id,
+                body.version,
+                body.event_id,
+                body.event_version,
+                body.evidence_id,
+            )
+        }

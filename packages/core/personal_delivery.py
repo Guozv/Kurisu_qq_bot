@@ -257,6 +257,10 @@ def lookup(c, settings, row):
             ).fetchone()
         ):
             return None
+    elif pkg["kind"] == "goal":
+        from .goal_delivery import render
+
+        return render(c, settings, dict(pkg), time.time()) if key[2] == "brief" else None
     elif pkg["kind"] == "patrol":
         from .patrol import delivery
         if not delivery(c, settings, None, pkg):

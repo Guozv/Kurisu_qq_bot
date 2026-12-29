@@ -1,34 +1,256 @@
-"""One adaptive goal lease at a time. No reads on unapproved goals."""
+"""One leased goal round. Only structured facts can survive a restart before the join."""
 
-from . import owner_tools
-from .goal_store import current, ddl_deadlines
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing
+from functools import partial
+import json
+
+from . import goal_delivery, goal_events, goal_graph, goal_tools
+from .agent_metrics import BudgetExceeded
+from .agent_store import Stale, packed
+from .goal_event_facts import extract
+from .goal_mail import MailExpired
+from .goal_schedule import schedule
+from .goal_store import current, ddl_deadlines, stop
+from .site_reader import SiteExpired
+
+_LOGIN = "登录失效，请重新登录后手动检查"
+_RETRY = "暂时无法读取，将退避重试"
+_LIMIT = "本轮预算已用完，待后续补查"
+
+
+async def _ask(app, goal, *args, **kwargs):
+    raise BudgetExceeded("本轮只允许本地检查。")
+
+
+async def _plan(app, goal, indexes, ask):
+    return indexes
+
+
+def _require(c, app, g):
+    now = app.goals.clock()
+    if not current(c, app.settings, g, now):
+        raise Stale
+    return now
+
+
+def _remaining(c, g, now):
+    row = c.execute(
+        "SELECT elapsed,charged_at FROM agent_goal_runs WHERE goal=? AND run=?", (g["id"], g["run"])
+    ).fetchone()
+    return 1800 - row["elapsed"] - max(0, now - row["charged_at"])
+
+
+def _live(app, g):
+    with closing(app.db.connect()) as c:
+        c.execute("BEGIN")
+        now = app.goals.clock()
+        return current(c, app.settings, g, now) and _remaining(c, g, now) > 0
+
+
+async def _heartbeat(app, g):
+    while True:
+        await asyncio.sleep(25)
+        with app.db.transaction() as c:
+            now = _require(c, app, g)
+            if _remaining(c, g, now) <= 0:
+                raise TimeoutError
+            c.execute("UPDATE agent_goals SET until_at=? WHERE id=?", (now + 90, g["id"]))
+
+
+def _pending(c, g, now):
+    rows = c.execute(
+        """SELECT s.idx,s.checkpoint FROM agent_goal_sources s LEFT JOIN agent_goal_stage t
+        ON t.goal=s.goal AND t.run=? AND t.idx=s.idx
+        WHERE s.goal=? AND s.deadline<=? AND s.reason!=? AND t.idx IS NULL""",
+        (g["run"], g["id"], now, _LOGIN),
+    )
+    return {r["idx"]: json.loads(r["checkpoint"]) for r in rows}
+
+
+def _stage(c, g, index, facts, mark):
+    c.execute(
+        "INSERT INTO agent_goal_stage VALUES(?,?,?,?,?)",
+        (g["id"], g["run"], index, packed(facts) if facts is not None else None, packed(mark)),
+    )
+
+
+async def _read(app, g, i, previous, ask):
+    sources = g["spec"]["sources"]
+    source = sources[i] if i < len(sources) else None
+    with app.db.transaction() as c:
+        now = _require(c, app, g)
+        if source and not goal_tools.allowed(c, app.settings, source):
+            _stage(c, g, i, None, _LOGIN)
+            return
+        # Charge before any I/O. Neither cancellation nor an expired lease refunds a step.
+        if (
+            _remaining(c, g, now) <= 0
+            or not c.execute(
+                "UPDATE agent_goal_runs SET tools=tools+1 WHERE goal=? AND run=? AND tools<20 AND replans<=3",
+                (g["id"], g["run"]),
+            ).rowcount
+        ):
+            _stage(c, g, i, None, _LIMIT)
+            return
+    try:
+        if source:
+            items, mark = await goal_tools.read(app, g, i, source, previous, partial(_live, app, g), ask)
+        else:
+            with closing(app.db.connect()) as c:
+                c.execute("BEGIN")
+                now = _require(c, app, g)
+                items, mark = goal_graph.linked(c, app.settings, app.db, g, i, previous, now=now)
+        facts = [f for item in items for f in extract(app.settings, g, item, app.goals.clock())]
+    except (SiteExpired, MailExpired):
+        facts, mark = None, _LOGIN
+    except BudgetExceeded:
+        facts, mark = None, _LIMIT
+    except PermissionError:
+        raise
+    except (ValueError, OSError, Stale):
+        facts, mark = None, _RETRY
+    with app.db.transaction() as c:
+        now = _require(c, app, g)
+        if _remaining(c, g, now) <= 0:
+            facts, mark = None, _LIMIT
+        if source and not goal_tools.allowed(c, app.settings, source):
+            facts, mark = None, _LOGIN
+        _stage(c, g, i, facts, mark)
+
+
+async def _collect(app, g):
+    with app.db.transaction() as c:
+        now = _require(c, app, g)
+        pending = _pending(c, g, now)
+        try:
+            order = [i for i in goal_graph.sequence(c, g) if i in pending]
+        except ValueError as exc:
+            raise PermissionError("依赖关系不符合授权。") from exc
+    ask = partial(_ask, app, g)
+    indexes = await _plan(app, g, order, ask)
+    if (
+        not isinstance(indexes, list)
+        or any(type(i) is not int or i not in order for i in indexes)
+        or len(set(indexes)) != len(indexes)
+    ):
+        raise PermissionError("来源不在本轮授权范围。")
+    for i in indexes:
+        await _read(app, g, i, pending[i], ask)
+
+
+def _commit(app, g, *, timed_out=False):
+    gid, run = g["id"], g["run"]
+    with app.db.transaction() as c:
+        now = _require(c, app, g)
+        if timed_out:
+            for i in _pending(c, g, now):
+                _stage(c, g, i, None, _LIMIT)
+        results = c.execute(
+            """SELECT s.idx,s.failures,t.facts,t.checkpoint FROM agent_goal_stage t
+            JOIN agent_goal_sources s ON s.goal=t.goal AND s.idx=t.idx
+            WHERE t.goal=? AND t.run=? ORDER BY s.idx""",
+            (gid, run),
+        ).fetchall()
+        facts, successes, errors = [], {}, {}
+        sources = g["spec"]["sources"]
+        for row in results:
+            i = row["idx"]
+            if i < len(sources) and not goal_tools.allowed(c, app.settings, sources[i]):
+                errors[i] = (_LOGIN, row["failures"])
+            elif row["facts"] is None:
+                reason = json.loads(row["checkpoint"])
+                errors[i] = (reason, row["failures"] + int(reason == _RETRY))
+            else:
+                facts.extend(json.loads(row["facts"]))
+                successes[i] = row["checkpoint"]
+        notices = goal_events.consolidate(c, app.settings, g, facts, now)
+        deadlines = goal_events.deadlines(c, g, now) + ddl_deadlines(c, g, now)
+        normal = schedule(g["spec"], now, deadlines)[0]
+        # A newly discovered deadline also brings forward sources that were not due this round.
+        c.execute("UPDATE agent_goal_sources SET deadline=min(deadline,?) WHERE goal=?", (normal, gid))
+        for i, mark in successes.items():
+            c.execute(
+                """UPDATE agent_goal_sources SET checked=?,checkpoint=?,failures=0,reason='',deadline=?
+                WHERE goal=? AND idx=?""",
+                (now, mark, normal, gid, i),
+            )
+        for i, (reason, count) in errors.items():
+            at = schedule(g["spec"], now, deadlines, failures=max(count, 1))[0]
+            c.execute(
+                "UPDATE agent_goal_sources SET failures=?,reason=?,deadline=? WHERE goal=? AND idx=?",
+                (count, reason, at, gid, i),
+            )
+        for i in [*successes, *errors]:
+            message = errors[i][0] if i in errors else "已检查"
+            c.execute(
+                "INSERT INTO agent_steps VALUES(?,?,?,?,?,?)",
+                (gid, g["version"], run, f"source:{i}", now, packed(message)),
+            )
+        progress = f"已核查 {len(successes)} 个来源，发现 {len(notices)} 项变化"
+        c.execute(
+            "UPDATE agent_goals SET changes=changes+?,dirty=max(dirty,?) WHERE id=?",
+            (len(notices), int(bool(notices or errors)), gid),
+        )
+        missing = c.execute(
+            "SELECT count(*) FROM agent_goal_sources WHERE goal=? AND reason!=''", (gid,)
+        ).fetchone()[0]
+        if missing:
+            progress += f"，{missing} 个来源待补查"
+        login = any(reason == _LOGIN for reason, _ in errors.values())
+        if login or any(reason == _RETRY and count == 3 for reason, count in errors.values()):
+            notices.append(dict(event="fault", version=run, text=_LOGIN if login else _RETRY, draft=""))
+        goal_delivery.enqueue(c, app, g, notices, now)
+        c.execute("DELETE FROM agent_goal_stage WHERE goal=? AND run=?", (gid, run))
+        next_at = c.execute(
+            "SELECT min(deadline) FROM agent_goal_sources WHERE goal=? AND reason!=? AND deadline>?",
+            (gid, _LOGIN, now),
+        ).fetchone()[0]
+        failures = min((max(1, count) for reason, count in errors.values() if reason != _LOGIN), default=0)
+        app.goals.finish(
+            c,
+            g,
+            now,
+            deadlines,
+            progress,
+            failures=failures,
+            next_override=next_at or 0,
+            partial=bool(missing),
+        )
 
 
 async def tick(app):
-    service = app.goals
-    goal = service.claim()
-    if not goal:
+    g = app.goals.claim()
+    if not g:
         return
-    with app.db.transaction() as c:
-        now = service.clock()
-        if not current(c, app.settings, goal, now):
+    try:
+        with closing(app.db.connect()) as c:
+            remaining = _remaining(c, g, _require(c, app, g))
+        if remaining <= 0:
+            _commit(app, g, timed_out=True)
             return
-        due = ddl_deadlines(c, goal, now)
-        results = []
-        for i, src in enumerate(goal["spec"]["sources"]):
-            if src["kind"] == "health":
-                status = owner_tools._workload(app.settings, app.db)
-                note = "待处理投递 " + str(status["backlog"]["delivery"]) + " 项"
-            else:
-                note = "已有临近截止时间" if due else "暂无未到期提醒"
-            results.append(note)
-            c.execute(
-                "INSERT OR REPLACE INTO agent_steps VALUES(?,?,?,?,?,?)",
-                (goal["id"], goal["version"], goal["run"], "source:" + str(i), now, note),
-            )
-            c.execute("UPDATE agent_goal_sources SET checked=? WHERE goal=? AND idx=?", (now, goal["id"], i))
-        c.execute(
-            "UPDATE agent_goal_runs SET tools=? WHERE goal=? AND run=?",
-            (len(results), goal["id"], goal["run"]),
-        )
-        service.finish(c, goal, now, due, "，".join(results))
+        work = asyncio.create_task(_collect(app, g))
+        watch = asyncio.create_task(_heartbeat(app, g))
+        try:
+            async with asyncio.timeout(remaining):
+                done, _ = await asyncio.wait((work, watch), return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    await task
+        except TimeoutError:
+            _commit(app, g, timed_out=True)
+        else:
+            _commit(app, g)
+        finally:
+            work.cancel()
+            watch.cancel()
+            await asyncio.gather(work, watch, return_exceptions=True)
+    except PermissionError:
+        with app.db.transaction() as c:
+            now = app.goals.clock()
+            if current(c, app.settings, g, now):
+                stop(c, g, "paused", "执行计划超出已授权范围，请核对后恢复", now)
+    except Stale:
+        # A concurrent edit, pause or grant change owns the next decision.
+        return

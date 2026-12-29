@@ -7,13 +7,14 @@ import json
 import math
 import secrets
 
-from . import agent_mode, owner_tools, patrol
+from . import agent_mode, goal_events, goal_graph, goal_tools, patrol, site_reader
+from .agent_metrics import SQL as METRICS
 from .agent_store import packed
 from .goal_schedule import schedule, morning
 from .personal_delivery import put, state
 from .private_hybrid import clean, private_scope
 
-KINDS = ["ddl", "health"]
+KINDS = ["ddl", "health", "site", "gmail"]
 TERMINAL = {"done", "expired", "cancelled"}
 ACTIVE = {"queued", "running"}
 SCHEMA = """
@@ -43,6 +44,44 @@ END;
 """
 
 
+# A later return to an earlier owner or a revoked site grant must not
+# revive the previous plan. Renewing an expired login preserves the grant.
+_GRANTS = """
+CREATE TRIGGER IF NOT EXISTS goal_owner_switch BEFORE INSERT ON state
+WHEN NEW.namespace='personal_delivery' AND NEW.key='active' AND EXISTS (
+ SELECT 1 FROM state WHERE namespace=NEW.namespace AND key=NEW.key AND
+ (json_extract(value,'$.owner') IS NOT json_extract(NEW.value,'$.owner')
+  OR json_extract(value,'$.bot') IS NOT json_extract(NEW.value,'$.bot')))
+BEGIN
+ INSERT INTO agent_goal_grants VALUES(NEW.namespace,NEW.key,1)
+ ON CONFLICT(namespace,key) DO UPDATE SET generation=generation+1;
+END;
+CREATE TRIGGER IF NOT EXISTS goal_site_revoke BEFORE INSERT ON state
+WHEN NEW.namespace='site_reader_accounts'
+BEGIN
+ INSERT INTO agent_goal_grants
+ SELECT NEW.namespace,NEW.key||':'||old_grant.key,1
+ FROM state a,json_each(a.value) old_grant
+ LEFT JOIN json_each(NEW.value) replacement ON old_grant.key=replacement.key
+ WHERE a.namespace=NEW.namespace AND a.key=NEW.key
+ AND json_extract(old_grant.value,'$.status') IN ('active','expired')
+ AND (coalesce(json_extract(replacement.value,'$.status'),'') NOT IN ('active','expired')
+   OR json_extract(old_grant.value,'$.targets') IS NOT json_extract(replacement.value,'$.targets'))
+ ON CONFLICT(namespace,key) DO UPDATE SET generation=generation+1;
+END;
+"""
+
+
+def _grants(c, s, sources, links):
+    keys = {("personal_delivery", "active")}
+    for item in sources:
+        if item["kind"] == "site":
+            keys.add((site_reader.NS, private_scope(s) + ":" + item["account"]))
+    if links:
+        keys.update({("features", "websearch"), ("features", "linkreader"), ("features", "ddl")})
+    return {ns + ":" + k: n for ns, k in keys if (n := goal_tools._generation(c, ns, k))}
+
+
 def settings(c, s):
     return {"enabled": True, "revision": 0, **state(c, "goal_mode", private_scope(s), {})}
 
@@ -51,23 +90,31 @@ def decode(r):
     return dict(r, spec=json.loads(r["spec"]))
 
 
-def authorized(c, s, g):
+def authorized(c, s, g, *, allow_expired=False):
     try:
         patrol.require(c, s)
         spec = g["spec"]
         if not settings(c, s)["enabled"] or (g["bot"], g["owner"]) != (s.bot_qq, s.owner_qq):
             return False
-        return all(allowed(c, s, src) for src in spec["sources"])
+        links = goal_graph.links(c, s, spec.get("links", []))
+        if spec.get("_grants", {}) != _grants(c, s, spec["sources"], links):
+            return False
+        for src in spec["sources"]:
+            if goal_tools.allowed(c, s, src):
+                continue
+            # An expired login can still cause a fault notice. It never grants a read.
+            if not allow_expired or src["kind"] != "site":
+                return False
+            grant = state(c, site_reader.NS, private_scope(s), {}).get(src["account"], {})
+            if (
+                grant.get("status") != "expired"
+                or src["target"] not in grant.get("targets", [])
+                or src["generation"] != agent_mode.current(c, s)["revision"]
+            ):
+                return False
+        return True
     except (KeyError, ValueError, TypeError):
         return False
-
-
-def allowed(c, s, src):
-    if src["generation"] != agent_mode.current(c, s)["revision"]:
-        return False
-    if src["kind"] == "health":
-        return owner_tools._enabled(c, s, "health", src["revision"])
-    return src["kind"] == "ddl" and state(c, "features", "ddl", s.ddl_enabled)
 
 
 def current(c, s, goal, now, preview=False):
@@ -81,10 +128,21 @@ def current(c, s, goal, now, preview=False):
         r["lease"] == goal["lease"] and r["run"] == goal["run"] and r["until_at"] > now
     ):
         return False
-    return authorized(c, s, decode(r))
+    stored = decode(r)
+    if "spec" in goal and goal["spec"] != stored["spec"]:
+        return False
+    return authorized(c, s, stored, allow_expired=True)
 
 
 def stop(c, g, dest, reason, now):
+    # Charge work up to the last heartbeat even if the lease supplied by the
+    # worker predates it. Time spent paused does not consume the round budget.
+    c.execute(
+        """UPDATE agent_goal_runs SET elapsed=elapsed+max(0,min(?,(
+        SELECT until_at FROM agent_goals WHERE id=?))-charged_at),charged_at=0
+        WHERE goal=? AND run=? AND charged_at>0""",
+        (now, g["id"], g["id"], g["run"]),
+    )
     c.execute(
         """UPDATE agent_goals SET state=?,epoch=epoch+1,lease='',until_at=0,next_at=0,reason=?,updated=?,
         unknown=max(unknown,EXISTS(SELECT 1 FROM agent_goal_runs WHERE goal=? AND run=? AND inflight))
@@ -109,7 +167,9 @@ def ddl_deadlines(c, g, now):
 
 
 def public_spec(spec):
-    return {**spec, "sources": [dict(kind=x["kind"], target=x["target"]) for x in spec["sources"]]}
+    public = dict(spec, sources=goal_tools.inputs(spec["sources"]))
+    public.pop("_grants", None)
+    return public
 
 
 class Goals:
@@ -117,7 +177,21 @@ class Goals:
         self.s, self.db, self.store = s, db, store
         self.scope = store.scope
         self.clock = store.clock
-        db.execute_script(SCHEMA)
+        from . import goal_delivery
+        from services.ddl_reminder import ReminderService
+
+        db.execute_script(
+            METRICS
+            + SCHEMA
+            + goal_tools.SCHEMA
+            + _GRANTS
+            + goal_graph.SCHEMA
+            + goal_events.SCHEMA
+            + goal_delivery.SCHEMA
+        )
+        with closing(db.connect()) as c:
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE name='ddl_reminders'").fetchone():
+                ReminderService(s, db)
 
     def toggle(self, value, revision):
         with self.db.transaction() as c:
@@ -170,30 +244,14 @@ class Goals:
             or end <= now
         ):
             raise ValueError("请核对有效期，结束时间须在未来 366 天内。")
-        if type(fast) != int or type(normal) != int or not 15 <= fast <= normal <= 1440:
+        if type(fast) is not int or type(normal) is not int or not 15 <= fast <= normal <= 1440:
             raise ValueError("间隔须为 15 至 1440 分钟，临近截止的间隔不能更长。")
-        raw = params.get("sources")
-        if not isinstance(raw, list) or not 1 <= len(raw) <= 2 or params.get("links"):
-            raise ValueError("请选择检查来源。")
-        sources = []
+        sources = goal_tools.validate(self.s, self.db, params.get("sources"), now)
         with closing(self.db.connect()) as c:
+            c.execute("BEGIN")
             patrol.require(c, self.s)
-            for x in raw:
-                if (
-                    not isinstance(x, dict)
-                    or set(x) - {"kind", "target"}
-                    or x.get("target", "")
-                    or x.get("kind") not in KINDS
-                ):
-                    raise ValueError("来源不在授权范围。")
-                src = dict(kind=x["kind"], target="", generation=agent_mode.current(c, self.s)["revision"])
-                if src["kind"] == "health":
-                    src["revision"] = owner_tools.policy(c, self.s)["revision"]
-                else:
-                    src["access"] = 0
-                if not allowed(c, self.s, src) or src in sources:
-                    raise ValueError("该来源已关闭或重复。")
-                sources.append(src)
+            links = goal_graph.links(c, self.s, params.get("links", []))
+            grants = _grants(c, self.s, sources, links)
         return dict(
             objective=field("objective"),
             condition=field("condition", "持续跟进至目标到期"),
@@ -202,7 +260,8 @@ class Goals:
             normal_minutes=normal,
             fast_minutes=fast,
             sources=sources,
-            links=[],
+            links=links,
+            _grants=grants,
         )
 
     def preview(self, params):
@@ -228,6 +287,11 @@ class Goals:
                 ).fetchone():
                     raise ValueError("模型请求处理中，请稍后再修改。")
                 c.execute("DELETE FROM agent_goal_sources WHERE goal=?", (goal_id,))
+                c.execute("DELETE FROM agent_goal_stage WHERE goal=?", (goal_id,))
+                c.execute(
+                    "UPDATE agent_goal_drafts SET status='stale',decided=? WHERE goal=? AND status='pending'",
+                    (now, goal_id),
+                )
                 c.execute(
                     """UPDATE agent_goals SET version=version+1,epoch=epoch+1,run=run+1,changes=0,progress='',
                 next_plan='',dirty=0,lease='',until_at=0,last_check=0 WHERE id=?""",
@@ -261,9 +325,10 @@ class Goals:
             )
             c.executemany(
                 "INSERT INTO agent_goal_sources(goal,idx) VALUES(?,?)",
-                [(goal_id, i) for i in range(len(spec["sources"]))],
+                [(goal_id, i) for i in range(len(spec["sources"]) + len(spec["links"]))],
             )
             g = self.get(c, goal_id)
+            goal_graph.build(c, g)
             c.execute(
                 "INSERT INTO agent_goal_commands VALUES(?,?,?,?,?,?)",
                 (*self.scope, mid, goal_id, g["version"], now),
@@ -275,7 +340,7 @@ class Goals:
         with self.db.transaction() as c:
             g = self.get(c, gid, version)
             a = g["state"]
-            if type(version) != int or a in TERMINAL:
+            if type(version) is not int or a in TERMINAL:
                 raise ValueError("目标已结束或版本无效。")
             if now >= g["ends"]:
                 stop(c, g, "expired", "已到期，不自动续期", now)
@@ -296,6 +361,12 @@ class Goals:
                 at = max(g["starts"], now)
                 if action != "check" and g["last_check"]:
                     at = max(at, g["last_check"] + g["spec"]["fast_minutes"] * 60)
+                if action == "check":
+                    c.execute(
+                        """UPDATE agent_goal_sources SET deadline=0,
+                    reason=CASE WHEN reason LIKE '登录失效%' THEN '' ELSE reason END WHERE goal=?""",
+                        (gid,),
+                    )
                 if g["unknown"]:
                     c.execute("UPDATE agent_goal_runs SET inflight=0 WHERE goal=? AND run=?", (gid, g["run"]))
                 c.execute(
@@ -314,6 +385,26 @@ class Goals:
             else:
                 raise ValueError("目标状态已变化，请刷新后操作。")
             return self.view(c, self.get(c, gid))
+
+    def _review(self, gid, version, operation, *args):
+        with self.db.transaction() as c:
+            g = self.get(c, gid, version)
+            now = self.clock()
+            if type(version) is not int or g["state"] not in ACTIVE or not g["starts"] <= now < g["ends"]:
+                raise ValueError("目标未运行或已结束。")
+            if not authorized(c, self.s, g):
+                raise PermissionError("来源授权已变更，请编辑后重新确认。")
+            result = operation(c, self.s, g, *args, now)
+            c.execute("UPDATE agent_goals SET updated=?,dirty=1 WHERE id=?", (now, gid))
+            return result
+
+    def decide(self, gid, version, draft_id, action):
+        return self._review(gid, version, goal_events.decide, draft_id, action)
+
+    def resolve(self, gid, version, event_id, event_version, evidence_id):
+        if type(event_version) is not int:
+            raise ValueError("事件版本无效。")
+        return self._review(gid, version, goal_events.resolve, event_id, event_version, evidence_id)
 
     def view(self, c, g, *, full=False):
         gid = g["id"]
@@ -337,13 +428,32 @@ class Goals:
         }
         data.update(spec=public_spec(g["spec"]), pending=0, events=[], drafts=[], tasks=[], history=[])
         usage = c.execute(
-            "SELECT requests FROM agent_run_usage WHERE bot=? AND owner=? AND job=?", (*self.scope, gid)
+            "SELECT requests FROM agent_run_usage WHERE bot=? AND owner=? AND job=? AND run=?",
+            (*self.scope, gid, g["run"]),
         ).fetchone()
         data["gpt"] = usage[0] if usage else 0
+        now = self.clock()
+        valid = authorized(c, self.s, g)
+        active = valid and g["state"] in ACTIVE and g["starts"] <= now < g["ends"]
+        if active:
+            data["pending"] = c.execute(
+                """SELECT count(*) FROM agent_events e LEFT JOIN agent_goal_drafts d
+                ON d.event=e.id AND d.version=e.version AND d.goal_version=e.goal_version
+                WHERE e.goal=? AND e.goal_version=? AND
+                (e.status='conflict' OR (e.status='verified' AND d.status='pending' AND d.due>?))""",
+                (gid, g["version"], now),
+            ).fetchone()[0]
         if full:
+            if valid:
+                data.update(goal_events.detail(c, self.s, g, now))
+                if not active:
+                    data["drafts"] = []
+            sources = data["spec"]["sources"] + [
+                dict(kind="link", target=link["id"]) for link in data["spec"]["links"]
+            ]
             data["sources"] = [
                 dict(
-                    data["spec"]["sources"][r["idx"]],
+                    sources[r["idx"]],
                     status=r["reason"] or ("已检查" if r["checked"] else "待检查"),
                     failures=r["failures"],
                 )
@@ -368,7 +478,14 @@ class Goals:
                     "SELECT * FROM agent_goals WHERE bot=? AND owner=? ORDER BY updated DESC", self.scope
                 )
             ]
-            return dict(**settings(c, self.s), goals=goals, kinds=KINDS, accounts=[], projects=[], links=[])
+            return dict(
+                **settings(c, self.s),
+                goals=goals,
+                kinds=KINDS,
+                accounts=patrol.accounts(self.s, self.db),
+                projects=[],
+                links=goal_graph.options(c, self.s, self.db),
+            )
 
     def detail(self, gid):
         with closing(self.db.connect()) as c:
@@ -393,7 +510,7 @@ class Goals:
             if now >= g["ends"]:
                 stop(c, g, "expired", "已到期，不自动续期", now)
                 return
-            if not authorized(c, self.s, g):
+            if not authorized(c, self.s, g, allow_expired=True):
                 stop(c, g, "paused", "授权已变化，请检查来源", now)
                 return
             c.execute(
@@ -417,13 +534,16 @@ class Goals:
             )
             return self.get(c, gid)
 
-    def finish(self, c, g, now, deadlines, progress, failures=0):
+    def finish(self, c, g, now, deadlines, progress, failures=0, next_override=0, partial=False):
         if not current(c, self.s, g, now):
             return
         at, reason, interval = schedule(g["spec"], now, deadlines, failures=failures)
+        if now < next_override < at:
+            at, interval = next_override, (next_override - now) / 60
+            reason = "按来源各自的计划补查到期项目"
         c.execute(
             """INSERT OR REPLACE INTO patrol_history VALUES(?,?,?,?,?,?,?)""",
-            (g["id"], g["version"], g["run"], now, "partial" if failures else "ok", progress, ""),
+            (g["id"], g["version"], g["run"], now, "partial" if failures or partial else "ok", progress, ""),
         )
         c.execute(
             """UPDATE agent_goal_runs SET elapsed=elapsed+max(0,?-charged_at),charged_at=0,finished=?,reason=?

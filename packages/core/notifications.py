@@ -128,6 +128,11 @@ class Dispatcher:
                                "THEN 0 ELSE 1 END,id LIMIT 1", (now,)).fetchone()
             if not row:
                 return "media_uploading" if self.media_task else "ok"
+            if row["dedupe_key"].startswith("personal:"):
+                from .goal_delivery import defer
+
+                if defer(conn, self.settings, row, now):
+                    return "ok"
             if not self.permitted(row):
                 conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                 return "ok"
@@ -237,6 +242,11 @@ class Dispatcher:
                         from packages.core.personal_briefing import recover_reminders
                         recover_reminders(self.settings,self.db,conn,row)
                     return
+                if feature == "personal":
+                    from .goal_delivery import defer
+
+                    if defer(conn, self.settings, row, time.time(), claimed=True):
+                        return
                 if not self.permitted(row):
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return

@@ -110,7 +110,7 @@ class Dialogue:
             if not req.reply_message_id and not approval:
                 pid = self.app.memory.project_id(req)
                 items = c.execute(
-                    "SELECT * FROM agent_jobs WHERE bot=? AND owner=? AND project_id=? AND state NOT IN ('cancelled','done','failed') ORDER BY updated DESC LIMIT 5",
+                    "SELECT * FROM agent_jobs WHERE bot=? AND owner=? AND project_id=? AND kind!='goal' AND state NOT IN ('cancelled','done','failed') ORDER BY updated DESC LIMIT 5",
                     (*self.store.scope, pid),
                 ).fetchall()
                 if len(items) == 1:

@@ -70,6 +70,10 @@ class ReminderService:
         self.db = db
         self.llm = llm
         self.tz = ZoneInfo(settings.timezone)
+        # An existing transaction may already own the write lock and schema.
+        # In this case the caller passes connection= to the snapshot methods.
+        if db is None:
+            return
         with db.transaction() as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(ddl_tool_idempotency)").fetchall()}
             if cols and not {"seq", "run_id", "action", "target_id"} <= cols:

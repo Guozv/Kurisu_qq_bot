@@ -1,7 +1,7 @@
 "use strict";
 window.KurisuGoals=(()=>{
   const U=window.KurisuUI, {node,card,button,badge,field}=U;
-  const labels={ddl:'个人 DDL',health:'服务健康'};
+  const labels={ddl:'个人 DDL',health:'服务健康',site:'教务系统',gmail:'Gmail'};
   const states={awaiting:'待确认',queued:'已排队',running:'执行中',paused:'已暂停',cancelled:'已取消',done:'已完成',expired:'已到期'};
   const actions={approve:'确认启动',pause:'暂停',resume:'恢复',check:'立即检查',complete:'结束',cancel:'取消目标'};
   const api=(path='',body)=>U.api('agent/goals'+path,body);
@@ -19,14 +19,99 @@ window.KurisuGoals=(()=>{
   const selection=goal=>goal?{id:goal.id,version:goal.version}:{};
   const url=id=>'#global/agent/goals'+(id?'/'+encodeURIComponent(id):'');
 
-  function scope(parent,spec){
+  const columns={notice:'教务通知',exam:'考试安排',timetable:'个人课表'};
+  const accountName=(data,id)=>data.accounts.find(a=>a.id===id)?.name||'原教务账号 · '+id.slice(-5);
+  function sourceLabel(data,s){
+    if(s.kind==='site')return accountName(data,s.account)+' · '+columns[s.target];
+    return [labels[s.kind],s.target].filter(Boolean).join(' · ');
+  }
+  function check(parent,text,chosen){
+    const box=node('input'),wrap=node('label');
+    box.type='checkbox';box.checked=chosen;wrap.append(box,text);parent.append(wrap);
+    return box;
+  }
+  function scope(parent,spec,data){
     parent.append(node('h3','关联来源'));
-    note(parent,spec.sources.map(s=>labels[s.kind]).join(' · '));
+    const list=node('ul');
+    for(const source of spec.sources)list.append(node('li',sourceLabel(data,source)));
+    for(const link of spec.links){
+      const job=data.links.find(j=>j.id===link.id&&j.version===link.version);
+      list.append(node('li','只读关联 · '+(job?.title||'#'+link.id)+' · 版本 '+link.version));
+    }
+    parent.append(list);
     note(parent,'完成条件 · '+spec.condition);
     note(parent,'北京时间 · '+stamp(spec.starts)+' 至 '+stamp(spec.ends));
     note(parent,'常规'+frequency(spec.normal_minutes)+'检查一次，距最近有效截止不足 48 小时改为'+frequency(spec.fast_minutes)+'检查一次。');
   }
-
+  function grants(form,data,spec,invalidate){
+    const simple=node('div',undefined,'check-list'),rows=node('div',undefined,'workspace-form');
+    const kinds=data.kinds.filter(k=>!['ddl','health'].includes(k));
+    const selected=data.kinds.filter(k=>!kinds.includes(k)).map(kind=>{
+      const box=check(simple,labels[kind],!!spec.sources?.some(s=>s.kind===kind));
+      return {kind,box};
+    });
+    form.append(node('strong','允许读取的来源'),simple,rows);
+    const read=new Map();
+    function add(source={}){
+      invalidate();
+      if(read.size>=8)throw new Error('每个目标最多授权八个来源。');
+      const row=node('fieldset',undefined,'workspace-form goal-source');
+      const kind=U.select(row,'来源类型','kind',kinds.map(k=>[k,labels[k]]),source.kind);
+      const fields=node('div',undefined,'workspace-form');
+      row.append(fields,button('移除来源',()=>{row.remove();read.delete(row);invalidate();}));
+      rows.append(row);
+      function choose(initial={}){
+        invalidate();
+        fields.replaceChildren();
+        if(kind.value==='site'){
+          const accounts=data.accounts.filter(a=>a.status==='active'&&a.targets.some(t=>columns[t]));
+          const choices=[['','选择账号'],...accounts.map(a=>[a.id,a.name])];
+          const account=U.select(fields,'教务账号','account',choices,initial.account);
+          const area=node('div');
+          fields.append(area);
+          if(!accounts.length)note(fields,'请先在「网站与账号」登录并授权教务通知、课表或考试安排。');
+          let target;
+          function change(value=''){
+            area.replaceChildren();
+            const allowed=accounts.find(a=>a.id===account.value)?.targets.filter(t=>columns[t])||[];
+            target=U.select(area,'授权栏目','target',[['','选择栏目'],...allowed.map(t=>[t,columns[t]])],value);
+            target.required=true;
+          }
+          account.onchange=()=>change();account.required=true;change(initial.target);
+          read.set(row,()=>({kind:'site',account:account.value,target:target.value}));
+        }else{
+          const filter=field(fields,'Gmail 筛选条件','target',initial.target||'');
+          filter.required=true;filter.maxLength=300;filter.placeholder='from:office@example.org subject:选课';
+          note(fields,'仅在收件箱读取命中条件的正文。可填写主题关键词或 from:完整邮箱，组合条件须同时命中。附件另行确认。');
+          read.set(row,()=>({kind:'gmail',target:filter.value.trim()}));
+        }
+      }
+      kind.onchange=()=>choose();choose(source);
+    }
+    if(kinds.length)form.append(button('增加来源',()=>add()));
+    const links=[];
+    if(data.links.length||spec.links?.length){
+      const section=node('details'),list=node('div',undefined,'check-list');
+      section.append(node('summary','关联已有独立任务（可选）'));
+      note(section,'只读选中版本的授权结果。原任务仍按原设置执行。');
+      for(const {id,version,title} of data.links){
+        const chosen=spec.links?.some(j=>j.id===id&&j.version===version);
+        links.push({id,version,box:check(list,title+' · 版本 '+version,!!chosen)});
+      }
+      if(spec.links?.some(v=>!links.some(j=>j.id===v.id&&j.version===v.version))){
+        section.open=true;
+        note(section,'部分旧关联已失效，请核对当前选项。');
+      }
+      section.append(list);form.append(section);
+    }
+    return {
+      init:()=>spec.sources?.filter(s=>kinds.includes(s.kind)).forEach(add),
+      inputs:()=>({
+        sources:[...selected.filter(c=>c.box.checked).map(({kind})=>({kind,target:''})),...[...read.values()].map(get=>get())],
+        links:links.filter(j=>j.box.checked).map(({id,version})=>({id,version}))
+      })
+    };
+  }
   function editor(data,goal,refresh){
     const d=U.dialog(goal?'修改目标':'新建长期目标'),spec=goal?.spec||{};
     d.element.classList.add('goal-editor');
@@ -40,14 +125,8 @@ window.KurisuGoals=(()=>{
     const fast=field(dates,'临近截止间隔（分钟）','fast_minutes',spec.fast_minutes||60,'number');
     for(const input of [objective,condition,starts,ends,normal,fast])input.required=true;
     for(const input of [normal,fast]){input.min='15';input.max='1440';}
-    const sources=node('div',undefined,'check-list');
-    const choices=data.kinds.map(kind=>{
-      const wrap=node('label'),box=node('input');box.type='checkbox';
-      box.checked=!!spec.sources?.some(s=>s.kind===kind);
-      wrap.append(box,labels[kind]);sources.append(wrap);
-      return {kind,box};
-    });
-    form.append(dates,node('strong','允许读取的来源'),sources);
+    form.append(dates);
+    const sources=grants(form,data,spec,invalidate);
     const preview=node('div');
     d.body.append(form,preview);
     let reviewed=null;
@@ -65,21 +144,22 @@ window.KurisuGoals=(()=>{
       await api('/save',reviewed);
       d.element.close();await refresh();
     },true);
-    form.oninput=invalidate;
+    sources.init();
+    form.oninput=form.onchange=invalidate;
     save.hidden=true;
     d.footer.append(submit('预览规则',async()=>{
       invalidate();
-      if([...form.querySelectorAll('input,textarea')].some(i=>!i.reportValidity()))return;
+      if([...form.querySelectorAll('input,textarea,select')].some(i=>!i.reportValidity()))return;
       const raw={objective:objective.value.trim(),condition:condition.value.trim(),starts:epoch(starts),ends:epoch(ends),
         normal_minutes:Number(normal.value),fast_minutes:Number(fast.value),
-        sources:choices.filter(c=>c.box.checked).map(({kind})=>({kind,target:''})),links:[]};
-      if(!raw.sources.length)throw new Error('请至少选中一个来源。');
+        ...sources.inputs()};
+      if(!raw.sources.length||raw.sources.length>8)throw new Error('请选择一至八个来源。');
       const body={spec:raw,...selection(goal),request_id:crypto.randomUUID()};
       reviewed=body;
       const result=await api('/preview',{spec:raw});
       if(reviewed!==body||!d.element.open)return;
       const panel=card(result.spec.objective,'保存后仍需确认启动。');
-      scope(panel,result.spec);preview.append(panel);save.hidden=false;
+      scope(panel,result.spec,data);preview.append(panel);save.hidden=false;
       save.scrollIntoView({block:'nearest'});
     }),save);
   }
@@ -99,7 +179,7 @@ window.KurisuGoals=(()=>{
     panel.append(head,stats);
     note(panel,'调整原因 · '+(goal.reason||'等待确认执行范围'));
     if(goal.progress)panel.append(node('p',goal.progress));
-    if(detail||state==='awaiting')scope(panel,goal.spec);
+    if(detail||state==='awaiting')scope(panel,goal.spec,data);
     const bar=group();
     function add(action){
       const stop=['cancel','complete'].includes(action);
@@ -113,12 +193,13 @@ window.KurisuGoals=(()=>{
       },{primary:['approve','check'].includes(action),danger:action==='cancel',disabled:!data.enabled&&!stop&&action!=='pause'}));
     }
     if(!detail)bar.append(U.link('目标详情',url(goal.id)));
+    if(detail||goal.pending)bar.append(U.link('查看证据',eventsUrl(goal.id)));
     if(state==='awaiting')add('approve');
     if(state==='queued')add('check');
     if(active)add('pause');
     if(state==='paused')add('resume');
     if(!stopped){
-      bar.append(button('修改目标',()=>editor(data,goal,refresh)));
+      bar.append(button('修改目标',()=>editor(data,goal,refresh),{disabled:!data.enabled||!!goal.unknown}));
       if(state!=='awaiting')add('complete');
       add('cancel');
     }
@@ -136,14 +217,118 @@ window.KurisuGoals=(()=>{
     return panel;
   }
 
+  const eventsUrl=id=>'#global/agent/events/'+encodeURIComponent(id);
+  const statuses={verified:'已核验',conflict:'存在分歧',unclear:'待核实',cancelled:'已取消',historical:'历史证据'};
+  function citation(parent,value){
+    if(!/^https:\/\//i.test(value||''))return;
+    const link=U.link('查看原文',value);
+    link.target='_blank';link.rel='noopener noreferrer';
+    parent.append(link);
+  }
+  function ledger(goal,enabled,refresh){
+    const section=node('div',undefined,'goal-events');
+    const disabled=!enabled||!['queued','running'].includes(goal.state);
+    function decide(bar,name,path,fields,question){
+      bar.append(button(name,async()=>{
+        if(question&&!confirm(question))return;
+        const result=await api(path,{...selection(goal),...fields});
+        U.notice(result.receipt);await refresh();
+      },{primary:name!=='忽略',disabled}));
+    }
+    if(goal.drafts.length){
+      const drafts=card('私人 DDL 草稿','确认时会重新核对事件版本与原提醒。所有时间均为北京时间。');
+      for(const d of goal.drafts){
+        const edit=d.action==='edit',bar=group();
+        const due=(edit?stamp(d.old_due)+' → ':'')+stamp(d.due);
+        drafts.append(node('h3',d.title));
+        note(drafts,'版本 '+d.version+' · '+due);
+        decide(bar,edit?'确认修改':'确认新增','/decide',{draft_id:d.id,action:'confirm'},'确认写入私人 DDL？\n'+d.title+' · '+due);
+        decide(bar,'忽略','/decide',{draft_id:d.id,action:'ignore'});
+        citation(bar,d.url);drafts.append(bar);
+      }
+      section.append(drafts);
+    }
+    for(const e of goal.events){
+      const panel=card(e.title),head=node('div',undefined,'goal-head');
+      const status=statuses[e.status]||'待核验';
+      head.append(badge(status,e.status==='verified',e.status==='conflict'),node('small','版本 '+e.version+' · 更新于 '+stamp(e.updated)));
+      panel.append(head);
+      note(panel,[e.kind,e.notice,e.term,e.course,e.batch,e.scope,e.reminder_id?'DDL #'+e.reminder_id:''].filter(Boolean).join(' · '));
+      if(e.kind==='附件')note(panel,'邮件仅含附件。读取附件需要单独确认。');
+      if(e.start)note(panel,'开始 · '+stamp(e.start));
+      if(e.status==='conflict')note(panel,'请核对来源并选择可信的截止时间。核对后仍需单独确认私人 DDL。');
+      else if(e.due)panel.append(node('strong',(e.status==='verified'?'截止':'原截止')+' · '+stamp(e.due)));
+      const proof=node('details');
+      proof.open=e.status==='conflict';
+      proof.append(node('summary','查看证据 · '+e.evidence.length+' 条'));
+      for(const item of e.evidence){
+        const block=node('div',undefined,'goal-evidence'),bar=group();
+        block.append(node('strong',(labels[item.kind]||item.kind)+' · '+item.title));
+        note(block,'版本 '+item.version+' · '+(statuses[item.status]||'待核实')+' · '+(item.at?'发布于 '+stamp(item.at):item.date||'无发布日期'));
+        if(item.due)note(block,'截止 · '+stamp(item.due));
+        if(e.status==='conflict'&&item.status==='verified'&&item.due){
+          decide(bar,'采纳此时间','/resolve',{event_id:e.id,event_version:e.version,evidence_id:item.id},'确认以此证据为准？\n'+item.title+' · '+stamp(item.due));
+        }
+        citation(bar,item.url);if(bar.children.length)block.append(bar);
+        proof.append(block);
+      }
+      panel.append(proof);
+      if(e.history.length){
+        const changes=node('details');
+        changes.append(node('summary','历史版本 · '+e.history.length+' 次变更'));
+        for(const h of e.history)note(changes,'版本 '+h.version+' · '+statuses[h.status]+' · '+(h.due?stamp(h.due):'截止待定')+' · 更新于 '+stamp(h.updated));
+        panel.append(changes);
+      }
+      section.append(panel);
+    }
+    if(!section.children.length)U.empty(section,'当前目标尚无事件和提醒草稿。');
+    return section;
+  }
+  async function pending(root,live){
+    const data=await api();
+    if(!live())return;
+    const panel=card('长期目标待确认');
+    for(const g of data.goals){
+      if(g.state!=='awaiting'&&!g.pending)continue;
+      const row=U.row(g.spec.objective);
+      if(g.state==='awaiting')row.actions.append(U.link('查看执行范围',url(g.id)));
+      if(g.pending)row.actions.append(U.link('核对事件 · '+g.pending,eventsUrl(g.id)));
+      panel.append(row.element);
+    }
+    if(!panel.querySelector('article'))return false;
+    root.append(panel);return true;
+  }
+
   async function render(root,route,live){
+    const events=route.page==='events';
     let sequence=0;
     async function refresh(){
       if(!live())return;
       const current=++sequence;
       const data=await api();
-      const detail=route.item&&data.goals.some(g=>g.id===route.item)?await api('/'+route.item):null;
+      const selected=route.item?data.goals.find(g=>g.id===route.item):events&&(data.goals.find(g=>g.pending)||data.goals[0]);
+      if(route.item&&!selected){
+        if(!live()||sequence!==current)return;
+        const missing=card('无法打开目标','此目标已不可用，请重新选择。');
+        missing.append(U.link('全部目标',url()));
+        root.replaceChildren(missing);return;
+      }
+      const detail=selected?await api('/'+encodeURIComponent(selected.id)):null;
       if(!live()||sequence!==current)return;
+      if(events){
+        const body=node('div',undefined,'goals'),intro=card('事件记录','按长期目标核对来源、截止时间和私人 DDL 草稿。所有时间均为北京时间。');
+        body.append(intro);
+        if(detail){
+          const choices=data.goals.map(g=>[g.id,(g.pending?'待确认 '+g.pending+' · ':'')+g.spec.objective]);
+          const select=U.select(intro,'选择目标','goal',choices,detail.id);
+          select.onchange=()=>{location.hash=eventsUrl(select.value);};
+          const bar=group();
+          bar.append(U.link('目标详情',url(detail.id)),button('刷新',refresh));
+          intro.append(bar);
+          body.append(ledger(detail,data.enabled,refresh));
+        }else U.empty(intro,'创建长期目标后，可在这里核对事件。');
+        root.replaceChildren(body);return;
+      }
       const intro=card(detail?'目标详情':'长期目标',data.enabled?'所有时间均为北京时间。到期自动停止。':'长期目标已关闭，自动巡查不会执行。');
       const bar=group();
       if(detail)bar.append(U.link('全部目标',url()));
@@ -164,5 +349,5 @@ window.KurisuGoals=(()=>{
     }
     await refresh();
   }
-  return {render};
+  return {render,pending};
 })();

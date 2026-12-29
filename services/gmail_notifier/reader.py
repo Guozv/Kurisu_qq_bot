@@ -16,7 +16,7 @@ from packages.core.mail_reader import Queue
 from packages.core.mail_queue import bind_account
 from packages.core.personal_delivery import put
 from .service import clean_body, header
-from .client import GmailError
+from .client import AuthorizationRequired, GmailError
 
 LIMIT = 20 * 1024 * 1024
 LOG = logging.getLogger(__name__)
@@ -68,6 +68,8 @@ class ReadWorker(Queue):
         self.api = api
 
     async def profile(self, job):
+        if job["kind"] == "goal":
+            self.check(job)
         address = (await self.api.profile()).get("emailAddress", "").strip().lower()
         if not address:
             raise ValueError("Missing account")
@@ -147,6 +149,10 @@ class ReadWorker(Queue):
 
     async def get(self, job, args):
         kind = job["kind"]
+        if kind == "goal":
+            from .goal import collect
+
+            return await collect(self, job, args)
         if kind == "search":
             if job.get("nonce", "").startswith(("patrol:", "preview:")):
                 return await self.patrol_search(job, args["query"])
@@ -228,7 +234,7 @@ class ReadWorker(Queue):
         try:
             async with asyncio.timeout(90):
                 if not self.api.configured():
-                    raise ValueError("Mailbox unavailable")
+                    raise AuthorizationRequired("Mailbox unavailable")
                 await self.profile(job)
                 args = json.loads(job["args"])
                 data = await self.get(job, args)
@@ -242,7 +248,10 @@ class ReadWorker(Queue):
             note = "请确认邮箱授权、邮件状态及附件格式后重试。"
             if job["kind"] == "attachment":
                 note = "附件未能导入，请检查附件类型、大小和知识库设置。"
-            self.finish(job, {"error": note})
+            error = {"error": note}
+            if job["kind"] == "goal" and isinstance(exc, AuthorizationRequired):
+                error["expired"] = True
+            self.finish(job, error)
         return True
 
     async def serve(self):

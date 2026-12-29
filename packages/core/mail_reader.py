@@ -51,7 +51,7 @@ def read(c, s, rid, now=None, *, internal=False):
         "SELECT * FROM mail_reads WHERE bot=? AND owner=? AND account=? AND id=? AND expires>?",
         (*scope, rid, time.time() if now is None else now),
     ).fetchone()
-    if row and not internal and row["nonce"].startswith(("patrol:", "preview:")):
+    if row and not internal and row["nonce"].startswith(("patrol:", "preview:", "goal:")):
         return None
     return dict(row) if row else None
 
@@ -59,7 +59,11 @@ def read(c, s, rid, now=None, *, internal=False):
 def new(s, db, kind, nonce, *, query="", parent="", index=0, notify=False, expected_account=None):
     if not isinstance(kind, str) or kind not in {"search", "open", "thread", "attachment"}:
         raise ValueError("不支持此邮件操作。")
-    if not isinstance(nonce, str) or not re.fullmatch(r"[a-zA-Z0-9:._-]{6,80}", nonce):
+    if (
+        not isinstance(nonce, str)
+        or nonce.startswith("goal:")
+        or not re.fullmatch(r"[a-zA-Z0-9:._-]{6,80}", nonce)
+    ):
         raise ValueError("请刷新后重新提交。")
     if kind == "search":
         if (
@@ -211,6 +215,12 @@ class Queue:
                 if not mail_authorized(c, self.settings, row):
                     c.execute("DELETE FROM mail_reads WHERE id=?", (row["id"],))
                     return
+            if row["kind"] == "goal":
+                from packages.core.goal_mail import authorized
+
+                if not authorized(c, self.settings, row):
+                    c.execute("DELETE FROM mail_reads WHERE id=?", (row["id"],))
+                    return
             lease = secrets.token_hex(12)
             c.execute(
                 "UPDATE mail_reads SET lease=?,status='running',until_at=? WHERE id=?",
@@ -228,6 +238,11 @@ class Queue:
             from packages.core.patrol_private import mail_authorized
 
             if not mail_authorized(c, self.settings, job):
+                return False
+        if job["kind"] == "goal":
+            from packages.core.goal_mail import authorized
+
+            if not authorized(c, self.settings, job):
                 return False
         current_row = read(c, self.settings, job["id"], internal=True)
         return bool(

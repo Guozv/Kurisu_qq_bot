@@ -10,6 +10,7 @@ from pathlib import Path
 from packages.core import agent_mode, mail_reader, owner_tools
 from packages.core.agent_store import Stale, offline, packed
 from packages.core.private_documents import EXPLICIT
+from packages.core.patrol_timing import mask_mail
 from packages.core.private_hybrid import clean, owner, options
 from packages.core.profile_memory import ProfileError
 from packages.core.workflow_state import DAY, Grant, TaskPlan
@@ -23,7 +24,13 @@ ANALYSIS = re.compile(
 DOC_REF = re.compile(r"(?:文件|文档|附件|资料|论文|表格)|\.(?:csv|xlsx|tsv|txt|md|docx|pdf)\b", re.I)
 MAIL = re.compile(r"邮件|邮箱|Gmail|发来.{0,6}(?:附件|论文|表格)", re.I)
 MAIL_ACTION = re.compile("概括|归纳|总结|摘要|整理|提取|读取附件|分析|汇总")
-ATTACHMENT = re.compile(r"附件|附带的|发来的?(?:论文|表格|PDF)", re.I)
+ATTACHMENT = re.compile(r"附件|附带的|发来的?(?:论文|表格|PDF)|表格|Excel|xlsx|csv|tsv", re.I)
+TABLE_ACTION = re.compile(
+    r"计算|统计|求和|算出|算一下|分组|排序|去重|合计|汇总|总额|生成|导出|输出|另存|制作|均值|平均|按.+?整理|断网|沙箱",
+    re.I,
+)
+TABLE_TYPE = re.compile("表格|Excel|xlsx|csv|tsv", re.I)
+TABLE_SEND = re.compile(r"发给我|发我|发回|发到(?:我的)?[Qq]{2}|传给我|回传|给我发|返回(?:结果)?表格")
 GUARD = re.compile(
     "拒绝|等会|示范|仅讨论|忘记|先问|不要处理|不必|暂缓|别动|演示|询问|转发到|发给(?:她|他|群|别人)|发送到群"
 )
@@ -34,6 +41,14 @@ ACTION_SPLIT = re.compile(
 )
 
 
+QUOTED_QUERY = re.compile(r'[「“"‘][^”’」"\n]{1,220}[」”’"]')
+
+
+def purpose_of(text):
+    """Operators and quoted subject values never confer another tool, date or read scope."""
+    return QUOTED_QUERY.sub(lambda m: " " * len(m[0]), mask_mail(text))
+
+
 def mail_grant(text):
     if offline(text):
         raise ValueError("本轮禁止联网，未发起 Gmail 查询。")
@@ -41,21 +56,25 @@ def mail_grant(text):
         raise ValueError("只支持查询和整理，请单独指定 Gmail 搜索条件。")
     query = ""
     head = ACTION_SPLIT.split(text, 1)[0]
-    if quoted := re.search(r"[「“]([^」”]{1,220})[」”]", head):
-        query = quoted[1].strip()
-    elif fields := FILTER.findall(head):
+    if fields := FILTER.findall(head):
         query = " ".join(fields)
+    elif quoted := re.search(r'[「“"‘]([^」”"’]{1,220})[」”’"]', head):
+        query = quoted[1].strip()
+        if re.search(r"主题(?:是|为|包含|叫|有)?\s*$", head[: quoted.start()]):
+            query = f'subject:"{query}"'
     elif selector := re.search(r"[A-Za-z0-9._+-]+@[a-zA-Z0-9.-]+\.[A-Za-z]{2,}", head):
         query = "from:" + selector[0]
     elif m := mail_reader.SEARCH.fullmatch(head):
         query = re.sub(r"^(?:最近|最新)(?:的)?(?:一封)?\s*", "", m[1].strip())
     if not query or re.fullmatch(r"(?:所有|全部|我的|最近|最新|一封|附件|论文|表格|相关|内容|的)+", query):
         raise ValueError("请写明发件人邮箱或搜索词，例如「搜索邮件“课程更新”并总结最新一封的附件」。")
-    latest = bool(re.search("最近一封|最新一封|最近的?一[份封]|最新的?一[份封]", text))
+    purpose = purpose_of(text)
+    source = re.split("生成|输出|导出|另存|制作", purpose, maxsplit=1)[0]
+    latest = bool(re.search("最近一封|最新一封|最近的?一[份封]|最新的?一[份封]", purpose))
     return Grant(
         "mail",
         "查询本轮指定邮件并读取匹配内容",
-        dict(query=query, latest=latest, attachment=bool(ATTACHMENT.search(text))),
+        dict(query=query, latest=latest, attachment=bool(ATTACHMENT.search(source))),
     )
 
 
@@ -84,8 +103,9 @@ def calculate_artifact(app, req, view, doc):
     if ref["format"] not in ("csv", "xlsx") or ref["size"] > sandbox_host.INPUT_BYTES:
         raise ProfileError("副本计算只支持 20 MiB 以内的 CSV 或 XLSX 表格。")
     from packages.core.academic_review import sensitive, overview
+
     parts = view.parts(doc)
-    if sensitive(parts,doc["name"]):
+    if sensitive(parts, doc["name"]):
         return overview(parts)
     plan = TaskPlan(
         goal,
@@ -108,15 +128,23 @@ def calculate_artifact(app, req, view, doc):
         raise ProfileError("副本或授权已变化，请重新指定资料。") from exc
 
 
-def submit(app, req):
+def submit(app, req, *, due=0, original=""):
     from packages.core.page_selection import wants_export
     from packages.core.workflow import eligible
 
     text = req.text.strip()
+    from .workflow_dialogue import is_scheduled
+
+    if not due and is_scheduled(text):
+        return
+    purpose = purpose_of(text)
+    table = bool(TABLE_TYPE.search(purpose) and TABLE_ACTION.search(purpose))
     is_mail = (
         MAIL.search(text)
-        and MAIL_ACTION.search(text)
-        and re.search("搜索|查找|查询|帮我|把|找出|提取|阅读|整理|总结|分析|归纳|概括", text)
+        and (MAIL_ACTION.search(purpose) or table)
+        and re.search(
+            "搜索|查找|查询|帮我|把|找|提取|阅读|整理|总结|分析|归纳|概括|汇总|生成|导出|计算|读取", purpose
+        )
     )
     if is_mail and re.search("刚才|之前|上次|前面|那封|这封", text) and not re.search("查询|查找|搜索", text):
         return
@@ -151,6 +179,7 @@ def submit(app, req):
     facts = []
     constraints = []
     deadline = time.time() + DAY
+    table_delivery = False
     if is_mail:
         tool = mail_grant(text)
         if not account or not account[-1]:
@@ -160,7 +189,29 @@ def submit(app, req):
         grants = [tool]
         title = "指定邮件附件阅读" if tool.target["attachment"] else "指定邮件归纳"
         constraints = ["核实搜索条件与邮件身份", "按指定范围核对原文"]
-        deadline = time.time() + mail_reader.EXPIRE
+        if table:
+            if not tool.target["attachment"]:
+                raise ValueError("请明确指定本次计算的邮件附件。")
+            source = re.split("生成|输出|导出|另存|制作", purpose, maxsplit=1)[0]
+            tool.target["table_ext"] = [
+                ext
+                for expr, ext in (("Excel|xlsx", ".xlsx"), ("csv", ".csv"), ("tsv", ".tsv"))
+                if re.search(expr, source, re.I)
+            ] or [".xlsx", ".csv", ".tsv"]
+            grants.append(Grant("python", "仅在断网沙箱内计算本次指定的表格附件"))
+            title = "邮件附件计算与结果核对"
+            constraints = [
+                "核实搜索条件与邮件身份",
+                "核对唯一匹配的表格附件",
+                "完成断网计算",
+                "核对输出及依据",
+            ]
+            table_delivery = bool(
+                TABLE_SEND.search(purpose) or re.search("生成|输出|导出|另存|制作", purpose)
+            )
+            if table_delivery:
+                constraints.append("生成一份可读取的 CSV 或 XLSX 文件并私聊交付")
+        deadline = (due or time.time()) + mail_reader.EXPIRE
         project = 0
     else:
         if MAIL.search(text) or re.search(r"https?://|GitHub|联网查询|网络搜索|查找论文", text, re.I):
@@ -193,8 +244,9 @@ def submit(app, req):
             ):
                 return "表格计算只支持 CSV、TSV、XLSX、JSON 或文本，请先转换文件。"
             from packages.core.academic_review import protected_input
+
             with closing(app.db.connect()) as c:
-                if any(protected_input(c,row) for row in rows):
+                if any(protected_input(c, row) for row in rows):
                     return "成绩资料仅在本地核算。请将成绩单与培养方案一同指定，或引用成绩单查看本地统计。"
             title = "数据分析与结果核对"
             grants = [Grant("python", "仅使用已授权输入文件进行断网计算")]
@@ -211,7 +263,7 @@ def submit(app, req):
     # Search filters are sent only to Gmail. No mailbox IDs/addresses enter the model.
     goal = clean(text, app.settings, limit=800)
     if is_mail:
-        goal = re.sub(r"(?:from|subject|filename|label|after|before):\s*", "", goal)
+        goal = clean(" ".join(purpose.split()), app.settings, limit=800)
     plan = TaskPlan(
         goal,
         title,
@@ -225,13 +277,17 @@ def submit(app, req):
         cfg["active"],
         account[-1] if account else "",
         facts,
+        combination=bool(due or (is_mail and table)),
+        due=due,
+        table_delivery=table_delivery,
+        original=clean(original or text, app.settings, limit=800) if due or is_mail else "",
     )
     return app.store.create(None, epoch=app.memory.epoch(), mid=mid, project=project, plan=plan)
 
 
-def route(app, req):
+def route(app, req, *, due=0, original=""):
     try:
-        return submit(app, req)
+        return submit(app, req, due=due, original=original)
     except (ValueError, ProfileError) as exc:
         return str(exc)[:150] if isinstance(exc, ProfileError) or type(exc) is ValueError else "请检查输入。"
 
@@ -264,9 +320,11 @@ def schema(worker, grant):
     if grant.key == "python":
         from packages.core.workflow_calculation import inputs
 
-        return owner_tools.TOOLS[
-            "python"
-        ].description + " 必须读取以下对应路径，打印关键数据，文件写到当前目录。" + packed(inputs(worker)), {
+        return owner_tools.TOOLS["python"].description + (
+            " 生成且只生成一个 CSV 或 XLSX 表格，含原列名及数据行，按要求打印行数和关键统计。按月汇总时使用月份列 YYYY-MM，每月一行，对原数值列求和，列名不变，不输出额外合计行、公式、索引或空行。"
+            if worker.plan.table_delivery
+            else ""
+        ) + " 必须读取以下对应路径，打印关键数据，文件写到当前目录。" + packed(inputs(worker)), {
             "code": {"type": "string", "maxLength": 3500}
         }
     return "", {}

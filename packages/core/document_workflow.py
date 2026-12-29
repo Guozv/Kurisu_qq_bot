@@ -444,9 +444,30 @@ def progress(c, store, job, now):
     row = c.execute(
         "SELECT json_extract(plan,'$.reading.token') FROM workflow_inputs WHERE job=?", (job["id"],)
     ).fetchone()
-    if not row or not row[0]:
+    if not row:
         return False
     item = load(c, store.s, job["id"])
+    if not row[0]:
+        from .workflow_state import goals
+
+        if not item or len(item[0].tools) < 2:
+            return False
+        if not job["notified"] and any(g["status"] == "done" for g in goals(item)):
+            package(
+                store.s,
+                store.db,
+                c,
+                key="workflow-progress:" + job["id"],
+                kind="workflow_partial",
+                title="任务核验进展",
+                summary="",
+                source=job["id"],
+                version=job["version"],
+                expires=min(now + 1800, item[0].deadline),
+            )
+            c.execute("UPDATE agent_jobs SET notified=1 WHERE id=?", (job["id"],))
+            job["notified"] = 1
+        return True
     if item and not job["notified"]:
         package(
             store.s,
@@ -483,11 +504,10 @@ def recover(worker, failure):
             and attempts < 2
             and elapsed + delay < 1800
             and now + delay < worker.plan.deadline
-            and worker.plan.reading is not None
         )
-        if retry:
+        if not failure.uncertain:
             c.execute(
-                "UPDATE workflow_inputs SET cache=json_remove(cache,'$.reading_inflight') WHERE job=?",
+                "UPDATE workflow_inputs SET cache=json_remove(cache,'$.reading_inflight','$.workflow_inflight') WHERE job=?",
                 (job["id"],),
             )
         if not retry and reason == "provider":

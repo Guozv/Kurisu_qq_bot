@@ -11,6 +11,7 @@ import pytest
 from apps.qqbot.personal import PersonalAgent
 from apps.qqbot.router import Request
 from packages.core import agent_mode, agent_public, owner_tools, workflow, personal_delivery
+from packages.core.gpt_recovery import GPTFailure
 from packages.core.agent_metrics import before_gpt
 from packages.core.agent_store import definition
 from packages.core.maintenance import backup
@@ -194,14 +195,20 @@ async def test_planner_does_not_expand_grants(agent, monkeypatch):
         agent.store.control(job["id"], "edit", job["version"], changes={"title": "绕过权限"})
 
 
-async def test_pause_resume_does_not_repeat_successful_tool(agent, monkeypatch):
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_pause_resume_does_not_repeat_successful_tool(agent, monkeypatch, unknown):
     tool = fake_gh(monkeypatch)
-    scripted(agent, [select("github_1"), TimeoutError()])
+    scripted(agent, [select("github_1"), TimeoutError() if unknown else GPTFailure("provider")])
     job = await start(agent)
     await agent.run(job)
     paused = agent.store.get(job["id"])
-    assert paused["state"] == "paused" and paused["reason"] == "gpt_offline"
-    agent.store.control(job["id"], "resume", paused["version"])
+    assert paused["state"] == "paused" and paused["reason"] == ("uncertain" if unknown else "gpt_offline")
+    if unknown:
+        with pytest.raises(ValueError):
+            agent.store.control(job["id"], "resume", paused["version"])
+        agent.store.control(job["id"], "resume", paused["version"], confirmed_unknown=True)
+    else:
+        agent.store.control(job["id"], "resume", paused["version"])
     scripted(agent, [reply(claims=[claim()]), reply(accepted=[1])])
     await agent.run(agent.store.claim())
     assert agent.store.get(job["id"])["state"] == "done" and tool.await_count == 1

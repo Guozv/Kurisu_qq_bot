@@ -47,6 +47,10 @@ class TaskPlan:
     facts: list = field(default_factory=list)
     artifact: dict | None = None
     reading: dict | None = None
+    due: float = 0
+    original: str = ""
+    combination: bool = False
+    table_delivery: bool = False
 
     @classmethod
     def unpack(cls, text):
@@ -68,13 +72,16 @@ class TaskPlan:
             "daily": "",
             "parent_report": "",
             "checks": self.checks,
+            "due": self.due,
             "tools": [tool.title for tool in self.tools],
         }
 
     def valid(self, c, s):
         if (
             self.deadline <= time.time()
+            or (self.combination and not state(c, "features", "workflow_combinations", True))
             or not route(c, s)
+            or not state(c, "features", "chat", s.chat_enabled)
             or not state(c, "features", "personal_agent", True)
         ):
             return False
@@ -82,6 +89,10 @@ class TaskPlan:
         if not mode["enabled"] or mode["revision"] != self.generation:
             return False
         if owner_tools.policy(c, s)["revision"] != self.revision:
+            return False
+        if self.table_delivery and (
+            not self.account or [tool.key for tool in self.tools] != ["mail", "python"]
+        ):
             return False
         if self.reading is not None:
             from packages.core.document_workflow import valid
@@ -209,6 +220,10 @@ def outcome(c, s, db, job, key, result):
     )
     if not token:
         raise Stale
+    if plan.table_delivery:
+        from packages.core.workflow_delivery import enqueue
+
+        enqueue(c, s, db, job, plan, result, token)
 
 
 def render(c, s, pkg):
@@ -223,6 +238,79 @@ def render(c, s, pkg):
     ):
         return None
     return dict(pkg, brief=data[2]["body"])
+
+
+def references(items):
+    return [{key: row.get(key, "") for key in ("title", "url", "version", "date")} for row in items[:5]]
+
+
+def goals(data):
+    if not data:
+        return []
+    plan, cache, result = data
+    items = []
+    for i, grant in enumerate(plan.tools, 1):
+        key = f"{grant.key}_{i}"
+        attempts = [cache[f"{key}-{n}"] for n in range(4) if f"{key}-{n}" in cache]
+        status = (
+            "done"
+            if result or any(attempts)
+            else "missing"
+            if attempts or key in cache.get("source_missing", [])
+            else "pending"
+        )
+        depends = ["mail_1"] if plan.account and grant.key == "python" else []
+        evidence = result.get("verified", {}).get(key) or references(next((a for a in attempts if a), []))
+        items.append(dict(tool=key, title=grant.title, status=status, depends_on=depends, evidence=evidence))
+    return items
+
+
+def render_partial(c, s, pkg):
+    data = load(c, s, pkg["source"])
+    job = c.execute(
+        "SELECT state,reason FROM agent_jobs WHERE bot=? AND owner=? AND id=? AND version=?",
+        (s.bot_qq, s.owner_qq, pkg["source"], pkg["version"]),
+    ).fetchone()
+    if not data or not job or data[2] or job["state"] not in ("queued", "paused", "running"):
+        return
+    _, cache, _ = data
+    lines = []
+    waiting = []
+    for item in goals(data):
+        if item["status"] != "done":
+            waiting.append(item["title"])
+            continue
+        evidence = next(
+            (cache.get(f"{item['tool']}-{i}") for i in range(4) if cache.get(f"{item['tool']}-{i}")), []
+        )
+        if evidence:
+            lines.append(f"· {item['title']}，已核实 {len(evidence)} 条依据。")
+            if item["tool"].startswith(("read_", "github_", "papers_", "search_")):
+                lines.append(
+                    " ".join(
+                        filter(None, [evidence[0].get("title", "")[:70], evidence[0].get("date", "")[:24]])
+                    )
+                )
+            if url := evidence[0].get("url"):
+                lines.append(url[:350])
+    if not lines:
+        return
+    note = (
+        "请求是否完成尚不明确，已暂停，需在任务中心核实。"
+        if job["reason"] in ("uncertain", "interrupted")
+        else (
+            "任务已暂停，请在任务中心查看原因。"
+            if job["state"] == "paused"
+            else "还在核对，完成后发最终结果。"
+        )
+    )
+    if job["reason"] in ("budget", "run_limit"):
+        note = "模型请求额度受限，已保留核验进度，请在任务中心查看。"
+    if waiting:
+        lines.append("待完成项目包括" + "、".join(waiting))
+    else:
+        lines.append("最终结论仍待独立复核。")
+    return dict(pkg, brief="任务 #" + pkg["source"] + " · 已核实的进展\n" + "\n".join(lines) + "\n" + note)
 
 
 def detail(c, s, row):
@@ -263,12 +351,18 @@ def detail(c, s, row):
         ):
             delivery["final" if kind == "workflow" else "progress"] = "sent" if mid else status
         reading = dict(files=names, delivery=delivery)
+    from .patrol_schedule import stamp
+
     return dict(
         **({"reading": reading} if reading else {}),
-        objective=data[0].objective if data else "资料已失效",
+        due=spec.get("due", 0),
+        data_date=stamp(spec.get("due") or row["created"])[:10],
+        expected_files=["CSV / XLSX"] if data and data[0].table_delivery else [],
+        objective=(data[0].original or data[0].objective) if data else "资料已失效",
         deliverable=spec["title"],
         checks=spec["checks"],
         tools=spec["tools"],
+        goals=goals(data),
         steps=steps,
         budget=min(team.get("limit", 6), per or 6, 6),
         outcome="needs_input"

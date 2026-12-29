@@ -47,7 +47,8 @@ async def prepare_artifact(worker):
             raise Stale
         parts = view.parts(doc)
         from packages.core.academic_review import sensitive
-        if sensitive(parts,doc["name"]):
+
+        if sensitive(parts, doc["name"]):
             raise Stale
     except (ProfileError, ExtractionError) as exc:
         raise Stale from exc
@@ -65,6 +66,7 @@ def inputs(worker):
         for i, ref in enumerate(worker.plan.docs, 1):
             row = lib._get(c, ref["id"], ref["version"])
             from packages.core.academic_review import protected_input
+
             if protected_input(c, row):
                 raise Stale
             ext = Path(row["name"]).suffix.lower()
@@ -159,12 +161,23 @@ async def calculate(worker, code):
     suffixes = {Path(f).suffix.lower() for f in generated}
     if any(not choice.intersection(suffixes) for choice in requested_formats(worker.plan.objective)):
         return []
+    if worker.plan.table_delivery and (
+        len(generated) != 1 or suffixes - {".csv", ".xlsx"} or len(files) != 1
+    ):
+        return []
     for filename, data in generated.items():
         if not clean(filename, worker.s, limit=120, for_model=True) or not await check_file(filename, data):
             return []
     summary = clean(result.get("text"), worker.s, limit=1700)
     if not summary:
         return []
+    if worker.plan.table_delivery:
+        from .workflow_tables import validate
+
+        verified = await validate(files, generated, worker.plan.objective)
+        if not worker.allowed():
+            raise Stale
+        summary = f"输入{verified['source_rows']}行，输出{verified['rows']}行。列名{packed(verified['columns'])}，各数值列合计{packed(verified['sums'])}。"
     evidence = worker.evidence("断网沙箱计算结果", "已核实计算输出为 " + summary)
     if generated and evidence:
         job = worker.job

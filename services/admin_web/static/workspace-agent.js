@@ -86,7 +86,27 @@ window.KurisuAgent = (() => {
     const plan=result.workflow;
     if(plan){
       const summary=U.card(plan.outcome==='needs_input'?'需要补充信息':'本次委托',plan.objective);
+      if(plan.due)txt(summary,'预约执行 · '+stamp(plan.due)+'（北京时间）');
+      if(plan.data_date)txt(summary,'任务参考日期 · '+plan.data_date);
       txt(summary,'授权工具 · '+plan.tools.join('、'));
+      if(plan.expected_files?.length)txt(summary,'交付文件 · '+plan.expected_files.join('、')+'（QQ 与临时下载）');
+      for(const goal of plan.goals||[]){
+        const status={done:'已核实',missing:'仍缺证据',pending:'待执行'};
+        const row=U.row(goal.title);
+        row.actions.append(U.badge(status[goal.status]||'待核对',goal.status==='done',goal.status==='missing'));
+        for(const key of goal.depends_on||[]){
+          const prereq=plan.goals.find(x=>x.tool===key);
+          if(prereq)txt(row.main,'依赖 · '+prereq.title);
+        }
+        for(const source of goal.evidence||[]){
+          const desc=[source.title,source.date,source.version].filter(Boolean).join(' · ');
+          if(/^https?:\/\//i.test(source.url||'')){
+            const a=U.link(desc||'核验来源',source.url);
+            a.target='_blank';a.rel='noopener noreferrer';row.main.append(a);
+          }else if(desc)txt(row.main,desc);
+        }
+        summary.append(row.element);
+      }
       txt(summary,'验收要求 · '+plan.checks.join('、'));
       txt(summary,'GPT 请求预算 · 每轮 '+plan.budget+' 次，含重试');
       txt(summary,'本轮剩余 '+Math.max(0,plan.budget-result.requests)+' 次，恢复执行沿用已用额度。');

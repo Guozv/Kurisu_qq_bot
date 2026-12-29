@@ -7,6 +7,8 @@ from contextlib import closing
 from dataclasses import asdict, replace
 import json
 import time
+import re
+from pathlib import Path
 
 from packages.core import mail_reader
 from packages.core.agent_store import packed, Stale
@@ -34,7 +36,9 @@ def current(c, s, nonce):
     if not record:
         return False
     plan = TaskPlan.unpack(record[0])
-    return bool(plan.account and plan.valid(c, s.model_copy(update={"bot_qq": cfg[0]})))
+    return bool(
+        plan.due <= time.time() and plan.account and plan.valid(c, s.model_copy(update={"bot_qq": cfg[0]}))
+    )
 
 
 async def read(worker, kind, **kwargs):
@@ -42,7 +46,9 @@ async def read(worker, kind, **kwargs):
     nonce = f"workflow:{job['id']}:{job['run']}:{kind}"
     if not worker.allowed():
         raise Stale
-    token = mail_reader.new(worker.s, worker.store.db, kind, nonce, notify=False, **kwargs)
+    token = mail_reader.new(
+        worker.s, worker.store.db, kind, nonce, notify=False, expected_account=worker.plan.account, **kwargs
+    )
     async with asyncio.timeout(120):
         while worker.allowed():
             with closing(worker.store.db.connect()) as c:
@@ -65,11 +71,23 @@ async def collect(worker, request):
     if len(items) > 1 and not request["latest"]:
         raise NeedsInput("mail_many")
     selected = max(range(len(items)), key=lambda i: items[i]["stamp"])
+    if sum(item["stamp"] == items[selected]["stamp"] for item in items) != 1:
+        raise NeedsInput("mail_many")
+    subject = re.fullmatch(r'subject:"([^"]+)"', request["query"], re.I)
+    if subject and subject[1].casefold() not in items[selected]["subject"].casefold():
+        raise NeedsInput("no_mail")
     opened, data = await read(worker, "open", parent=token, index=selected)
+    if any(data.get(k) != items[selected].get(k) for k in ("mid", "thread", "subject", "sender", "stamp")):
+        raise Stale
     if request["attachment"]:
-        if len(data["files"]) != 1:
-            raise NeedsInput("attachment_many" if data["files"] else "no_attachment")
-        _, result = await read(worker, "attachment", parent=opened, index=0)
+        suffixes = request.get("table_ext", [])
+        files = data["files"]
+        matches = [
+            i for i, f in enumerate(files) if not suffixes or Path(f["name"]).suffix.lower() in suffixes
+        ]
+        if len(matches) != 1 or len(files) >= 40:
+            raise NeedsInput("attachment_many" if matches else "no_attachment")
+        _, result = await read(worker, "attachment", parent=opened, index=matches[0])
         lib = worker.app.memory.library
         async with asyncio.timeout(145):
             while worker.allowed():
@@ -94,6 +112,13 @@ async def collect(worker, request):
                 "UPDATE workflow_inputs SET plan=? WHERE job=?",
                 (packed(asdict(worker.plan)), worker.job["id"]),
             )
+        if suffixes:
+            from .academic_review import protected_input
+
+            with closing(lib.db.connect()) as c:
+                if Path(doc["name"]).suffix.lower() not in suffixes or protected_input(c, doc):
+                    raise NeedsInput("mail_error")
+            return [worker.evidence("邮件附件", "已核对所选邮件与唯一匹配的表格附件", data["url"])]
         hits = await doc_evidence(worker, ref)
         for h in hits:
             if h:

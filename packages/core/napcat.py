@@ -302,9 +302,20 @@ class NapCatClient:
                 or not isinstance(content, bytes) or not content.startswith(b"%PDF-")
                 or len(content) > 20 * 1024**2):
             raise SendRejected("Invalid private PDF")
-        params = {"user_id": target, "name": name_for_export(name), "file": _inline(content), "upload_file": True}
+        return await self._upload_owner_file(target, name_for_export(name), content)
+
+    async def send_owner_table(self, name, content):
+        from packages.core.workflow_delivery import valid_file
+        target = self.settings.owner_qq
+        if (not self.settings.bot_qq or not target or target == self.settings.bot_qq
+                or not valid_file(name, content)):
+            raise SendRejected("Invalid private spreadsheet")
+        return await self._upload_owner_file(target, name, content)
+
+    async def _upload_owner_file(self, target, name, content):
+        params = {"user_id": target, "name": name, "file": _inline(content), "upload_file": True}
         if _json_bytes(params) > _NERONET_JSON_BUDGET:
-            raise SendRejected("Private PDF exceeds upload budget")
+            raise SendRejected("Private file exceeds upload budget")
         reply = await self._media_call("upload_private_file", params, timeout=90, receipt_field="file_id")
         receipt = str(reply["file_id"]).strip()
         if not receipt or receipt in ("0", "-1"):

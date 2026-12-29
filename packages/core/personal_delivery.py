@@ -230,6 +230,11 @@ def lookup(c, settings, row):
         return None
     receipts = {r[0] for r in c.execute("SELECT part FROM personal_receipts WHERE token=?", (key[1],))}
     if key[2] == "artifact":
+        if pkg["kind"] == "workflow":
+            from packages.core import workflow_delivery
+            if receipts != {"brief"} or not workflow_delivery.lookup(c, settings, pkg):
+                return None
+            return dict(pkg)
         from packages.core import pdf_delivery
         if pkg["kind"] != "pdf" or receipts or not pdf_delivery.lookup(c, settings, pkg):
             return None
@@ -269,6 +274,9 @@ def lookup(c, settings, row):
     elif pkg["kind"] == "file_clarify":
         from packages.core.file_continuation import render
         return render(c, settings, pkg) if key[2] == "brief" else None
+    elif pkg["kind"] == "workflow_partial":
+        from packages.core.workflow_state import render_partial
+        return render_partial(c, settings, pkg) if key[2] == "brief" else None
     elif pkg["kind"] == "reading_status":
         from packages.core.document_workflow import render_status
         return render_status(c, settings, pkg) if key[2] == "brief" else None
@@ -308,6 +316,9 @@ def acknowledged(db, c, row, mid):
     if c.execute("INSERT OR IGNORE INTO personal_receipts VALUES(?,?,?,?)", (token, part, str(mid), time.time())).rowcount:
         from packages.core.file_context import delivered
         delivered(c, pkg, part, mid)
+    if part == "brief" and pkg["kind"] == "workflow":
+        c.execute("UPDATE outbox SET next_attempt=0 WHERE dedupe_key=? AND status='pending' AND attempts=0",
+                  (f"personal:{token}:artifact",))
     if part == "brief" and (pkg["detail"] or json.loads(pkg["assets"])):
         _part(db, c, pkg, "detail")
 
@@ -332,8 +343,9 @@ async def transmit(settings, db, client, row):
         part = row["dedupe_key"].rsplit(":", 1)[-1]
         images = []
         if part == "artifact":
-            from packages.core import pdf_delivery
-            artifact = pdf_delivery.lookup(c, settings, pkg, body=True)
+            from packages.core import pdf_delivery, workflow_delivery
+            artifact = (workflow_delivery.lookup(c, settings, pkg) if pkg["kind"] == "workflow"
+                        else pdf_delivery.lookup(c, settings, pkg, body=True))
             if not artifact:
                 return None
         if part == "detail":
@@ -352,6 +364,8 @@ async def transmit(settings, db, client, row):
             else:
                 raise SendRejected("Forward too large")
     if part == "artifact":
+        if pkg["kind"] == "workflow":
+            return await client.send_owner_table(artifact["name"], artifact["body"])
         return await client.send_owner_pdf(artifact["name"], artifact["body"])
     if part == "detail":
         if not pieces and not images:

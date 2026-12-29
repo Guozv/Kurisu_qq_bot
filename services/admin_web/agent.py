@@ -375,7 +375,8 @@ def install(app, settings, db, authenticated):
                         raise HTTPException(409, "GPT 请求结果未知，请先核对并确认继续。")
             return {
                 "receipt": store.control(
-                    task, body["action"], body.get("version"), changes=body.get("changes")
+                    task, body["action"], body.get("version"), changes=body.get("changes"),
+                    confirmed_unknown=body.get("confirmed_unknown") is True,
                 )
             }
         except ValueError as e:

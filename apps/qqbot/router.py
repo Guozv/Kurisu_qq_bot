@@ -755,6 +755,20 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
         if owner and req.kind=="private" and (req.document_files or getattr(self.personal,"memory",None)):
+            if getattr(self.personal, "memory", None) and not self.web.enabled and not split_command(text)[0]:
+                from packages.core import workflow_dialogue, patrol_dialogue
+                if len(text) > 6000:
+                    return "消息过长，请控制在 6,000 字符以内。"
+                routed = workflow_dialogue.route(self.personal, req)
+                if routed is workflow_dialogue.SCHEDULED:
+                    try:
+                        response = await patrol_dialogue.safe_handle(self.personal, req, "qq:" + str(req.message_id))
+                    except ValueError as exc:
+                        from packages.core.profile_memory import ProfileError
+                        return str(exc)[:160] if isinstance(exc, ProfileError) or type(exc) is ValueError else "请核对时间和任务范围。"
+                    return response or "未能确定定时任务范围，没有立即执行。"
+                if routed is not None:
+                    return routed
             if getattr(self.personal, "memory", None):
                 from packages.core import file_context
                 file_context.begin(self.personal, req)

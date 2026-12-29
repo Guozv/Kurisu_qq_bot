@@ -186,7 +186,9 @@ def describe(spec):
         from .patrol import describe as summary
         return summary(spec)
     if spec["kind"] == "workflow":
-        return "单次 · " + "、".join(spec["tools"])
+        from .patrol_schedule import stamp
+        when = stamp(spec["due"]) + "（北京时间）" if spec.get("due") else ""
+        return when + "单次 · " + "、".join(spec["tools"])
     if not spec["daily"] and not spec["minutes"]:
         return "单次 · " + "、".join([spec["url"] or spec["query"], *spec.get("additional", [])])
     interval = describe_time(spec)
@@ -240,9 +242,14 @@ class JobStore:
         now = self.clock()
         identifier = secrets.token_hex(5)
         state = "awaiting" if spec["minutes"] or spec["daily"] else "queued"
+        due = spec.get("due") or now
+        if due < now:
+            raise ValueError("预约时间已过，请选择新的北京时间。")
         text = f"任务 #{identifier} · {spec['title']}"
         if state == "awaiting":
             text += f"\n{describe(spec)}\n回复「确认任务 {identifier} 1」后启动。"
+        elif due > now:
+            text += f"\n{describe(spec)}\n已加入后台队列，到时开始，完成后通知你。"
         else:
             text += "\n已加入后台队列，完成后通知你。"
         with (self.db.transaction() if conn is None else nullcontext(conn)) as c:
@@ -273,7 +280,7 @@ class JobStore:
                     state,
                     now,
                     now,
-                    now,
+                    due,
                 ),
             )
             if plan is not None:
@@ -286,7 +293,7 @@ class JobStore:
             )
         return text
 
-    def control(self, identifier, action, version, *, mid=None, changes=None):
+    def control(self, identifier, action, version, *, mid=None, changes=None, confirmed_unknown=False):
         now = self.clock()
         with self.db.transaction() as c:
             if mid and (prev := self.receipt(mid)):
@@ -353,24 +360,48 @@ class JobStore:
                 raise ValueError("当前状态不支持此操作。")
             version += 1
             elapsed = job["elapsed"] + max(0, now - job["started"]) if state == "running" else job["elapsed"]
+            reason = ""
             if job["kind"] == "workflow":
+                due = max(now, spec.get("due", 0))
                 if dest == "cancelled":
                     c.execute("DELETE FROM workflow_inputs WHERE job=?", (identifier,))
-                elif action == "resume":
-                    # A failed verification can be retried without re-reading
-                    # either source or losing this run's durable GPT budget.
-                    reading=c.execute("SELECT cache FROM workflow_inputs WHERE job=? AND json_extract(plan,'$.reading.token') IS NOT NULL", (identifier,)).fetchone()
-                    if reading:
-                        cache=json.loads(reading[0])
-                        cache.pop("reading_inflight",None)
-                        for step in ("advice-0","advice-1"):
-                            if step in cache and not cache[step]:
-                                del cache[step]
-                                c.execute("DELETE FROM agent_steps WHERE job=? AND run=? AND step=?", (identifier,job["run"],step))
-                        c.execute("UPDATE workflow_inputs SET cache=? WHERE job=?", (packed(cache),identifier))
-                elif reset:
-                    c.execute("DELETE FROM workflow_outputs WHERE job=?", (identifier,))
-                    c.execute("UPDATE workflow_inputs SET cache='{}',result='{}' WHERE job=?", (identifier,))
+                else:
+                    row = c.execute("SELECT cache FROM workflow_inputs WHERE job=?", (identifier,)).fetchone()
+                    cache = json.loads(row[0]) if row else {}
+                    unknown = bool(
+                        cache.get("workflow_inflight")
+                        or cache.get("reading_inflight")
+                        or job["reason"] in ("uncertain", "interrupted")
+                    )
+                    if action == "pause" and unknown:
+                        reason = "interrupted"
+                    if action in ("resume", "retry"):
+                        from .workflow_state import load
+
+                        if not load(c, self.s, identifier):
+                            raise ValueError("任务资料或授权已失效，请重新指定来源。")
+                        if unknown and confirmed_unknown is not True:
+                            raise ValueError("上次请求的结果尚未核实。请在任务中心确认后再继续。")
+                        cache.pop("workflow_inflight", None)
+                        cache.pop("reading_inflight", None)
+                        if reset:
+                            c.execute("DELETE FROM workflow_outputs WHERE job=?", (identifier,))
+                            c.execute(
+                                "UPDATE workflow_inputs SET cache='{}',result='{}' WHERE job=?", (identifier,)
+                            )
+                        else:
+                            # Permit a fresh verification without re-reading valid
+                            # evidence or resetting this run's durable GPT budget.
+                            for step in ("advice-0", "advice-1"):
+                                if step in cache and not cache[step]:
+                                    del cache[step]
+                                    c.execute(
+                                        "DELETE FROM agent_steps WHERE job=? AND run=? AND step=?",
+                                        (identifier, job["run"], step),
+                                    )
+                            c.execute(
+                                "UPDATE workflow_inputs SET cache=? WHERE job=?", (packed(cache), identifier)
+                            )
             if reset or dest == "cancelled":
                 c.execute("DELETE FROM agent_steps WHERE job=?", (identifier,))
             else:
@@ -380,7 +411,7 @@ class JobStore:
                 )
             c.execute(
                 """UPDATE agent_jobs SET version=?,state=?,updated=?,next_at=?,lease='',until_at=0,
-                         title=?,spec=?,attempts=0,elapsed=?,started=0,tools=?,replans=?,baseline=?,reason=''
+                         title=?,spec=?,attempts=0,elapsed=?,started=0,tools=?,replans=?,baseline=?,reason=?
                          WHERE id=?""",
                 (
                     version,
@@ -393,6 +424,7 @@ class JobStore:
                     0 if reset else job["tools"],
                     0 if reset else job["replans"],
                     "" if reset else job["baseline"],
+                    reason,
                     identifier,
                 ),
             )
@@ -546,14 +578,14 @@ class JobStore:
                 "SELECT 1 FROM workflow_inputs WHERE job=? AND json_extract(plan,'$.reading.token') IS NOT NULL",
                 (job["id"],)
             ).fetchone()
-            if reading and (budget or reason=="run_limit"):
-                c.execute("UPDATE workflow_inputs SET cache=json_remove(cache,'$.reading_inflight') WHERE job=?", (job["id"],))
+            if job["kind"] == "workflow" and (budget or reason=="run_limit"):
+                c.execute("UPDATE workflow_inputs SET cache=json_remove(cache,'$.reading_inflight','$.workflow_inflight') WHERE job=?", (job["id"],))
             if reason in ("run_limit", "gpt_offline") or (reading and not budget):
                 c.execute(
                     """UPDATE agent_jobs SET state='paused',lease='',until_at=0,elapsed=?,updated=?,reason=? WHERE id=?""",
                     (elapsed,now,reason,job["id"]),
                 )
-                if reading:
+                if job["kind"] == "workflow":
                     from packages.core.document_workflow import progress
                     progress(c,self,job,now)
                 return
@@ -564,6 +596,9 @@ class JobStore:
                           next_at=?,updated=?,reason=? WHERE id=?""",
                     (elapsed, int(not budget), wait, now, reason, job["id"]),
                 )
+                if job["kind"] == "workflow" and budget:
+                    from packages.core.document_workflow import progress
+                    progress(c,self,job,now)
                 return
             if report and job["kind"] == "workflow":
                 from packages.core.workflow_state import outcome

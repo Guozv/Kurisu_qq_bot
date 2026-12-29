@@ -83,7 +83,17 @@ class PersonalAgent:
         try:
             if answer := agent_quality.feedback(self, req):
                 return answer
-            if result := workflow_private.route(self,req):
+            from packages.core import workflow_dialogue
+
+            routed = workflow_dialogue.route(self, req)
+            if routed is workflow_dialogue.SCHEDULED:
+                return (
+                    await patrol_dialogue.safe_handle(self, req, mid)
+                    or "未能确定定时任务范围，没有立即执行。"
+                )
+            if routed:
+                return routed
+            if result := workflow_private.route(self, req):
                 return result
             if not req.reply_message_id and not req.attachments:
                 from packages.core.mail_reader import command as read_mail
@@ -238,17 +248,33 @@ class PersonalAgent:
                         finally:
                             RUN.reset(token)
                         return None, None
-                    research = workflow.Workflow(self, job) if job["kind"]=="workflow" else Research(self, job)
+                    research = (
+                        workflow.Workflow(self, job) if job["kind"] == "workflow" else Research(self, job)
+                    )
                     run_token = RUN.set(job)
                     token = GUARD.set(research.allowed)
                     try:
-                        if job["kind"] == "workflow" and research.plan.reading:
+                        if job["kind"] == "workflow":
                             from packages.core.document_workflow import recover
-                            with self.recovery_scope("read:"+research.plan.reading["token"]) as trace:
+
+                            context = (
+                                "read:" + research.plan.reading["token"]
+                                if research.plan.reading
+                                else f"workflow:{job['id']}:{job['run']}"
+                            )
+                            with self.recovery_scope(context) as trace:
                                 try:
                                     return await research.run()
+                                except workflow.SourceUnavailable:
+                                    if workflow.recover_sources(research):
+                                        trace.defer()
+                                    raise Stale from None
                                 except (gpt_recovery.GPTFailure, TimeoutError) as exc:
-                                    failure = exc if isinstance(exc,gpt_recovery.GPTFailure) else gpt_recovery.GPTFailure("timeout")
+                                    failure = (
+                                        exc
+                                        if isinstance(exc, gpt_recovery.GPTFailure)
+                                        else gpt_recovery.GPTFailure("timeout")
+                                    )
                                     if recover(research, failure):
                                         trace.defer()
                                     raise Stale from None
@@ -271,9 +297,6 @@ class PersonalAgent:
         except workflow_mail.NeedsInput as e:
             if self.store.current(job):
                 self.store.finish(job, reason=e.args[0])
-        except workflow.GPTUnavailable:
-            if self.store.current(job):
-                self.store.finish(job, reason="gpt_offline")
         except workflow.Insufficient:
             if self.store.current(job):
                 self.store.finish(job, reason="insufficient")

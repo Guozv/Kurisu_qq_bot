@@ -297,7 +297,7 @@ class ChatGPTLLMClient(ResponsesPool):
             if "已变更" in str(exc):
                 # The user revoked or changed their grants. It's not an outage.
                 raise
-            outcome = "provider"
+            outcome = "auth" if "授权" in str(exc) else "provider"
             if policy:
                 policy.failure = GPTFailure("auth" if "授权" in str(exc) else "provider")
                 outcome = policy.failure.kind
@@ -307,7 +307,8 @@ class ChatGPTLLMClient(ResponsesPool):
             measure("gpt_call", 1000 * (time.monotonic() - started), outcome=outcome)
             if outcome != "cancelled":
                 try:
-                    ai_egress.observe(ok=outcome == "ok", reused=network.pop("reused", False), kind=outcome, **network)
+                    ai_egress.observe(ok=outcome == "ok", reused=network.pop("reused", False), kind=outcome,
+                                      total_ms=(time.monotonic() - started) * 1000, **network)
                 except Exception as exc:
                     logger.warning("GPT egress measurements unavailable: %s", type(exc).__name__)
 

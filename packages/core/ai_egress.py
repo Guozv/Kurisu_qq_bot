@@ -19,6 +19,8 @@ _required = False
 def configure(db, directory):
     """Called once at startup. A missing policy after activation must never enable direct access."""
     global _db, _required
+    from packages.core.stability import SCHEMA
+    db.execute_script(SCHEMA)
     _db = db
     _required = bool(db.get_state(NS, "policy")) or (Path(directory) / MARKER).exists()
 
@@ -72,7 +74,7 @@ def command(db, action):
     return status(db)
 
 
-def observe(*, ok, reused, tcp_ms=None, tls_ms=None, first_ms=None, kind=""):
+def observe(*, ok, reused, tcp_ms=None, tls_ms=None, first_ms=None, kind="", total_ms=None):
     """Count one logical GPT request after all safe pre-write retries."""
     from packages.core.personal_delivery import put, state
 
@@ -94,6 +96,8 @@ def observe(*, ok, reused, tcp_ms=None, tls_ms=None, first_ms=None, kind=""):
             if value is not None:
                 timing[name] = round(value, 1)
         put(c, NS, "timing", timing)
+        from packages.core.stability import observe_gpt
+        observe_gpt(c, now, kind if not ok else "ok", reused, tcp_ms, tls_ms, first_ms, total_ms)
 
 
 def status(db):

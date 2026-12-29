@@ -186,6 +186,14 @@ def main():
                 return await bot.send(event, message, **kwargs)
 
         send.forward = bot.call_api
+        # Only preflight reverse WebSocket adapters. A configured HTTP API
+        # may still be reachable without a reverse connection.
+        def available():
+            connections = getattr(bot.adapter, "connections", None)
+            roots = getattr(getattr(bot.adapter, "onebot_config", None), "onebot_api_roots", {})
+            return connections is None or bot.self_id in connections or bool(roots.get(bot.self_id))
+
+        send.available = available
 
         try:
             owner_phase(db, settings, event, "received")

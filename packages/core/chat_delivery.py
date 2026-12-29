@@ -23,6 +23,7 @@ class Delivery:
     optional_state: str = "none"
     error: str = ""
     parts_sent: int = 0
+    retried: bool = False
 
 
 class DeliveryLog:
@@ -41,9 +42,14 @@ class DeliveryLog:
             return False
         conn = self.db.connect()
         try:
-            return bool(conn.execute("SELECT 1 FROM chat_deliveries WHERE scope=? AND sender=? AND incoming=? "
-                                     "AND created_at>=?", (scope.key, req.user_id, incoming,
-                                                           time.time() - 7 * 86400)).fetchone())
+            existing = conn.execute("SELECT id FROM chat_deliveries WHERE scope=? AND sender=? AND incoming=? "
+                                    "AND created_at>=?", (scope.key, req.user_id, incoming,
+                                                          time.time() - 7 * 86400)).fetchone()
+            if existing:
+                with conn:
+                    conn.execute("UPDATE chat_deliveries SET metrics=json_set(metrics,'$.qq_duplicates',"
+                                 "coalesce(json_extract(metrics,'$.qq_duplicates'),0)+1) WHERE id=?", (existing[0],))
+            return bool(existing)
         finally:
             conn.close()
 
@@ -86,10 +92,17 @@ class DeliveryLog:
 
     def record(self, delivery):
         with self.db.transaction() as conn:
+            reason = {
+                "OfflineBeforeSend": "offline", "AccessRevoked": "revoked",
+                "TimeoutError": "timeout", "SendUncertain": "no_receipt",
+                "CancelledError": "cancelled", "SendRejected": "rejected", "ActionFailed": "adapter",
+                "EmptyReply": "empty", "": "",
+            }.get(delivery.error, "unknown")
             conn.execute("UPDATE chat_deliveries SET state=?,receipts=?,optional_state=?,body_total=?,"
+                         "metrics=json_set(coalesce(metrics,'{}'),'$.qq_retry',?,'$.qq_reason',?),"
                          "fingerprint=CASE WHEN ? IN ('uncertain','generated') THEN fingerprint END WHERE id=?",
                          (delivery.state, json.dumps(delivery.receipts), delivery.optional_state, delivery.total,
-                          delivery.state, delivery.id))
+                          int(delivery.retried), reason, delivery.state, delivery.id))
 
     @staticmethod
     def reconcile(db, scope, messages):

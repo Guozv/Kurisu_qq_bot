@@ -267,7 +267,7 @@ def install(app, settings, db, authenticated):
     async def retry(identifier: int, request: Request):
         payload = await read_body(request)
         if (
-            set(payload) != {"action", "confirmed"}
+            set(payload) not in ({"action", "confirmed"}, {"action", "confirmed", "status", "attempts"})
             or payload["action"] not in ("received", "retry")
             or payload["confirmed"] is not True
         ):
@@ -279,6 +279,7 @@ def install(app, settings, db, authenticated):
             ).fetchone()
             if (
                 not row
+                or ("status" in payload and (row["status"], row["attempts"]) != (payload["status"], payload["attempts"]))
                 or not delivery.lookup(c, settings, row)
                 or c.execute(
                     "SELECT 1 FROM outbox WHERE body=? AND dedupe_key LIKE 'personal:%:fallback' "

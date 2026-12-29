@@ -14,6 +14,10 @@ from packages.core.outbound_media import outbound_plan, rejected_image_fallback
 logger = logging.getLogger(__name__)
 
 
+class OfflineBeforeSend(SendRejected):
+    """No OneBot connection existed. The adapter has not received this body."""
+
+
 def _failure(exc):
     rejected = isinstance(exc, SendRejected) or (
         isinstance(exc, ActionFailed) and exc.info.get("status") == "failed"
@@ -21,7 +25,7 @@ def _failure(exc):
     return "failed" if rejected else "uncertain"
 
 
-async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None, quote_reply: bool = True, after_text=None, schedule=None):
+async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None, quote_reply: bool = True, after_text=None, schedule=None, retry_text=False):
     parts = outbound_plan(answer)
     forward = vars(send).get("forward") if hasattr(send, "__dict__") else None
     article = ""
@@ -66,6 +70,18 @@ async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, 
             body = part.message.extract_plain_text() if part.body else ""
             try:
                 async with asyncio.timeout(30):
+                    available = vars(send).get("available") if hasattr(send, "__dict__") else None
+                    if callable(available) and not available():
+                        if (retry_text and not article and not report.parts_sent and not report.retried
+                                and part.body and not part.optional and not part.media
+                                and all(seg.type == "text" for seg in part.message)):
+                            await asyncio.sleep(0.75)
+                            if not permitted():
+                                report.state, report.error = "failed", "AccessRevoked"
+                                break
+                            report.retried = True
+                        if not report.retried or not available():
+                            raise OfflineBeforeSend("QQ offline before submission")
                     receipt = await send(part.message, reply_message=quote, at_sender=quote)
                 mid = _message_id(receipt.get("message_id")) if isinstance(receipt, dict) else None
                 if not mid:

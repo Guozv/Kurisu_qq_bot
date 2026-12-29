@@ -408,6 +408,7 @@ window.KurisuAgent = (() => {
       metrics.append(timing);
       txt(metrics,'复用已有连接时无需重新建连和握手。没有计时样本的项目显示为 —。');
       content.replaceChildren(card,metrics);
+      await window.KurisuStability?.mount(content,'network',live);
     }
     function metrics(info){
       const top=U.card(page==='usage'?'后台 GPT 用量':'性能分析','样本以北京时间汇总。仅统计机器人实际观测到的请求与计时。');
@@ -456,7 +457,9 @@ window.KurisuAgent = (() => {
     async function refresh(){
       if(page==='sites')return window.KurisuSites.render(content,live);
       if(['query','patrol','calendar','history','notifications'].includes(page)){
-        return window.KurisuPatrol.render(content,route,live);
+        await window.KurisuPatrol.render(content,route,live);
+        if(page==='notifications'&&live())await window.KurisuStability?.mount(content,page,live);
+        return;
       }
       if(page==='network')return network();
       const generation=++seq;

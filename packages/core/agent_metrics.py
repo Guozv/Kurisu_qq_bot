@@ -79,7 +79,11 @@ class _Samples(list):
         if self.recovery:
             if self.recovery.deferred:
                 return
-            tid, source = self.recovery.key, "private"
+            tid = self.recovery.key
+            if not self.job_key:
+                source = "private"
+            else:
+                tid = self.job_key
         elif self.job_key:
             tid = self.job_key
         calls = [r for r in self if r[1] == "gpt_call"]

@@ -731,6 +731,7 @@ class Router:
             delivery = await send_reply(self.chat.deliveries, scope, req, answer, send,
                                     lambda: self._permitted(req) and self.turns.valid(req) and self._personal_current(req),
                                     metrics=draft.metrics if draft else None,
+                                    retry_text=bool(draft and not split_command(req.text)[0]),
                                     schedule=self.reply_tasks.scheduler(scope, req),
                                     on_confirm=partial(self.chat.confirm, draft) if draft else None,
                                     after_text=self._after_text_sticker(req))

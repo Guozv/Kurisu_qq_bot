@@ -77,6 +77,13 @@ def install(app, settings, db, authenticated):
     from .patrol import install as install_patrol
     install_patrol(app,settings,db,store,auth,base)
 
+    @app.get(base + "/stability", dependencies=auth)
+    def stability(hours: int = 24):
+        from packages.core.stability import dashboard
+        if hours not in (24, 168):
+            raise HTTPException(422, "统计范围仅支持 24 小时或 7 天。")
+        return dashboard(settings, db, hours)
+
     @app.get(base + "/network", dependencies=auth)
     def network():
         return _network_info(ai_egress.status(db))

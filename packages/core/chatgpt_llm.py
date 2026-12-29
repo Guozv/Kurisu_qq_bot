@@ -325,7 +325,7 @@ class ChatGPTLLMClient(ResponsesPool):
                     messages, timeout_seconds=budget, **kwargs
                 )
         except TimeoutError:
-            if gpt_recovery.active():
+            if gpt_recovery.active() or ai_egress.route()[0]:
                 raise GPTFailure("timeout") from None
             raise LLMUnavailable("ChatGPT 连接或响应超时，请稍后再试。") from None
 

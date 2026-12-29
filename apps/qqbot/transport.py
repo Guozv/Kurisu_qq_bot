@@ -25,7 +25,7 @@ def _failure(exc):
     return "failed" if rejected else "uncertain"
 
 
-async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None, quote_reply: bool = True, after_text=None, schedule=None, retry_text=False):
+async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, on_confirm=None, quote_reply: bool = True, after_text=None, schedule=None, retry_text=False, retry_current=None):
     parts = outbound_plan(answer)
     forward = vars(send).get("forward") if hasattr(send, "__dict__") else None
     article = ""
@@ -76,7 +76,7 @@ async def send_reply(log, scope, req, answer, send, permitted, *, metrics=None, 
                                 and part.body and not part.optional and not part.media
                                 and all(seg.type == "text" for seg in part.message)):
                             await asyncio.sleep(0.75)
-                            if not permitted():
+                            if not permitted() or (retry_current and not retry_current()):
                                 report.state, report.error = "failed", "AccessRevoked"
                                 break
                             report.retried = True

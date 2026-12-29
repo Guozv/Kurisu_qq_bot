@@ -23,7 +23,7 @@ def env(tmp_path, monkeypatch):
     return s, db
 
 
-@pytest.mark.parametrize("mode", ["ok", "revoked", "offline", "missing", "timeout", "disabled"])
+@pytest.mark.parametrize("mode", ["ok", "revoked", "offline", "missing", "timeout", "disabled", "superseded"])
 async def test_retry_before_submission_only(env, mode):
     s, db = env
     send = AsyncMock(return_value={"message_id": 7} if mode != "missing" else {})
@@ -34,7 +34,8 @@ async def test_retry_before_submission_only(env, mode):
     log = DeliveryLog(db)
     scope = ConversationScope(800, "private", 900)
     req = Request(800, 900, "private", 900, "secret", message_id=1)
-    report = await send_reply(log, scope, req, "private-body", send, allowed, retry_text=mode!="disabled")
+    report = await send_reply(log, scope, req, "private-body", send, allowed, retry_text=mode!="disabled",
+                              retry_current=lambda: mode != "superseded")
     assert report.state == ("sent" if mode=="ok" else "uncertain" if mode in ("missing","timeout") else "failed")
     assert send.await_count == int(mode in ("ok","timeout","missing"))
     assert log.seen(scope, req)

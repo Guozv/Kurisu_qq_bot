@@ -77,6 +77,10 @@ class QuestionRetry:
             if _CANCEL.fullmatch(req.text.strip()):
                 req.feedback = "已取消上一条问题的自动续答。"
 
+    def is_current(self, req):
+        return bool(self.latest and self.latest[0] and self.latest[0] == _message_id(req.message_id)
+                    and self.clock() < self.latest[1])
+
     def _revision(self, req, scope, notice=None):
         a = self.app
         r, s = a.router, a.settings

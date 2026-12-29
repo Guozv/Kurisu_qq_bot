@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import re
 import secrets
@@ -23,7 +24,8 @@ from .message_images import (
 from .napcat import NapCatClient
 from .private_hybrid import clean
 from .relay_cache import TTL
-from .share_cards import SHARE_CARD_TYPES, parse_share_card
+from .relay_topics import eligible
+from .share_cards import MAX_CARD_BYTES, SHARE_CARD_TYPES, parse_share_card
 
 logger = logging.getLogger(__name__)
 _PRIVATE = re.compile(
@@ -88,6 +90,51 @@ def _sender(row):
     return uid
 
 
+def _multimsg(data):
+    # Only QQ's native package resource is authoritative. Never use a card's preview text.
+    raw = data.get("data")
+    if isinstance(raw, str) and len(raw) <= MAX_CARD_BYTES:
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(raw, dict) or raw.get("app") != "com.tencent.multimsg":
+        return None
+    meta = raw.get("meta")
+    detail = meta.get("detail") if isinstance(meta, dict) else None
+    return _forward_id(detail.get("resid")) if isinstance(detail, dict) else None
+
+
+def _image(data):
+    # Custom memes and GIFs can have sub_type=1 too. Only exclude explicit market faces.
+    return (data.get("type") != "flash" and not any(data.get(k) for k in
+            ("emoji_id", "emojiId", "emoji_package_id", "emojiPackageId", "key"))
+            and "商城表情" not in str(data.get("summary", ""))
+            and any(data.get(k) for k in ("file", "file_id", "url")))
+
+
+def _standalone(body):
+    """Admit a single QQ package or an image-only message before any lookup or download."""
+    if isinstance(body, (list, tuple)) and len(body) > MAX_SEGMENTS:
+        return None
+    segments = _segments(body)
+    if not segments:
+        return None
+    parsed = [_segment(s) for s in segments]
+    if len(parsed) <= MAX_IMAGES and all(kind == "image" and _image(data) for kind, data in parsed):
+        return segments
+    if len(parsed) <= MAX_NODES and all(kind == "node" and (data.get("content") or data.get("message"))
+                                       for kind, data in parsed):
+        return segments
+    if len(parsed) == 1:
+        kind, data = parsed[0]
+        if kind == "forward" and (_forward_id(data.get("id")) or data.get("content") or data.get("messages")):
+            return segments
+        if kind == "json" and (rid := _multimsg(data)):
+            return [{"type": "forward", "data": {"id": rid}}]
+    return None
+
+
 class _Material:
     """An ephemeral parse tree. Only sanitized nodes and opaque image IDs reach SQLite."""
 
@@ -99,16 +146,14 @@ class _Material:
         self.visited = set()
         self.speakers = {}
         self.lookups = self.scanned = self.chars = 0
-        self.forward = self.card = self.incomplete = False
-        self.reply = ""
+        self.forward = False
 
     def _append(self, speaker, parts, images):
         text = "".join(parts).strip()
         if not text and not images:
             return
         if len(self.nodes) >= MAX_NODES:
-            self.incomplete = True
-            return
+            raise _Skip
         self.chars += len(text)
         if self.chars > MAX_TEXT or _sensitive(text, self.capture.settings):
             raise _Skip
@@ -123,25 +168,24 @@ class _Material:
         if (len(raw) > MAX_TEXT or _COMMAND.search(unicodedata.normalize("NFKC", _clean(raw)))
                 or _sensitive(raw, self.capture.settings)):
             raise _Skip
-        parts, images, replies = [], [], []
+        parts, images = [], []
         for segment in segments:
             kind, data = _segment(segment)
             if kind == "reply":
-                if not depth:
-                    replies.append(_message_id(data.get("id")))
                 continue
+            if kind == "json" and (rid := _multimsg(data)):
+                kind, data = "forward", {"id": rid}
             if kind in ("forward", "node"):
                 self._append(speaker, parts, images)
                 parts, images = [], []
                 await self._forward(kind, data, depth + 1)
                 continue
-            if kind in ("image", "mface"):
-                if data.get("type") == "flash":
+            if kind == "image":
+                if not _image(data):
                     raise _Skip
                 refs = extract_media([segment], include_market=True)
                 if not refs or len(self.refs) >= MAX_IMAGES:
-                    self.incomplete = True
-                    continue
+                    raise _Skip
                 key = secrets.token_hex(8)
                 images.append(key)
                 self.refs[key] = refs[0]
@@ -157,30 +201,24 @@ class _Material:
                 card = parse_share_card(segment, capture=targets.append)
                 if not card or not card.url or any(_sensitive(url, self.capture.settings) for url in targets):
                     raise _Skip
-                self.card = True
                 part = "\n" + card.url + "\n"
             else:
-                self.incomplete = True
-                continue
+                raise _Skip
             if images and part.strip():
                 self._append(speaker, parts, images)
                 parts, images = [], []
             parts.append(part)
         self._append(speaker, parts, images)
-        if not depth and len(replies) == 1:
-            self.reply = replies[0] or ""
 
     async def _forward(self, kind, data, depth):
         self.forward = True
         if depth > MAX_DEPTH or self.scanned >= MAX_NODES:
-            self.incomplete = True
-            return
+            raise _Skip
         nodes = [data] if kind == "node" else data.get("content") or data.get("messages")
         if not nodes:
             identifier = _forward_id(data.get("id"))
             if not identifier or identifier in self.visited or self.lookups >= MAX_LOOKUPS:
-                self.incomplete = True
-                return
+                raise _Skip
             if not self.allowed():
                 raise _Skip
             self.visited.add(identifier)
@@ -189,30 +227,28 @@ class _Material:
                                                       timeout=10, max_response_bytes=4*1024**2)
             nodes = response.get("messages") if isinstance(response, dict) else None
         if not nodes or not isinstance(nodes, list):
-            self.incomplete = True
-            return
+            raise _Skip
         for node in nodes:
             if self.scanned >= MAX_NODES:
-                self.incomplete = True
-                break
+                raise _Skip
             self.scanned += 1
             if isinstance(node, dict) and node.get("type") == "node":
                 node = node.get("data")
             if not isinstance(node, dict):
-                self.incomplete = True
-                continue
+                raise _Skip
             uid = _sender(node)
             if uid:
                 self.capture.check_sender(self.gid, uid)
             elif "user_id" in node or "uin" in node or node.get("sender"):
-                self.incomplete = True
-                continue
+                raise _Skip
             speaker = self.speakers.setdefault(uid or -self.scanned, f"f:{self.prefix}:{len(self.speakers)+1}")
             body = node.get("message") or node.get("content")
             if not body:
-                self.incomplete = True
-                continue
+                raise _Skip
+            prior = len(self.nodes)
             await self.parse(body, speaker, depth)
+            if len(self.nodes) == prior:
+                raise _Skip
 
     async def download(self):
         images = {}
@@ -223,26 +259,8 @@ class _Material:
                 body, mime = await self.capture.media._image_bytes(ref, limit=8*1024**2, fallback_to_file=True)
                 images[key] = body, mime, await asyncio.to_thread(_image_hash, body)
             except Exception:
-                self.incomplete = True
-        for node in self.nodes:
-            node["images"] = [key for key in node["images"] if key in images]
-        self.nodes = [node for node in self.nodes if node["text"] or node["images"]]
-        if not self.nodes or all(not n["images"] and n["text"] == "[提及群友]" for n in self.nodes):
-            raise _Skip
+                raise _Skip from None
         return images
-
-    def kind(self, images):
-        if self.forward:
-            return "forward"
-        text = "".join(n["text"] for n in self.nodes)
-        if text and self.refs:
-            return "mixed"
-        if images:
-            return "sticker" if all(self.refs[k].sticker_hint or v[1] == "image/gif"
-                                    for k, v in images.items()) else "image"
-        if self.card:
-            return "card"
-        return "link" if _PRIVACY_URL_RE.search(text) else "text"
 
 
 class RelayCapture:
@@ -268,6 +286,8 @@ class RelayCapture:
         if event.self_id != self.settings.bot_qq or event.user_id == event.self_id:
             return
         gid = event.group_id
+        if getattr(event, "reply", None) or not _standalone(event.original_message):
+            return
         revision = self._revision(gid)
         if revision is None:
             return
@@ -319,6 +339,9 @@ class RelayCapture:
     async def capture(self, gid, revision, row, *, historical=False):
         if revision is None or not self._same_group(row, gid):
             return "skipped"
+        segments = _standalone(row.get("message"))
+        if not segments or row.get("reply"):
+            return "skipped"
         uid, mid, at = _sender(row), _message_id(row.get("message_id")), _timestamp(row.get("time"))
         now = self.cache.clock()
         if not uid or not mid or at is None or not now - TTL < at <= now + 60:
@@ -335,20 +358,22 @@ class RelayCapture:
             self.check_sender(gid, uid)
             material = _Material(self, gid, allowed)
             async with asyncio.timeout(60):
-                await material.parse(row.get("message"), str(uid))
+                await material.parse(segments, str(uid))
+                kind = "forward" if material.forward else "image"
+                if not eligible({"kind": kind, "nodes": material.nodes}):
+                    return "skipped"
                 images = await material.download()
             sender = row.get("sender") if isinstance(row.get("sender"), dict) else {}
             name = safe_display_name(sender.get("card") or sender.get("nickname"), uid, known_ids=(gid,))
             item = dict(gid=str(gid), mid=mid, uid=str(uid), at=min(at, now),
                         name="" if _sensitive(name, self.settings) else name,
-                        reply=material.reply, kind=material.kind(images), nodes=material.nodes,
-                        historical=historical, incomplete=material.incomplete)
+                        reply="", kind=kind, nodes=material.nodes,
+                        historical=historical, incomplete=False)
             self.check_sender(gid, uid)
             for forwarded in material.speakers:
                 if forwarded > 0:
                     self.check_sender(gid, forwarded)
-            result = await asyncio.to_thread(self.cache.save, item, images, allowed, collected=now)
-            return "incomplete" if result == "saved" and item["incomplete"] else result
+            return await asyncio.to_thread(self.cache.save, item, images, allowed, collected=now)
         except _Skip:
             return "skipped"
 
@@ -411,6 +436,5 @@ class RelayCapture:
                 break
         gap = count - len(seen)
         suffix = f"缺口 {gap} 条（{reason or '分页已达上限'}）。" if gap else ""
-        return (f"已读取 {len(seen)}/{count} 条，新增 {stats['saved']+stats['incomplete']} 条"
-                f"（其中不完整 {stats['incomplete']} 条），重复或撤回 {stats['duplicate']} 条，"
+        return (f"已读取 {len(seen)}/{count} 条，新增 {stats['saved']} 条，重复或撤回 {stats['duplicate']} 条，"
                 f"过滤 {stats['skipped']} 条，失败 {stats['failed']} 条。{suffix}补拉素材不会自动发送。")

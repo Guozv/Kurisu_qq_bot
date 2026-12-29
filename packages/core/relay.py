@@ -359,7 +359,7 @@ class RelayStore:
                 msg = "已更新暂存素材。"
             elif action == "preview":
                 require(cfg["blind"].get("model"), "请先完成盲测并选择模型。", 409)
-                rows = material(c, self.s, self.cache, data.get("ids"))
+                rows = material(c, self.s, self.cache, ids(data.get("ids"),1))
                 gid = rows[0]["gid"]
                 dest = group_ids(data.get("targets"))
                 require(

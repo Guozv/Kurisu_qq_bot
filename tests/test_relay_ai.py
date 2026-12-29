@@ -31,36 +31,44 @@ def item(n, text, *, uid="81239123", reply="", image=False, **kw):
         "name": "名字甲",
         "at": float(n),
         "reply": str(reply),
-        "kind": "mixed" if image else "text",
+        "kind": "image" if image and not text else "forward",
         "nodes": [dict(speaker=uid, text=text, images=["secret-image"] if image else [])],
         **kw,
     }
 
 
-def test_threads():
-    rows = [
-        item(1, "奶茶怎么卖"),
-        item(2, "学校停电了"),
-        item(3, "按桶算", uid="7707", reply=1),
-        item(4, "学校来电了", uid="8808"),
-        item(5, "哈哈", uid="9321", reply=3),
-        item(6, "", image=True),
-        item(7, "学校公告", kind="forward"),
-        item(8, "不要看", excluded=True),
-        item(9, "缺图", incomplete=True),
-        item(1000, "奶茶怎么卖", reply=1),
+def bundle(n):
+    return item(
+        n,
+        "",
+        nodes=[
+            dict(speaker="f:alice", text="你知道奶茶怎么卖吗？", images=[]),
+            dict(speaker="f:bob", text="", images=["secret-image"]),
+            dict(speaker="f:bob", text="按桶算，别问。", images=[]),
+            dict(speaker="f:alice", text="那我带桶来", images=[]),
+        ],
+    )
+
+
+def test_only_complete_independent_bundles_and_pictures():
+    first, second, image = bundle(1), item(2, "奶茶怎么卖", reply=1), item(3, "", image=True, reply=2)
+    invalid = [
+        item(4, "普通文字", kind="text"),
+        item(5, "文字加图片", image=True, kind="mixed"),
+        item(6, "https://example.org", kind="link"),
+        item(7, "卡片", kind="card"),
+        item(8, "", image=True, kind="sticker"),
+        item(9, "隐藏", excluded=True),
+        item(10, "缺图", incomplete=True),
+        item(11, "[表情]😁[表情]"),
+        item(12, "带文字的伪图片", image=True, kind="image"),
+        item(13, "", kind="image"),
     ]
-    parts = cluster(rows[::-1])
-    assert sorted(tuple(r["mid"] for r in group) for group in parts) == [
-        ("1", "3", "5"),
-        ("1000",),
-        ("2", "4"),
-        ("6",),
-        ("7",),
-    ]
-    history = [item(i, "火星降落") for i in range(82)]
-    assert sorted(map(len, cluster(history))) == [2, 40, 40]
-    assert len(cluster([item(2, "周末野营"), item(3, "周末野营", gid="77")])) == 2
+    old_mixed = bundle(14)
+    old_mixed["nodes"].append(dict(speaker="81239123", text="外层的普通消息", images=[]))
+    assert cluster([image, old_mixed, *invalid, second, first]) == [[first], [second], [image]]
+    assert len(first["nodes"]) == 4
+    assert all(len(g) == 1 for g in cluster([item(i, "同一话题", reply=i - 1) for i in range(82)]))
 
 
 def _image(text=""):
@@ -138,7 +146,9 @@ async def env(tmp_path):
     e.ai = RelayAI(e, e.cache)
 
     async def run(model="qwen", rows=None, *, vision=False, standard="偏爱冷笑话"):
-        return await e.ai.pick(model, [rows or [item(1, "冷笑话")]], standard, vision, lambda: e.active)
+        return await e.ai.pick(
+            model, [[r] for r in (rows or [item(1, "冷笑话")])], standard, vision, lambda: e.active
+        )
 
     e.run = run
     yield e
@@ -172,15 +182,11 @@ async def test_same_projection_ocr_and_metadata(env, monkeypatch):
     e.answers = [_answer, SELECT]
     assert (await e.ai.probe())["vision"]
     monkeypatch.setattr(document_text, "_ocr", lambda data: "")
-    rows = [
-        item(1, "名字甲你又来了", image=True),
-        item(2, "这是梗", reply=1),
-        item(3, "API_KEY=UNSAFE"),
-        item(4, "密码藏在图片里", image=True),
-        item(5, "验证码 12 34 56"),
-        item(6, "test-local-secret"),
-        item(7, "hidden", excluded=True),
-    ]
+    packed = bundle(1)
+    packed["nodes"][0]["text"] = "名字甲你又来了"
+    unsafe = bundle(2)
+    unsafe["nodes"][-1]["text"] = "API_KEY=UNSAFE"
+    rows = [packed, unsafe, item(3, "密码藏在图片里", image=True), item(4, "hidden", excluded=True)]
     for model in ("qwen", "gpt"):
         assert (await e.run(model, rows, vision=True))["ids"] == ["opaque-1"]
     messages = e.requests[-1]
@@ -203,8 +209,11 @@ async def test_same_projection_ocr_and_metadata(env, monkeypatch):
     text, image = messages[1]["content"]
     payload = json.loads(text["text"])
     assert payload["standard"] == "偏爱冷笑话"
-    assert len(payload["groups"][0]) == 2
-    assert payload["groups"][0][1]["reply"] == 1
+    [[record]] = payload["groups"]
+    assert record["id"] == 1 and len(record["nodes"]) == 4
+    assert [n["speaker"] for n in record["nodes"]] == [1, 2, 2, 1]
+    assert [n["text"] for n in record["nodes"]] == ["某成员你又来了", "", "按桶算,别问。", "那我带桶来"]
+    assert record["nodes"][1]["images"] == [1] and "f:bob" not in str(messages)
     assert b"secret-image-location" not in base64.b64decode(image["image_url"]["url"].split(",")[1])
     e.hybrid.local.model = "Qwen-replacement"
     with pytest.raises(RelayAIError):
@@ -254,7 +263,7 @@ async def test_real_ocr_on_synthetic_number(env):
 )
 def test_strict_ordinals(raw):
     with pytest.raises(RelayAIError):
-        _decode(raw, {1: (1, "first", False), 2: (2, "other-group", False)})
+        _decode(raw, {1: ("first", False), 2: ("other-group", False)})
 
 
 async def test_revocation_busy_quota_and_no_fallback(env):
@@ -318,14 +327,75 @@ async def test_comparison_refuses_changed_material_and_records_gpt_usage(env):
     assert not env.ai.vision_ready
 
 
-def test_reply_order_and_interleaved_question():
-    rows = [
-        item(1, "奶茶怎么卖？"),
-        item(2, "学校停电了", uid="6886"),
-        item(3, "按桶算", uid="2222", reply=1, at=1),
-        item(4, "奶茶能包月吗？", uid="3333"),
-    ]
-    assert sorted(tuple(r["mid"] for r in group) for group in cluster(rows[::-1])) == [
-        ("1", "3", "4"),
-        ("2",),
-    ]
+@pytest.mark.parametrize("kind", ["text", "link", "card", "sticker", "mixed"])
+async def test_direct_ai_rejects_legacy_cache_kinds_before_reading_media(env, kind):
+    row = item(1, "普通聊天", kind=kind, image=kind in ("sticker", "mixed"))
+    result = await env.run("gpt", [row], vision=True)
+    assert result["ids"] == [] and not env.cache.image.called and not env.gpt.complete.called
+
+
+async def test_multi_item_group_rejected_before_call_and_secrets_rejected(env):
+    rows = [item(1, "第一份"), item(2, "第二份", reply=1)]
+    with pytest.raises(RelayAIError):
+        await env.ai.pick("gpt", [rows], "", False, lambda: True)
+    for secret in ("验证码 12 34 56", "test-local-secret", "密码藏在图片里"):
+        assert not (await env.run("gpt", [item(1, secret)]))["ids"]
+    assert not env.gpt.complete.called
+
+
+async def test_blind_text_projection_only_and_no_guessing(env):
+    rows = [[bundle(1)], [item(2, "看图", image=True)], [item(3, "", image=True)]]
+    compare = {}
+    env.answers = [SELECT]
+    for model in ("qwen", "gpt"):
+        result = await env.ai.pick(model, rows, "", False, lambda: True, compare=compare)
+        assert result["ids"] == ["opaque-1"]
+    assert env.requests[0] == env.gpt.complete.call_args.args[0]
+    [[record]] = json.loads(env.requests[0][1]["content"])["groups"]
+    assert record["images_omitted"] is True
+    assert [node["speaker"] for node in record["nodes"]] == [1, 2, 1]
+    assert not any("images" in node for node in record["nodes"])
+    assert "secret-image" not in str(env.requests) and not env.cache.image.called
+    for model in ("qwen", "gpt"):
+        assert not (await env.ai.pick(model, rows, "", False, lambda: True))["ids"]
+    assert len(env.requests) == env.gpt.complete.await_count == 1
+
+
+async def test_picture_set_and_animated_gif_are_one_choice(env, monkeypatch):
+    monkeypatch.setattr(document_text, "_ocr", lambda data: "")
+    gif = io.BytesIO()
+    Image.new("RGB", (40, 40), "red").save(
+        gif, "GIF", save_all=True, append_images=[Image.new("RGB", (40, 40), "green")]
+    )
+    row = item(1, "", image=True)
+    row["nodes"][0]["images"] = ["png-id", "gif-id"]
+    env.cache.image.side_effect = [_image(), (gif.getvalue(), "image/gif")]
+    result = await env.run("gpt", [row], vision=True)
+    assert result["ids"] == ["opaque-1"]
+    description, first, second = env.gpt.complete.call_args.args[0][1]["content"]
+    [[record]] = json.loads(description["text"])["groups"]
+    assert record["nodes"][0]["images"] == [1, 2]
+    assert first["image_url"]["url"].startswith("data:image/jpeg;")
+    with Image.open(io.BytesIO(base64.b64decode(second["image_url"]["url"].split(",")[1]))) as image:
+        r, g, b = image.getpixel((10, 10))
+        assert r > 240 and g < 10 and b < 10
+    env.cache.image.side_effect = [_image(), None]
+    assert not (await env.run("gpt", [row], vision=True))["ids"]
+    assert env.gpt.complete.await_count == 1
+
+
+async def test_number_probe_can_confirm_vision_after_color_error(env, monkeypatch):
+    monkeypatch.setattr("packages.core.relay_ai.secrets.randbelow", lambda _: 7)
+    env.answers = ["wrong", "777777"]
+    status = await env.ai.probe()
+    assert status["available"] and status["vision"] and env.ai.vision_ready
+    assert len(env.requests) == 2 and not env.cache.image.called
+    assert "777777" not in env.requests[1][0]["content"][0]["text"]
+
+
+async def test_long_forward_remains_whole_or_is_skipped(env):
+    text = "完整铺垫" * 320 + "结尾的反转"
+    await env.run("gpt", [item(1, text)])
+    assert text in str(env.gpt.complete.call_args.args[0])
+    assert not (await env.run("gpt", [item(2, text * 10)]))["ids"]
+    assert env.gpt.complete.await_count == 1

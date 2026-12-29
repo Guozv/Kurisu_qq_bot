@@ -27,7 +27,6 @@ class SyntheticModels:
         self.calls = []
         self.fail = self.hook = None
         self.score = 88
-        self.last = False
 
     async def probe(self):
         self.probes += 1
@@ -36,6 +35,7 @@ class SyntheticModels:
 
     async def pick(self, model, groups, standard, vision, allowed, *, compare=None):
         assert allowed()
+        assert all(len(group) == 1 and group[0]["kind"] in ("forward", "image") for group in groups)
         ids = tuple(tuple(row["id"] for row in group) for group in groups)
         self.calls.append((model, ids, vision, standard))
         if compare is not None:
@@ -49,7 +49,7 @@ class SyntheticModels:
         if self.hook:
             self.hook()
             assert not allowed()
-        choice = ids[-1 if model == "gpt" else 0][-1 if self.last else 0]
+        choice = ids[-1 if model == "gpt" else 0][0]
         return dict(
             ids=[choice], score=self.score, reason="反转", tokens=50 if model == "qwen" else None, ms=70
         )
@@ -107,7 +107,7 @@ class Lab:
         self.db.set_state("relay", self.runtime.key, cfg)
         return self.rule(enabled=True, **params)
 
-    def add(self, text, *, age=0, historical=False, image=False, kind="forward", reply="", uid="1024"):
+    def add(self, text, *, age=0, historical=False, image=False, kind=None, reply="", uid="1024"):
         self.mid += 1
         mid = str(self.mid)
         pictures = {}
@@ -115,7 +115,14 @@ class Lab:
             out = io.BytesIO()
             Image.new("RGB", (24, 24), "green").save(out, "PNG")
             pictures["pic" + mid] = (out.getvalue(), "image/png", "0" * 16)
-            kind = "mixed" if text else "image"
+        kind = kind or (("mixed" if text else "image") if image else "forward")
+        if kind == "forward":
+            nodes = [
+                dict(speaker=f"f:{mid}:1", text=text, images=[]),
+                dict(speaker=f"f:{mid}:2", text="结局真有意思", images=list(pictures)),
+            ]
+        else:
+            nodes = [dict(speaker=uid, text=text, images=list(pictures))]
         item = dict(
             gid="101",
             mid=mid,
@@ -126,7 +133,7 @@ class Lab:
             kind=kind,
             historical=historical,
             incomplete=False,
-            nodes=[dict(speaker=uid, text=text, images=list(pictures))],
+            nodes=nodes,
         )
         assert self.runtime.cache.save(item, pictures, lambda: True) == "saved"
         return next(r["id"] for r in self.runtime.items(gid="101", limit=80)["items"] if r["mid"] == mid)
@@ -171,6 +178,10 @@ async def test_twenty_blind_pairs_restart_vote_choose_dry_run_and_live(lab):
         assert (blind["ready"], blind["voted"], blind["results"]) == (i + 1, i, None)
         current = blind["current"]
         assert {r["id"] for r in current["items"]} == {left, right}
+        for package in current["items"]:
+            first_node, second_node = package["nodes"]
+            assert first_node["speaker"] != second_node["speaker"]
+            assert first_node["text"].startswith("对话") and second_node["text"] == "结局真有意思"
         for side in ("a", "b"):
             assert not {"model", "tokens", "score", "ms", "reason"}.intersection(current[side])
         assert {current["a"]["ids"][0], current["b"]["ids"][0]} == {left, right}
@@ -221,8 +232,8 @@ async def test_blind_uses_same_authorized_modality(lab, vision, consent):
     lab.models.vision = vision
     lab.source(images=consent)
     lab.action("blind_start")
-    pic = lab.add("图", image=True)
-    plain = lab.add("文字")
+    pic = lab.add("", image=True)
+    plain = lab.add("文字合并转发")
     await lab.tick(31)
     assert lab.models.probes == 1
     assert len(lab.models.calls) == 2
@@ -293,31 +304,29 @@ async def test_image_channel_only_for_confirmed_text_only_qwen(lab, available, o
         assert not lab.models.calls and not lab.outbox()
 
 
-@pytest.mark.parametrize("condition", ["keywords", "replies", "repeats"])
-@pytest.mark.parametrize("pick_reply", [True, False])
-async def test_selected_subset_must_still_include_trigger(lab, condition, pick_reply):
+@pytest.mark.parametrize("condition", ["keywords", "repeats"])
+@pytest.mark.parametrize("met", [False, True])
+async def test_trigger_must_match_a_whole_package(lab, condition, met):
     lab.source()
     lab.live(**{condition: ["笑话"] if condition == "keywords" else 2})
-    anchor = lab.add("笑话开头", kind="text")
-    lab.add("第一句回答", kind="text", reply=1, uid="2024")
-    lab.add("第二句回答", kind="text", reply=1, uid="3024")
-    if condition == "repeats":
-        lab.add("笑话开头", kind="text")
-    lab.models.last = pick_reply
+    first = lab.add("笑话开头" if met else "故事开头")
+    lab.add("第二份独立记录", reply=1)
+    if condition == "repeats" and met:
+        lab.add("笑话开头", uid="2024")
     await lab.tick(60)
-    assert lab.models.calls and lab.models.calls[-1][1][0][0] == anchor
-    if pick_reply:
-        assert not lab.outbox()
+    if met:
+        assert lab.models.calls[0][1] == ((first,),)
+        assert json.loads(lab.outbox()[0]["ids"]) == [first]
     else:
-        assert json.loads(lab.outbox()[0]["ids"]) == [anchor]
+        assert not lab.models.calls and not lab.outbox()
 
 
 async def test_strict_author_and_kind_filters_and_below_threshold(lab):
     lab.source()
-    lab.live(include=["1024"], kinds=["text"], threshold=90)
-    approved = lab.add("仅允许普通文本", kind="text")
-    lab.add("禁止其他作者", kind="text", reply=1, uid="2024")
-    lab.add("禁止其他类型", kind="forward", reply=1)
+    lab.live(include=["1024"], kinds=["forward"], threshold=90)
+    approved = lab.add("仅允许打包记录")
+    lab.add("禁止其他作者", uid="2024")
+    lab.add("", image=True)
     await lab.tick(60)
     assert lab.models.calls[0][1] == ((approved,),)
     assert not lab.outbox() and lab.runtime.view()["stats"]["today_skipped"] == 1
@@ -389,17 +398,17 @@ async def test_destination_removed_while_model_running(lab):
     assert not lab.outbox() and not lab.runtime.view()["picks"]
 
 
-async def test_fresh_reply_restarts_delay_for_whole_thread(lab):
+async def test_each_bundle_has_its_own_delay_even_if_it_is_a_reply(lab):
     lab.source()
-    lab.live(kinds=["text"])
-    first = lab.add("铺垫", kind="text")
+    lab.live(kinds=["forward"])
+    first = lab.add("第一份打包对话")
     await lab.tick(45)
-    second = lab.add("刚有人接梗", kind="text", uid="2024", reply=1)
+    second = lab.add("另一份打包对话", uid="2024", reply=1)
     await lab.tick(15)
-    assert not lab.outbox() and not lab.models.calls
+    assert lab.models.calls[0][1] == ((first,),)
     await lab.tick(45)
-    assert lab.models.calls[0][1] == ((first, second),)
-    assert len(lab.outbox()) == 1
+    assert lab.models.calls[1][1] == ((second,),)
+    assert [json.loads(row["ids"]) for row in lab.outbox()] == [[first], [second]]
 
 
 async def test_ocr_rejection_does_not_create_or_repeat_a_blind_pair(lab):
@@ -424,7 +433,33 @@ async def test_text_only_qwen_opt_in_does_not_send_mixed_chat_to_gpt(lab):
     lab.models.vision = False
     lab.live(gpt_images=True)
     lab.add("图中有材料", image=True)
-    text = lab.add("另一个独立主题")
+    text = lab.add("另一份纯文字打包记录")
     await lab.tick(60)
     assert lab.models.calls == [("qwen", ((text,),), False, "喜欢冷笑话")]
     assert json.loads(lab.outbox()[0]["ids"]) == [text]
+
+
+async def test_legacy_chat_ignored_even_with_vision(lab):
+    lab.source()
+    lab.live()
+    for kind in ("text", "mixed", "link", "card", "sticker"):
+        lab.add(f"不会送往模型的{kind}", kind=kind, image=kind in ("mixed", "sticker"))
+    await lab.tick(60)
+    assert not lab.models.calls and not lab.outbox()
+
+
+@pytest.mark.parametrize("blind", [True, False])
+async def test_forward_with_embedded_picture_can_only_be_judged_without_vision_during_blind(lab, blind):
+    lab.source()
+    lab.models.vision = False
+    if blind:
+        lab.action("blind_start")
+    else:
+        lab.live()
+    packed = lab.add("文字足够独立理解", image=True, kind="forward")
+    await lab.tick(60)
+    if blind:
+        assert [c[:3] for c in lab.models.calls] == [(m, ((packed,),), False) for m in ("qwen", "gpt")]
+    else:
+        assert not lab.models.calls
+    assert not lab.outbox()

@@ -25,10 +25,14 @@ def seg(kind, **data):
     return {"type": kind, "data": data}
 
 
+def package(*segments):
+    return [seg("forward", content=[seg("node", uin="323", content=list(segments))])]
+
+
 def msg(mid=1, text="测试消息", *, uid=222, gid=100, at=NOW, body=None, **changes):
     return dict(message_type="group", post_type="message", self_id=800, message_id=mid, group_id=gid,
                 user_id=uid, time=at, sender=dict(user_id=uid, nickname="小白"),
-                message=body if body is not None else [seg("text", text=text)], **changes)
+                message=body if body is not None else package(seg("text", text=text)), **changes)
 
 
 def picture(fmt="GIF"):
@@ -73,7 +77,7 @@ async def test_handler_isolation_and_background_workers(app):
     try:
         await asyncio.wait_for(capture.queue.join(), 5)
         assert app.relay.cache.stats()["count"] == 2
-        assert app.relay.cache.list(100)[0][0]["kind"] == "sticker"
+        assert app.relay.cache.list(100)[0][0]["kind"] == "image"
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -88,7 +92,7 @@ async def test_handler_isolation_and_background_workers(app):
 ])
 async def test_rejects_sensitive_or_command_before_downloading(app, body):
     cap = app.relay.capture
-    row = msg(body=[seg("at", qq="800"), seg("text", text=body), seg("image", file="picture")])
+    row = msg(body=package(seg("at", qq="800"), seg("text", text=body), seg("image", file="picture")))
     assert await cap.capture(100, 2, row) == "skipped"
     cap.media._image_bytes.assert_not_awaited()
     assert not app.relay.cache.list()[1]
@@ -111,12 +115,12 @@ async def test_permissions_identity_and_blacklist(app):
 async def test_original_media_metadata_query_hashes_and_isolation(app):
     cap = app.relay.capture
     cache = cap.cache
-    body = [seg("at", qq="65432"), seg("text", text="多图材料"), seg("mface", emoji_id="a"*32),
-            seg("image", url="https://a.qpic.cn/test?rkey=synthetic-url-token")]
+    body = package(seg("at", qq="65432"), seg("text", text="多图材料"), seg("image", file="a.gif"),
+                   seg("image", url="https://a.qpic.cn/test?rkey=synthetic-url-token"))
     cap.media._image_bytes.side_effect = [picture(), picture("PNG")]*2
     assert await cap.capture(100, 2, msg(body=body)) == "saved"
     assert await cap.capture(200, 2, msg(gid=200, uid=901, body=body)) == "saved"
-    (item,), total = cache.list(100, query="材料", kind="mixed")
+    (item,), total = cache.list(100, query="材料", kind="forward")
     assert total == 1 and item["uid"] == "222"
     assert item["nodes"][0]["text"] == "[提及群友]多图材料"
     assert item["fingerprint"] == cache.list(200)[0][0]["fingerprint"]
@@ -140,7 +144,7 @@ async def test_original_media_metadata_query_hashes_and_isolation(app):
 
 async def test_revocation_during_download_and_failed_attachments(app):
     cap = app.relay.capture
-    body = [seg("text", text="资料"), seg("image", file="pic")]
+    body = package(seg("text", text="资料"), seg("image", file="pic"))
 
     async def revoke(*args, **kwargs):
         app.relay.sources[100]["rev"] = 3
@@ -151,20 +155,19 @@ async def test_revocation_during_download_and_failed_attachments(app):
     assert await cap.capture(100, 2, msg(body=body)) == "skipped"
     assert not cap.cache.list()[1]
     cap.media._image_bytes.side_effect = ValueError("download failed")
-    assert await cap.capture(100, 3, msg(body=body)) == "incomplete"
-    (item,), _ = cap.cache.list()
-    assert item["incomplete"] and not item["nodes"][0]["images"]
+    assert await cap.capture(100, 3, msg(body=body)) == "skipped"
+    assert not cap.cache.list()[1]
 
 
-async def test_reply_requires_same_group_recall_and_removal_win_over_reimport(app):
+async def test_same_group_recall_and_removal_win_over_reimport(app):
     cap = app.relay.capture
-    reply = msg(-5, body=[seg("reply", id="-4"), seg("text", text="是的")])
+    reply = msg(-5)
     await cap.capture(100, 2, reply)
     await cap.capture(200, 2, msg(-4, gid=200))
     (item,), _ = cap.cache.list(100)
     assert item["reply"] == ""
     await cap.capture(100, 2, msg(-4), historical=True)
-    assert cap.cache.get(item["id"])["reply"] == "-4"
+    assert cap.cache.get(item["id"])["reply"] == ""
     await cap.recall(SimpleNamespace(self_id=800, group_id=100, message_id=-4, notice_type="group_recall"))
     assert cap.cache.get(item["id"])["reply"] == ""
     assert await cap.capture(100, 2, msg(-4), historical=True) == "duplicate"
@@ -208,11 +211,11 @@ async def test_nested_forward_card_only_public_target_and_no_foreign_speaker(app
     assert [n["text"] for n in item["nodes"]] == ["看看", "https://example.org/article/12345678", "能打开"]
     assert len({n["speaker"] for n in item["nodes"]}) == 1
     assert "敏感昵称" not in str(item) and "ignored" not in str(item)
-    assert await cap.capture(100, 2, msg(2, body=[card])) == "saved"
-    assert cap.cache.list(kind="card")[1] == 1
+    assert await cap.capture(100, 2, msg(2, body=[card])) == "skipped"
+    assert cap.cache.list(kind="card")[1] == 0
     assert await cap.capture(100, 2, msg(3, body=[seg("share", url="https://example.org/?token=x")])) == "skipped"
     inner["data"]["content"].append(seg("forward", id="too-deep"))
-    assert await cap.capture(100, 2, msg(4, body=[seg("forward", id="abc")])) == "incomplete"
+    assert await cap.capture(100, 2, msg(4, body=[seg("forward", id="abc")])) == "skipped"
     assert cap.napcat.call.await_count == 2
 
 
@@ -284,13 +287,13 @@ async def test_rejects_sensitive_split_segments_cards_and_forwarded_authors(app)
     cap = app.relay.capture
     app.blacklist.add(22222, 100)
     for body in [
-        [seg("text", text="验"), seg("image", file="test"), seg("text", text="证码")],
-        [seg("share", url="https://example.org/news#token=something")],
-        [seg("share", url="https://example.org/pay")],
-        [seg("share", url="https://example.org/news?rkey=thing")],
+        package(seg("text", text="验"), seg("image", file="test"), seg("text", text="证码")),
+        package(seg("share", url="https://example.org/news#token=something")),
+        package(seg("share", url="https://example.org/pay")),
+        package(seg("share", url="https://example.org/news?rkey=thing")),
         [seg("node", uin="22222", content=[seg("text", text="不能转发")])],
         [seg("node", uin="800", content=[seg("text", text="机器人")])],
-        [seg("text", text="123456")],
+        package(seg("text", text="123456")),
     ]:
         assert await cap.capture(100, 2, msg(body=body)) == "skipped"
     assert not cap.cache.stats()["count"]
@@ -306,7 +309,7 @@ async def test_recall_while_source_is_paused_prevents_later_reimport(app):
     assert await cap.capture(100, 3, msg(123), historical=True) == "duplicate"
 
 
-async def test_slow_picture_preserves_same_second_reply_order(app):
+async def test_slow_picture_preserves_same_second_package_order(app):
     started, release = asyncio.Event(), asyncio.Event()
 
     async def slow(*args, **kwargs):
@@ -319,8 +322,62 @@ async def test_slow_picture_preserves_same_second_reply_order(app):
     parent = asyncio.create_task(cap.capture(100, 2, msg(1, body=[seg("image", file="pic")])))
     await asyncio.wait_for(started.wait(), 5)
     app.now += 0.1
-    await cap.capture(100, 2, msg(2, body=[seg("reply", id="1"), seg("text", text="看到了")]))
+    await cap.capture(100, 2, msg(2))
     release.set()
     assert await parent == "saved"
     (latest, first), _ = cap.cache.list()
-    assert latest["mid"] == "2" and latest["reply"] == first["mid"] == "1"
+    assert latest["mid"] == "2" and latest["reply"] == "" and first["mid"] == "1"
+
+
+async def test_no_dialogue_market_mentions_or_mixed_candidates_live_or_historical(app):
+    cap = app.relay.capture
+    image = seg("image", file="mixed.png")
+    package_ref = seg("forward", id="opaque")
+    rows = [
+        [seg("text", text="大家好")], [seg("text", text="https://example.org/news")],
+        [seg("share", url="https://example.org/news")], [seg("json", data='{"app":"another"}')],
+        [seg("text", text="#help"), image], [image, seg("text", text="看这个")],
+        [seg("at", qq="800"), image], [seg("reply", id="5"), image],
+        [seg("face", id=1)]*5, [seg("mface", emoji_id="a"*32)], [image, seg("face", id=3)],
+        [seg("image", file="market.gif", emoji_id="a"*32)],
+        [seg("image", file="market.gif", summary="[商城表情]")],
+        [seg("text", text="转存"), package_ref], [seg("reply", id="5"), package_ref],
+        [package_ref, image], [package_ref, package_ref], [seg("node", id="123")],
+        [seg("json", data={"app":"com.tencent.multimsg", "meta":{"detail":{"resid":"https://bad"}}})],
+        [seg("json", data={"app":"other", "meta":{"detail":{"resid":"opaque"}}})],
+    ]
+    for i, body in enumerate(rows, 1):
+        assert _relay_only(app, event(mid=i, body=body))
+        assert await cap.capture(100, 2, msg(i, body=body)) == "skipped"
+    assert cap.queue.empty()
+    cap.napcat.call = AsyncMock(side_effect=[{"messages": [msg(i, body=b) for i, b in enumerate(rows, 1)]},
+                                            {"messages": []}])
+    assert "新增 0" in await cap.backfill(100, 50)
+    assert all(call.args[0] == "get_group_msg_history" for call in cap.napcat.call.await_args_list)
+    cap.media._image_bytes.assert_not_awaited()
+    assert not cap.cache.list()[1]
+
+
+async def test_standalone_custom_meme_gif_and_multiple_pictures_are_images(app):
+    cap = app.relay.capture
+    cap.media._image_bytes.side_effect = [picture(), picture("PNG")]
+    body = [seg("image", file="meme.gif", sub_type=1, summary="[动画表情]"), seg("image", file="pic.png")]
+    assert await cap.capture(100, 2, msg(body=body)) == "saved"
+    (item,), _ = cap.cache.list()
+    assert item["kind"] == "image" and not item["nodes"][0]["text"]
+    assert [cap.cache.image(100, key) for key in item["nodes"][0]["images"]] == [picture(), picture("PNG")]
+
+
+async def test_native_multimsg_resource_and_inline_nodes_only(app):
+    cap = app.relay.capture
+    data = {"app":"com.tencent.multimsg", "meta":{"detail":{"resid":"opaque-AZ123", "news":["不可信预览"]}}}
+    nodes = [seg("node", uin="34567", content=[seg("text", text="打包原文")])]
+    cap.napcat.call = AsyncMock(return_value={"messages": nodes})
+    assert await cap.capture(100, 2, msg(1, body=[seg("json", data=json.dumps(data))])) == "saved"
+    assert await cap.capture(100, 2, msg(2, body=nodes), historical=True) == "saved"
+    assert cap.napcat.call.await_count == 1
+    assert cap.napcat.call.await_args.args == ("get_forward_msg", {"message_id":"opaque-AZ123"})
+    items, total = cap.cache.list()
+    assert total == 2 and all(i["kind"] == "forward" for i in items)
+    assert all(i["nodes"][0]["text"] == "打包原文" for i in items)
+    assert "不可信预览" not in str(items) and "opaque-AZ123" not in str(items)

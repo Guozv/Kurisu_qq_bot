@@ -18,18 +18,19 @@ from test_admin_workspace import directory
 
 
 def material(index):
-    samples = [
-        "课程记录更新了，选课时间改到周五下午，记得看系统通知。",
-        "整理了本周的补选安排，蓝色是机房开放时段。",
-        "跨院选课要提前准备哪些材料？",
+    chats = [
+        ["明早的课程几点开始？", "八点。", "那我定个八点半的闹钟，刚好赶上第二节。"],
+        [],
+        ["你这张梗图怎么是空白的？", "这是我复习一周后，考试时脑子里的内容。"],
     ]
+    nodes = [{"speaker": str(i % 2), "text": line, "images": []} for i, line in enumerate(chats[index])]
     return {
         "id": str(index),
         "gid": "103",
-        "kind": ["text", "mixed", "forward"][index],
+        "kind": "image" if index == 1 else "forward",
         "at": 1800000000 - index * 60,
         "name": "小蓝",
-        "nodes": [{"speaker": "a", "text": samples[index], "images": ["p"] if index == 1 else []}],
+        "nodes": nodes or [{"speaker": "1", "text": "", "images": ["p", "q"]}],
     }
 
 
@@ -59,7 +60,7 @@ def console(env, width, answer=None, state=None, items=None):
                     query = parse_qs(url.query)
                     matched = [i for i in items if not query.get("kind") or i["kind"] == query["kind"][0]]
                     return r.fulfill(json={"items": matched, "total": len(matched)})
-                if action == "image/103/p":
+                if action in ("image/103/p", "image/103/q"):
                     return r.fulfill(
                         content_type="image/svg+xml",
                         body="""<svg xmlns="http://www.w3.org/2000/svg" width="160" height="98">
@@ -155,31 +156,43 @@ def test_relay_center(env, width):
         elif action == "probe":
             state["probe"] = dict(available=True, vision=True, detail="已探测")
         elif action == "blind_start":
+            if width == 375:
+                assert body == {"history_source": "103", "confirmed": True}
             state["blind"].update(running=True, ready=19, voted=19)
         elif action == "vote":
             assert body == {"id": "round20", "vote": "a"}
             metric = dict(wins=8, ms=201, p95=450, errors=0, tokens=None, calls=20, daily=80)
             report = dict(qwen=metric, gpt=metric, both=2, neither=2, same=2)
             report["examples"] = [
-                dict(id="id", vote="neither", qwen={"items": items[:1]}, gpt={"items": items[1:]})
+                dict(id="id", vote="neither", qwen={"items": items[:1]}, gpt={"items": items[2:]})
             ]
             state["blind"].update(voted=20, current=None, running=False, results=report)
         elif action == "select_model":
             state["blind"]["model"] = body["model"]
         elif action == "preview":
-            assert body == {"ids": ["2", "1", "0"], "targets": ["101"]}
+            assert body == {"ids": ["0"], "targets": ["101"]}
             anonymous = [
-                {"nodes": [dict(i["nodes"][0], speaker="群友 A")], "gid": i["gid"]} for i in items[::-1]
+                {
+                    "nodes": [
+                        dict(n, speaker="群友 A" if n["speaker"] == "0" else "群友 B") for n in i["nodes"]
+                    ],
+                    "gid": i["gid"],
+                    "kind": i["kind"],
+                }
+                for i in items[:1]
             ]
             anonymous[0]["nodes"][0]["text"] += " <b>原文</b>"
             return dict(token="once", items=anonymous, targets=["101"], message="匿名投递")
         elif action == "send":
             assert body == {"token": "once", "confirmed": True}
-            state["deliveries"] = [dict(gid="103", target="101", status="uncertain", count=3, at=1800000000)]
+            state["deliveries"] = [dict(gid="103", target="101", status="uncertain", count=1, at=1800000000)]
         elif action == "exclude":
-            items[0]["excluded"] = body["excluded"]
+            assert body["ids"] == ["0", "1"]
+            for i in items[:2]:
+                i["excluded"] = body["excluded"]
         elif action == "delete":
-            items.pop(0)
+            assert body["ids"] == ["0", "1"]
+            del items[:2]
         elif action == "clear":
             state["sources"] = []
         else:
@@ -209,38 +222,52 @@ def test_relay_center(env, width):
         tab("素材库")
         app.get_by_label("第 1 条").check()
         pw.expect(app.get_by_role("button", name="预览发送")).to_be_disabled()
-        app.get_by_label("消息类型").select_option("mixed")
+        assert app.get_by_label("消息类型").locator("option").evaluate_all("rows=>rows.map(r=>r.value)") == [
+            "",
+            "forward",
+            "image",
+        ]
+        app.get_by_label("消息类型").select_option("image")
         click("筛选")
         pw.expect(app.locator(".relay-item")).to_have_count(1)
-        click("放大图片")
+        pw.expect(app.locator(".relay-photo")).to_have_count(2)
+        app.locator(".relay-photo").last.click()
         pw.expect(d.locator("img")).to_be_visible()
         click("关闭", d)
         tab("转发规则")
         click("新建规则")
-        d.get_by_label("规则名称").fill("选课攻略")
+        d.get_by_label("规则名称").fill("聊天反转")
         d.get_by_label("选课互助").check()
         d.get_by_label("资料分享").check()
         d.get_by_label("技术交流").check()
-        d.get_by_label("自然语言筛选标准").fill("只要选课攻略")
+        pw.expect(d.get_by_label("自然语言筛选标准")).to_have_value("有意思的现成聊天记录、抽象梗图、反转")
+        pw.expect(d).not_to_contain_text("引用次数")
+        d.get_by_label("合并转发", exact=True).check()
         d.get_by_label("包含关键词").fill("选课，课表")
         pw.expect(d.get_by_label("保存后启用自动转发")).to_be_disabled()
         fit("rule")
         click("保存规则", d)
-        pw.expect(app).to_contain_text("选课攻略")
+        pw.expect(app).to_contain_text("聊天反转")
         rule = state["rules"][0]
         assert not rule["enabled"] and rule["threshold"] == 75 and rule["delay"] == 60 and rule["hourly"] == 6
+        assert rule["kinds"] == ["forward"] and "replies" not in rule
         assert rule["targets"] == ["101", "102"] and rule["keywords"] == ["选课", "课表"]
         click("试运行")
-        pw.expect(app).to_contain_text("选课攻略")
+        pw.expect(app).to_contain_text("聊天反转")
         tab("AI 精选")
         pw.expect(app).to_contain_text("未评分")
         tab("模型盲测")
         click("重新探测")
         pw.expect(app).to_contain_text("已探测")
-        click("开始对比")
-        click("确认开始", d)
+        pw.expect(app).to_contain_text("文字盲测只使用已打包的聊天记录")
+        if width == 375:
+            click("从暂存库取样")
+            click("确认取样", d)
+        else:
+            click("开始对比")
+            click("确认开始", d)
         pw.expect(app).to_contain_text("已生成 19 组")
-        current = dict(id="round20", a={"items": items[:1]}, b={"items": items[1:]}, items=items)
+        current = dict(id="round20", a={"items": items[:1]}, b={"items": items[2:]}, items=items[::2])
         state["blind"].update(ready=20, current=current)
         page.clock.fast_forward(5100)
         pw.expect(app).to_contain_text("第 20 组")
@@ -263,6 +290,9 @@ def test_relay_center(env, width):
         app.get_by_label("第 3 条").check()
         click("连续选择")
         pw.expect(app.get_by_label("第 2 条")).to_be_checked()
+        pw.expect(app.get_by_role("button", name="预览发送")).to_be_disabled()
+        click("取消选择")
+        app.get_by_label("第 1 条").check()
         fit("library")
         click("预览发送")
         pw.expect(d).not_to_contain_text("已退出群")
@@ -281,12 +311,14 @@ def test_relay_center(env, width):
         pw.expect(app).to_contain_text("送达未知")
         tab("素材库")
         app.get_by_label("第 1 条").check()
+        app.get_by_label("第 2 条").check()
         click("排除")
-        pw.expect(app).to_contain_text("已排除")
+        pw.expect(app.get_by_text("已排除", exact=True)).to_have_count(2)
         app.get_by_label("第 1 条").check()
+        app.get_by_label("第 2 条").check()
         click("删除")
         click("确认删除", d)
-        pw.expect(app.locator(".relay-item")).to_have_count(2)
+        pw.expect(app.locator(".relay-item")).to_have_count(1)
         tab("来源群")
         click("暂停采集", source)
         click("确认暂停", d)
@@ -338,7 +370,7 @@ def test_relay_local_actions(env):
         )
         assert store.cache.save(item, {}, lambda: True) == "saved"
         tab("素材库")
-        pw.expect(app).to_contain_text("课程记录")
+        pw.expect(app).to_contain_text("明早的课程")
         app.get_by_label("关键词").fill("不匹配")
         click("筛选")
         pw.expect(app).to_contain_text("没有匹配的素材")

@@ -6,6 +6,7 @@ import re
 import time
 from contextlib import closing
 
+from .relay_topics import eligible
 from .memory_privacy import _PRIVACY_URL_RE, contains_private_link, redact_privacy
 from .napcat import _inline, _json_bytes, _NERONET_JSON_BUDGET
 from .profile_memory import ProfileError, packed, state
@@ -37,8 +38,7 @@ def material(c, s, cache, keys, *, automatic=False):
         row = cache.get(key)
         require(
             row
-            and not row["excluded"]
-            and not row["incomplete"]
+            and eligible(row)
             and (not automatic or not row["historical"])
             and available(c, s, row["gid"], row["uid"]),
             "素材已失效、不可用或已排除，请重新选择。",
@@ -116,6 +116,7 @@ def _quota(c, s, target, limit, now, *, omit=""):
 
 
 def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None):
+    require(len(rows) == 1 and eligible(rows[0]), "一次只能发送一份原生合并转发或一条纯图片消息。")
     source = rows[0]["gid"]
     require(active(c, s, cfg, source), "请先启用采集。", 409)
     require(cfg["blind"].get("model"), "请先完成盲测并选定模型。", 409)
@@ -208,7 +209,10 @@ def _fetch(c, s, cache, row, now):
             "规则已变化。",
         )
     rows = material(c, s, cache, json.loads(data["ids"]), automatic=bool(data["rule"]))
-    require(rows[0]["gid"] == data["gid"] and fingerprint(rows) == data["fingerprint"], "内容已变化。")
+    require(
+        len(rows) == 1 and rows[0]["gid"] == data["gid"] and fingerprint(rows) == data["fingerprint"],
+        "内容已变化。",
+    )
     return anonymous(rows)
 
 

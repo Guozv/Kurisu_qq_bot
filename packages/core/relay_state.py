@@ -9,7 +9,7 @@ from .personal_delivery import put, state
 from .profile_memory import ProfileError, number, text
 
 BJ = timezone(timedelta(hours=8))
-KINDS = {"text", "link", "image", "sticker", "mixed", "card", "forward"}
+KINDS = {"image", "forward"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS relay_requests (
  scope TEXT, op TEXT, action TEXT, digest TEXT, params TEXT, status TEXT, message TEXT,
@@ -131,7 +131,6 @@ def rule_config(raw, cfg, valid_targets, now):
     for key, low, high, default in [
         ("threshold", 1, 100, 75),
         ("repeats", 0, 999, 0),
-        ("replies", 0, 999, 0),
         ("delay", 60, 3600, 60),
         ("hourly", 1, 6, 6),
     ]:

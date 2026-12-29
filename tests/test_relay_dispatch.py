@@ -25,6 +25,10 @@ def segment(kind, **data):
     return {"type": kind, "data": data}
 
 
+def package(*segments):
+    return [segment("forward", content=[segment("node", uin="56789", content=list(segments))])]
+
+
 class QQ:
     def __init__(self, tmp_path):
         self.settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=801,
@@ -77,7 +81,7 @@ class QQ:
     async def collect(self, mid, *, gid=100, body=None, historical=False):
         row = dict(message_type="group", self_id=800, group_id=gid, user_id=98765, message_id=mid,
                    sender=dict(user_id=98765, nickname="小明"), time=time.time(),
-                   message=body or [segment("text", text=f"测试内容第 {mid} 条")])
+                   message=body or package(segment("text", text=f"测试内容第 {mid} 条")))
         result = await self.capture.capture(gid, self.store.source(gid)["rev"], row, historical=historical)
         assert result == "saved"
         return self.store.items(gid=str(gid))["items"][0]["id"]
@@ -109,9 +113,8 @@ async def qq(tmp_path):
         await harness.dispatch.close()
 
 
-async def test_image_text_preview_confirmation_and_original_neronet_bytes(qq):
-    item = await qq.collect(1, body=[segment("at", qq="43210"), segment("text", text="小明的蓝色动图"),
-                                     segment("image", file="picture.gif")])
+async def test_image_preview_confirmation_and_original_neronet_bytes(qq):
+    item = await qq.collect(1, body=[segment("image", file="picture.gif")])
     preview = qq.action("preview", ids=[item], targets=["300"])
     assert not qq.outbox() and not qq.calls
     assert preview["items"][0]["nodes"][0]["speaker"] == "群友 A"
@@ -126,14 +129,13 @@ async def test_image_text_preview_confirmation_and_original_neronet_bytes(qq):
     await qq.tick()
     [(action, params)] = qq.calls
     assert action == "send_group_msg" and params["group_id"] == 300
-    assert params["message"] == [segment("text", text="[提及群友]某群友的蓝色动图"),
-                                  segment("image", file=qq.image)]
+    assert params["message"] == [segment("image", file=qq.image)]
     [row] = qq.outbox()
     assert row["status"] == "sent" and row["receipt"] == "654" and row["attempted"]
     assert qq.store.view()["stats"]["today_sent"] == 1
     with closing(qq.db.connect()) as c:
         snapshot = "\n".join(c.iterdump())
-    assert "蓝色动图" not in snapshot and "base64://" not in snapshot
+    assert "小明" not in snapshot and "base64://" not in snapshot
 
 
 async def test_forward_rebuilt_as_bot_and_public_card_url_preserved(qq):
@@ -141,7 +143,8 @@ async def test_forward_rebuilt_as_bot_and_public_card_url_preserved(qq):
     node = segment("forward", content=[
         segment("node", name="原始用户", uin="45678", content=[segment("text", text="这是什么")]),
         segment("node", name="另一个人", uin="34567", content=[segment("share", url=url, title="不可信")]),
-        segment("node", name="原始用户", uin="45678", content=[segment("image", file="picture.gif")]),
+        segment("node", name="原始用户", uin="45678", content=[segment("at", qq="43210"),
+                segment("text", text="小明的蓝色动图"), segment("image", file="picture.gif")]),
     ])
     qq.queue(await qq.collect(2, gid=200, body=[node]))
     await qq.tick()
@@ -151,7 +154,8 @@ async def test_forward_rebuilt_as_bot_and_public_card_url_preserved(qq):
     assert params["messages"] == [
         segment("node", name="群友 A", uin="800", content=[segment("text", text="这是什么")]),
         segment("node", name="群友 B", uin="800", content=[segment("text", text=url)]),
-        segment("node", name="群友 A", uin="800", content=[segment("image", file=qq.image)]),
+        segment("node", name="群友 A", uin="800", content=[segment("text", text="[提及群友]某群友的蓝色动图"),
+                segment("image", file=qq.image)]),
     ]
     assert qq.outbox()[0]["status"] == "sent"
 
@@ -215,8 +219,8 @@ async def test_acl_cross_group_selection_and_historical_manual_only(qq):
 
 async def test_duplicate_images_across_sources_and_hourly_limit_per_target(qq):
     picture = segment("image", file="picture.gif")
-    first = await qq.collect(1, body=[segment("text", text="标题一"), picture])
-    second = await qq.collect(2, gid=200, body=[segment("text", text="标题二"), picture])
+    first = await qq.collect(1, body=package(segment("text", text="标题一"), picture))
+    second = await qq.collect(2, gid=200, body=package(segment("text", text="标题二"), picture))
     qq.queue(first)
     await qq.tick()
     with pytest.raises(ProfileError, match="相似"):

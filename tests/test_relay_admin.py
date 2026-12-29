@@ -116,3 +116,16 @@ async def test_unavailable_mixed_media_does_not_starve_text(lab):
     await lab.tick(61)
     assert lab.models.calls == [("qwen", ((key,),), False, "喜欢冷笑话")]
     assert len(lab.outbox()) == 1
+
+
+async def test_preview_accepts_exactly_one_complete_bundle(lab):
+    lab.source()
+    lab.live()
+    one = lab.add("原生记录一")
+    two = lab.add("原生记录二")
+    raw = lab.add("普通聊天不能成为候选", kind="text")
+    for selection in ([one, two], [raw]):
+        with pytest.raises(ProfileError):
+            lab.action("preview", ids=selection, targets=["202"])
+    assert lab.action("preview", ids=[two], targets=["202"])["items"][0]["kind"] == "forward"
+    assert not lab.outbox()

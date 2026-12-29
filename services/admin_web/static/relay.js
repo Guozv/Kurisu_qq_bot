@@ -7,7 +7,10 @@ window.KurisuRelay = (() => {
     ['picks', 'AI 精选'], ['blind', '模型盲测'], ['deliveries', '投递记录']
   ];
   const href = key => '#groups/relay' + (key ? '/' + key : '');
-  const kinds = {text:'文字', image:'图片', mixed:'图文', sticker:'表情', link:'链接', card:'卡片', forward:'合并转发'};
+  const kinds = {forward:'合并转发', image:'图片'};
+  const supported = item => Object.hasOwn(kinds,item.kind);
+  const scope = '仅采集现成的合并转发聊天记录和纯图片消息（单图、多图、梗图、GIF）。跳过普通对话、QQ 商城表情和纯表情刷屏。';
+  const modelScope = '文字盲测只使用已打包的聊天记录。图片筛选还需来源群授权图片外发，且模型支持视觉处理。';
   const models = {qwen:'Qwen', gpt:'GPT'};
   const box = (cls, ...children) => {
     const el = node('div', undefined, cls);
@@ -157,10 +160,10 @@ window.KurisuRelay = (() => {
     const sources = data.sources.filter(s => s.enabled).length;
     const rules = data.rules.filter(r => r.enabled).length;
     const setup = card('');
-    setup.append(head('跨群转发',badge(!available(data)?'禁止发送':rules?'自动转发已开启':'自动转发已关闭',!!rules && available(data))));
+    setup.append(head('跨群转发',badge(!available(data)?'禁止发送':rules?'自动转发已开启':'自动转发已关闭',!!rules && available(data))),note(scope));
     const storage = stats.bytes<1048576 ? Math.ceil(stats.bytes/1024)+' KB' : (stats.bytes/1048576).toFixed(1)+' MB';
     const steps = [
-      ['sources','来源群',sources ? sources+' 个群已开启新消息采集' : '确认群成员知情后，开启新消息采集'],
+      ['sources','来源群',sources ? sources+' 个群已开启采集' : '确认群成员知情并授权后开启采集'],
       ['library','素材库',stats.count + ' 条素材 · ' + storage],
       ['blind','模型盲测',available(data)?'已选择 '+models[blind.model]:'盲选 Qwen 与 GPT 的精选结果后再选模型'],
       ['rules','转发规则',rules?rules+' 条规则已启用':'保存规则并试运行，确认效果后手动启用']
@@ -180,9 +183,9 @@ window.KurisuRelay = (() => {
   function sourceEditor(data,gid,s) {
     const d = modal('采集授权');
     d.body.append(node('strong',groupLabel(data,gid)),
-      note('开启后持续采集新消息，历史消息需手动补拉。素材最多暂存 72 小时。采集不改变群聊授权，也不会自动启用转发。'));
+      note(scope),note('持续收集新素材，历史需手动补拉。最多暂存 72 小时。采集不改变群聊授权，也不会自动启用转发。'));
     const consent = check(d.body,'我已告知群成员采集及跨群使用范围，并取得授权');
-    d.body.append(node('strong','模型授权（可选）'),note('不勾选时仅在本地采集。变更授权或暂停采集会停用相关规则。'));
+    d.body.append(node('strong','模型授权（可选）'),note('不勾选时仅在本地采集。文字筛选只用已打包的聊天记录。变更授权或暂停会停用相关规则。'));
     const text = check(d.body,'允许向 Qwen 与 GPT 发送脱敏文字进行筛选',s?.models);
     const images = check(d.body,'允许向 Qwen 与 GPT 发送图片进行筛选',s?.images);
     text.onchange = () => {
@@ -199,14 +202,14 @@ window.KurisuRelay = (() => {
   }
   function backfill(data,gid) {
     const d = modal('补拉历史消息');
-    d.body.append(node('strong',groupLabel(data,gid)),note('历史消息仅存入素材库，不触发自动转发。'));
+    d.body.append(node('strong',groupLabel(data,gid)),note(scope),note('补拉只入库，不触发自动转发。'));
     const count = select(d.body,'消息数量','count',[50,100,200,500].map(n => [String(n),'最近 '+n+' 条']));
     d.action('开始补拉',() => data.act('backfill',{gid,count:Number(count.value)},d),primary);
   }
   function sources(data) {
     const panel = card('');
     const refresh = button('刷新群目录',() => U.job('ui.refresh',{kind:'groups',force:true}));
-    panel.append(head('来源群',refresh),note('仅限已加入的群。开启或变更授权请先刷新群目录，并在 5 分钟内确认。仅采集模式不会授权机器人在群里聊天。'));
+    panel.append(head('来源群',refresh),note(scope),note('仅限已加入的群。开启或变更授权请先刷新群目录，并在 5 分钟内确认。仅采集模式不会授权机器人在群里聊天。'));
     const search = field(panel,'','query','','search');
     search.placeholder = '搜索来源群名或群号';
     search.setAttribute('aria-label',search.placeholder);
@@ -244,18 +247,23 @@ window.KurisuRelay = (() => {
     return panel;
   }
 
-  function preview(data,items) {
+  function canSend(data,items) {
+    return available(data) && items.length===1 && supported(items[0]) && !items[0].excluded && !items[0].incomplete &&
+      data.sources.some(s => s.enabled && s.gid===items[0].gid);
+  }
+  function preview(data,item) {
     const d = modal('选择目标群');
-    const dest = multi(d.body,'已加入且已授权的目标群（最多 10 个）',targets(data).filter(([id]) => id!==items[0].gid));
-    d.body.append(note('共 '+items.length+' 条，预览时按原消息顺序匿名展示。'));
+    const dest = multi(d.body,'已加入且已授权的目标群（最多 10 个）',targets(data).filter(([id]) => id!==item.gid));
+    d.body.append(note(item.kind==='forward'?'仅发送这份打包好的聊天记录。':'仅发送本条消息中的图片。请检查图内昵称和水印。'));
     d.action('生成预览',async () => {
       const groups = dest();
       if (!groups.length || groups.length>10) throw new Error('请选择 1 至 10 个目标群。');
-      const result = await data.post('preview',{ids:items.map(i => i.id),targets:groups});
+      const result = await data.post('preview',{ids:[item.id],targets:groups});
       if (!d.element.open) return;
+      if (result.items.length!==1) throw new Error('一次只能发送一件素材，请重新选择。');
       d.element.querySelector('h2').textContent = '核对匿名内容';
       d.body.replaceChildren(node('strong','发送至 '+result.targets.map(id => groupLabel(data,id)).join('、')),
-        note(result.message),...result.items.map(item => content(item,true)));
+        note(result.message),content(result.items[0],true));
       d.footer.replaceChildren();
       d.action('确认发送',() => data.act('send',{token:result.token,confirmed:true},d),primary);
     },primary);
@@ -276,7 +284,8 @@ window.KurisuRelay = (() => {
     async function load(offset) {
       const request = ++seq;
       const params = new URLSearchParams({gid:gid.value,kind:kind.value,query:query.value.trim(),offset,limit:40});
-      const {items,total} = await api('relay/items?'+params);
+      const {items:rows,total} = await api('relay/items?'+params);
+      const items = rows.filter(supported);
       if (!live(data.token) || request!==seq) return;
       if (offset && !items.length) return load(0);
       panel.replaceChildren();
@@ -308,7 +317,6 @@ window.KurisuRelay = (() => {
         const ids = picked.map(i => i.id);
         const disabled = !picked.length;
         const restore = !disabled && picked.every(i => i.excluded);
-        const unavailable = disabled || !data.sources.some(s => s.enabled && s.gid===picked[0].gid) || picked.some(i => i.incomplete || i.excluded || i.gid !== picked[0].gid);
         tools.replaceChildren(node('strong','已选 '+ids.length+' / '+total+' 条'),
           button('连续选择',() => {
             range(boxes.findIndex(i => i.checked),boxes.findLastIndex(i => i.checked));
@@ -318,7 +326,7 @@ window.KurisuRelay = (() => {
           button(restore?'恢复':'排除',() => data.act('exclude',{ids,excluded:!restore}),{disabled}),
           button('删除',() => confirmAction('删除素材','永久删除所选 '+ids.length+' 条素材？','确认删除',
             d => data.act('delete',{ids,confirmed:true},d),dangerous),{danger:true,disabled}),
-          button('预览发送',() => preview(data,picked.slice().reverse()),{primary:true,disabled:unavailable || !available(data)}));
+          button('预览发送',() => preview(data,picked[0]),{primary:true,disabled:!canSend(data,picked)}));
       }
       update();
       if (!items.length) empty(panel,'没有匹配的素材。可以更改筛选条件，或到来源群补拉历史。');
@@ -330,7 +338,7 @@ window.KurisuRelay = (() => {
     controls.append(search);
     query.onkeydown = e => { if (e.key==='Enter' && !e.isComposing) search.click(); };
     filters.append(head('素材库',more('sources','管理来源群')),controls,
-      note('勾选首尾两条后点「连续选择」，或按住 Shift 选择范围。仅可发送同一来源的完整、未排除素材。'));
+      note(scope),note('一次只能预览发送一件素材。勾选首尾后点「连续选择」可批量排除、恢复或删除。'));
     if (!available(data)) filters.append(more('blind','完成盲测并选定模型后可发送'));
     await load(0);
     return box('relay-stack',filters,tools,panel,nav);
@@ -358,10 +366,11 @@ window.KurisuRelay = (() => {
     const fallback = check(form,'Qwen 仅支持文字时，允许将纯图发给 GPT',r.gpt_images);
     model.onchange = () => { fallback.parentElement.hidden = model.value!=='qwen'; };
     model.onchange();
-    const text = field(form,'自然语言筛选标准','standard',r.standard,'textarea');
+    const text = field(form,'自然语言筛选标准','standard',r.standard ?? '有意思的现成聊天记录、抽象梗图、反转','textarea');
     text.maxLength = 600;
-    text.placeholder = '例如，保留有完整上下文的技术分享，跳过表情刷屏和闲聊。';
-    const types = multi(form,'消息类型（不选则不限）',Object.entries(kinds),r.kinds);
+    text.placeholder = '例如，保留有反转的聊天记录和有意思的梗图。';
+    const types = multi(form,'素材类型（不选则两类都收）',Object.entries(kinds),r.kinds);
+    form.append(note(modelScope));
     form.append(note('以下筛选项留空则不限，多项用逗号分隔。关键词命中任一项即可，屏蔽词优先。'));
     const people = pair(), words = pair();
     const lists = [
@@ -369,9 +378,7 @@ window.KurisuRelay = (() => {
       [words,'屏蔽关键词','blocked'],[form,'允许的域名（含子域名）','domains']
     ];
     for (const [parent,label,key] of lists) field(parent,label,key,(r[key] || []).join('，'));
-    const signals = pair();
-    number(signals,'最少复读次数','repeats',0,0,999);
-    number(signals,'最少引用次数','replies',0,0,999);
+    number(form,'同一素材最少出现次数','repeats',0,0,999);
     form.append(note('时段使用北京时间，起止相同表示全天。'));
     const times = pair(), limits = pair();
     field(times,'开始时间','start',r.start || '00:00','time').required = true;
@@ -393,7 +400,7 @@ window.KurisuRelay = (() => {
       if (!rule.sources.length || !rule.targets.length) throw new Error('请勾选来源群和目标群。');
       if (rule.sources.some(id => rule.targets.includes(id))) throw new Error('来源群和目标群不能重叠。');
       for (const [,,key] of lists) rule[key] = rule[key].split(/[,，\n]/).map(v => v.trim()).filter(Boolean);
-      for (const key of ['threshold','repeats','replies','delay','hourly']) rule[key] = Number(rule[key]);
+      for (const key of ['threshold','repeats','delay','hourly']) rule[key] = Number(rule[key]);
       return data.act('rule',{rule,confirmed:true},d);
     },primary);
   }
@@ -424,18 +431,18 @@ window.KurisuRelay = (() => {
   function picks(data) {
     const list = box('relay-stack');
     for (const pick of data.picks) {
+      if (pick.items.length!==1 || !supported(pick.items[0])) continue;
       const item = card('');
       item.classList.add('relay-stack');
       const rule = data.rules.find(r => r.id===pick.rule);
       item.append(head(rule?.name || pick.rule || 'AI 精选',status(pick.status)),
         note(stamp(pick.at)+' · '+(pick.score==null?'未评分':pick.score+' 分')),node('p',pick.reason));
       for (const selected of pick.items) item.append(content(selected));
-      const active = data.sources.some(s => s.enabled && s.gid===pick.items[0]?.gid);
-      if (pick.items.length) item.append(actions(button('预览发送',() => preview(data,pick.items),{disabled:!available(data) || !active}),
+      item.append(actions(button('预览发送',() => preview(data,pick.items[0]),{disabled:!canSend(data,pick.items)}),
         button('排除素材',() => data.act('exclude',{ids:pick.ids,excluded:true}))));
       list.append(item);
     }
-    if (!data.picks.length) empty(list,'暂无精选结果。可以在转发规则中发起试运行。');
+    if (!list.childElementCount) empty(list,'暂无精选结果。可以在转发规则中发起试运行。');
     return box('relay-stack',head('AI 精选',more('rules','管理规则')),list,jobs(data));
   }
   function compare(data,round) {
@@ -507,6 +514,7 @@ window.KurisuRelay = (() => {
       progress(blind),note(blind.report || (blind.results?'盲测已完成。':'比较同一组素材的两份匿名精选结果。完成 20 组投票后可选择正式模型。')),
       note(blind.results?'选择或更换模型会停用自动规则并取消待发消息。':
         '盲测会先探测 Qwen 能力，期间禁止所有投递。只有授权模型处理的来源群才会参与。'));
+    panel.append(note(modelScope));
     const tools = actions(button('重新探测',() => data.act('probe',{})));
     if (!blind.results && !blind.current) tools.append(button(blind.ready || blind.running?'恢复对比':'开始对比',
       () => confirmAction('启动盲测','将授权素材提交给 Qwen 和 GPT 进行比较，期间不投递消息。',
@@ -516,11 +524,12 @@ window.KurisuRelay = (() => {
       tools.append(button('从暂存库取样',() => {
         const d = modal('使用已有素材盲测');
         const group = select(d.body,'选一个来源群','source',historySources.map(s => [s.gid,groupLabel(data,s.gid)]));
-        d.body.append(note('仅比较选定群的暂存素材和新消息。允许已授权的模型比较手动补拉的内容，历史仍不会自动投递。'));
+        d.body.append(note('仅比较选定群的暂存和新增素材，包含手动补拉的内容。历史素材仍不会自动投递。'));
+        d.body.append(note(modelScope));
         d.action('确认取样',() => data.act('blind_start',{history_source:group.value,confirmed:true},d),primary);
       }));
     }
-    if (blind.history_source && !blind.results) panel.append(note('当前仅比较 '+groupName(data,blind.history_source)+' 的新消息和已补拉素材。'));
+    if (blind.history_source && !blind.results) panel.append(note('当前仅比较 '+groupName(data,blind.history_source)+' 的新增和已补拉素材。'));
     panel.append(box('relay-head',note(probe.detail || '尚未探测模型能力'),tools));
     if (blind.running) panel.append(note('每 5 秒自动更新进度'));
     if (probe.available) panel.append(note(probe.vision?'Qwen 支持图片':'Qwen 仅支持文字'));

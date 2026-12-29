@@ -40,13 +40,7 @@ CREATE TRIGGER IF NOT EXISTS release AFTER DELETE ON items
  BEGIN UPDATE usage SET bytes=bytes-old.size WHERE id=1; END;
 """
 
-# A quote is an opaque reference, never a copy of the quoted material. Recheck the
-# parent on every read so recalls, expiry and later backfills take effect immediately.
-_SELECT = """
-SELECT i.payload,i.excluded,p.mid AS parent FROM items i
- LEFT JOIN items p ON p.gid=i.gid AND p.mid=i.reply AND p.id!=i.id
- AND p.at<=i.at AND p.at>? AND p.excluded=0
-"""
+_SELECT = "SELECT i.payload,i.excluded FROM items i"
 
 
 def _key(gid, mid):
@@ -55,7 +49,7 @@ def _key(gid, mid):
 
 def _item(row):
     if row is not None:
-        return dict(json.loads(row["payload"]), excluded=bool(row["excluded"]), reply=row["parent"] or "")
+        return dict(json.loads(row["payload"]), excluded=bool(row["excluded"]), reply="")
 
 
 def fingerprint(nodes, digests):
@@ -165,13 +159,13 @@ class RelayCache:
         with self._db() as conn:
             total = conn.execute("SELECT count(*) FROM items i" + where, args).fetchone()[0]
             rows = conn.execute(_SELECT + where + " ORDER BY i.at DESC,i.collected DESC,i.rowid DESC LIMIT ? OFFSET ?",
-                                [cutoff, *args, max(0, limit), max(0, offset)])
+                                [*args, max(0, limit), max(0, offset)])
             return [_item(row) for row in rows], total
 
     def get(self, item_id):
         cutoff = self.clock() - TTL
         with self._db() as conn:
-            return _item(conn.execute(_SELECT + " WHERE i.id=? AND i.at>?", (cutoff, item_id, cutoff)).fetchone())
+            return _item(conn.execute(_SELECT + " WHERE i.id=? AND i.at>?", (item_id, cutoff)).fetchone())
 
     def image(self, gid, image_id):
         with self._db() as conn:
@@ -216,7 +210,7 @@ class RelayCache:
     def save(self, item, images, allowed, *, collected=None):
         """Commit a complete item atomically with all its media, after checking consent again."""
         gid, mid, at = item["gid"], item["mid"], item["at"]
-        # A delayed image download must not reorder same-second QQ replies.
+        # A delayed image download must not reorder same-second QQ packages.
         collected = self.clock() if collected is None else collected
         identifier = secrets.token_hex(8)
         hashes = {key: hashlib.sha256(body).hexdigest() for key, (body, _, _) in images.items()}
@@ -230,7 +224,7 @@ class RelayCache:
             if self._known(conn, gid, mid):
                 return "duplicate"
             conn.execute("INSERT INTO items(id,gid,mid,at,kind,reply,collected,payload,size) VALUES (?,?,?,?,?,?,?,?,?)",
-                         (identifier, gid, mid, at, item["kind"], item["reply"], collected, payload, size))
+                         (identifier, gid, mid, at, item["kind"], "", collected, payload, size))
             conn.executemany("INSERT INTO images VALUES (?,?,?,?)",
                              ((identifier, key, mime, body) for key, (body, mime, _) in images.items()))
             self._prune(conn)

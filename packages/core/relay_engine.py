@@ -17,7 +17,7 @@ from .relay_ai import RelayAI, RelayAIError
 from .relay_capture import RelayCapture
 from .relay_delivery import WEEK, active, available, enqueue, material
 from .relay_state import config, ident, in_hours, require, save, targets
-from .relay_topics import cluster
+from .relay_topics import cluster, eligible, text_candidate
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ def _image(row):
     return any(n["images"] for n in row["nodes"])
 
 
-def _triggers(r, rows, repeats, replies):
+def _triggers(r, rows, repeats):
     if not r:
         return True
     for row in rows:
@@ -40,7 +40,6 @@ def _triggers(r, rows, repeats, replies):
             or r["include"]
             and row["uid"] not in r["include"]
             or repeats[row["fingerprint"]] < r["repeats"]
-            or replies[row["mid"]] < r["replies"]
         ):
             continue
         body = _body(row)
@@ -56,10 +55,10 @@ def _triggers(r, rows, repeats, replies):
     return False
 
 
-def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered, blind_history=False):
+def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered, blind_history=False, blind=False):
     relevant = []
     for row in rows:
-        if row["excluded"] or row["incomplete"] or (row["historical"] and not (trial or blind_history)):
+        if not eligible(row) or (row["historical"] and not (trial or blind_history)):
             continue
         if rule:
             if (rule["include"] and row["uid"] not in rule["include"]) or (
@@ -70,33 +69,26 @@ def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered, blind_
                 continue
             if not trial and (row["at"] < rule["since"] or not in_hours(rule, row["at"])):
                 continue
-        if not vision and _image(row):
+        if not vision and _image(row) and not (blind and text_candidate(row)):
             continue
         relevant.append(row)
     repeats = Counter(r["fingerprint"] for r in relevant)
-    replies = Counter(r["reply"] for r in relevant if r.get("reply"))
-    # Deduplicate inside a batch as well, retaining the first copy as the reply anchor.
+    # Do not fill several blind slots with reposts of the same bundle.
     seen = {r["fingerprint"] for r in relevant if r["id"] in used}
     unique = []
     for r in relevant:
-        if r["id"] in used or r["fingerprint"] in seen:
+        if r["id"] in used:
+            continue
+        if r["fingerprint"] in seen:
+            filtered.add(r["id"])
             continue
         seen.add(r["fingerprint"])
         unique.append(r)
     for group in cluster(unique):
         if not trial and group[-1]["at"] > now - (rule["delay"] if rule else 30):
             continue
-        triggers = {r["id"] for r in group if _triggers(rule, [r], repeats, replies)}
+        triggers = {r["id"] for r in group if _triggers(rule, [r], repeats)}
         if not triggers:
-            continue
-        if (
-            len(group) == 1
-            and not (rule and (rule["keywords"] or rule["include"] or rule["kinds"]))
-            and group[0]["kind"] == "text"
-            and repeats[group[0]["fingerprint"]] < 2
-            and not replies[group[0]["mid"]]
-            and len(_body(group[0])) < 25
-        ):
             filtered.update(r["id"] for r in group)
             continue
         anchors.update(triggers)
@@ -181,6 +173,7 @@ class RelayRuntime(RelayStore):
             anchors=anchors,
             filtered=filtered,
             blind_history=blind_history,
+            blind=mode == "blind",
         ):
             if (
                 pictures_only
@@ -191,7 +184,7 @@ class RelayRuntime(RelayStore):
             if sum(len(i) for i in groups) + len(g) > 40:
                 break
             groups.append(g)
-            if len(groups) == 4:
+            if len(groups) == (2 if mode == "blind" else 4):
                 break
         if not trial:
             filtered.difference_update(previously_filtered)
@@ -322,6 +315,7 @@ class RelayRuntime(RelayStore):
                 with self.db.transaction() as c:
                     self._record(c, gid, rule_id, keys, None, "skipped")
                 return False
+            require(len(pick["ids"]) <= 1 and set(pick["ids"]) <= set(keys), "模型返回的素材编号无效。")
             pair.append(dict(pick, model=chosen))
         with self.db.transaction() as c:
             current = config(c, self.s)

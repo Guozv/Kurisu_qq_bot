@@ -203,12 +203,33 @@ def _publication_date(soup, url):
     return ""
 
 
-def _article_links(content, url):
+def _notice_label(tag, label):
+    """Keep the full visible notice title and its list date, never the attached abstract."""
+    heading = tag.find(["h1", "h2", "h3", "h4", "h5", "h6"])
+    if heading:
+        label = heading.get_text(" ", strip=True)[:160]
+    full = " ".join(tag.get("title", "").split())[:160]
+    if full and (full.startswith(label.rstrip(".… ")) or label.startswith(full)):
+        label = full
+    elif not heading and tag.find(["div", "p", "br"]):
+        label = next((s for s in tag.stripped_strings if not re.fullmatch(r"[\d./ -]+", s)), "")[:160]
+    item = tag.find_parent("li") or tag.parent
+    if label and len(item.find_all("a", href=True, limit=2)) == 1:
+        # Dates embedded in a preview may describe deadlines rather than publication.
+        outside = item.get_text(" ", strip=True).replace(tag.get_text(" ", strip=True), " ")
+        stamp = re.search(r"20\d\d[-./年]\d{1,2}[-./月]\d{1,2}日?", outside)
+        if stamp and stamp[0] not in label:
+            label += " · " + stamp[0]
+    return label
+
+
+def _article_links(content, url, *, notice_paths=None):
     """Bound follow-up choices to visible same-origin anchors. Never use page-supplied base URLs."""
     from packages.core.memory_privacy import is_private_link_url
 
     seen = {str(url)}
-    for tag in content.find_all("a", href=True, limit=160):
+    # Filter notice columns before the cap: some school sites repeat hundreds of navigation anchors.
+    for tag in content.find_all("a", href=notice_paths or True, limit=160):
         href = tag["href"].strip()
         if not href or href.startswith("#") or len(href) > 2048 or tag.has_attr("download"):
             continue
@@ -223,6 +244,8 @@ def _article_links(content, url):
         if address in seen or is_private_link_url(resolved):
             continue
         label = " ".join(tag.get_text(" ", strip=True).split())[:160]
+        if notice_paths and label:
+            label = _notice_label(tag, label)
         if label:
             seen.add(address)
             yield label, address
@@ -230,7 +253,9 @@ def _article_links(content, url):
                 break
 
 
-def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query: str = "", *, links=False) -> Page:
+def _extract(
+    url: httpx.URL, mime: str, body: bytes, charset: str | None, query: str = "", *, links=False, notice_paths=None
+) -> Page:
     anchors = ()
     omitted_examples = False
     title = url.host
@@ -240,6 +265,15 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query:
         published_at = _publication_date(soup, url)
         if soup.title:
             title = soup.title.get_text(" ", strip=True) or title
+        if notice_paths and notice_paths.fullmatch(url.path):
+            # VSB sites may wrap the public article in a form. Isolate the visible body
+            # before dropping forms, controls and navigation, including adjacent news.
+            for item in soup.select('[hidden], [aria-hidden="true"], input, button, select, textarea'):
+                if item.parent is not None:
+                    item.decompose()
+            soup = soup.select_one("#vsb_content, #vsb_content_2, .v_news_content") or soup.find("article")
+            if not soup:
+                raise LinkReadUnavailable("未取得可核验的公告正文。")
         for item in soup.find_all(OMIT_ELEMENTS):
             if item.parent is not None:
                 item.decompose()
@@ -259,7 +293,7 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query:
                 if sample and not clean(sample, None, limit=1, for_model=True):
                     block.decompose()
                     omitted_examples = True
-            anchors = tuple(_article_links(content, url))
+            anchors = tuple(_article_links(content, url, notice_paths=notice_paths))
         text = content.get_text("\n", strip=True)
     else:
         try:
@@ -278,8 +312,9 @@ def _extract(url: httpx.URL, mime: str, body: bytes, charset: str | None, query:
 
 
 class LinkReader:
-    def __init__(self, settings, *, transport=None, private_documents=False, links=False):
+    def __init__(self, settings, *, transport=None, private_documents=False, links=False, notice_paths=None):
         self.links = links
+        self.notice_paths = notice_paths
         self.private_documents = private_documents
         self.settings = settings
         self.transport = transport
@@ -344,7 +379,10 @@ class LinkReader:
                 if mime not in WEB_TYPES:
                     raise LinkReadUnavailable(UNSUPPORTED)
                 body = await _body(response, MAX_BODY_BYTES)
-                return await asyncio.to_thread(_extract, current, mime, body, response.charset_encoding, query, links=self.links)
+                return await asyncio.to_thread(
+                    _extract, current, mime, body, response.charset_encoding, query,
+                    links=self.links, notice_paths=self.notice_paths,
+                )
             finally:
                 await response.aclose()
         raise LinkReadUnavailable("网页跳转次数过多或跳转地址有误。")

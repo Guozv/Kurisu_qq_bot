@@ -190,10 +190,10 @@ def _row(settings, url, title, text, date="", key=""):
 class _Pages:
     """Limit attempts across search, redirects handled by LinkReader, and two link hops."""
 
-    def __init__(self, app, allowed, kind):
+    def __init__(self, app, allowed, kind, *, notice_paths=None):
         self.settings = app.settings
         self.app, self.allowed, self.kind = app, allowed, kind
-        self.reader = LinkReader(self.settings, private_documents=True, links=True)
+        self.reader = LinkReader(self.settings, private_documents=True, links=True, notice_paths=notice_paths)
         self.visited = set()
         self.rows = {}
         self.links = {}

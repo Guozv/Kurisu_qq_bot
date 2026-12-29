@@ -210,7 +210,7 @@ class ChatService:
                 return False
             with self.db.transaction() as conn:
                 conn.execute("DELETE FROM conversations WHERE scope=?", (scope.key,))
-                conn.execute("DELETE FROM state WHERE namespace='agent_working_turns' AND key=?", (scope.key,))
+                conn.execute("DELETE FROM state WHERE namespace IN ('agent_working_turns','task_reconciliation') AND key=?", (scope.key,))
                 if scope.kind == "private":
                     from packages.core.file_context import reset
                     reset(conn, scope.key)

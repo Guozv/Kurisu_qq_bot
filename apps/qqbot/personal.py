@@ -138,17 +138,18 @@ class PersonalAgent:
                     "取消": "cancel",
                     "补充": "edit",
                 }[act]
-                return self.store.control(tid, action, job["version"], mid=mid, changes=changes)
+                receipt = self.store.control(tid, action, job["version"], mid=mid, changes=changes)
+                if action == "approve" and job["kind"] == "patrol":
+                    from packages.core import task_inventory
+
+                    live = next((row for row in task_inventory.items(self) if row["id"] == tid), None)
+                    if live:
+                        return task_inventory.describe(live)
+                return receipt
             if TASKS.fullmatch(text):
-                with closing(self.db.connect()) as c:
-                    rows = c.execute(
-                        "SELECT id,title,state FROM agent_jobs WHERE bot=? AND owner=? AND kind!='goal' ORDER BY updated DESC LIMIT 8",
-                        self.store.scope,
-                    )
-                    return (
-                        "\n".join(f"#{r['id']} {LABELS[r['state']]} · {r['title'][:42]}" for r in rows)
-                        or "还没有后台任务。"
-                    )
+                from packages.core import task_inventory
+
+                return task_inventory.render(self)
             memory = await self.memory.handle(req)
             if memory is not None:
                 return memory

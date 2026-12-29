@@ -304,6 +304,9 @@ def _summary(app, req, g):
 
 
 def confirm(app, req, result):
+    from . import task_followup
+
+    task_followup.confirm(app, req, result)
     ref = getattr(req, "_goal_approval", None)
     if (
         not ref
@@ -358,6 +361,13 @@ async def handle(app, req):
         or req.has_quoted_share_card
     ):
         return
+    from . import task_followup
+
+    try:
+        if response := task_followup.handle(app, req):
+            return response
+    except ValueError as exc:
+        return str(exc)[:220]
     text = req.text.strip()
     quote = req.reply_message_id and text in ("确认", "确认启动", "忽略")
     action = _CONTROL.fullmatch(text)

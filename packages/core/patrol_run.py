@@ -9,7 +9,7 @@ import re
 from contextlib import closing
 from datetime import datetime, timedelta
 
-from . import patrol, patrol_public, patrol_schedule as timing
+from . import patrol, patrol_public, patrol_schedule as timing, transfer_watch
 from .agent_metrics import BudgetExceeded, GUARD, RunLimitExceeded, ZONE
 from .agent_research import decode_object
 from .agent_store import packed, Stale
@@ -70,11 +70,16 @@ def compare(before, rows, kind):
     changes = []
     for row in rows:
         key = digest(row["key"])
-        sig = _signature(row)
         if key in after:
             continue
         previous = (before or {}).get(key)
         current = row
+        if kind == transfer_watch.TEMPLATE:
+            after[key], changed = transfer_watch.revision(row, previous)
+            if before is not None and changed:
+                changes.append(dict(row, change="更新" if key in before else "新增"))
+            continue
+        sig = _signature(row)
         if kind == "web":
             lines = [" ".join(line.split()) for line in row["text"].splitlines() if line.strip()]
             fingerprints = [digest(line)[:20] for line in lines]
@@ -182,7 +187,12 @@ async def summarize(app, spec, items, ask, trial, *, offset=0, unreviewed=None, 
     if evidence:
         watch = spec["mode"] == "watch"
         condition = spec.get("condition", "")
-        if all(_local(src, spec) for src, _ in items):
+        if spec.get("template") == transfer_watch.TEMPLATE:
+            answer = "\n".join(
+                f"{item['change']} · {item['title']}{item['text']}\n{ref['url']}"
+                for item, ref in zip(evidence, refs, strict=True)
+            )
+        elif all(_local(src, spec) for src, _ in items):
             answer = "\n".join(
                 (e["change"] + " · " if e["change"] else "") + e["title"] + " · " + e["text"]
                 for e in evidence
@@ -481,6 +491,7 @@ async def inspect_sources(
     skipped = []
     labels = {}
     watch = spec["mode"] == "watch" and not trial
+    transfer = spec.get("template") == transfer_watch.TEMPLATE
     for i, src in enumerate(spec["sources"]):
         key, name = str(i), _name(src, i)
         info = stats[key] = dict(
@@ -495,7 +506,10 @@ async def inspect_sources(
                 )
 
         try:
-            rows = await read(app, src, allowed, ask, nonce + ":" + key)
+            if transfer:
+                rows = await transfer_watch.collect(app, src, allowed)
+            else:
+                rows = await read(app, src, allowed, ask, nonce + ":" + key)
             raw_count = len(rows)
             rows = _filter_rows(rows, src, at or now)
             if len(rows) < raw_count:
@@ -510,7 +524,8 @@ async def inspect_sources(
                 if watch:
                     labels[key] = {digest(r["key"]): clean(r["title"], app.settings, limit=100) for r in rows}
             else:
-                diff, candidate = compare(before.get(key), rows, src["kind"])
+                kind = transfer_watch.TEMPLATE if transfer else src["kind"]
+                diff, candidate = compare(before.get(key), rows, kind)
             events = diff if watch else rows
             info.update(items=len(rows), changes=len(diff))
             if watch and initial:
@@ -580,7 +595,7 @@ async def inspect_sources(
                     shared[stamp].append((key, event))
                     continue
                 shared[stamp] = shared[key, event["id"]]
-            work.append((key, event, _local(src, spec)))
+            work.append((key, event, transfer or _local(src, spec)))
         channels.append(work)
     if trial and failures:
         raise ValueError(
@@ -756,7 +771,9 @@ def finish(app, job, spec, result, *, pause="", reason=""):
     failure = bool(failures or reason)
     detail = result.get("detail") or pause
     elapsed = max(0, now - job["started"]) + job["elapsed"]
-    notify = pause or (failure and (rule["once"] or 3 in strikes.values()))
+    notify = pause or (
+        failure and spec.get("template") != transfer_watch.TEMPLATE and (rule["once"] or 3 in strikes.values())
+    )
     if notify:
         answer += ("\n" if answer else "") + (pause or "巡查未完整执行，请检查来源。" + detail)
     status = pause or (
@@ -950,7 +967,7 @@ async def simulate(app, args, guard, rid):
         raise Stale
     now = app.store.clock()
     answer = result["answer"]
-    if result["failed"] and (
+    if result["failed"] and spec.get("template") != transfer_watch.TEMPLATE and (
         spec["schedule"]["once"] or any(before.get("failures", {}).get(k, 0) == 2 for k in result["failed"])
     ):
         answer += ("\n" if answer else "") + "巡查未完整执行，请检查来源。" + result["detail"]

@@ -107,6 +107,7 @@ def authorized(c, s, db, spec):
 def validate(s, db, params, now=None):
     now = time.time() if now is None else now
     if type(params) is not dict or set(params) - {
+        "template",
         "title",
         "mode",
         "condition",
@@ -193,6 +194,12 @@ def validate(s, db, params, now=None):
             revision=owner_tools.policy(c, s)["revision"],
             generation=agent_mode.current(c, s)["revision"],
         )
+        if "template" in params:
+            from . import transfer_watch
+
+            spec["template"] = params["template"]
+            if visible(spec) != transfer_watch.params(now):
+                raise ValueError("请核对强基转段巡查的栏目、时间与通知条件。")
         if not authorized(c, s, db, spec):
             raise ValueError("所需工具未开启或账号授权已失效。")
     return spec
@@ -200,6 +207,8 @@ def validate(s, db, params, now=None):
 
 def visible(spec):
     out = {k: spec[k] for k in ("title", "condition", "mode", "schedule", "immediate")}
+    if "template" in spec:
+        out["template"] = spec["template"]
     out["sources"] = [{k: v for k, v in src.items() if k != "mailbox"} for src in spec["sources"]]
     return out
 

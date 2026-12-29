@@ -232,7 +232,15 @@ class PersonalTools:
             or (self.allowed and not self.allowed())
         ):
             return {"ok": False, "error": "本轮没有对应授权。"}
-        if name in ("list_projects", "list_agent_tasks", "get_agent_report", "resolve_reference"):
+        if name == "list_agent_tasks":
+            from . import task_inventory
+
+            try:
+                rows = task_inventory.items(self.app)
+            except ValueError:
+                return {"ok": False, "error": "当前无法核对任务，请检查个人助手授权。"}
+            return {"ok": True, "data": rows[:10], "total": len(rows)}
+        if name in ("list_projects", "get_agent_report", "resolve_reference"):
             with closing(self.app.db.connect()) as c:
                 if name == "list_projects":
                     data = [
@@ -240,14 +248,6 @@ class PersonalTools:
                         for r in c.execute(
                             "SELECT name FROM private_projects WHERE scope=? AND status='active' ORDER BY updated DESC LIMIT 30",
                             (self.app.memory.scope,),
-                        )
-                    ]
-                elif name == "list_agent_tasks":
-                    data = [
-                        dict(r)
-                        for r in c.execute(
-                            "SELECT id,title,state,version FROM agent_jobs WHERE bot=? AND owner=? AND kind!='goal' ORDER BY updated DESC LIMIT 10",
-                            self.app.store.scope,
                         )
                     ]
                 elif name == "get_agent_report":

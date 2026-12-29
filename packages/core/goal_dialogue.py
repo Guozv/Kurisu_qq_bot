@@ -136,6 +136,13 @@ def _sources(app, req, intent):
         ("exam", "考试安排|考试时间"),
         ("timetable", "课表|调课|课程调整"),
     ):
+        if (
+            target == "notice"
+            and re.search("考试安排|考试时间|课表|调课|课程调整", intent)
+            and not re.search("选课|通知|公告|补选|退课", intent)
+        ):
+            # HUB names the system, not an additional grant to read notices.
+            continue
         if re.search(pattern, intent, re.I):
             sources.append(patrol_dialogue.target_site(app, target))
     if re.search("Gmail|邮件|邮箱", intent, re.I):

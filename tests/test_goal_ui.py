@@ -282,3 +282,55 @@ def test_goal_public_tool_preview_and_edit(env, width):
         expect(dialog).to_contain_text("仓库提交")
         expect(dialog).not_to_contain_text("docs/changelog.md")
         fit()
+
+
+@pytest.mark.parametrize("width", [375, 1360])
+def test_goal_followups_and_run_details(env, monkeypatch, width):
+    """Inspect a real goal round with a synthetic notification and no transport."""
+    from unittest.mock import AsyncMock
+
+    from packages.core import site_reader
+    from packages.core.private_hybrid import private_scope
+    from test_goal_tools import DDL, SITE
+
+    expect = pytest.importorskip("playwright.sync_api").expect
+    agent = PersonalAgent(env.router)
+    ReminderService(env.s, env.db)
+    school = SITE["account"]
+    env.db.set_state(
+        site_reader.NS,
+        private_scope(env.s),
+        {school: dict(account=school, targets=["notice"], status="active")},
+    )
+    due = (datetime.now(ZONE) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M")
+    page = dict(key="sample", title="选课通知", text=f"选课截止时间为 {due}。补选时间另行通知。")
+    monkeypatch.setattr(site_reader, "collect", AsyncMock(return_value=[page]))
+    spec = dict(objective="持续关注本学期选课与补选", sources=[SITE, DDL])
+    goal = agent.goals.create(spec, "ui-followup")
+    agent.goals.control(goal["id"], 1, "approve")
+    asyncio.run(agent.goal_once())
+    with console(env, width, "goals") as (_, app, _, fit, click, _):
+        app.get_by_role("link", name="目标详情").click()
+        panel = app.locator(".goal-tasks")
+        expect(panel).to_contain_text("未完成 3 / 20 项")
+        expect(panel).to_contain_text("跟进补选和时间变更")
+        expect(panel).to_contain_text("高频巡查中")
+        expect(panel).to_contain_text(due)
+        expect(app).to_contain_text("本轮剩余预算")
+        expect(app.locator(".goal-budget dd")).to_have_count(4)
+        panel.get_by_text("核对草稿与证据 · 1 条", exact=True).click()
+        expect(panel.locator(".goal-evidence")).to_contain_text("教务系统")
+        expect(panel.get_by_role("button", name="确认新增")).to_be_visible()
+        fit()
+        click("忽略", panel)
+        expect(panel).to_contain_text("未完成 2 / 20 项")
+        click("查看执行过程")
+        history = app.locator(".goal-history")
+        expect(history).to_contain_text("工具 2 步")
+        history.get_by_text("查看执行步骤 · 2 步", exact=True).click()
+        expect(history.locator("ol li")).to_have_count(2)
+        fit()
+        click("暂停")
+        expect(panel.locator(".goal-task .status-tag").filter(has_text="已暂停")).to_have_count(2)
+        with closing(env.db.connect()) as c:
+            assert not c.execute("SELECT 1 FROM ddl_reminders").fetchone()

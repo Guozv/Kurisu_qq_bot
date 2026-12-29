@@ -7,7 +7,7 @@ import json
 import math
 import secrets
 
-from . import agent_mode, goal_events, goal_graph, goal_tools, patrol, site_reader
+from . import agent_mode, goal_events, goal_followups, goal_graph, goal_tools, patrol, site_reader
 from .agent_metrics import SQL as METRICS
 from .agent_store import packed
 from .goal_schedule import schedule, morning
@@ -177,6 +177,7 @@ def current(c, s, goal, now, preview=False):
 
 
 def stop(c, g, dest, reason, now):
+    goal_followups.stop(c, g, dest, now)
     # Charge work up to the last heartbeat even if the lease supplied by the
     # worker predates it. Time spent paused does not consume the round budget.
     c.execute(
@@ -214,6 +215,56 @@ def public_spec(spec):
     return public
 
 
+def _history(c, g, *, restricted):
+    """Keep the timeline local. Only the known status text is safe to display."""
+    runs = [
+        dict(r, steps=[])
+        for r in c.execute(
+            """SELECT r.run,r.finished AS at,coalesce(h.status,'review') AS status,
+            coalesce(h.detail,r.reason) AS detail,r.tools,r.replans,r.elapsed,
+            coalesce(cast(u.result AS INTEGER),current_use.requests,0) AS gpt,
+            (u.result IS NOT NULL OR current_use.requests IS NOT NULL) AS usage_recorded
+            FROM agent_goal_runs r LEFT JOIN patrol_history h ON h.job=r.goal
+            AND h.run=r.run AND h.version=r.version
+            LEFT JOIN agent_steps u ON u.job=r.goal AND u.version=r.version AND u.run=r.run AND u.step='usage'
+            LEFT JOIN agent_run_usage current_use ON current_use.job=r.goal AND current_use.run=r.run
+            AND current_use.bot=? AND current_use.owner=?
+            WHERE r.goal=? AND r.version=? AND r.finished>0 ORDER BY r.run DESC LIMIT 60""",
+            (g["bot"], g["owner"], g["id"], g["version"]),
+        )
+    ]
+    if not runs:
+        return runs
+    by_run = {r["run"]: r for r in runs}
+    if restricted:
+        for r in runs:
+            r["detail"] = "部分来源不可用，已隐藏相关记录"
+        return runs
+    sources = [patrol.NAMES.get(s["kind"], "项目资料") for s in g["spec"]["sources"]]
+    sources.extend("关联任务" for _ in g["spec"]["links"])
+    for run, step, value in c.execute(
+        """SELECT run,step,result FROM agent_steps WHERE job=? AND version=? AND run BETWEEN ? AND ?
+        AND step!='usage' ORDER BY run,rowid""",
+        (g["id"], g["version"], runs[-1]["run"], runs[0]["run"]),
+    ):
+        if run not in by_run:
+            continue
+        steps = by_run[run]["steps"]
+        if step == "review":
+            steps.append("早间进度核对 · " + json.loads(value))
+        elif step == "order":
+            steps.append("按授权范围调整来源顺序")
+        elif step.startswith("source:"):
+            idx = int(step.split(":")[1])
+            # Initial 4.9.1 records used plain local status text.
+            try:
+                status = json.loads(value)
+            except json.JSONDecodeError:
+                status = value
+            steps.append(f"{sources[idx]} · {status}")
+    return runs
+
+
 class Goals:
     def __init__(self, s, db, store):
         self.s, self.db, self.store = s, db, store
@@ -229,6 +280,7 @@ class Goals:
             + _GRANTS
             + goal_graph.SCHEMA
             + goal_events.SCHEMA
+            + goal_followups.SCHEMA
             + goal_delivery.SCHEMA
             + goal_dialogue.SCHEMA
         )
@@ -329,6 +381,7 @@ class Goals:
                     "SELECT 1 FROM agent_goal_runs WHERE goal=? AND run=? AND inflight", (goal_id, g["run"])
                 ).fetchone():
                     raise ValueError("模型请求处理中，请稍后再修改。")
+                goal_followups.stop(c, g, "stale", now)
                 c.execute("DELETE FROM agent_goal_sources WHERE goal=?", (goal_id,))
                 c.execute("DELETE FROM agent_goal_stage WHERE goal=?", (goal_id,))
                 c.execute(
@@ -427,7 +480,10 @@ class Goals:
                 )
             else:
                 raise ValueError("目标状态已变化，请刷新后操作。")
-            return self.view(c, self.get(c, gid))
+            updated = self.get(c, gid)
+            if action == "resume" and updated["state"] == "queued":
+                goal_followups.sync(c, updated, now)
+            return self.view(c, updated)
 
     def _review(self, gid, version, operation, *args):
         with self.db.transaction() as c:
@@ -449,6 +505,7 @@ class Goals:
                 if event in blocked:
                     raise PermissionError("相关教务来源登录已过期，请重新登录后核对。")
             result = operation(c, self.s, g, *args, now)
+            goal_followups.sync(c, g, now, blocked=blocked)
             c.execute("UPDATE agent_goals SET updated=?,dirty=1 WHERE id=?", (now, gid))
             return result
 
@@ -489,13 +546,24 @@ class Goals:
         now = self.clock()
         valid = authorized(c, self.s, g, allow_expired=True)
         blocked = blocked_events(c, self.s, g) if valid else set()
+        if not valid or blocked:
+            data.update(progress="", next_plan="", changes=0)
         active = valid and g["state"] in ACTIVE and g["starts"] <= now < g["ends"]
         if active:
             counts = goal_events.counts(c, g, now, blocked)
             data["pending"] = counts["conflicts"] + counts["pending"]
         if full:
+            run = c.execute(
+                "SELECT tools,replans,elapsed,charged_at FROM agent_goal_runs WHERE goal=? AND run=?",
+                (gid, g["run"]),
+            ).fetchone()
+            data.update(tools=0, replans=0, elapsed=0)
+            if run:
+                ongoing = max(0, min(now, g["until_at"]) - run["charged_at"]) if run["charged_at"] else 0
+                data.update(tools=run["tools"], replans=run["replans"], elapsed=run["elapsed"] + ongoing)
             if valid:
                 data.update(goal_events.detail(c, self.s, g, now, blocked=blocked))
+                data["tasks"] = goal_followups.detail(c, g, now, blocked=blocked)
                 if not active:
                     data["drafts"] = []
             sources = data["spec"]["sources"] + [
@@ -509,14 +577,7 @@ class Goals:
                 )
                 for r in c.execute("SELECT * FROM agent_goal_sources WHERE goal=? ORDER BY idx", (gid,))
             ]
-            data["history"] = [
-                dict(r)
-                for r in c.execute(
-                    """SELECT run,at,status,detail FROM patrol_history WHERE job=?
-                AND version=? ORDER BY run DESC LIMIT 60""",
-                    (gid, g["version"]),
-                )
-            ]
+            data["history"] = _history(c, g, restricted=not valid or bool(blocked))
         return data
 
     def overview(self):
@@ -566,6 +627,10 @@ class Goals:
             ]
             references.extend("独立任务 #" + x["id"] + " · 只读结果" for x in spec["links"])
             tasks = ["核对来源与上轮检查点", "汇总新证据并比对时间和适用范围"]
+            tasks.append("有新的已核实事件时跟进后续变化，在截止前 48 小时按授权间隔巡查")
+            for task in goal_followups.detail(c, g, now):
+                if task["state"] == "pending":
+                    tasks.append("继续 · " + task["title"])
             if any(src["kind"] == "ddl" for src in spec["sources"]):
                 tasks.append("如有新截止时间或改期，核对 DDL 后生成待确认草稿")
             at = g["next_at"] or max(now, g["starts"])

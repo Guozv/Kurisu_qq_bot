@@ -249,18 +249,44 @@ window.KurisuGoals=(()=>{
     return panel;
   }
 
-  function nextPlan(data,goal){
+  function duration(seconds){
+    const mins=Math.floor(seconds/60),secs=seconds%60;
+    return (mins?mins+' 分':'')+(secs||!mins?(mins?' ':'')+secs+' 秒':'');
+  }
+  function budget(goal){
+    const list=node('dl',undefined,'goal-budget');
+    const limits=[['GPT 请求',goal.gpt,6,'次'],['工具步骤',goal.tools,20,'步'],
+      ['重新规划',goal.replans,3,'次'],['执行时间',goal.elapsed,1800,'秒']];
+    for(const [label,used,max,unit] of limits){
+      const item=node('div'),left=Math.max(0,max-Math.ceil(used||0));
+      item.append(node('dt',label),node('dd',unit==='秒'?duration(left):left+' / '+max+' '+unit));
+      if(!left)item.classList.add('exhausted');
+      list.append(item);
+    }
+    return list;
+  }
+
+  function nextPlan(data,goal,runs){
     const panel=card('巡查计划','每天北京时间 08:00 检查进度，有新证据或待解决事项时再调整计划。');
     if(goal.next_plan)note(panel,goal.next_plan);
-    note(panel,'主任务与子任务共用单轮预算。最多 6 次 GPT 请求、20 个工具步骤、3 次重新规划，累计最长 30 分钟。暂停或重启保留已用额度。');
+    const stopped=['expired','done','cancelled'].includes(goal.state);
+    if(!stopped){
+      panel.append(node('h3','本轮剩余预算'),budget(goal));
+      note(panel,'主任务和子任务共用额度，每轮最长 30 分钟。暂停或重启后保留已用额度。');
+    }
+    panel.append(node('h3','来源状态'));
     for(const item of goal.sources){
       const row=U.row(sourceLabel(data,item));
       row.actions.append(badge(item.status||'尚未检查',false,!!item.failures));
       if(item.failures)note(row.main,'连续失败 '+item.failures+' 次');
       panel.append(row.element);
     }
-    if(!['expired','done','cancelled'].includes(goal.state)){
-      const actions=group();
+    const actions=group();
+    actions.append(button('查看执行过程',()=>{
+      runs.focus({preventScroll:true});
+      runs.scrollIntoView({block:'start'});
+    }));
+    if(!stopped){
       actions.append(button('模拟下一轮',async()=>{
         const result=await api('/simulate',selection(goal));
         if(!panel.isConnected)return;
@@ -276,16 +302,70 @@ window.KurisuGoals=(()=>{
         d.body.append(node('strong','下次巡查（北京） · '+stamp(result.next_at)));
         note(d.body,result.reason);
       },{disabled:!data.enabled}));
-      panel.append(actions);
+    }
+    panel.append(actions);
+    return panel;
+  }
+
+  function followUps(goal,enabled,refresh){
+    const panel=card('当前子任务'),groups=new Map(),past=node('details');
+    panel.classList.add('goal-tasks');
+    const active=t=>['pending','waiting','paused'].includes(t.state);
+    const count=goal.tasks.filter(active).length;
+    if(count)note(panel,'未完成 '+count+' / 20 项 · 沿用目标的来源、账号及有效期。');
+    else U.empty(panel,'当前没有待跟进的子任务。');
+    for(const task of goal.tasks){
+      const key=task.event+'-'+task.version;
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(task);
+    }
+    for(const tasks of groups.values()){
+      const first=tasks[0],event=goal.events.find(e=>e.id===first.event&&e.version===first.version);
+      const block=node('article',undefined,'goal-followup');
+      const updated=Math.max(...tasks.map(t=>t.updated));
+      note(block,'事件版本 '+first.version+(first.due?' · 截止 '+stamp(first.due):'')+' · 更新于 '+stamp(updated));
+      for(const task of tasks){
+        const line=node('div',undefined,'goal-task');
+        line.append(node('strong',task.title),badge(task.status,task.state==='done',task.state==='waiting'));
+        block.append(line);
+      }
+      if(event){
+        const drafts=goal.drafts.filter(d=>d.event===event.id&&d.version===event.version);
+        const review=node('details'),caption=drafts.length?'核对草稿与证据':event.status==='conflict'?'核对来源分歧':'查看关联证据';
+        review.append(node('summary',caption+' · '+event.evidence.length+' 条'));
+        review.ontoggle=()=>{
+          if(!review.open||review.children.length>1)return;
+          const contents=ledger({...goal,events:[event],drafts},enabled,refresh);
+          contents.querySelector('details').open=true;
+          review.append(contents);
+        };
+        block.append(review);
+      }
+      (tasks.some(active)?panel:past).append(block);
+    }
+    if(past.children.length){
+      past.prepend(node('summary','过往子任务 · '+past.querySelectorAll('.goal-task').length+' 项'));
+      panel.append(past);
     }
     return panel;
   }
 
   function history(goal){
     const panel=card('执行过程','所有时间均为北京时间。');
-    const statuses={ok:'已完成',partial:'部分完成',paused:'已暂停'};
+    panel.tabIndex=-1;
+    panel.classList.add('goal-history');
+    const statuses={ok:'已完成',partial:'部分完成',paused:'已暂停',review:'早间核对'};
     for(const run of goal.history){
-      panel.append(U.row('第 '+run.run+' 轮 · '+stamp(run.at)+' · '+(statuses[run.status]||run.status),run.detail).element);
+      const row=U.row('第 '+run.run+' 轮 · '+stamp(run.at)+' · '+(statuses[run.status]||run.status),run.detail);
+      const requests=run.usage_recorded===0?'未记录':run.gpt+' 次';
+      note(row.main,'工具 '+run.tools+' 步 · GPT '+requests+' · 重新规划 '+run.replans+' 次 · 用时 '+duration(Math.ceil(run.elapsed)));
+      if(run.steps?.length){
+        const details=node('details'),list=node('ol');
+        for(const step of run.steps)list.append(node('li',step));
+        details.append(node('summary','查看执行步骤 · '+run.steps.length+' 步'),list);
+        row.main.append(details);
+      }
+      panel.append(row.element);
     }
     if(!goal.history.length)U.empty(panel,'尚无执行记录。');
     return panel;
@@ -414,7 +494,10 @@ window.KurisuGoals=(()=>{
         await api('/toggle',{enabled,revision:data.revision});await refresh();
       },'独立控制长期目标，原有巡查和定时任务保持原设置。'));
       const body=node('div',undefined,'goals');body.append(intro);
-      if(detail)body.append(summary(detail,data,refresh,true),nextPlan(data,detail),history(detail));
+      if(detail){
+        const runs=history(detail);
+        body.append(summary(detail,data,refresh,true),followUps(detail,data.enabled,refresh),nextPlan(data,detail,runs),runs);
+      }
       else{
         for(const goal of data.goals)body.append(summary(goal,data,refresh,false));
         if(!data.goals.length)U.empty(body,'还没有长期目标。新建目标后，预览并确认执行范围即可启动。');

@@ -177,3 +177,25 @@ def test_dates_are_beijing_calendar_bounds():
         ("长期跟进教务通知直到2028年2月2日下午五点", datetime(2028, 2, 2, 17, tzinfo=ZONE)),
     ]:
         assert goal_dialogue._period(phrase, now)["ends"] == expected.timestamp()
+
+
+async def test_hub_timetable_does_not_require_an_unavailable_notice_grant(private):
+    private.db.set_state(
+        site_reader.NS,
+        private_scope(private.settings),
+        {SITE["account"]: dict(account=SITE["account"], targets=["timetable"], status="active")},
+    )
+    answer = await goal_dialogue.handle(private, q("帮我持续关注 HUB 课表"))
+    assert "个人课表" in answer and "教学通知" not in answer
+    (g,) = private.goals.overview()["goals"]
+    assert g["state"] == "awaiting" and g["spec"]["sources"] == [{**SITE, "target": "timetable"}]
+
+
+async def test_documented_gmail_and_ddl_request(private):
+    answer = await goal_dialogue.handle(
+        private,
+        q("接下来一个月帮我持续关注 Gmail 中主题包含「选课」的邮件，核对私人 DDL，别让我错过截止时间。"),
+    )
+    assert all(label in answer for label in ("subject:选课", "私人 DDL", "待确认")), answer
+    (g,) = private.goals.overview()["goals"]
+    assert {x["kind"] for x in g["spec"]["sources"]} == {"gmail", "ddl"}

@@ -7,14 +7,14 @@ from contextlib import closing
 from functools import partial
 import json
 
-from . import goal_delivery, goal_events, goal_graph, goal_tools, goal_planner
+from . import goal_delivery, goal_events, goal_followups, goal_graph, goal_tools, goal_planner
 from .agent_metrics import BudgetExceeded
 from .agent_store import Stale, packed
 from .goal_event_facts import extract
 from .goal_mail import MailExpired
 from .goal_reasoning import ask as _ask, plan as _plan
 from .goal_schedule import schedule
-from .goal_store import current, ddl_deadlines, stop
+from .goal_store import blocked_events, current, ddl_deadlines, stop
 from .site_reader import SiteExpired
 
 _LOGIN = "登录失效，请重新登录后手动检查"
@@ -124,7 +124,18 @@ async def _collect(app, g):
         except ValueError as exc:
             raise PermissionError("依赖关系不符合授权。") from exc
     ask = partial(_ask, app, g)
-    indexes = await _plan(app, g, order, ask)
+
+    async def propose(*args, **kwargs):
+        # The planner summarizes the whole ledger. Never forward an aggregate
+        # containing evidence from an expired account.
+        with closing(app.db.connect()) as c:
+            c.execute("BEGIN")
+            _require(c, app, g)
+            if blocked_events(c, app.settings, g):
+                raise BudgetExceeded("来源登录已失效，仅进行本地进度核对。")
+        return await ask(*args, **kwargs)
+
+    indexes = await _plan(app, g, order, propose)
     if (
         not isinstance(indexes, list)
         or any(type(i) is not int or i not in order for i in indexes)
@@ -132,7 +143,18 @@ async def _collect(app, g):
     ):
         raise PermissionError("来源不在本轮授权范围。")
     if not g.get("review_only"):
-        indexes = await goal_planner.arrange(app, g, indexes, ask)
+        indexes = await goal_planner.arrange(app, g, indexes, propose)
+        if (
+            not isinstance(indexes, list)
+            or any(type(i) is not int for i in indexes)
+            or sorted(indexes) != sorted(order)
+        ):
+            raise PermissionError("工具计划超出本轮授权范围。")
+        with closing(app.db.connect()) as c:
+            c.execute("BEGIN")
+            now = _require(c, app, g)
+            preferred = goal_followups.priorities(c, g, now, blocked=blocked_events(c, app.settings, g))
+        indexes = [i for i in preferred if i in pending] + [i for i in indexes if i not in preferred]
     for i in indexes:
         await _read(app, g, i, pending[i], ask)
 
@@ -146,9 +168,17 @@ def _commit(app, g, *, timed_out=False):
         ).fetchone():
             stop(c, g, "paused", "模型请求状态不明，请人工核对", now)
             return
+        # agent_run_usage is overwritten when the next round reserves its first request.
+        c.execute(
+            """INSERT OR REPLACE INTO agent_steps(job,version,run,step,at,result)
+            VALUES(?,?,?,'usage',?,coalesce((SELECT cast(requests AS TEXT) FROM agent_run_usage
+            WHERE job=? AND run=? AND bot=? AND owner=?),'0'))""",
+            (gid, g["version"], run, now, gid, run, g["bot"], g["owner"]),
+        )
         if g.get("review_only"):
             from .goal_schedule import morning
 
+            goal_followups.sync(c, g, now, blocked=blocked_events(c, app.settings, g))
             c.execute(
                 """UPDATE agent_goal_runs SET elapsed=elapsed+max(0,?-charged_at),
                    charged_at=0,finished=?,reason='早间进度核对' WHERE goal=? AND run=?""",
@@ -166,7 +196,7 @@ def _commit(app, g, *, timed_out=False):
         results = c.execute(
             """SELECT s.idx,s.failures,t.facts,t.checkpoint FROM agent_goal_stage t
             JOIN agent_goal_sources s ON s.goal=t.goal AND s.idx=t.idx
-            WHERE t.goal=? AND t.run=? ORDER BY s.idx""",
+            WHERE t.goal=? AND t.run=? ORDER BY t.rowid""",
             (gid, run),
         ).fetchall()
         facts, successes, errors = [], {}, {}
@@ -182,7 +212,21 @@ def _commit(app, g, *, timed_out=False):
                 facts.extend(json.loads(row["facts"]))
                 successes[i] = row["checkpoint"]
         notices = goal_events.consolidate(c, app.settings, g, facts, now)
-        deadlines = goal_events.deadlines(c, g, now) + ddl_deadlines(c, g, now)
+        blocked = blocked_events(c, app.settings, g)
+        notices = [n for n in notices if n["event"] not in blocked]
+        followups = goal_followups.sync(c, g, now, blocked=blocked)
+        deadlines = ddl_deadlines(c, g, now)
+        if blocked:
+            deadlines.extend(
+                r[0]
+                for r in c.execute(
+                    """SELECT due FROM agent_events WHERE goal=? AND goal_version=? AND status='verified'
+                AND due>? AND id NOT IN (SELECT value FROM json_each(?))""",
+                    (gid, g["version"], now, packed(list(blocked))),
+                )
+            )
+        else:
+            deadlines += goal_events.deadlines(c, g, now)
         normal = schedule(g["spec"], now, deadlines)[0]
         # A newly discovered deadline also brings forward sources that were not due this round.
         c.execute("UPDATE agent_goal_sources SET deadline=min(deadline,?) WHERE goal=?", (normal, gid))
@@ -198,13 +242,16 @@ def _commit(app, g, *, timed_out=False):
                 "UPDATE agent_goal_sources SET failures=?,reason=?,deadline=? WHERE goal=? AND idx=?",
                 (count, reason, at, gid, i),
             )
-        for i in [*successes, *errors]:
+        for row in results:
+            i = row["idx"]
             message = errors[i][0] if i in errors else "已检查"
             c.execute(
                 "INSERT INTO agent_steps VALUES(?,?,?,?,?,?)",
                 (gid, g["version"], run, f"source:{i}", now, packed(message)),
             )
         progress = f"已核查 {len(successes)} 个来源，发现 {len(notices)} 项变化"
+        if followups:
+            progress += "，" + followups
         c.execute(
             "UPDATE agent_goals SET changes=changes+?,dirty=max(dirty,?) WHERE id=?",
             (len(notices), int(bool(notices or errors)), gid),

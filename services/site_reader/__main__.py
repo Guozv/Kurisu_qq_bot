@@ -302,7 +302,18 @@ class Service:
                 async with self.lock:
                     result = await self.handle(request, admin)
         except Rejected as exc:
-            result = {"error": exc.args[0]}
+            code = exc.args[0]
+            if admin and isinstance(request, dict) and request.get("action") == "verify" and code == "page":
+                stage = self.shape.targets.get(request.get("target"))
+                if stage in {"menu", "address", "session", "fields", "replay", "compare"}:
+                    code = "column_" + stage
+            result = {"error": code}
+        except BrowserTimeout:
+            result = {
+                "error": "column_timeout"
+                if admin and isinstance(request, dict) and request.get("action") == "verify"
+                else "network"
+            }
         except Exception:
             result = {"error": "network"}
         try:

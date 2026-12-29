@@ -50,7 +50,7 @@ window.KurisuSites=(()=>{
 
     async function start(prior){
       const d=U.dialog('HUB · 企业微信扫码');
-      const note=U.node('p','本次授权只读访问以下五个栏目。扫码后会逐项核对，未通过验证的栏目不保存。');
+      const note=U.node('p','扫码后逐项检查以下五个只读栏目，只保存验证通过的栏目。学校首页未提供的入口可跳过。');
       const phase=U.node('p','请确认授权范围。','hub-phase');
       phase.setAttribute('role','status');
       const box=U.node('div',undefined,'hub-code');
@@ -190,7 +190,7 @@ window.KurisuSites=(()=>{
             }
           }
           if(!active()||nonce!==attempt)return;
-          phase.textContent='已验证 '+ready.size+' / '+targets.length+' 个栏目。';
+          phase.textContent='已验证 '+ready.size+' / '+targets.length+' 个栏目。'+(ready.size===targets.length?'':ready.size?'已通过的栏目可直接使用。':'已完成扫码，尚未保存可用栏目。');
           if(ready.size===targets.length){
             clearTimeout(deadline);
             api({action:'close',flow}).catch(()=>{});

@@ -363,3 +363,35 @@ async def test_budget_preserves_verified_sources_and_does_not_draft_without_revi
     assert sorted(calls) == sorted(TOOLS)
     assert packages(agent) == ["workflow_partial", "workflow"]
     assert view(agent, job)["outcome"] == "done"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "明天上午九点把主题为“名单”的邮件里的 Excel 去重生成表格发给我",
+        "找最新一封主题为“课程统计”的邮件，下午四点再把其中的 Excel 按月份汇总，生成新的表格发给我。",
+        "找最新一封主题为“课程统计”的邮件，十一点再把其中的 Excel 按月份汇总，生成新的表格发给我。",
+        "下周把主题为“名单”的邮件里的 Excel 分组，生成表格发给我",
+        "日后把主题为“名单”的邮件里的 Excel 排序，生成表格发给我",
+        "等下课再把主题为“名单”的邮件里的 Excel 排序，生成表格发给我",
+        "Tomorrow at 9 AM " + MAIL,
+        "next week " + MAIL,
+        MAIL + " in 30 minutes",
+        "Find my latest Gmail attachment and sort the Excel tomorrow at 9 AM",
+    ],
+)
+async def test_no_immediate_mail_fallback_on_deferred_table_action(agent, text):
+    _, api, _ = prepare_mail(agent)
+    assert workflow_dialogue.is_scheduled(text)
+    answer = await agent.router.handle(q(text))
+    assert answer and "北京时间" in answer
+    assert not agent.store.claim()
+    with closing(agent.db.connect()) as c:
+        assert not c.execute("select 1 from mail_reads").fetchone()
+        if text.startswith("明天上午九点"):
+            assert "09:00" in answer
+            assert c.execute("select next_at from agent_jobs").fetchone()[0] > agent.store.clock()
+        else:
+            assert not c.execute("select 1 from agent_jobs").fetchone()
+    api.search.assert_not_awaited()
+    agent.router.chat.gpt_llm.complete_message.assert_not_awaited()

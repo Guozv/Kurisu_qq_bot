@@ -2,11 +2,16 @@
 
 import re
 
-MAIL_QUERY = re.compile(r"(?:Gmail|邮箱|邮件)\s*[:：]\s*([^，。；;\n]+)", re.I)
-MAIL_SUBJECT = re.compile(r"(?:主题包含|主题为|有关|关于)[「“‘\"]([^”’」\",，。；\n]{1,60})[」”’\"]")
+# A comma inside a quoted subject must not start a separate source.
+MAIL_QUERY = re.compile(
+    r'(?:Gmail|邮箱|邮件)\s*[:：]\s*((?:[^，。；;\n"“「‘]|"[^"\n]*(?:"|$)|“[^”\n]*(?:”|$)|「[^」\n]*(?:」|$)|‘[^’\n]*(?:’|$))+)',
+    re.I,
+)
+MAIL_SUBJECT = re.compile(r"(?:主题包含|主题为|有关|关于)[「“‘\"]([^”’」\"\n]{1,120})[」”’\"]")
 MAIL_OPERATOR = re.compile(
     r"(?<![a-z])(?:from|to|cc|bcc|subject|filename|has|in|is|label|after|before|newer|older|newer_than|older_than)"
-    r"[:：]\s*(?:\"[^\"\n]*\"|[^\s，。；;]+)", re.I
+    r"[:：]\s*(?:\"[^\"\n]*\"|[^\s，。；;]+)",
+    re.I,
 )
 
 

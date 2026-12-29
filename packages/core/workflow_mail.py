@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 from dataclasses import asdict, replace
+from email.utils import getaddresses
 import json
 import time
 import re
@@ -74,8 +75,17 @@ async def collect(worker, request):
     if sum(item["stamp"] == items[selected]["stamp"] for item in items) != 1:
         raise NeedsInput("mail_many")
     subject = re.fullmatch(r'subject:"([^"]+)"', request["query"], re.I)
-    if subject and subject[1].casefold() not in items[selected]["subject"].casefold():
+    expected = request.get("subject") or (subject[1] if subject else "")
+    actual = items[selected]["subject"].strip().casefold()
+    if expected and (
+        expected.casefold() not in actual
+        or request.get("exact_subject") and expected.casefold() != actual
+    ):
         raise NeedsInput("no_mail")
+    if sender := request.get("sender"):
+        addresses = [address.casefold() for _, address in getaddresses([items[selected]["sender"]])]
+        if addresses != [sender.casefold()]:
+            raise NeedsInput("no_mail")
     opened, data = await read(worker, "open", parent=token, index=selected)
     if any(data.get(k) != items[selected].get(k) for k in ("mid", "thread", "subject", "sender", "stamp")):
         raise Stale
@@ -83,7 +93,9 @@ async def collect(worker, request):
         suffixes = request.get("table_ext", [])
         files = data["files"]
         matches = [
-            i for i, f in enumerate(files) if not suffixes or Path(f["name"]).suffix.lower() in suffixes
+            i for i, f in enumerate(files)
+            if (not suffixes or Path(f["name"]).suffix.lower() in suffixes)
+            and (not request.get("filename") or request["filename"] == f["name"])
         ]
         if len(matches) != 1 or len(files) >= 40:
             raise NeedsInput("attachment_many" if matches else "no_attachment")

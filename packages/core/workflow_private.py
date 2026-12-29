@@ -35,7 +35,17 @@ GUARD = re.compile(
     "拒绝|等会|示范|仅讨论|忘记|先问|不要处理|不必|暂缓|别动|演示|询问|转发到|发给(?:她|他|群|别人)|发送到群"
 )
 # Only the words the owner explicitly wrote (or a quoted search filter) go to Gmail.
-FILTER = re.compile(r"(?i)(?:from|subject|filename|label|after|before):(?:[^\s，。；,;「」\"]+|\"[^\"]+\")")
+FILTER = re.compile(
+    r'(?<![a-z0-9_-])(from|subject|filename|label|after|before):(?:"([^"\n]{1,200})"|([^\s，。；,;「」“”"]+))',
+    re.I,
+)
+EMAIL = re.compile(r"[A-Za-z0-9._+-]+@[a-zA-Z0-9.-]+\.[A-Za-z]{2,}")
+NO_DELIVERY = re.compile(
+    r"(?:不|别|无须|无需|禁止|避免|取消|暂停|仅供|暂缓|先不).{0,10}(?:发|传|推|交付|通知|QQ|私聊|回传)"
+    r"|(?:只|仅|放在|留在|保存到).{0,16}(?:管理页|管理端|下载|网页|网站|后台|本地|链接)"
+    r"|(?:管理页|管理端|网页|网站).{0,12}(?:自己|自行|下载|就好|即可)", re.I,
+)
+AMBIGUOUS = "邮件筛选条件不明确。请用 from:邮箱、subject:\"主题\" 和带引号的完整附件名，未读取邮件。"
 ACTION_SPLIT = re.compile(
     r"[,，。;；]|(?:并且?|然后|并再|再)(?:把|将|提取|阅读|汇总|概括|归纳|总结|分析|整理|读取)"
 )
@@ -54,27 +64,81 @@ def mail_grant(text):
         raise ValueError("本轮禁止联网，未发起 Gmail 查询。")
     if re.search(r"https?://|转发|发送邮件|回复邮件|删除邮件", text):
         raise ValueError("只支持查询和整理，请单独指定 Gmail 搜索条件。")
-    query = ""
+    # Parse filters across clauses. Never silently discard a second selector
+    # or use the only file of the right type when a different name was given.
     head = ACTION_SPLIT.split(text, 1)[0]
-    if fields := FILTER.findall(head):
-        query = " ".join(fields)
-    elif quoted := re.search(r'[「“"‘]([^」”"’]{1,220})[」”’"]', head):
-        query = quoted[1].strip()
-        if re.search(r"主题(?:是|为|包含|叫|有)?\s*$", head[: quoted.start()]):
-            query = f'subject:"{query}"'
-    elif selector := re.search(r"[A-Za-z0-9._+-]+@[a-zA-Z0-9.-]+\.[A-Za-z]{2,}", head):
-        query = "from:" + selector[0]
-    elif m := mail_reader.SEARCH.fullmatch(head):
+    fields = {}
+    query_parts = []
+    remainder = list(text)
+
+    def bind(kind, value):
+        if not value or kind in fields or '"' in value or '\n' in value:
+            raise ValueError(AMBIGUOUS)
+        if kind == "from" and not EMAIL.fullmatch(value):
+            raise ValueError(AMBIGUOUS)
+        if kind == "filename" and not re.fullmatch(r'[^/\\:*?"<>|]+\.[a-z0-9]{1,10}', value, re.I):
+            raise ValueError(AMBIGUOUS)
+        fields[kind] = value
+
+    for m in FILTER.finditer(text):
+        kind = m[1].lower()
+        bind(kind, m[2] or m[3])
+        query_parts.append(m[0])
+        remainder[m.start():m.end()] = " " * len(m[0])
+    exact = False
+    for m in QUOTED_QUERY.finditer("".join(remainder)):
+        term = m[0][1:-1].strip()
+        before = text[:m.start()]
+        if re.search(r"主题(?:是|为|包含|叫|有)?\s*$", before):
+            bind("subject", term)
+            exact = bool(re.search(r"主题(?:是|为|叫)\s*$", before))
+            query_parts.append(f'subject:"{term}"')
+        elif re.search(r"\.[a-z0-9]{1,10}$", term, re.I):
+            bind("filename", term)
+        elif m.start() < len(head) and not query_parts:
+            bind("keyword", term)
+            query_parts.append(term)
+        else:
+            raise ValueError(AMBIGUOUS)
+        remainder[m.start():m.end()] = " " * len(m[0])
+    residual = "".join(remainder)
+    natural_sender = False
+    for m in EMAIL.finditer(residual):
+        if re.search(r"(?:接收|收件人|发给|发送至|抄送|寄给)\s*$", residual[:m.start()]):
+            raise ValueError(AMBIGUOUS)
+        bind("from", m[0])
+        natural_sender = True
+        query_parts.insert(0, "from:" + m[0])
+        remainder[m.start():m.end()] = " " * len(m[0])
+    residual = "".join(remainder)
+    if (re.search(r"(?<![a-z])(?:from|subject|filename|to|cc|bcc|has|in|is|label|after|before|newer|older|newer_than|older_than)[:：]"
+                  r"|[「」“”\"@]|\.(?:xlsx?|csv|tsv|docx?|pdf|txt)(?![a-z0-9])|(?:^|\s)(?:OR|AND)\s", residual, re.I)
+            or re.search("或者|排除|不含|不包含|除了|收件人|抄送|文件名|附件名|第[一二三四五六七八九十0-9]+[个份封]", residual)
+            or re.search(r"(?:昨天|前天|上周|上个月|最近.{0,3}(?:天|周|月|小时)|近[0-9一二三四五六七八九十]+天)", residual)
+            or ("主题" in residual and "subject" not in fields)
+            or (re.search("来自|发件人|发来|寄来", residual) and "from" not in fields)):
+        raise ValueError(AMBIGUOUS)
+    query = " ".join(query_parts)
+    if not query and not fields and (m := mail_reader.SEARCH.fullmatch(head)):
         query = re.sub(r"^(?:最近|最新)(?:的)?(?:一封)?\s*", "", m[1].strip())
+    if len(query) > 300:
+        raise ValueError(AMBIGUOUS)
     if not query or re.fullmatch(r"(?:所有|全部|我的|最近|最新|一封|附件|论文|表格|相关|内容|的)+", query):
         raise ValueError("请写明发件人邮箱或搜索词，例如「搜索邮件“课程更新”并总结最新一封的附件」。")
     purpose = purpose_of(text)
     source = re.split("生成|输出|导出|另存|制作", purpose, maxsplit=1)[0]
     latest = bool(re.search("最近一封|最新一封|最近的?一[份封]|最新的?一[份封]", purpose))
+    # Preserve Gmail's own from: search semantics for legacy single-filter summaries.
+    # Mailbox addresses in natural language, table requests or compound filters require
+    # an exact From header match as well, before requesting the message body.
+    exact_sender = natural_sender or len(fields) > 1 or TABLE_TYPE.search(text)
     return Grant(
         "mail",
         "查询本轮指定邮件并读取匹配内容",
-        dict(query=query, latest=latest, attachment=bool(ATTACHMENT.search(source))),
+        dict(query=query, latest=latest, attachment=bool(ATTACHMENT.search(source) or "filename" in fields),
+             subject=fields.get("subject"), exact_subject=exact,
+             sender=fields.get("from") if exact_sender else None,
+             filename=fields.get("filename")),
     )
 
 
@@ -146,6 +210,8 @@ def submit(app, req, *, due=0, original=""):
             "搜索|查找|查询|帮我|把|找|提取|阅读|整理|总结|分析|归纳|概括|汇总|生成|导出|计算|读取", purpose
         )
     )
+    if is_mail and NO_DELIVERY.search(text):
+        return "你限制了文件发送方式，本次未读取邮件或安排投递。"
     if is_mail and re.search("刚才|之前|上次|前面|那封|这封", text) and not re.search("查询|查找|搜索", text):
         return
     compare = COMPARE.search(text)

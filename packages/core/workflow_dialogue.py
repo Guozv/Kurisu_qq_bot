@@ -15,7 +15,20 @@ SCHEDULED = object()
 _ACTION = re.compile(
     "查|搜|找|看|读|检查|核对|分析|整理|总结|统计|计算|导出|汇总|对比|比较|监控|巡检|订阅|调研|研究|报告|跟踪|打开|提取"
 )
-_NEXT_DAY = re.compile(r"明早|明天|明晚|后天|下周[一二三四五六日天]|今晚")
+_NEXT_DAY = re.compile(r"明早|明天|明晚|明日|后天|下(?:个)?(?:周|月|星期|礼拜)|今晚")
+_UNSUPPORTED = re.compile(
+    r"(?<![A-Za-z])(?:tomorrow|tonight|later|next\s+(?:week|month|day|[a-z]+day)|"
+    r"(?:in|after)\s+\d+\s*(?:mins?|minutes?|hours?|hrs?|days?)|at\s+\d{1,2}(?::\d\d)?|"
+    r"\d{1,2}(?::\d\d)?\s*[ap]\.?m\.?)(?![a-z])"
+    r"|日后|改天|明日|下(?:个)?(?:星期|礼拜|月)|下周(?![一二三四五六日天])"
+    r"|稍后|过一会儿?|晚点|待会儿?|以后再|过几天|过两天|等.{0,24}再|(?:后|结束|完成|空闲|有空)再"
+    r"|(?:周|星期|礼拜)[一二三四五六日天1-7]\s*再",
+    re.I,
+)
+_EN_ACTION = re.compile(
+    r"(?<![A-Za-z])(?:search|inspect|find|check|read|generate|sort|group|summari[sz]e|deduplicate|export|process|send)(?![a-z])",
+    re.I,
+)
 _TIME_ERROR = "请写明一个未来的北京时间，例如「明天上午九点」。没有立即执行或创建任务。"
 
 
@@ -28,7 +41,7 @@ def is_scheduled(text):
     body = _masked(text)
     if (
         CHANGE.fullmatch(body)
-        or not _ACTION.search(body)
+        or not (_ACTION.search(body) or workflow_private.TABLE_ACTION.search(body) or _EN_ACTION.search(body))
         or re.search(r"^(?:[/#]|暂停|取消|继续任务|恢复任务|删除|查看任务)", body)
     ):
         return False
@@ -37,29 +50,39 @@ def is_scheduled(text):
         body,
     ):
         return False
-    if re.search("提醒我|叫我", body) and not patrol_dialogue.REPEAT.search(body):
+    if (
+        re.search("提醒我|叫我", body)
+        and not patrol_dialogue.REPEAT.search(body)
+        and not workflow_private.MAIL.search(text)
+    ):
         return False
     if (
         patrol_dialogue.REPEAT.search(body)
+        or _UNSUPPORTED.search(timing.DELAY.sub("", body))
         or timing.DELAY.search(body)
         or re.search("预约|定时|稍后执行|过一会儿?再", body)
     ):
         return True
-    if re.search(r"(?:^|，|,)(?:请|帮我|在|给我|麻烦|从|\s)*(?:" + _NEXT_DAY.pattern + ")", body):
+    if _NEXT_DAY.search(body) and (
+        workflow_private.MAIL.search(text)
+        or re.search(r"(?:^|，|,)(?:请|帮我|在|给我|麻烦|从|\s)*(?:" + _NEXT_DAY.pattern + ")", body)
+    ):
         return True
     # “查今天的新闻” is a query, not a delegation for a later time.
-    if not (clock := timing.CLOCK.search(body)):
-        return False
-    return bool(
-        timing.DATE.search(body)
-        or (clock.start() <= 6 and not re.search(r"过去|昨天|之前|以来|一点(?:点|儿)?$", body))
-    )
+    for clock in timing.CLOCK.finditer(body):
+        if timing.DATE.search(body) or re.match(r"\s*(?:再|才|执行|安排|开始|帮我)", body[clock.end() :]):
+            return True
+        if workflow_private.MAIL.search(text) or clock[1] or clock[3] or clock.start() <= 6:
+            if not re.search(r"过去|昨天|之前|以来|一点(?:点|儿)?$", body):
+                return True
+    return False
 
 
 def _once(text, now):
     body = _masked(text)
     if (
-        len(timing.DATE.findall(body)) > 1
+        (timing.CLOCK.search(body) and not timing.DATE.search(body))
+        or len(timing.DATE.findall(body)) > 1
         or len(timing.CLOCK.findall(body)) > 1
         or (timing.DELAY.search(body) and (timing.CLOCK.search(body) or timing.DATE.search(body)))
         or len(timing.DELAY.findall(body)) > 1
@@ -105,6 +128,10 @@ def route(app, req):
     mid = "qq:" + str(req.message_id)
     if prior := app.store.receipt(mid):
         return prior
+    if timed and mail and re.search("提醒我|叫我", masked) and attachment:
+        return "请将提醒与邮件附件计算分开指定，未读取邮件。"
+    if timed and _UNSUPPORTED.search(timing.DELAY.sub("", masked)):
+        return _TIME_ERROR
     repeat = bool(patrol_dialogue.REPEAT.search(masked) or patrol_dialogue.WATCH.search(masked))
     if repeat:
         if attachment:

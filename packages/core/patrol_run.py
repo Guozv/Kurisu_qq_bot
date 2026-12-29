@@ -878,13 +878,18 @@ async def run(app, job):
                     (job["id"], job["version"], job["run"], app.store.clock(), "已到期", "已停止读取", ""),
                 )
         elif app.store.current(job):
+            from .site_reader import expired_in
+
+            with closing(app.db.connect()) as c:
+                login = expired_in(c, app.settings, spec)
             finish(
                 app,
                 job,
                 spec,
                 {},
-                pause="授权失效，请检查网站登录和工具权限，重新确认规则。",
-                reason="source",
+                pause=("教务登录已失效，请在「账号与连接」重新扫码。"
+                       if login else "授权失效，请检查网站登录和工具权限，重新确认规则。"),
+                reason="hub_expired" if login else "source",
             )
     except RunLimitExceeded:
         finish(app, job, spec, {}, pause="已达到单轮请求上限，请缩小任务。", reason="run_limit")

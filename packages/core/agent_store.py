@@ -680,6 +680,7 @@ CLARIFY = {
 def reason_text(reason):
     return {
         **CLARIFY,
+        "hub_expired": "教务登录过期，请在「账号连接」中重新扫码。",
         "connect": "GPT 连接中断，已保留进度",
         "rate_limit": "GPT 暂时限流，已保留进度",
         "uncertain": "GPT 请求是否完成尚不明确，请核对后再继续",

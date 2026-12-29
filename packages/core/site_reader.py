@@ -34,7 +34,16 @@ class SiteExpired(SiteUnavailable):
 def accounts(s, db):
     with closing(db.connect()) as c:
         if configured(s) and route(c, s):
-            return list(state(c, NS, private_scope(s), {}).values())
+            return [
+                dict(
+                    account=grant["account"],
+                    targets=grant["targets"],
+                    last_read=grant.get("last_read", 0),
+                    status="revoked" if grant["status"] == "pending" else grant["status"],
+                )
+                for grant in state(c, NS, private_scope(s), {}).values()
+                if grant.get("status") != "pending" or grant.get("created", 0) < time.time() - 120
+            ]
     return []
 
 
@@ -62,7 +71,7 @@ def valid(s, db, source):
 
 def validate(s, db, source):
     if not valid(s, db, source):
-        raise SiteExpired("请在「网站与账号」登录并授权对应的教务栏目。")
+        raise SiteExpired("请在「账号与连接」重新扫码，检查对应教务栏目。")
     return {key: source[key] for key in ("kind", "account", "target")}
 
 
@@ -83,13 +92,13 @@ async def rpc(sock: Path, payload: dict):
         raise SiteUnavailable("网站读取服务返回异常。")
     error = response.get("error")
     if error == "expired":
-        raise SiteExpired("教务登录已失效，请重新登录并关联新授权。")
+        raise SiteExpired("教务登录已失效，请重新扫码。同账号、同范围核验成功后自动恢复巡查。")
     if error:
         raise SiteUnavailable(
             {
                 "closed": "登录窗口已关闭或超时，请重新开启。",
                 "busy": "已有登录窗口，请先关闭或等十分钟。",
-                "page": "请确认登录成功并打开所选栏目的表格。未能验证只读访问，未保存授权。",
+                "page": "未能独立验证该栏目，请检查登录状态或稍后重试。未保存本次授权。",
                 "changed": "页面结构变化、响应不完整或读取被拒绝，请在管理页检查。",
                 "blocked": "此页面或操作不在允许范围内。",
             }.get(error, "网站连接暂时失败，请稍后再试。")
@@ -114,16 +123,24 @@ async def _read(s, db, source, *, allowed, local):
         token = (s.chatgpt_search_dir / ".site-reader-client").read_text().strip()
     except OSError:
         raise SiteUnavailable("请先安装网站读取服务。") from None
-    if not allowed() or not valid(s, db, source):
-        raise SiteExpired("此次访问授权已变更。")
+    with closing(db.connect()) as c:
+        if not allowed() or not _valid(c, s, grant):
+            raise SiteExpired("此次访问授权已变更。")
+        credential = state(c, NS, private_scope(s), {})[account].get("credential", account)
+
+    def current(c):
+        return _valid(c, s, grant) and (
+            state(c, NS, private_scope(s), {})[account].get("credential", account) == credential
+        )
+
     try:
         result = await rpc(
             s.chatgpt_search_dir / ".site-reader" / "read.sock",
-            dict(**grant, local=local, token=token, scope=private_scope(s)),
+            dict(grant, account=credential, local=local, token=token, scope=private_scope(s)),
         )
     except SiteExpired:
         with db.transaction() as c:
-            if _valid(c, s, grant):
+            if current(c):
                 data = state(c, NS, private_scope(s), {})
                 data[account]["status"] = "expired"
                 put(c, NS, private_scope(s), data)
@@ -134,9 +151,62 @@ async def _read(s, db, source, *, allowed, local):
     if not isinstance(rows, list) or not rows:
         raise SiteUnavailable("教务数据暂不可用。")
     with db.transaction() as c:
-        if not _valid(c, s, grant):
+        if not current(c):
             raise SiteExpired("读取权限已变更。")
         data = state(c, NS, private_scope(s), {})
         data[account]["last_read"] = time.time()
         put(c, NS, private_scope(s), data)
     return rows
+
+
+def expired_in(c, s, spec):
+    grants = state(c, NS, private_scope(s), {})
+    return any(
+        src.get("kind") == "site" and grants.get(src.get("account"), {}).get("status") == "expired"
+        for src in spec.get("sources", [])
+    )
+
+
+def restore(c, s, db, account, now):
+    """Only resume jobs halted by a login expiry, never a manual pause."""
+    from . import patrol, patrol_schedule
+
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_jobs'").fetchone():
+        return 0
+    rows = c.execute(
+        """SELECT id,spec,version,project_id,next_at FROM agent_jobs
+        WHERE bot=? AND owner=? AND kind='patrol' AND state='paused' AND reason='hub_expired'""",
+        (s.bot_qq, s.owner_qq),
+    ).fetchall()
+    count = 0
+    for row in rows:
+        spec = json.loads(row["spec"])
+        schedule = spec["schedule"]
+        if (
+            schedule["once"]
+            or (schedule["until"] and schedule["until"] <= now)
+            or not any(src["kind"] == "site" and src["account"] == account for src in spec["sources"])
+            or not patrol.authorized(c, s, db, spec)
+        ):
+            continue
+        if (
+            row["project_id"]
+            and not c.execute(
+                "SELECT 1 FROM private_projects WHERE scope=? AND id=? AND status='active'",
+                (private_scope(s), row["project_id"]),
+            ).fetchone()
+        ):
+            continue
+        due = (
+            row["next_at"]
+            if row["next_at"] > now
+            else patrol_schedule.next_slot(schedule, now, row["next_at"])
+        )
+        if not due or (schedule["until"] and due > schedule["until"]):
+            continue
+        count += c.execute(
+            """UPDATE agent_jobs SET state='queued',updated=?,next_at=?,reason=''
+            WHERE id=? AND version=? AND state='paused' AND reason='hub_expired'""",
+            (now, due, row["id"], row["version"]),
+        ).rowcount
+    return count

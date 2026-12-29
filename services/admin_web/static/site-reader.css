@@ -1,0 +1,7 @@
+.hub-code{display:grid;place-items:center}
+.hub-code img{display:block;box-sizing:content-box;width:min(212px,calc(100% - 32px));height:auto;padding:16px;background:#fff;border-radius:10px;image-rendering:pixelated}
+.hub-fields{display:grid;margin:14px 0}
+.hub-field{display:grid;gap:12px;grid-template-columns:minmax(5em,auto) minmax(0,1fr);align-items:baseline;padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.hub-field>div{text-align:end}
+.hub-field .button{display:block;margin:8px 0 0 auto}
+.hub-phase{font-weight:650;color:var(--text)}

@@ -2,123 +2,212 @@
 window.KurisuSites=(()=>{
   const U=window.KurisuUI;
   const labels={notice:'教务通知',timetable:'个人课表',exam:'考试安排',grade:'成绩',credit:'学分'};
-  const names={active:'已授权',expired:'需要重新登录',revoked:'读取已停止，待删除会话'};
-  const api=async body=>body ? (await request('/api/workspace/agent/sites',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),timeoutMs:50000})).json() : U.api('agent/sites');
+  const targets=Object.keys(labels);
+  const names={active:'已授权',expired:'需要重新扫码',revoked:'已停止读取，待删除会话'};
+  const api=async body=>body ? (await request('/api/workspace/agent/sites',{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),timeoutMs:50000
+  })).json() : U.api('agent/sites');
+
   async function render(root,live){
     let revision=0;
     async function refresh(){
       const seq=++revision;
       const info=await api();
       if(!live()||revision!==seq)return;
-      const head=U.card('网站与账号','华中科技大学 · HUB。每次授权一个栏目，使用独立会话。仅查询，不自动选课或提交修改。');
-      const form=U.node('div',undefined,'workspace-form');
-      const target=U.select(form,'读取栏目','target',Object.entries(labels),'notice');
-      form.append(U.button('打开登录窗口',()=>start(target.value),{primary:true,disabled:!info.available}));
-      head.append(form,U.button('刷新状态',refresh));
-      if(!info.available)U.empty(head,'独立浏览器尚未连接，请检查网站读取服务。');
-      const list=U.card('已授权栏目','撤销会立即停止读取并删除服务器会话。重新登录会生成新的授权编号，请重新关联对应任务。');
-      if(!info.accounts.length)U.empty(list,'暂无授权。完成登录后，打开目标栏目并验证，即可用于巡查。');
+      const head=U.card('华中科技大学 · HUB','使用企业微信扫码一次，分别验证教务通知、个人课表、考试安排、成绩和学分。');
+      const bar=U.node('div',undefined,'control-actions');
+      bar.append(U.button('扫码登录',()=>start(null),{primary:true,disabled:!info.available}),U.button('刷新状态',refresh));
+      head.append(bar);
+      if(!info.available)U.empty(head,'教务读取服务尚未连接，请稍后刷新。');
+      head.append(U.node('p','仅查询，不提交修改。成绩与学分只在本地核对。其余栏目的必要脱敏内容可由 GPT 整理。','muted'));
+      const list=U.card('已授权栏目','可逐项检查和撤销。同一账号、相同栏目与范围验证通过后，恢复因登录过期暂停的周期巡查。');
+      if(!info.accounts.length)U.empty(list,'暂无授权。扫码后可在巡查中心添加规则。');
       for(const a of info.accounts){
         const title=labels[a.targets[0]]+' · '+a.account.slice(-5);
         const row=U.row(title,names[a.status]+' · 最近读取 '+U.stamp(a.last_read));
         if(a.status==='active'){
           row.actions.append(U.button('只读检查',async()=>{
-            const result=await api({action:'check',account:a.account});
+            let result;
+            try{result=await api({action:'check',account:a.account});}
+            finally{await refresh();}
             if(!live())return;
             const d=U.dialog(title);
             d.body.append(U.node('p','本次读取 '+result.count+' 条。关闭后清除当前显示。'));
             for(const line of result.rows)d.body.append(U.node('p',line));
             const close=setTimeout(()=>d.element.close(),60000);
             d.element.addEventListener('close',()=>{clearTimeout(close);d.body.replaceChildren();});
-            await refresh();
           },{disabled:!info.available}));
         }
-        if(a.status!=='revoked')row.actions.append(U.button('重新登录',()=>start(a.targets[0],a.account),{disabled:!info.available}));
+        if(a.status!=='revoked')row.actions.append(U.button('重新扫码',()=>start(a.account),{disabled:!info.available}));
         row.actions.append(U.button('撤销并删除',async()=>{
-          if(!confirm('停止此授权下的巡查并删除对应会话？'))return;
+          if(!confirm('停止「'+title+'」的读取并删除对应会话？关联任务将不能继续读取。'))return;
           try{await api({action:'revoke',account:a.account});}finally{await refresh();}
         },{danger:true}));
         list.append(row.element);
       }
       root.replaceChildren(head,list);
     }
-    async function start(target,prior){
-      const label=labels[target];
-      const sensitive=target==='grade'||target==='credit';
-      const extra=sensitive?'成绩、学分由本地程序核对，主动提醒不展示分数。':'必要的脱敏片段可发送给 GPT。';
-      if(!confirm('打开独立浏览器并授权只读访问「'+label+'」？\n'+extra+'\n你将在服务器浏览器自行登录，验证通过后加密保存此栏目的登录状态。'))return;
-      const d=U.dialog('HUB · '+label);
-      const screen=U.node('img',undefined,'site-login-screen');
-      screen.alt='正在连接服务器浏览器…';
-      const status=U.node('p','仅在学校统一认证页面输入凭据。请确认地址。');
-      d.body.append(status,screen,U.node('p','点击画面操作。请自行登录，打开「'+label+'」表格后验证。窗口 10 分钟后关闭，登录过期需本人重新操作。','muted'));
-      const input=U.field(d.body,'向选中的输入框输入（仅统一身份认证页）','loginText','','password');
-      input.autocomplete='off';
-      const form=U.node('div',undefined,'entity-actions');
-      d.body.append(form);
-      let done=false,started=false,working=true,timer,queue=Promise.resolve(),pending=0;
-      function paint(result){
-        if(!live()||!d.element.open)return;
-        status.textContent='当前学校域名 · '+result.origin;
-        screen.src='data:image/jpeg;base64,'+result.frame;
-        input.disabled=result.origin!=='pass.hust.edu.cn';
+
+    async function start(prior){
+      const d=U.dialog('HUB · 企业微信扫码');
+      const note=U.node('p','本次授权只读访问以下五个栏目。扫码后会逐项核对，未通过验证的栏目不保存。');
+      const phase=U.node('p','请确认授权范围。','hub-phase');
+      phase.setAttribute('role','status');
+      const box=U.node('div',undefined,'hub-code');
+      const items=U.node('div',undefined,'hub-fields');
+      const lines={};
+      for(const target of targets){
+        const line=U.node('div',undefined,'hub-field');
+        line.append(U.node('span',labels[target]));
+        lines[target]=U.node('div','尚未验证','muted');
+        line.append(lines[target]); items.append(line);
       }
-      function interact(action,values={}){
-        if(!live()||!d.element.open||working||done||pending>=8)return;
-        pending++;
-        queue=queue.then(async()=>{
-          if(!live()||!d.element.open||done)return;
-          if(action!=='screen')d.error.textContent='';
-          const result=await api({action,...values});
-          if(result.frame)paint(result);
-        }).catch(e=>{d.error.textContent=e.message;}).finally(()=>{pending--;});
-        return queue;
+      d.body.append(note,phase,box,items,U.node('p',
+        '仅使用学校统一认证（pass.hust.edu.cn）。无需在管理页输入密码或验证码。成绩和学分仅在本地处理，其他栏目的必要脱敏片段可交给 GPT。登录窗口最长开放 10 分钟。','muted'));
+      let flow='',timer,deadline,checking=false,closed=false,attempt=0;
+      const ready=new Set();
+      const active=()=>!closed&&live()&&d.element.open;
+      function erase(){
+        box.querySelector('img')?.removeAttribute('src');
+        box.replaceChildren();
       }
-      d.element.addEventListener('close',()=>{
-        clearInterval(timer);
-        input.value='';screen.removeAttribute('src');
-        if(!done&&started)api({action:'close'}).catch(()=>{});
-      });
-      screen.onclick=e=>{
-        if(!screen.naturalWidth)return;
-        const rect=screen.getBoundingClientRect();
-        interact('click',{x:Math.floor((e.clientX-rect.left)*screen.naturalWidth/rect.width),
-                          y:Math.floor((e.clientY-rect.top)*screen.naturalHeight/rect.height)});
+      const shutdown=()=>{if(d.element.open)d.element.close();};
+      const end=()=>{
+        if(closed)return;
+        closed=true;
+        clearTimeout(timer);clearTimeout(deadline);
+        erase();
+        window.removeEventListener('hashchange',shutdown);
+        window.removeEventListener('pagehide',shutdown);
+        if(flow)api({action:'close',flow}).catch(()=>{});
+        if(live())refresh().catch(()=>{});
       };
-      form.append(U.button('输入文字',async()=>{
-        if(input.disabled||!input.value||working)return;
-        const text=input.value;input.value='';
-        await interact('type',{text});
-      }));
-      for(const key of ['Tab','Enter','Backspace','Control+A','Escape'])form.append(U.button(key,()=>interact('key',{key})));
-      for(const [name,delta] of [['上滚',-450],['下滚',450]])form.append(U.button(name,()=>interact('wheel',{delta})));
-      form.append(U.button('刷新画面',()=>interact('screen')));
-      d.footer.append(U.button('验证并保存授权',async()=>{
-        if(!started||working)return;
-        if(!confirm('保存此页的「'+label+'」读取授权？\n'+extra+(prior?'\n成功后撤销旧授权。':'')))return;
-        working=true;
+      window.addEventListener('hashchange',shutdown);
+      window.addEventListener('pagehide',shutdown);
+      d.element.addEventListener('close',end,{once:true});
+
+      function controls(label,onClick){
+        d.footer.replaceChildren();
+        if(label)d.footer.append(U.button(label,onClick,{primary:true}));
+        d.footer.append(U.button(ready.size?'完成':'取消',shutdown));
+      }
+      function pending(){
+        if(!active())return end();
+        timer=setTimeout(poll,2000);
+      }
+      function failed(message){
+        clearTimeout(timer);
+        erase();
+        phase.textContent=message;
+        controls(flow?'刷新二维码':'重试',open);
+      }
+      function paint(result){
+        if(!active())return end();
+        d.error.textContent='';
+        if(result.phase==='verified'){
+          erase();
+          return verify();
+        }
+        if(result.phase==='expired')return failed('二维码已过期，请刷新后重新扫码。');
+        if(result.phase==='challenge')return failed('学校要求额外验证。请在学校官方页面处理后重试。');
+        if(result.phase==='confirm'){
+          erase();
+          phase.textContent='等待手机确认或学校跳转。';
+        }else{
+          const src='data:image/png;base64,'+result.qr;
+          if(box.firstChild?.src!==src){
+            erase();
+            const img=U.node('img');
+            img.alt='华中科技大学统一身份认证二维码';
+            img.src=src;
+            box.append(img);
+          }
+          phase.textContent='请用企业微信扫描二维码，在手机上确认登录 HUB。';
+        }
+        controls('刷新二维码',open);
+        pending();
+      }
+      async function open(){
+        clearTimeout(timer);clearTimeout(deadline);
+        const nonce=++attempt;
+        erase();
+        phase.textContent='正在连接学校统一身份认证…';
+        controls();
         try{
-          await queue;
-          if(!live()||!d.element.open)return;
-          const result=await api({action:'save',target,approved:true});
-          done=true;d.element.close();
-          if(prior)await api({action:'revoke',account:prior});
-          U.notice('已验证 '+result.count+' 条记录。请在巡查任务中选择新授权。');
-        }catch(e){if(done)U.notice('新授权已保存，旧会话删除失败，请单独撤销。',true);else d.error.textContent=e.message;}
-        finally{working=false;await refresh();}
-      },{primary:true}));
-      try{
-        const first=await api({action:'start',target,approved:true});
-        started=true;
-        if(!live()||!d.element.open){await api({action:'close'});return;}
-        paint(first);
-        working=false;
-        const expires=Date.now()+600000;
-        timer=setInterval(()=>{
-          if(!live()||Date.now()>expires){d.element.close();return;}
-          if(!document.hidden&&!pending)interact('screen');
-        },1800);
-      }catch(e){d.error.textContent=e.message;screen.alt='连接失败。请关闭窗口后重试。';}
+          const result=await api({...(flow?{action:'refresh',flow}:{action:'start'}),approved:true,targets});
+          if(!active()||nonce!==attempt){
+            api({action:'close',flow:result.flow}).catch(()=>{});
+            return;
+          }
+          flow=result.flow;
+          deadline=setTimeout(()=>{
+            if(!active())return end();
+            attempt++;
+            clearTimeout(timer);erase();
+            if(flow)api({action:'close',flow}).catch(()=>{});
+            flow='';
+            phase.textContent='登录已超时，请关闭后重新扫码。';
+            controls();
+          },600000);
+          await paint(result);
+        }catch(e){
+          if(active()&&nonce===attempt)failed(e.message);
+        }
+      }
+      async function poll(){
+        if(!active())return end();
+        const nonce=attempt;
+        try{
+          const result=await api({action:'poll',flow});
+          if(active()&&nonce===attempt)await paint(result);
+        }catch(e){
+          if(active()&&nonce===attempt)failed(e.message);
+        }
+      }
+      async function verify(only){
+        if(checking)return;
+        const nonce=attempt;
+        checking=true;
+        clearTimeout(timer);
+        controls();
+        try{
+          for(const target of targets){
+            if(ready.has(target)||(only&&only!==target))continue;
+            if(!active()||attempt!==nonce)return;
+            phase.textContent='扫码成功，正在检查'+labels[target]+'…';
+            lines[target].textContent='验证中';
+            try{
+              const r=await api({action:'verify',flow,target,prior});
+              if(!active()||nonce!==attempt)return;
+              const outcome=r.renewed?'已续期':'已授权';
+              const msg=outcome+' · '+r.count+' 条'+(r.resumed?' · 已恢复 '+r.resumed+' 条巡查':'');
+              lines[target].replaceChildren(U.badge(msg,true));
+              if(r.needs_review)lines[target].append(U.node('p','账号或范围无法与旧授权对应，原巡查需手动核对。','muted'));
+              ready.add(target);
+            }catch(e){
+              if(!active()||nonce!==attempt)return;
+              lines[target].textContent=e.message;
+            }
+          }
+          if(!active()||nonce!==attempt)return;
+          phase.textContent='已验证 '+ready.size+' / '+targets.length+' 个栏目。';
+          if(ready.size===targets.length){
+            clearTimeout(deadline);
+            api({action:'close',flow}).catch(()=>{});
+            flow='';
+            controls();
+          }else{
+            controls('重试未通过的栏目',()=>verify());
+            for(const target of targets){
+              if(!ready.has(target)&&!lines[target].querySelector('button')){
+                const retry=U.button('仅重试'+labels[target],()=>verify(target));
+                lines[target].append(retry);
+              }
+            }
+          }
+        }finally{checking=false;}
+      }
+      controls('确认授权并获取二维码',open);
     }
     await refresh();
   }

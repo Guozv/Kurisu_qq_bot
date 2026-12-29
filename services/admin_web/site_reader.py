@@ -1,9 +1,12 @@
-"""Browser-control socket is only available to the authenticated admin host."""
+"""Owner- and session-bound HUB QR authentication. No page controls or arbitrary navigation."""
 
-from contextlib import closing
+import asyncio
+from contextlib import closing, suppress
 from hashlib import sha256
 from pathlib import Path
+import re
 import secrets
+import time
 
 from fastapi import Depends, HTTPException, Request
 from packages.core import site_reader as site
@@ -12,6 +15,36 @@ from packages.core.private_hybrid import configured, private_scope
 from .profiles import read_body
 
 SOCKET = Path.home() / ".config/kurisu-site-reader/control/admin.sock"
+FIELDS = {
+    "start": {"targets", "approved"},
+    "refresh": {"targets", "approved", "flow"},
+    "poll": {"flow"},
+    "verify": {"flow", "target", "prior"},
+    "close": {"flow"},
+    "revoke": {"account"},
+    "check": {"account"},
+}
+
+
+def _key(value):
+    return isinstance(value, str) and site.KEY.fullmatch(value)
+
+
+def _phase(result, flow):
+    phase = result.get("phase")
+    if phase not in ("waiting", "confirm", "verified", "expired", "challenge"):
+        raise HTTPException(409, "扫码状态无效，请重新开始。")
+    response = {"phase": phase, "flow": flow}
+    if phase == "waiting":
+        qr = result.get("qr", "")
+        if not isinstance(qr, str) or not re.fullmatch(r"iVBORw0KGgo[A-Za-z0-9+/]{1,180000}={0,2}", qr):
+            raise HTTPException(409, "二维码无法读取，请刷新。")
+        response["qr"] = qr
+    return response
+
+
+def _credential(record):
+    return record.get("credential", record["account"])
 
 
 def install(app, settings, db, authenticated):
@@ -19,6 +52,33 @@ def install(app, settings, db, authenticated):
         return
     base = "/api/workspace/agent/sites"
     scope = private_scope(settings)
+    # Never persist a login window or its authority across a web-server restart.
+    instance = secrets.token_hex(16)
+    active = {}
+    closing_tasks = set()
+
+    async def close_hub(key, flow):
+        with suppress(site.SiteUnavailable):
+            await site.rpc(SOCKET, dict(scope=scope, session=key, flow=flow, action="close"))
+
+    def drop(session):
+        # Login, logout and device revocation may run in different worker
+        # threads. Close only the QR belonging to that exact web session.
+        key = sha256(session.csrf_token.encode()).hexdigest()
+        current = active.pop(key, None)
+        if not current:
+            return
+        flow, loop = current
+
+        def enqueue():
+            task = loop.create_task(close_hub(key, flow))
+            closing_tasks.add(task)
+            task.add_done_callback(closing_tasks.discard)
+
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(enqueue)
+
+    app.state.hub_drop = drop
 
     def require(c, admin=False):
         if private_scope(settings) != scope or not route(c, settings):
@@ -32,96 +92,228 @@ def install(app, settings, db, authenticated):
             require(c, True)
         return {"accounts": site.accounts(settings, db), "available": SOCKET.is_socket()}
 
+    async def discard(credential, key):
+        """Make a failed cleanup recoverable even when the socket is temporarily unavailable."""
+        try:
+            await site.rpc(SOCKET, dict(scope=scope, session=key, action="revoke", account=credential))
+        except site.SiteUnavailable:
+            return False
+        return True
+
+    async def remove_orphan(credential, key):
+        removed = await discard(credential, key)
+        with db.transaction() as c:
+            rows = state(c, site.NS, scope, {})
+            if credential in rows and rows[credential]["status"] in ("pending", "revoked"):
+                if removed:
+                    rows.pop(credential)
+                else:
+                    rows[credential]["status"] = "revoked"
+                put(c, site.NS, scope, rows)
+        return removed
+
+    async def verify(request, key, data):
+        target = data["target"]
+        prior = data["prior"]
+        if (
+            not isinstance(target, str)
+            or target not in site.TARGETS
+            or (prior is not None and not _key(prior))
+        ):
+            raise HTTPException(422, "请选择有效的教务栏目。")
+        # A stable public grant points to a replaceable, encrypted credential. Old
+        # credentials remain readable only until the new one has passed verification.
+        fresh = secrets.token_hex(16)
+        with db.transaction() as c:
+            require(c)
+            rows = state(c, site.NS, scope, {})
+            if prior and (prior not in rows or rows[prior]["status"] not in ("expired", "active")):
+                raise HTTPException(409, "原授权已变化，请刷新。")
+            earlier = {
+                _credential(row): aid
+                for aid, row in rows.items()
+                if row["status"] in ("active", "expired") and row["targets"] == [target]
+            }
+            chosen = None
+            if prior:
+                selected = rows[prior]
+                chosen = next(
+                    (
+                        aid
+                        for aid in earlier.values()
+                        if aid == prior
+                        or (selected.get("batch") and selected["batch"] == rows[aid].get("batch"))
+                    ),
+                    None,
+                )
+                if chosen:
+                    earlier = {v: k for v, k in earlier.items() if k == chosen}
+            if len(rows) >= 20 and not earlier:
+                raise HTTPException(409, "请先删除不用的授权。")
+            rows[fresh] = dict(
+                account=fresh, targets=[target], status="pending", last_read=0, created=time.time()
+            )
+            put(c, site.NS, scope, rows)
+        old = None
+        try:
+            result = await site.rpc(
+                SOCKET,
+                dict(
+                    scope=scope,
+                    session=key,
+                    action="verify",
+                    account=fresh,
+                    candidates=list(earlier),
+                    flow=data["flow"],
+                    target=target,
+                ),
+            )
+            authenticated(request)
+            count = result.get("count")
+            old = result.get("renew")
+            if type(count) is not int or not 0 < count <= 500 or (old and old not in earlier):
+                raise HTTPException(409, "教务栏目验证不完整。")
+            with db.transaction() as c:
+                require(c)
+                rows = state(c, site.NS, scope, {})
+                if rows.get(fresh, {}).get("status") != "pending":
+                    raise HTTPException(409, "授权已取消。")
+                for ref, aid in earlier.items():
+                    row = rows.get(aid)
+                    if (
+                        not row
+                        or row["status"] not in ("active", "expired")
+                        or row["targets"] != [target]
+                        or _credential(row) != ref
+                    ):
+                        raise HTTPException(409, "原授权已变化，本次结果已丢弃。")
+                if len(rows) > 20 and not old:
+                    raise HTTPException(409, "请先删除不用的授权。")
+                now = time.time()
+                aid = earlier[old] if old else fresh
+                if not old and chosen:
+                    # The user explicitly selected a previous grant but the isolated
+                    # service could not establish continuity. Never inherit its jobs.
+                    rows[chosen]["status"] = "expired"
+                if old:
+                    rows.pop(fresh)
+                rows[aid] = dict(
+                    account=aid,
+                    targets=[target],
+                    status="active",
+                    last_read=now,
+                    batch=(rows[aid].get("batch") if old else None)
+                    or sha256(data["flow"].encode()).hexdigest(),
+                    credential=fresh,
+                )
+                put(c, site.NS, scope, rows)
+                resumed = site.restore(c, settings, db, aid, now) if old else 0
+        except BaseException:
+            await remove_orphan(fresh, key)
+            raise
+        if old and not await discard(old, key):
+            # The old vault id can be the still-active logical account id. Use
+            # a different handle for cleanup so that revocation cannot hit its replacement.
+            with db.transaction() as c:
+                rows = state(c, site.NS, scope, {})
+                cleanup = secrets.token_hex(16)
+                rows[cleanup] = dict(
+                    account=cleanup, credential=old, status="revoked", targets=[target], last_read=0
+                )
+                put(c, site.NS, scope, rows)
+        return dict(count=count, renewed=bool(old), resumed=resumed, needs_review=bool(earlier and not old))
+
     session_auth = Depends(authenticated)
 
     @app.post(base)
     async def action(request: Request, session=session_auth):
-        # Manual parsing prevents the framework returning sensitive input on validation errors.
         data = await read_body(request, 4096)
+        # A logout can race request-body transfer, including a slow client.
+        session = authenticated(request)
         if not isinstance(data, dict) or not isinstance(data.get("action"), str):
             raise HTTPException(422, "输入无效。")
         act = data.pop("action")
-        fields = {
-            "start": {"target", "approved"},
-            "click": {"x", "y"},
-            "key": {"key"},
-            "type": {"text"},
-            "wheel": {"delta"},
-            "close": set(),
-            "screen": set(),
-            "save": {"target", "approved"},
-            "revoke": {"account"},
-            "check": {"account"},
-        }
-        if act not in fields or set(data) != fields[act]:
-            raise HTTPException(422, "请选择页面提供的操作。")
-        if act in ("start", "save") and (
-            data["approved"] is not True
-            or not isinstance(data["target"], str)
-            or data["target"] not in site.TARGETS
+        if (
+            act not in FIELDS
+            or set(data) != FIELDS[act]
+            or ("flow" in data and not _key(data["flow"]))
+            or ("account" in data and not _key(data["account"]))
         ):
-            raise HTTPException(422, "请明确授权要读取的栏目。")
+            raise HTTPException(422, "请选择页面提供的操作。")
+        if act in ("start", "refresh") and (
+            data["approved"] is not True or data["targets"] != list(site.TARGETS)
+        ):
+            raise HTTPException(422, "请确认企业微信扫码后只读访问全部五个栏目。")
         key = sha256(session.csrf_token.encode()).hexdigest()
-        guard = db.transaction if act in ("save", "revoke", "check") else lambda: closing(db.connect())
-        with guard() as c:
-            require(c, act in ("revoke", "close"))
-            rows = state(c, site.NS, scope, {})
-            if act in ("revoke", "check"):
-                aid = data["account"]
-                if not isinstance(aid, str) or aid not in rows:
-                    raise HTTPException(404, "授权不存在。")
-                if act == "revoke":
-                    # Deny immediately, even when the reader process is down.
-                    rows[aid]["status"] = "revoked"
-                    put(c, site.NS, scope, rows)
-                elif rows[aid]["status"] != "active":
-                    raise HTTPException(409, "请重新授权。")
-            if act == "save":
-                if len(rows) >= 20:
-                    raise HTTPException(409, "请先删除不用的授权。")
-                aid = data["account"] = secrets.token_hex(16)
-                # If the process stops between browser persistence and DB
-                # activation, the owner can still revoke the orphan by ID.
-                rows[aid] = dict(account=aid, targets=[data["target"]], status="revoked", last_read=0)
-                put(c, site.NS, scope, rows)
+        with closing(db.connect()) as c:
+            require(c, act in ("close", "revoke"))
+        aid = data.get("account")
         try:
+            if act == "verify":
+                return await verify(request, key, data)
+            if act in ("check", "revoke"):
+                with db.transaction() as c:
+                    require(c, act == "revoke")
+                    rows = state(c, site.NS, scope, {})
+                    if aid not in rows:
+                        raise HTTPException(404, "授权不存在。")
+                    credential = _credential(rows[aid])
+                    data["account"] = credential
+                    if act == "revoke":
+                        rows[aid]["status"] = "revoked"
+                        put(c, site.NS, scope, rows)
+                    elif rows[aid]["status"] != "active":
+                        raise HTTPException(409, "请重新授权。")
+            if act == "start":
+                data["flow"] = secrets.token_hex(16)
+            elif act == "refresh":
+                data["next_flow"] = secrets.token_hex(16)
+            if act in ("start", "refresh"):
+                data["instance"] = instance
             result = await site.rpc(SOCKET, dict(scope=scope, session=key, action=act, **data))
         except site.SiteExpired:
             if act == "check":
                 with db.transaction() as c:
                     rows = state(c, site.NS, scope, {})
-                    if aid in rows and rows[aid]["status"] == "active":
+                    if (
+                        aid in rows
+                        and rows[aid]["status"] == "active"
+                        and _credential(rows[aid]) == credential
+                    ):
                         rows[aid]["status"] = "expired"
                         put(c, site.NS, scope, rows)
-            raise HTTPException(409, "登录已过期，请重新登录。") from None
+            raise HTTPException(409, "登录已过期，请重新扫码。") from None
         except site.SiteUnavailable as exc:
-            if act == "save":
-                try:
-                    await site.rpc(SOCKET, dict(scope=scope, session=key, action="revoke", account=aid))
-                except site.SiteUnavailable:
-                    pass
-                else:
-                    with db.transaction() as c:
-                        rows = state(c, site.NS, scope, {})
-                        rows.pop(aid, None)
-                        put(c, site.NS, scope, rows)
             raise HTTPException(409, str(exc)) from None
-        # Check that the session still exists after a potentially slow read.
+        if act in ("start", "refresh", "poll"):
+            flow = data.get("next_flow", data["flow"])
+            if act in ("start", "refresh"):
+                active[key] = (flow, asyncio.get_running_loop())
+            try:
+                authenticated(request)
+                with closing(db.connect()) as c:
+                    require(c)
+                return _phase(result, flow)
+            except HTTPException:
+                if active.get(key, (None,))[0] == flow:
+                    active.pop(key, None)
+                await close_hub(key, flow)
+                raise
         authenticated(request)
-        with guard() as c:
-            require(c, act in ("revoke", "close"))
+        if act == "close":
+            if active.get(key, (None,))[0] == data["flow"]:
+                active.pop(key, None)
+            return {"closed": True}
+        with db.transaction() as c:
+            require(c, act == "revoke")
             rows = state(c, site.NS, scope, {})
-            if act == "save":
-                aid = data["account"]
-                if aid not in rows:
-                    raise HTTPException(409, "该授权已被移除。")
-                rows[aid] = dict(account=aid, targets=[data["target"]], status="active", last_read=0)
-            elif act == "revoke":
-                rows.pop(aid, None)
-            elif act == "check":
-                if aid not in rows or rows[aid]["status"] != "active":
+            if aid not in rows or _credential(rows[aid]) != credential:
+                raise HTTPException(409, "授权已变化。")
+            if act == "revoke":
+                rows.pop(aid)
+            else:
+                if rows[aid]["status"] != "active":
                     raise HTTPException(409, "授权已变化。")
                 rows[aid]["last_read"] = result["at"]
-            if act in ("save", "revoke", "check"):
-                put(c, site.NS, scope, rows)
-        return {k: result[k] for k in ("frame", "origin", "count", "at", "rows") if k in result}
+            put(c, site.NS, scope, rows)
+        return {k: result[k] for k in ("count", "at", "rows") if k in result}

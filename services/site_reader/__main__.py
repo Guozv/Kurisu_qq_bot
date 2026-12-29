@@ -13,13 +13,19 @@ from cryptography.fernet import Fernet
 from playwright.async_api import async_playwright
 
 from packages.core.site_reader import KEY, TARGETS
-from .hub import APP, HEIGHT, SSO, WIDTH, HOME, Rejected, address, browser, inspect_page, replay
+from . import qr
+from .hub import APP, Rejected, address, browser, inspect_page, replay
 
 
 class Vault:
     def __init__(self, path, key):
         self.path = path
         self.box = Fernet(key)
+        self._scope_key = hmac.digest(key, b"kurisu.hub.scope.v1", "sha256")
+
+    def fingerprint(self, scope, *parts):
+        data = json.dumps([scope, *parts], ensure_ascii=False, separators=(",", ":"))
+        return hmac.digest(self._scope_key, data.encode(), "sha256").hex()
 
     def get(self, scope, account):
         if not KEY.fullmatch(account):
@@ -59,39 +65,78 @@ class Service:
         self.login = None
         self.until = 0
         self.bound = None
+        self.portal = None
+        self.finished = set()
+        self.instance = None
 
     async def close(self):
         login = self.login
         self.login = None
         self.bound = None
+        self.ctx = self.page = self.portal = None
         if login:
             await login.__aexit__(None, None, None)
 
     async def start(self, d):
-        if self.login:
-            raise Rejected("busy")
-        if d["target"] not in TARGETS or d["approved"] is not True:
+        if (
+            d.get("targets") != list(TARGETS)
+            or d.get("approved") is not True
+            or not KEY.fullmatch(d.get("flow", ""))
+        ):
             raise Rejected("blocked")
-        self.bound = (d["scope"], d["session"])
-        self.target = d["target"]
+        instance = d.get("instance", "")
+        if self.login:
+            # Only the private admin socket supplies the application generation.
+            # After restart the previous in-memory session is no longer usable.
+            if not KEY.fullmatch(instance) or instance == self.instance:
+                raise Rejected("busy")
+            await self.close()
+        self.instance = instance
+        self.bound = (d["scope"], d["session"], d["flow"])
         self.until = time.monotonic() + 600
         self.login = browser(self.pw)
+        self.portal = None
+        self.finished = set()
         try:
-            self.ctx, page, self.observed, _ = await self.login.__aenter__()
-            response = await page.goto(HOME + "login", wait_until="domcontentloaded", timeout=15000)
-            if not response or not response.ok or address(page.url).netloc not in APP | SSO:
-                raise Rejected("network")
+            self.ctx, self.page, self.observed, _ = await self.login.__aenter__()
+            await qr.open_page(self.page)
+            return await qr.status(self.page)
         except BaseException:
             await self.close()
             raise
 
-    async def save(self, page, d):
-        if self.target != d["target"] or d["approved"] is not True:
+    async def prepare(self, d):
+        target = d.get("target")
+        if not self.portal or target not in TARGETS or target in self.finished:
+            raise Rejected("closed")
+        if not KEY.fullmatch(d.get("account", "")):
             raise Rejected("blocked")
+        # Begin from the signed-in portal on each attempt. Never send the
+        # browser an arbitrary navigation target, key, click or text.
+        before = list(self.ctx.pages)
+        try:
+            if self.page.url != self.portal:
+                await self.page.goto(self.portal, wait_until="domcontentloaded", timeout=9000)
+            if self.page.url != self.portal:
+                raise Rejected("changed")
+            qr.eligible_url(self.page.url)
+            student = await qr.subject(self.page)
+            page = await qr.destination(self.ctx, self.page, target)
+            if not student and self.page.url == self.portal:
+                student = await qr.subject(self.page)
+            return await self.save(page, d, student)
+        finally:
+            for opened in list(self.ctx.pages):
+                if opened not in before:
+                    with contextlib.suppress(Exception):
+                        await opened.close()
+
+    async def save(self, page, d, student):
+        target, scope = d["target"], d["scope"]
         url = page.url
         base = url.split("#", 1)[0]
-        host = address(url).netloc
-        if base not in self.observed or host not in APP:
+        host = qr.eligible_url(url)
+        if base not in self.observed:
             raise Rejected("page")
         cookies = [
             item
@@ -101,26 +146,56 @@ class Service:
         ]
         if not cookies:
             raise Rejected("page")
+        await page.wait_for_selector("table tr", timeout=5500)
+        subject = await qr.subject(page)
+        if student and subject and subject != student:
+            raise Rejected("changed")
+        identity = student or subject
+        marker = self.vault.fingerprint(scope, identity) if identity else ""
+        selected = await qr.filters(page)
+        selection = self.vault.fingerprint(scope, target, url, selected)
+        candidates = []
+        if marker:
+            for old in d.get("candidates", []):
+                try:
+                    prior = self.vault.get(scope, old)
+                except Rejected as exc:
+                    if exc.args[0] != "expired":
+                        raise
+                    continue
+                if (
+                    prior["target"] == target
+                    and prior.get("subject") == marker
+                    and prior.get("selection") == selection
+                ):
+                    candidates.append(prior)
+        same = candidates[0] if len(candidates) == 1 else None
         record = dict(
-            scope=d["scope"],
+            scope=scope,
             account=d["account"],
-            target=self.target,
-            salt=secrets.token_hex(32),
+            target=target,
+            subject=marker,
+            selection=selection,
+            salt=same["salt"] if same else secrets.token_hex(32),
             state={"cookies": cookies, "origins": []},
             url=url,
             host=host,
             allowed=sorted(u for u in self.observed if address(u).netloc == host),
         )
         try:
-            before = await inspect_page(page, self.target, bytes.fromhex(record["salt"]), False)
+            before = await inspect_page(page, target, bytes.fromhex(record["salt"]), False)
+            if page.url != url or await qr.filters(page) != selected:
+                raise Rejected("changed")
             after = await replay(self.pw, record)
             if before != after:
-                raise Rejected("page")
+                raise Rejected("changed")
         except Exception:
             raise Rejected("page") from None
-        await self.close()
+        if time.monotonic() >= self.until:
+            raise Rejected("closed")
         self.vault.save(record)
-        return {"count": len(before)}
+        self.finished.add(target)
+        return {"count": len(before), "renew": same["account"] if same else ""}
 
     async def handle(self, d, admin):
         scope = d["scope"]
@@ -141,46 +216,37 @@ class Service:
         if act == "check":
             rows = await replay(self.pw, self.vault.get(scope, d["account"]), local=True)
             return dict(at=time.time(), count=len(rows), rows=rows)
-        if self.login and time.monotonic() > self.until:
+        if self.login and time.monotonic() >= self.until:
             await self.close()
         if act == "start":
-            await self.start(d)
-        if self.bound != (scope, d["session"]) or not self.login:
+            return await self.start(d)
+        if self.bound != (scope, d["session"], d.get("flow")) or not self.login:
             raise Rejected("closed")
         if act == "close":
             await self.close()
             return {}
-        if not self.ctx.pages:
+        if act == "refresh":
+            await self.close()
+            return await self.start({**d, "flow": d["next_flow"]})
+        if self.page.is_closed():
             await self.close()
             raise Rejected("closed")
-        page = self.ctx.pages[-1]
-        origin = address(page.url).netloc
-        if act == "save":
-            return await self.save(page, d)
-        if (
-            act == "click"
-            and type(d["x"]) is int
-            and type(d["y"]) is int
-            and 0 <= d["x"] < WIDTH
-            and 0 <= d["y"] < HEIGHT
-        ):
-            await page.mouse.click(d["x"], d["y"])
-        elif act == "wheel" and d["delta"] in (-450, 450):
-            await page.mouse.wheel(0, d["delta"])
-        elif act == "type" and origin in SSO and isinstance(d["text"], str) and 0 < len(d["text"]) <= 256:
-            await page.keyboard.insert_text(d["text"])
-        elif act == "key" and d["key"] in ("Enter", "Tab", "Backspace", "Control+A", "Escape"):
-            await page.keyboard.press(d["key"])
-        elif act in ("start", "screen"):
-            import base64
-
-            frame = await page.screenshot(
-                type="jpeg", quality=77, timeout=3500, mask=[page.locator("input[type=password]")]
-            )
-            return dict(origin=origin, frame=base64.b64encode(frame).decode())
-        else:
-            raise Rejected("blocked")
-        return {}
+        if act == "poll":
+            # Authentication can navigate between URL and DOM reads. Treat
+            # that single transient as awaiting confirmation, not QR expiry.
+            try:
+                state = await qr.status(self.page)
+            except Exception:
+                if not self.page.is_closed() and address(self.page.url).netloc in APP:
+                    return {"phase": "confirm"}
+                raise
+            if state["phase"] == "verified" and self.portal is None:
+                qr.eligible_url(self.page.url)
+                self.portal = self.page.url
+            return state
+        if act == "verify":
+            return await self.prepare(d)
+        raise Rejected("blocked")
 
     async def serve(self, reader, writer, admin):
         try:

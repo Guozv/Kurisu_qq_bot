@@ -125,23 +125,36 @@ async def test_control_permissions(agent, env, monkeypatch):
     async with client(env) as c:
         assert (await c.get(ENDPOINT)).status_code == 401
         headers = await login(c)
-        action = dict(action="start", target="grade", approved=True)
+        action = dict(action="start", targets=list(site.TARGETS), approved=True)
         assert (await c.post(ENDPOINT, json=action)).status_code == 403
-        rpc = AsyncMock(return_value={"frame": "jpeg", "origin": "pass.hust.edu.cn", "token": "secret"})
+        rpc = AsyncMock(
+            return_value={"phase": "waiting", "qr": "iVBORw0KGgoAAA", "frame": "jpeg", "token": "secret"}
+        )
         monkeypatch.setattr(site, "rpc", rpc)
         for body in (
             {**action, "approved": False},
-            {**action, "target": "other"},
+            {**action, "targets": ["grade"]},
+            {"action": "screen"},
+            {"action": "click", "x": 1, "y": 0},
+            {"action": "type", "text": "synthetic"},
+            {"action": "key", "key": "Enter"},
+            {"action": "wheel", "delta": 450},
+            {"action": "save", "target": "grade", "approved": True},
             {**action, "url": "http://example.com"},
         ):
             assert (await c.post(ENDPOINT, json=body, headers=headers)).status_code == 422
         assert not rpc.called
-        assert (await c.post(ENDPOINT, json=action, headers=headers)).json() == {
-            "frame": "jpeg",
-            "origin": "pass.hust.edu.cn",
-        }
-        rpc.return_value = {"count": 1}
-        resp = await c.post(ENDPOINT, json={**action, "action": "save"}, headers=headers)
+        response = (await c.post(ENDPOINT, json=action, headers=headers)).json()
+        assert set(response) == {"qr", "phase", "flow"}
+        assert response["phase"] == "waiting" and response["qr"] == "iVBORw0KGgoAAA"
+        assert site.KEY.fullmatch(response["flow"])
+        rpc.return_value = {"count": 1, "renew": "", "token": "secret"}
+        resp = await c.post(
+            ENDPOINT,
+            json=dict(action="verify", target="grade", prior=None, flow=response["flow"]),
+            headers=headers,
+        )
+        assert "secret" not in str(resp.json())
         assert resp.status_code == 200 and resp.json()["count"] == 1
         entry = (await c.get(ENDPOINT)).json()["accounts"][0]
         grant = {**TARGET, "account": entry["account"]}
@@ -242,13 +255,15 @@ async def test_login_session_checks_before_saving(tmp_path, monkeypatch):
 
     v = Vault(tmp_path, Fernet.generate_key())
     srv = Service(None, v, "test-token")
-    srv.bound = (SCOPE, "admin-one")
-    srv.target = "grade"
+    flow = "d" * 32
+    srv.bound = (SCOPE, "admin-one", flow)
     srv.login = SimpleNamespace(__aexit__=AsyncMock())
     srv.until = float("inf")
     srv.observed = {URL, hub.HOME + "other"}
+    srv.page = SimpleNamespace(url=URL, wait_for_selector=AsyncMock(), is_closed=lambda: False)
+    srv.finished = set()
     srv.ctx = SimpleNamespace(
-        pages=[SimpleNamespace(url=URL)],
+        pages=[srv.page],
         cookies=AsyncMock(
             return_value=[
                 dict(domain="hubs.hust.edu.cn", name="SESSION", value=COOKIE),
@@ -257,10 +272,21 @@ async def test_login_session_checks_before_saving(tmp_path, monkeypatch):
         ),
     )
     request = dict(
-        scope=SCOPE, session="admin-one", approved=True, target="grade", account=ACCOUNT, action="save"
+        scope=SCOPE, session="admin-one", flow=flow, target="grade", account=ACCOUNT, action="verify"
     )
+    for override in ({"session": "admin-two"}, {"flow": "e" * 32}, {"scope": SCOPE + "1"}):
+        with pytest.raises(hub.Rejected, match="closed"):
+            await srv.handle({**request, **override}, True)
+    with pytest.raises(hub.Rejected, match="blocked"):
+        await srv.handle({**request, "action": "screen"}, True)
     with pytest.raises(hub.Rejected, match="closed"):
-        await srv.handle({**request, "session": "admin-two"}, True)
+        await srv.handle(request, True)
+    srv.portal = URL
+    from services.site_reader import qr
+
+    monkeypatch.setattr(qr, "destination", AsyncMock(return_value=srv.page))
+    monkeypatch.setattr(qr, "subject", AsyncMock(return_value="U1234567"))
+    monkeypatch.setattr(qr, "filters", AsyncMock(return_value=[]))
     monkeypatch.setattr(runtime, "inspect_page", AsyncMock(return_value=[{"title": "same"}]))
     replay = AsyncMock(return_value=[{"title": "different"}])
     monkeypatch.setattr(runtime, "replay", replay)
@@ -269,12 +295,17 @@ async def test_login_session_checks_before_saving(tmp_path, monkeypatch):
     assert not (tmp_path / ACCOUNT).exists()
     replay.return_value = [{"title": "same"}]
     assert (await srv.handle(request, True))["count"] == 1
+    assert "U1234567" not in str(v.get(SCOPE, ACCOUNT))
+    with pytest.raises(hub.Rejected, match="closed"):
+        await srv.handle(request, True)
+    await srv.handle({**request, "action": "close"}, True)
     state = v.get(SCOPE, ACCOUNT)["state"]
     assert COOKIE in str(state) and "forbidden" not in str(state)
     assert srv.login is None
 
 
-def test_login_browser_ui(env):
+@pytest.mark.parametrize("width", [390, 1320])
+def test_login_browser_ui(env, width):
     import base64
     from io import BytesIO
     from pathlib import Path
@@ -290,14 +321,14 @@ def test_login_browser_ui(env):
     install(env.s, env.db)
     directory(env)
     buf = BytesIO()
-    Image.new("RGB", (1280, 840), "navy").save(buf, format="JPEG")
-    fixture = {"origin": "pass.hust.edu.cn", "frame": base64.b64encode(buf.getvalue()).decode()}
+    Image.new("RGB", (192, 192), "navy").save(buf, format="PNG")
+    fixture = {"flow": "a" * 32, "phase": "waiting", "qr": base64.b64encode(buf.getvalue()).decode()}
     calls, accounts, errors = [], [], []
     with TestClient(env.app, base_url=ORIGIN) as client, sync_playwright() as pw:
         if not Path(pw.chromium.executable_path).is_file():
             pytest.skip("Install Chromium to run admin UI test")
         browser = pw.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page = browser.new_page(viewport={"width": width, "height": 844})
         page.set_default_timeout(5000)
         page.on("dialog", lambda d: d.accept())
         page.on("pageerror", lambda e: errors.append(str(e)))
@@ -312,17 +343,25 @@ def test_login_browser_ui(env):
                     body = req.post_data_json
                     act = body["action"]
                     calls.append(act)
-                    if act == "save":
-                        assert body["target"] == "grade"
-                        accounts.append(
-                            dict(account=ACCOUNT, status="active", targets=["grade"], last_read=0)
-                        )
+                    if act in ("start", "refresh"):
+                        assert body["targets"] == list(site.TARGETS) and body["approved"]
+                        return route.fulfill(json=fixture)
+                    assert act in {"poll", "verify", "check", "revoke", "close"}
+                    if act == "poll":
+                        return route.fulfill(json={"phase": "verified", "flow": fixture["flow"]})
+                    if act == "verify":
+                        if body["target"] == "grade":
+                            accounts.append(
+                                dict(account=ACCOUNT, status="active", targets=["grade"], last_read=0)
+                            )
+                        elif body["target"] == "exam" and calls.count("verify") == 3:
+                            return route.fulfill(status=409, json={"detail": "栏目无效"})
                         return route.fulfill(json={"count": 1})
                     if act == "check":
                         return route.fulfill(json={"count": 1, "rows": ["成绩 93"]})
                     if act == "revoke":
                         accounts.clear()
-                    return route.fulfill(json=fixture if act in ("start", "screen") else {})
+                    return route.fulfill(json={})
                 return route.fulfill(json={"available": True, "accounts": accounts})
             headers = {k: v for k, v in req.headers.items() if k not in {"host", "content-length"}}
             response = client.request(
@@ -339,21 +378,25 @@ def test_login_browser_ui(env):
         page.locator("#login-form button").click()
         page.locator(".group-card").first.wait_for()
         page.evaluate("location.hash='#global/agent/sites'")
-        page.get_by_label("读取栏目").select_option("grade")
-        page.get_by_role("button", name="打开登录窗口").click()
+        page.get_by_role("button", name="扫码登录", exact=True).click()
         dialog = page.locator("dialog[open]")
         expect(dialog).to_contain_text("pass.hust.edu.cn")
+        dialog.get_by_role("button", name="确认授权并获取二维码").click()
+        expect(dialog.locator("img")).to_be_visible()
+        assert dialog.locator("input").count() == 0
         assert dialog.evaluate("d=>d.scrollWidth<=d.clientWidth")
-        dialog.locator("[name=loginText]").fill("synthetic")
-        dialog.get_by_role("button", name="输入文字").click()
-        expect(dialog.locator("[name=loginText]")).to_have_value("")
-        dialog.get_by_role("button", name="验证并保存授权").click()
+        expect(dialog).to_contain_text("已验证 4 / 5")
+        dialog.get_by_role("button", name="仅重试考试安排").click()
+        expect(dialog).to_contain_text("已验证 5 / 5")
+        assert calls.count("verify") == 6
+        expect(dialog.locator("img")).to_have_count(0)
+        dialog.get_by_role("button", name="完成").click()
         page.get_by_role("button", name="只读检查").click()
         expect(dialog).to_contain_text("成绩 93")
         dialog.get_by_role("button", name="关闭").click()
         page.get_by_role("button", name="撤销并删除").click()
-        expect(page.locator(".agent-section")).to_contain_text("暂无授权")
-        assert {"start", "type", "save", "check", "revoke"} <= set(calls) and not errors
+        expect(page.get_by_text("暂无授权。扫码后可在巡查中心添加规则。", exact=True)).to_be_visible()
+        assert {"start", "poll", "verify", "close", "check", "revoke"} <= set(calls) and not errors
         browser.close()
 
 

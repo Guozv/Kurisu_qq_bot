@@ -150,7 +150,7 @@ def test_loopback_reject_foreign_host_replay_and_duplicate_fields():
 
     received = []
     handler = account_link._callback(
-        "localhost:18080", "/start/nonce", "/", "https://example.org/?state=x", received.append
+        "127.0.0.1:18080", "/start/nonce", "/", "https://example.org/?state=x", received.append
     )
     with HTTPServer(("127.0.0.1", 0), handler) as server:
         server.opened = False
@@ -158,7 +158,7 @@ def test_loopback_reject_foreign_host_replay_and_duplicate_fields():
         t.start()
         try:
 
-            def get(url, host="localhost:18080"):
+            def get(url, host="127.0.0.1:18080"):
                 h = HTTPConnection(*server.server_address, timeout=3)
                 h.request("GET", url, headers={"Host": host})
                 resp = h.getresponse()
@@ -219,3 +219,25 @@ async def test_session_rechecked_after_awaiting_the_body(env, monkeypatch):
         response = await c.post(BASE, json={"provider": "gmail", "action": "login"}, headers=headers)
         assert response.status_code == 401
     assert Grants(env.s.data_dir).overview("nobody")[0]["status"] == "idle"
+
+
+def test_windows_browser_uses_same_numeric_loopback_as_ssh_and_callback(tmp_path, monkeypatch):
+    from pathlib import Path
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    store = Grants(tmp_path)
+    cfg = store.file("gmail").with_name("gmail-client.json")
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('{"installed":{}}')
+
+    class OAuth:
+        def authorization_url(self, **kwargs):
+            assert self.redirect_uri == "http://127.0.0.1:18080/"
+            return "https://accounts.google.com/consent", "test"
+
+    monkeypatch.setattr(InstalledAppFlow, "from_client_config", lambda *a, **kw: OAuth())
+    with account_link.gmail(store, "absent"):
+        pass
+    launcher = Path("deploy/local-login/Launcher.cs").read_text()
+    for port in local_login.PORTS.values():
+        assert f"http://127.0.0.1:{port}" in launcher

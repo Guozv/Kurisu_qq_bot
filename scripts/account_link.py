@@ -193,7 +193,7 @@ def gmail(store, revision):
     if "installed" not in config:
         raise Invalid
     flow = InstalledAppFlow.from_client_config(config, scopes=SCOPES, autogenerate_code_verifier=True)
-    flow.redirect_uri = f"http://localhost:{PORTS['gmail']}/"
+    flow.redirect_uri = f"http://127.0.0.1:{PORTS['gmail']}/"
     url, state = flow.authorization_url(access_type="offline", prompt="consent")
     if not url.startswith("https://accounts.google.com/"):
         raise Invalid
@@ -309,7 +309,7 @@ def authorize(store, key, provider):
             _replace(store, provider, payload, revision)
         else:
             port = PORTS[provider]
-            name = "localhost" if provider == "gmail" else "127.0.0.1"
+            name = "127.0.0.1"
             callback = "/" if provider == "gmail" else "/auth/callback"
             with gmail(store, revision) if provider == "gmail" else chatgpt() as (url, finish):
 

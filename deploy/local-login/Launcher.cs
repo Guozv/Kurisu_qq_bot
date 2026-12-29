@@ -56,7 +56,7 @@ internal static class Launcher {
             try {
                 string mode = p.StandardOutput.ReadLine();
                 if (mode == "OPEN" && !check && provider != "pixiv") {
-                    string origin = provider=="gmail" ? "http://localhost:18080" : "http://127.0.0.1:16456";
+                    string origin = provider=="gmail" ? "http://127.0.0.1:18080" : "http://127.0.0.1:16456";
                     Process.Start(new ProcessStartInfo(origin+"/start/"+m.Groups[2].Value) {UseShellExecute=true});
                 } else if (mode == "PIXIV" && provider=="pixiv") {
                     string edge = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),

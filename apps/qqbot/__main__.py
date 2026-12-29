@@ -202,6 +202,8 @@ def main():
             req = Request(bot_id=int(event.self_id), user_id=event.user_id,
                           kind="group" if group else "private", target_id=event.group_id if group else event.user_id,
                           text=event.get_plaintext(), addressed=event.is_tome(),
+                          explicit_at=group and any(seg.type == "at" and str(seg.data.get("qq")) == str(event.self_id)
+                                                    for seg in event.original_message),
                           mentioned_user_ids=tuple(
                               int(uid) for seg in event.original_message if seg.type == "at"
                               and (uid := str(seg.data.get("qq", ""))).isascii()

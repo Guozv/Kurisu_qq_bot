@@ -52,6 +52,14 @@ window.KurisuGlobalWorkspace = (() => {
     }
   }
   function settings(data, root) {
+    if(data.bot_management){
+      const bot=U.card('主人自然语言管理');
+      bot.append(U.toggle('用自然语言管理机器人', data.bot_management.enabled, async enabled=>{
+        await U.api('bot-management',{enabled,revision:data.bot_management.revision});
+        await U.reload();
+      },'仅限主人私聊和群内明确 @。在群里只能管理当前群。关闭后仍可使用原命令。'));
+      root.append(bot);
+    }
     root.append(U.node('p', '总开关影响全部群。单群接话、画像和订阅请到对应群里设置。', 'scope-notice'));
     const sections = [
       ['聊天与理解', ['chat', 'gpt', 'web', 'autoreply', 'refine', 'websearch', 'linkreader', 'imagesearch', 'multimodal']],

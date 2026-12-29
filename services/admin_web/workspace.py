@@ -37,9 +37,31 @@ def install(app, settings, db, authenticated):
     async def members(gid: str, query: str = "", offset: int = 0):
         return call(store.members, gid, query, offset)
 
+    from packages.core.personal_delivery import put, route, state
+    owner_scope = settings.bot_qq, settings.owner_qq
+
     @app.get("/api/workspace/global", dependencies=[Depends(authenticated)])
     async def global_view():
-        return store.global_view()
+        data = store.global_view()
+        with closing(db.connect()) as c:
+            if route(c, settings) and owner_scope == (settings.bot_qq, settings.owner_qq):
+                data["bot_management"] = dict(enabled=state(c, "features", "bot_management", True),
+                                              revision=state(c, "bot_controls", "revision", 0))
+        return data
+
+    @app.post("/api/workspace/bot-management", dependencies=[Depends(authenticated)])
+    def change_management(body: dict):
+        if (set(body) != {"enabled", "revision"} or type(body["enabled"]) is not bool
+                or type(body["revision"]) is not int):
+            raise HTTPException(422, "请选择有效设置。")
+        with db.transaction() as c:
+            if not route(c, settings) or owner_scope != (settings.bot_qq, settings.owner_qq):
+                raise HTTPException(403, "当前主人身份已变化。")
+            if state(c, "bot_controls", "revision", 0) != body["revision"]:
+                raise HTTPException(409, "设置已变更，请刷新后重试。")
+            put(c, "features", "bot_management", body["enabled"])
+            put(c, "bot_controls", "revision", body["revision"] + 1)
+        return {"ok": True}
 
     @app.get("/api/workspace/tasks", dependencies=[Depends(authenticated)])
     async def tasks(group: str = "0", query: str = "", provider: str = "", state: str = "", offset: int = 0):

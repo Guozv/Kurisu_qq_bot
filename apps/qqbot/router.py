@@ -90,6 +90,9 @@ class Request:
     personal: object = field(default=None, repr=False)
     document_files: tuple[dict,...] = field(default=(),repr=False)
     retry_notice: bool = field(default=False, init=False, repr=False)
+    explicit_at: bool = False
+    management_checked: bool = field(default=False, init=False, repr=False)
+    management_receipt: str = field(default="", init=False, repr=False)
 
 
 @dataclass
@@ -592,6 +595,8 @@ class Router:
         received = time.monotonic()
         req.personal = None
         req.retry_notice = False
+        req.management_checked = False
+        req.management_receipt = ""
         req.sticker_context = {}
         req.turn = None
         self.observe_group(req)
@@ -738,6 +743,9 @@ class Router:
                                     schedule=self.reply_tasks.scheduler(scope, req),
                                     on_confirm=partial(self.chat.confirm, draft) if draft else None,
                                     after_text=self._after_text_sticker(req))
+            if req.management_receipt and getattr(delivery, "state", "") == "sent" and delivery.receipts:
+                from packages.core import bot_management
+                bot_management.delivered(self, req.management_receipt, delivery.receipts[0])
             if (req.kind == "private" and req.user_id == self.settings.owner_qq
                     and getattr(delivery, "state", "") == "sent" and getattr(delivery,"receipts",None)
                     and getattr(self.personal, "memory", None) and self.personal.enabled()):
@@ -754,6 +762,12 @@ class Router:
     async def _handle_authorized(self, req, *, defer_commit=False):
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
+        if owner and self.personal and not split_command(text)[0]:
+            from apps.qqbot import bot_management
+            req.management_checked = True
+            managed = await bot_management.handle(self, req)
+            if managed is not None:
+                return managed
         if owner and req.kind=="private" and (req.document_files or getattr(self.personal,"memory",None)):
             if getattr(self.personal, "memory", None) and not self.web.enabled and not split_command(text)[0]:
                 from packages.core import workflow_dialogue, patrol_dialogue

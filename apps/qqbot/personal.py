@@ -74,6 +74,11 @@ class PersonalAgent:
     async def execute(self, req):
         if not self.enabled() or not owner(self.settings, req) or not req.message_id:
             return None
+        if not getattr(req, "management_checked", False) and getattr(self.router,"personal",None) is self:
+            from apps.qqbot import bot_management
+            managed = await bot_management.handle(self.router, req)
+            if managed is not None:
+                return managed
         if req.has_nonchat_segments or req.share_cards or req.forward_ids:
             return None
         mid = "qq:" + str(req.message_id)

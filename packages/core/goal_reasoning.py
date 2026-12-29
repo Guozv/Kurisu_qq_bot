@@ -62,13 +62,46 @@ def _permit(c, app, g, web):
     return remaining
 
 
-def _settle(app, g, unknown):
+class SearchSkipped(Exception):
+    """This public lookup has consumed its slot. No second submission this round."""
+
+
+SEARCH_SKIPPED = "公开检索超时，已计入预算，本轮跳过，下轮按原间隔检查"
+
+
+def contest_index(spec, text):
+    """Only a fixed, public, one-query-per-topic subscription can skip a timed-out read."""
+    from .goal_intent import contest_params
+
+    if spec.get("links"):
+        return None
+    template = contest_params()
+    sources = goal_tools.inputs(spec.get("sources", []))
+    if not sources or any(src not in template["sources"] for src in sources):
+        return None
+    if spec.get("condition") != template["condition"]:
+        return None
+    matches = [i for i, src in enumerate(sources) if src["target"] == text]
+    return matches[0] if len(matches) == 1 else None
+
+
+def skip_search(c, g, index):
+    c.execute(
+        "INSERT INTO agent_goal_stage(goal,run,idx,facts,checkpoint) VALUES(?,?,?,NULL,?)",
+        (g["id"], g["run"], index, packed(SEARCH_SKIPPED)),
+    )
+
+
+def _settle(app, g, unknown, skipped=None):
     with app.db.transaction() as c:
         now = _lease(c, app, g)
         if unknown:
             # stop() reads the inflight flag and requires explicit acknowledgement to resume.
             stop(c, g, "paused", "模型请求状态不明，请人工核对后恢复", now)
         else:
+            if skipped is not None:
+                # A restart must see either an unresolved request or its durable skip.
+                skip_search(c, g, skipped)
             c.execute("UPDATE agent_goal_runs SET inflight=0 WHERE goal=? AND run=?", (g["id"], g["run"]))
 
 
@@ -76,6 +109,15 @@ async def ask(app, g, instruction, content, *, web=False):
     """Reserve before submission. A lost lease cannot settle a newer worker's request."""
     if web and not any(src["kind"] == "search" and src["target"] == content for src in g["spec"]["sources"]):
         raise PermissionError("公开检索词未获授权。")
+    index = contest_index(g["spec"], content) if web else None
+    skipped = None
+    timeout = 210 if index is not None else 85
+    if index is not None:
+        instruction += (
+            "只做公开赛事候选发现。请用简短关键词检索最近开放报名的单项比赛原文，"
+            "优先可直接阅读的主办方规则页。选取至多五项，给出标题和引用即可。"
+            "无需逐条研究资格、推断或生成报告，本地程序另行核验。"
+        )
     client = app.router.chat.gpt_llm
     if app.metrics.foreground or not getattr(client, "configured", False):
         raise BudgetExceeded("后台模型暂不可用。")
@@ -107,17 +149,24 @@ async def ask(app, g, instruction, content, *, web=False):
                 job["_prepaid"] = True
                 guard()
                 unknown = True
-                async with asyncio.timeout(min(remaining, 90)):
+                async with asyncio.timeout(min(remaining, timeout + 5)):
                     answer = await client.complete_message(
                         [{"role": "system", "content": instruction}, {"role": "user", "content": content}],
                         web_search=web,
                         include_web_sources=web,
-                        reasoning_effort="medium",
-                        timeout_seconds=min(remaining, 85),
+                        reasoning_effort="low" if index is not None else "medium",
+                        timeout_seconds=min(remaining, timeout),
                     )
                 unknown = False
                 guard()
-        except gpt_recovery.GPTFailure as exc:
+        except (gpt_recovery.GPTFailure, TimeoutError) as exc:
+            timed_out = isinstance(exc, TimeoutError) or exc.kind == "timeout"
+            if timed_out and index is not None and unknown:
+                # Count the possibly submitted search, discard its result, continue with other topics.
+                unknown, skipped = False, index
+                raise SearchSkipped from None
+            if isinstance(exc, TimeoutError):
+                raise Stale from None
             unknown = exc.uncertain
             if unknown:
                 raise Stale from None
@@ -128,12 +177,12 @@ async def ask(app, g, instruction, content, *, web=False):
         except LLMUnavailable:
             unknown = False
             raise ValueError("模型暂时不可用。") from None
-        except (TimeoutError, OSError):
+        except OSError:
             raise Stale from None
         finally:
             GUARD.reset(guard_token)
             RUN.reset(run_token)
-            _settle(app, g, unknown)
+            _settle(app, g, unknown, skipped)
     if not isinstance(answer, dict) or (not web and not isinstance(answer.get("content"), str)):
         raise ValueError("模型未返回可核验的结果。")
     return answer if web else answer["content"]

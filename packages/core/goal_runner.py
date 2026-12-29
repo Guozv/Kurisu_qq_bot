@@ -14,7 +14,7 @@ from .goal_event_facts import extract
 from .goal_mail import MailExpired
 from .link_reader import LinkReadUnavailable
 from .websearch import SearchUnavailable
-from .goal_reasoning import ask as _ask, plan as _plan
+from .goal_reasoning import SEARCH_SKIPPED, SearchSkipped, ask as _ask, plan as _plan
 from .goal_schedule import schedule
 from .goal_store import blocked_events, current, ddl_deadlines, stop
 from .site_reader import SiteExpired
@@ -99,6 +99,8 @@ async def _read(app, g, i, previous, ask):
                 now = _require(c, app, g)
                 items, mark = goal_graph.linked(c, app.settings, app.db, g, i, previous, now=now)
         facts = [f for item in items for f in extract(app.settings, g, item, app.goals.clock())]
+    except SearchSkipped:
+        return  # The timed-out read already has a durable checkpoint.
     except (SiteExpired, MailExpired):
         facts, mark = None, _LOGIN
     except BudgetExceeded:
@@ -209,7 +211,7 @@ def _commit(app, g, *, timed_out=False):
                 errors[i] = (_LOGIN, row["failures"])
             elif row["facts"] is None:
                 reason = json.loads(row["checkpoint"])
-                errors[i] = (reason, row["failures"] + int(reason == _RETRY))
+                errors[i] = (reason, row["failures"] + int(reason in {_RETRY, SEARCH_SKIPPED}))
             else:
                 facts.extend(json.loads(row["facts"]))
                 successes[i] = row["checkpoint"]

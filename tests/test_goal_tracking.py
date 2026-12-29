@@ -5,7 +5,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from packages.core import goal_delivery, goal_dialogue, goal_intent, patrol_public
+from packages.core import (
+    goal_delivery,
+    goal_dialogue,
+    goal_intent,
+    goal_reasoning,
+    gpt_recovery,
+    patrol_public,
+)
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.private_hybrid import private_scope
 from test_admin_management import env as env
@@ -226,3 +233,67 @@ async def test_overnight_revision_of_new_contest(owner, monkeypatch, attempted):
         else:
             assert len(rendered) == 1 and "15万元" in rendered[0]["brief"]
             assert not goal_delivery.render(c, owner.settings, rendered[0], owner.now + 14 * 3600)
+
+
+@pytest.mark.parametrize("timeout", [TimeoutError(), gpt_recovery.GPTFailure("timeout")])
+async def test_web_search_timeout_costs_one_call_but_never_replays_or_blocks_other_topics(
+    owner, monkeypatch, timeout
+):
+    spec = dict(goal_intent.contest_params(), fast_minutes=360, normal_minutes=360)
+    g = owner.goals.create(spec, "isolated-search")
+    owner.goals.control(g["id"], 1, "approve")
+    terms = [src["target"] for src in spec["sources"]]
+    actions = []
+
+    async def complete(messages, **opts):
+        if not opts["web_search"]:
+            return dict(content='{"indexes":[0,1,2]}')
+        assert opts["include_web_sources"] and opts["timeout_seconds"] == 210
+        assert opts["reasoning_effort"] == "low"
+        actions.append(messages[-1]["content"])
+        if len(actions) == 1:
+            raise timeout
+        if len(actions) == 2:
+            (stage,) = rows(owner, "SELECT * FROM agent_goal_stage")
+            assert stage["idx"] == 0 and stage["facts"] is None
+            assert json.loads(stage["checkpoint"]) == goal_reasoning.SEARCH_SKIPPED
+        return {"web_search_used": True, "web_sources": [{"url": "https://example.org/official"}]}
+
+    async def read_page(self, url, topic, follow):
+        from packages.core.link_reader import Page
+
+        return Page(url, "星舟算法挑战赛", CONTEST_RULES)
+
+    owner.router.chat.gpt_llm.complete_message.side_effect = complete
+    monkeypatch.setattr(patrol_public._Pages, "_read", read_page)
+    await owner.goal_once()
+    result = owner.goals.detail(g["id"])
+    assert actions == terms and result["state"] == "queued" and not result["unknown"]
+    assert result["history"][0]["status"] == "partial" and result["next_at"] == owner.now + 21600
+    assert rows(owner, "SELECT requests FROM agent_run_usage") == [{"requests": 4}]
+    assert rows(owner, "SELECT failures FROM agent_goal_sources ORDER BY idx") == [
+        {"failures": 1},
+        {"failures": 0},
+        {"failures": 0},
+    ]
+    assert not rows(owner, "SELECT * FROM outbox")
+    await owner.goal_once()
+    assert actions == terms
+    owner.now += 21600
+    await owner.goal_once()
+    assert sorted(actions[3:]) == sorted(terms)
+    assert owner.goals.detail(g["id"])["history"][0]["status"] == "ok"
+    assert not rows(owner, "SELECT * FROM outbox")
+
+
+def test_skip_policy_excludes_mixed_tasks_and_other_searches():
+    spec = goal_intent.contest_params()
+    query = spec["sources"][0]["target"]
+    assert goal_reasoning.contest_index(spec, query) == 0
+    for variant in [
+        dict(spec, links=["private"]),
+        dict(spec, condition="另一个任务"),
+        dict(spec, sources=spec["sources"] + [dict(kind="gmail", target="inbox")]),
+    ]:
+        assert goal_reasoning.contest_index(variant, query) is None
+    assert goal_reasoning.contest_index(spec, "unapproved") is None

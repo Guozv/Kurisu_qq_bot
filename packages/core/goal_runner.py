@@ -7,7 +7,7 @@ from contextlib import closing
 from functools import partial
 import json
 
-from . import goal_delivery, goal_events, goal_graph, goal_tools
+from . import goal_delivery, goal_events, goal_graph, goal_tools, goal_planner
 from .agent_metrics import BudgetExceeded
 from .agent_store import Stale, packed
 from .goal_event_facts import extract
@@ -131,6 +131,8 @@ async def _collect(app, g):
         or len(set(indexes)) != len(indexes)
     ):
         raise PermissionError("来源不在本轮授权范围。")
+    if not g.get("review_only"):
+        indexes = await goal_planner.arrange(app, g, indexes, ask)
     for i in indexes:
         await _read(app, g, i, pending[i], ask)
 

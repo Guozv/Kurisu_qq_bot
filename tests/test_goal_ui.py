@@ -250,3 +250,35 @@ async def test_goal_console_requires_current_reviewed_version(env):
         assert current["state"] == "awaiting"
         assert current["spec"]["normal_minutes"] == 180
         assert current["spec"]["sources"] == spec["sources"]
+
+
+@pytest.mark.parametrize("width", [375, 1360])
+def test_goal_public_tool_preview_and_edit(env, width):
+    expect = pytest.importorskip("playwright.sync_api").expect
+    with console(env, width, "goals") as (_, app, dialog, fit, click, _):
+        click("新建目标")
+        dialog.get_by_label("原始目标").fill("关注公开仓库的文件变化")
+        click("增加来源", dialog)
+        dialog.get_by_label("来源类型").select_option("github")
+        dialog.get_by_label("公开仓库").fill("sample/project")
+        dialog.get_by_label("监控事件").select_option("file")
+        dialog.get_by_label("仓库内文件路径").fill("docs/changelog.md")
+        dialog.get_by_label("正文关键词").fill("features")
+        click("增加来源", dialog)
+        dialog.get_by_label("来源类型").last.select_option("web")
+        dialog.get_by_label("公开网址").fill("https://example.org/news")
+        click("预览规则", dialog)
+        expect(dialog).to_contain_text("docs/changelog.md")
+        expect(dialog).to_contain_text("https://example.org/news")
+        fit()
+        click("保存并待确认", dialog)
+        expect(app).to_contain_text("docs/changelog.md")
+        click("修改目标")
+        expect(dialog.get_by_label("监控事件")).to_have_value("file")
+        expect(dialog.get_by_label("仓库内文件路径")).to_have_value("docs/changelog.md")
+        expect(dialog.get_by_label("正文关键词").first).to_have_value("features")
+        dialog.get_by_label("监控事件").select_option("commit")
+        click("预览规则", dialog)
+        expect(dialog).to_contain_text("仓库提交")
+        expect(dialog).not_to_contain_text("docs/changelog.md")
+        fit()

@@ -82,7 +82,9 @@ def _bind(c, s, src):
             raise ValueError("个人 DDL 未启用。")
         item = dict(kind=kind, target="", access=_generation(c, "features", "ddl"))
     else:
-        raise ValueError("所选工具、栏目或附加参数不在可授权范围内。")
+        from . import goal_dynamic
+
+        item = goal_dynamic.bind(c, s, src)
     return dict(item, generation=mode["revision"])
 
 
@@ -234,7 +236,9 @@ async def read(app, goal, index, source, checkpoint, allowed, ask, *, preview=Fa
             data = await patrol_private.collect(app, inputs([source])[0], allowed=current, nonce="")
             rows = [dict(r, at=0.0) for r in data if not source["target"] or r["abnormal"]]
         else:
-            raise Stale
+            from . import goal_dynamic
+
+            rows = await goal_dynamic.collect(app, source, current, ask)
         rows, progress = _changed(rows, checkpoint)
     if not current():
         raise Stale

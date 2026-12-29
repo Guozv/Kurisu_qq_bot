@@ -1,7 +1,7 @@
 "use strict";
 window.KurisuGoals=(()=>{
   const U=window.KurisuUI, {node,card,button,badge,field}=U;
-  const labels={ddl:'个人 DDL',health:'服务健康',site:'教务系统',gmail:'Gmail'};
+  const labels={ddl:'个人 DDL',health:'服务健康',site:'教务系统',gmail:'Gmail',web:'指定网页',search:'公开搜索',github:'GitHub',papers:'arXiv 论文',project:'私人项目资料'};
   const states={awaiting:'待确认',queued:'已排队',running:'执行中',paused:'已暂停',cancelled:'已取消',done:'已完成',expired:'已到期'};
   const actions={approve:'确认启动',pause:'暂停',resume:'恢复',check:'立即检查',complete:'结束',cancel:'取消目标'};
   const api=(path='',body)=>U.api('agent/goals'+path,body);
@@ -23,7 +23,9 @@ window.KurisuGoals=(()=>{
   const accountName=(data,id)=>data.accounts.find(a=>a.id===id)?.name||'原教务账号 · '+id.slice(-5);
   function sourceLabel(data,s){
     if(s.kind==='site')return accountName(data,s.account)+' · '+columns[s.target];
-    return [labels[s.kind],s.target].filter(Boolean).join(' · ');
+    if(s.kind==='health')return s.target==='abnormal'?'服务健康 · 仅异常':'服务健康';
+    const target=s.kind==='project'?data.projects.find(p=>String(p.id)===s.target)?.name||'原项目不可用':s.target;
+    return [labels[s.kind],target,githubEvents[s.event],s.path,s.keyword].filter(Boolean).join(' · ');
   }
   function check(parent,text,chosen){
     const box=node('input'),wrap=node('label');
@@ -43,6 +45,39 @@ window.KurisuGoals=(()=>{
     note(parent,'北京时间 · '+stamp(spec.starts)+' 至 '+stamp(spec.ends));
     note(parent,'常规'+frequency(spec.normal_minutes)+'检查一次，距最近有效截止不足 48 小时改为'+frequency(spec.fast_minutes)+'检查一次。');
   }
+  const githubEvents={release:'发行版',tag:'标签',commit:'仓库提交',major:'主版本',breaking:'不兼容更新',file:'仓库文件',keyword:'发布关键词'};
+  function extraSource(fields,kind,initial,data){
+    if(kind==='project'){
+      const projects=data.projects.map(p=>[String(p.id),p.name]);
+      const project=U.select(fields,'授权项目','target',[['','选择项目'],...projects],String(initial.target||''));
+      project.required=true;
+      const keyword=field(fields,'限定项目检索词','keyword',initial.keyword||'');
+      keyword.required=true;
+      if(!projects.length)note(fields,'暂无可用项目，请先在「项目工作区」添加项目资料。');
+      return ()=>({kind,target:project.value,keyword:keyword.value.trim()});
+    }
+    const options={
+      web:['公开网址','https://example.org/notice'],search:['公开搜索词','输入要关注的公开话题'],
+      github:['公开仓库','组织名/仓库名'],papers:['论文检索词或 arXiv 编号','公开论文关键词']
+    };
+    const [title,hint]=options[kind];
+    const target=field(fields,title,'target',initial.target||'');
+    target.required=true;target.placeholder=hint;
+    note(fields,'仅使用公开资料。请勿填写账号、登录凭据或私人信息。');
+    const keyword=field(fields,'正文关键词','keyword',initial.keyword||'');
+    if(kind==='github'){
+      const event=U.select(fields,'监控事件','event',Object.entries(githubEvents),initial.event);
+      const path=field(fields,'仓库内文件路径','path',initial.path||'');
+      event.onchange=()=>{
+        path.required=event.value==='file';path.parentElement.hidden=!path.required;
+        keyword.required=event.value==='keyword';
+      };
+      event.onchange();
+      return ()=>({kind,target:target.value.trim(),event:event.value,
+        ...path.required?{path:path.value.trim()}:{},...keyword.value.trim()?{keyword:keyword.value.trim()}:{}});
+    }
+    return ()=>({kind,target:target.value.trim(),...keyword.value.trim()?{keyword:keyword.value.trim()}:{}});
+  }
   function grants(form,data,spec,invalidate){
     const simple=node('div',undefined,'check-list'),rows=node('div',undefined,'workspace-form');
     const kinds=data.kinds.filter(k=>!['ddl','health'].includes(k));
@@ -51,6 +86,13 @@ window.KurisuGoals=(()=>{
       return {kind,box};
     });
     form.append(node('strong','允许读取的来源'),simple,rows);
+    const health=selected.find(item=>item.kind==='health');
+    let abnormal;
+    if(health){
+      abnormal=check(simple,'仅检查异常',!!spec.sources?.some(s=>s.kind==='health'&&s.target==='abnormal'));
+      health.box.onchange=()=>{abnormal.parentElement.hidden=!health.box.checked;};
+      health.box.onchange();
+    }
     const read=new Map();
     function add(source={}){
       invalidate();
@@ -79,12 +121,12 @@ window.KurisuGoals=(()=>{
           }
           account.onchange=()=>change();account.required=true;change(initial.target);
           read.set(row,()=>({kind:'site',account:account.value,target:target.value}));
-        }else{
+        }else if(kind.value==='gmail'){
           const filter=field(fields,'Gmail 筛选条件','target',initial.target||'');
           filter.required=true;filter.maxLength=300;filter.placeholder='from:office@example.org subject:选课';
           note(fields,'仅在收件箱读取命中条件的正文。可填写主题关键词或 from:完整邮箱，组合条件须同时命中。附件另行确认。');
           read.set(row,()=>({kind:'gmail',target:filter.value.trim()}));
-        }
+        }else read.set(row,extraSource(fields,kind.value,initial,data));
       }
       kind.onchange=()=>choose();choose(source);
     }
@@ -107,7 +149,7 @@ window.KurisuGoals=(()=>{
     return {
       init:()=>spec.sources?.filter(s=>kinds.includes(s.kind)).forEach(add),
       inputs:()=>({
-        sources:[...selected.filter(c=>c.box.checked).map(({kind})=>({kind,target:''})),...[...read.values()].map(get=>get())],
+        sources:[...selected.filter(c=>c.box.checked).map(({kind})=>({kind,target:kind==='health'&&abnormal.checked?'abnormal':''})),...[...read.values()].map(get=>get())],
         links:links.filter(j=>j.box.checked).map(({id,version})=>({id,version}))
       })
     };
@@ -210,6 +252,7 @@ window.KurisuGoals=(()=>{
   function nextPlan(data,goal){
     const panel=card('巡查计划','每天北京时间 08:00 检查进度，有新证据或待解决事项时再调整计划。');
     if(goal.next_plan)note(panel,goal.next_plan);
+    note(panel,'主任务与子任务共用单轮预算。最多 6 次 GPT 请求、20 个工具步骤、3 次重新规划，累计最长 30 分钟。暂停或重启保留已用额度。');
     for(const item of goal.sources){
       const row=U.row(sourceLabel(data,item));
       row.actions.append(badge(item.status||'尚未检查',false,!!item.failures));

@@ -14,7 +14,7 @@ from .goal_schedule import schedule, morning
 from .personal_delivery import put, state
 from .private_hybrid import clean, private_scope
 
-KINDS = ["ddl", "health", "site", "gmail"]
+KINDS = ["ddl", "health", "site", "gmail", "web", "search", "github", "papers", "project"]
 TERMINAL = {"done", "expired", "cancelled"}
 ACTIVE = {"queued", "running"}
 SCHEMA = """
@@ -533,7 +533,15 @@ class Goals:
                 goals=goals,
                 kinds=KINDS,
                 accounts=patrol.accounts(self.s, self.db),
-                projects=[],
+                projects=[
+                    dict(row)
+                    for row in c.execute(
+                        "SELECT id,name FROM private_projects WHERE scope=? AND status='active' ORDER BY name",
+                        (private_scope(self.s),),
+                    )
+                ]
+                if c.execute("SELECT 1 FROM sqlite_master WHERE name='private_projects'").fetchone()
+                else [],
                 links=goal_graph.options(c, self.s, self.db),
             )
 

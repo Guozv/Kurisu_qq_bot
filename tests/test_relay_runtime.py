@@ -4,6 +4,7 @@ import io
 import json
 import uuid
 from contextlib import closing
+from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -33,7 +34,9 @@ class SyntheticModels:
         self.vision_ready = self.available and self.vision
         return dict(available=self.available, vision=self.vision_ready, detail="模拟合成图探测")
 
-    async def pick(self, model, groups, standard, vision, allowed, *, compare=None, lane="fun"):
+    async def pick(
+        self, model, groups, standard, vision, allowed, *, compare=None, lane="fun", image_ocr=True
+    ):
         assert allowed()
         assert all(len(group) == 1 and group[0]["kind"] in ("forward", "image") for group in groups)
         ids = tuple(tuple(row["id"] for row in group) for group in groups)
@@ -582,3 +585,14 @@ async def test_gpt_slot_wait_does_not_repeat_the_first_model(lab):
     assert attempted == ["qwen", "gpt", "gpt"]
     assert lab.runtime.view()["blind"]["ready"] == 1
     assert not lab.runtime._first_pick and not lab.outbox()
+
+
+async def test_rule_ocr_off_reaches_only_elected_qwen(lab):
+    lab.source()
+    lab.live(image_ocr=False)
+    key = lab.add("", image=True)
+    lab.models.pick = AsyncMock(wraps=lab.models.pick)
+    await lab.tick(60)
+    assert lab.models.pick.await_args.kwargs["image_ocr"] is False
+    assert lab.models.calls[0][:3] == ("qwen", ((key,),), True)
+    assert len(lab.outbox()) == 1

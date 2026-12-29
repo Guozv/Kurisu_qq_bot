@@ -28,7 +28,7 @@ def classify(lab, *categories):
     answers = iter(categories)
     lanes = []
 
-    async def pick(model, groups, standard, vision, allowed, *, lane, compare=None):
+    async def pick(model, groups, standard, vision, allowed, *, lane, compare=None, image_ocr=True):
         lab.runtime.capture.napcat.call.assert_not_awaited()
         result = await original(model, groups, standard, vision, allowed, lane=lane, compare=compare)
         lanes.append(lane)

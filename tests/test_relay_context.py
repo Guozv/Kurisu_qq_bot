@@ -209,3 +209,19 @@ async def test_nearby_explanation_needs_same_author_and_independent_topic_suppor
     }
     result = await related(cap, item, lambda: True)
     assert [n["mid"] for n in result["after"]] == ["12"]
+
+
+@pytest.mark.parametrize("caption, accepted", [(" \n\u3000", True), ("带文字的现场消息", False)])
+async def test_anchor_accepts_only_blank_padding_around_a_reply_image(ctx, caption, accepted):
+    cap, item = ctx
+    parts = [seg("text", text=" "), seg("reply", id="9"), seg("image", file="x.png"),
+             seg("text", text=caption)]
+    cap.napcat.call.return_value = {"messages": [
+        row(9, "看看这个截图"), row(10, uid=200, parts=parts), row(11, "确实好笑", reply=10)
+    ]}
+    result = await related(cap, item, lambda: True)
+    if accepted:
+        assert [n["mid"] for n in result["before"]] == ["9"]
+        assert [n["mid"] for n in result["after"]] == ["11"]
+    else:
+        assert result is None

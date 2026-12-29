@@ -11,8 +11,8 @@ window.KurisuRelay = (() => {
   const supported = item => Object.hasOwn(kinds,item.kind);
   const lanes = {fun:'搞笑精选',art:'瑟图 · 二次元插画'};
   const scope = '只采集合并转发和纯图片消息（单图、多图、梗图、GIF）。跳过 QQ 商城表情和纯表情刷屏。普通群聊不单独入库，仅在选中需要上下文的截图后，临时提取关联讨论并匿名附上。';
-  const standard = '只选笑点完整、离开原群也能看懂的内容。优先选有反转的聊天记录或聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画和整活拼图。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。';
-  const standards = {fun:standard,art:'只选非露骨的二次元插画，排除真人照片、露骨内容、聊天截图和表情包。'};
+  const standard = '只选笑点完整、离开原群也能看懂的内容。留意打包记录里的妙答、聊天截图、抽象帖子配神评、抽象梗图、搞笑新闻、长图、漫画和整活拼图。一句双关、图文错位或动图里的动作反差也能构成笑点。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。';
+  const standards = {fun:standard,art:'只选非露骨的二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除真人照片、露骨内容、聊天截图和表情包。'};
   const artScope = '瑟图只收非露骨二次元插画。请为每个来源群开启图片外发授权，使用支持视觉的模型，并单独选择目标群。';
   const staging = '素材库暂存候选，入库不代表入选。反应表情、普通照片和壁纸也可能暂存，由模型在正式筛选时判断。';
   const modelScope = '文字盲测只使用已打包的聊天记录。图片筛选还需来源群授权图片外发，且模型支持视觉处理。';
@@ -397,9 +397,20 @@ window.KurisuRelay = (() => {
     const scoring = pair();
     const model = select(scoring,'筛选模型','model',Object.entries(models),r.model || data.blind.model);
     number(scoring,'最低评分','threshold',75,1,100);
+    const ocr = check(form,'启用图片 OCR（本地识别图中文字）',r.image_ocr ?? true);
+    const ocrNote = note('');
+    form.append(ocrNote,note('多图和动图每次最多向模型提供 5 张预览。入选后整组发送原素材，包括模型没有看到的图片和动图帧。'));
     const fallback = check(form,'Qwen 仅支持文字时，允许将纯图发给 GPT',r.gpt_images);
-    model.onchange = () => { fallback.parentElement.hidden = model.value!=='qwen'; };
-    model.onchange();
+    const updateImages = () => {
+      ocrNote.textContent = ocr.checked
+        ? '本地识别可能漏掉敏感文字。请只选择已获授权的来源群。'
+        : '图片 OCR 已关闭。本地不会识别或拦截图中的敏感文字，预览会交给所选模型。无法使用 GPT 兜底。';
+      fallback.parentElement.hidden = model.value!=='qwen';
+      fallback.disabled = !ocr.checked;
+      if (fallback.disabled) fallback.checked = false;
+    };
+    model.onchange = ocr.onchange = updateImages;
+    updateImages();
     const text = field(form,'自然语言筛选标准','standard',r.standard ?? standards[lane.value],'textarea');
     text.maxLength = 600;
     text.rows = 5;
@@ -427,6 +438,7 @@ window.KurisuRelay = (() => {
     };
     model.addEventListener('change',gate);
     const drafts = {...standards};
+    const ocrDrafts = {fun:true,art:false};
     let current = lane.value;
     const displayLane = () => {
       text.placeholder = standards[lane.value];
@@ -436,8 +448,11 @@ window.KurisuRelay = (() => {
     };
     lane.onchange = () => {
       drafts[current] = text.value;
+      ocrDrafts[current] = ocr.checked;
       current = lane.value;
       text.value = drafts[current];
+      if (!r.id) ocr.checked = ocrDrafts[current];
+      updateImages();
       destinations.replaceChildren();
       to = multi(destinations,'目标群',targets(data));
       enabled.checked = false;
@@ -449,7 +464,8 @@ window.KurisuRelay = (() => {
     d.action('保存规则',() => {
       if (!form.reportValidity()) return;
       const rule = {...Object.fromEntries(new FormData(form)),id:r.id || '',rev:r.rev || 0,
-        enabled:enabled.checked,gpt_images:model.value==='qwen' && fallback.checked,sources:from(),targets:to(),kinds:lane.value==='art'?['image']:types()};
+        enabled:enabled.checked,image_ocr:ocr.checked,gpt_images:model.value==='qwen' && ocr.checked && fallback.checked,
+        sources:from(),targets:to(),kinds:lane.value==='art'?['image']:types()};
       if (!rule.sources.length || !rule.targets.length) throw new Error('请勾选来源群和目标群。');
       if (rule.lane==='art' && !imagesAllowed(data,rule.sources)) throw new Error('请先为所选来源群授权模型筛选及图片外发。');
       if (rule.sources.some(id => rule.targets.includes(id))) throw new Error('来源群和目标群不能重叠。');
@@ -502,7 +518,7 @@ window.KurisuRelay = (() => {
       const ref = {id:r.id,rev:r.rev};
       const desc = box('',actions(node('h3',r.name),badge(lanes[r.lane || 'fun']),badge(r.enabled?'已开启':'已关闭',r.enabled)),
         note(names(r.sources)+' → '+names(r.targets)),
-        note(models[r.model]+' · '+r.threshold+' 分起 · 延迟 '+r.delay+' 秒 · 每小时最多 '+r.hourly+' 批'));
+        note(models[r.model]+' · 图片 OCR '+(r.image_ocr===false?'关闭':'开启')+' · '+r.threshold+' 分起 · 延迟 '+r.delay+' 秒 · 每小时最多 '+r.hourly+' 批'));
       const run = button('试运行',() => data.act('trial',ref));
       const toggle = button(r.enabled?'停用':'启用',() => confirmAction(r.enabled?'停用规则':'启用自动转发',
         lanes[r.lane || 'fun']+' · '+r.name+' · '+names(r.sources)+' → '+names(r.targets),r.enabled?'确认停用':'确认启用',

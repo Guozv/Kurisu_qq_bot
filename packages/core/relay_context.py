@@ -10,7 +10,7 @@ from .group_history import _timestamp
 from .group_memory_store import _terms
 from .memory_privacy import redact_privacy
 from .message_images import _integer, _message_id, _segment, _segments
-from .relay_capture import _COMMAND, _Skip, _clean, _image, _sender, _sensitive
+from .relay_capture import _COMMAND, _Skip, _clean, _sender, _sensitive, _standalone
 from .relay_topics import eligible
 
 _LINK = re.compile(r"(?i)://|www\.|[a-z0-9-]+\.[a-z]{2,}\b|[a-z0-9-]+\.(?:com|cn|net|org|io)|@")
@@ -70,11 +70,11 @@ def _select(capture, item, rows, rule=None):
     anchor = rows[mid]
     at = _timestamp(anchor["time"])
     parts = {key: [_segment(s) for s in _segments(row.get("message"))] for key, row in rows.items()}
-    images = [d for k, d in parts[mid] if k == "image" and _image(d)]
+    images, _ = _standalone(anchor.get("message")) or (None, False)
     if (
         not images
         or len(images) != sum(len(n["images"]) for n in item["nodes"])
-        or any(k not in ("image", "reply") for k, _ in parts[mid])
+        or _segment(images[0])[0] != "image"
     ):
         return None
     ids = {gid, capture.settings.bot_qq, capture.settings.owner_qq}

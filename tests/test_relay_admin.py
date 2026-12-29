@@ -129,3 +129,96 @@ async def test_preview_accepts_exactly_one_complete_bundle(lab):
             lab.action("preview", ids=selection, targets=["202"])
     assert lab.action("preview", ids=[two], targets=["202"])["items"][0]["kind"] == "forward"
     assert not lab.outbox()
+
+
+@pytest.mark.parametrize("lane", ["fun", "art"])
+async def test_legacy_rule_preserves_ocr_and_explicit_settings_across_edits(lab, lane):
+    lab.source()
+    rule = lab.live(lane=lane, gpt_images=True)
+    assert rule["image_ocr"] is True
+    cfg = lab.db.get_state("relay", lab.runtime.key)
+    del cfg["rules"][rule["id"]]["image_ocr"]
+    lab.db.set_state("relay", lab.runtime.key, cfg)
+    [legacy] = lab.runtime.view()["rules"]
+    assert legacy["image_ocr"] is True and legacy["gpt_images"] is True
+    with pytest.raises(ProfileError, match="GPT"):
+        lab.rule(previous=legacy, image_ocr=False)
+    [unchanged] = lab.runtime.view()["rules"]
+    assert unchanged == legacy
+    saved = lab.rule(previous=legacy, image_ocr=False, gpt_images=False)
+    assert saved.pop("image_ocr") is False
+    # A client that omits the setting must preserve the owner's previous choice.
+    edited = lab.rule(previous=saved, name="重新命名")
+    assert edited["image_ocr"] is False and not edited["gpt_images"]
+
+
+@pytest.mark.parametrize("value", [None, "", 0, 1, "false", "true", [], {}])
+async def test_ocr_accepts_only_json_booleans(lab, value):
+    lab.source()
+    with pytest.raises(ProfileError, match="OCR"):
+        lab.rule(image_ocr=value)
+    assert not lab.runtime.view()["rules"]
+
+
+async def test_ocr_disabled_keeps_authorization_and_model_choice(lab):
+    lab.source(images=False)
+    with pytest.raises(ProfileError, match="GPT"):
+        lab.rule(image_ocr=False, gpt_images=True)
+    with pytest.raises(ProfileError, match="授权图片"):
+        lab.rule(lane="art", image_ocr=False)
+    rule = lab.live(image_ocr=False)
+    with pytest.raises(ProfileError, match="正式模型"):
+        lab.rule(previous=rule, model="gpt")
+    lab.add("", image=True)
+    await lab.tick(60)
+    assert not lab.models.calls and not lab.outbox()
+    assert lab.runtime.view()["decisions"][0]["code"] == "vision"
+
+
+def test_image_ocr_rule_editor(env):
+    from test_relay_ui import console
+
+    pw = pytest.importorskip("playwright.sync_api")
+    store = env.router.relay
+    with console(env, 375) as (_, app, dialog, tab, click, fit):
+        store.action(
+            "source", operation(gid="103", rev=0, enabled=True, models=True, images=True, confirmed=True)
+        )
+        tab("搬屎中心")
+        tab("转发规则")
+        click("新建规则")
+        dialog.get_by_label("规则名称").fill("插画规则")
+        dialog.get_by_label("筛选模型").select_option("qwen")
+        ocr = dialog.get_by_label("启用图片 OCR")
+        fallback = dialog.get_by_label("Qwen 仅支持文字时")
+        lane = dialog.get_by_label("精选分类")
+        pw.expect(ocr).to_be_checked()
+        fallback.check()
+        lane.select_option("art")
+        pw.expect(ocr).not_to_be_checked()
+        pw.expect(fallback).not_to_be_checked()
+        pw.expect(fallback).to_be_disabled()
+        pw.expect(dialog).to_contain_text("最多向模型提供 5 张预览")
+        pw.expect(dialog).to_contain_text("包括模型没有看到的图片")
+        ocr.check()
+        pw.expect(fallback).to_be_enabled()
+        pw.expect(fallback).not_to_be_checked()
+        lane.select_option("fun")
+        lane.select_option("art")
+        pw.expect(ocr).to_be_checked()
+        ocr.uncheck()
+        dialog.get_by_label("测试群 103").check()
+        dialog.get_by_label("测试群 101").check()
+        fit("ocr-disabled")
+        click("保存规则", dialog)
+        pw.expect(app).to_contain_text("图片 OCR 关闭")
+        [rule] = store.view()["rules"]
+        assert rule["image_ocr"] is False and rule["gpt_images"] is False
+        assert rule["targets"] == ["101"] and rule["model"] == "qwen"
+        click("编辑")
+        pw.expect(ocr).not_to_be_checked()
+        ocr.check()
+        click("保存规则", dialog)
+        pw.expect(app).to_contain_text("图片 OCR 开启")
+        click("编辑")
+        pw.expect(ocr).to_be_checked()

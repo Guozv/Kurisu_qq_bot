@@ -21,8 +21,18 @@ from packages.core.relay_topics import cluster
 
 SELECT = '{"ids":[1],"score":85,"reason":"反转","category":"合并转发"}'
 SKIP = dict(ids=[], score=0, reason="不推荐", category="跳过")
-IMAGE_CHOICES = {"聊天截图", "帖子神评论", "搞笑新闻", "搞笑长图", "漫画", "整活拼图", "上下文截图"}
-FUN_REASONS = {"完整故事", "反转", "铺垫与笑点", "神回复"}
+IMAGE_CHOICES = {
+    "聊天截图",
+    "帖子神评论",
+    "搞笑新闻",
+    "搞笑长图",
+    "漫画",
+    "整活拼图",
+    "抽象梗图",
+    "上下文截图",
+}
+FUN_REASONS = {"完整故事", "反转", "铺垫与笑点", "神回复", "谐音双关", "视觉错位", "荒诞对比", "冷幽默"}
+SKIP_REASONS = {"纯反应", "普通内容", "缺少笑点", "仅插画", "不宜转发", "不推荐"}
 
 
 def item(n, text, *, uid="81239123", reply="", image=False, **kw):
@@ -369,7 +379,7 @@ async def test_verified_schema_uses_only_projected_ordinals_and_checks_output_lo
     assert fields["ids"] == {"type": "array", "items": {"type": "integer", "enum": [1]}, "maxItems": 1}
     assert fields["score"] == {"type": "integer", "minimum": 0, "maximum": 100}
     assert set(fields["category"]["enum"]) == {"跳过", "合并转发"}
-    assert set(fields["reason"]["enum"]) == FUN_REASONS | {"不推荐"}
+    assert set(fields["reason"]["enum"]) == FUN_REASONS | SKIP_REASONS
     with pytest.raises(RelayAIError, match="格式无效"):
         await env.run()
 
@@ -408,7 +418,7 @@ async def test_projected_image_choices_match_lane_and_ocr(
     fields = body["response_format"]["json_schema"]["schema"]["properties"]
     assert fields["ids"]["items"]["enum"] == [1]
     assert set(fields["category"]["enum"]) == choices | {"跳过"}
-    assert set(fields["reason"]["enum"]) == reasons | {"不推荐"}
+    assert set(fields["reason"]["enum"]) == reasons | SKIP_REASONS
 
 
 async def test_batch_union_does_not_allow_another_candidates_category(env, monkeypatch):
@@ -620,13 +630,17 @@ async def test_picture_set_and_animated_gif_are_one_choice(env, monkeypatch):
     env.cache.image.side_effect = [_image(), (gif.getvalue(), "image/gif")]
     result = await env.run("gpt", [row], vision=True)
     assert result["ids"] == ["opaque-1"]
-    description, first, second = env.gpt.complete.call_args.args[0][1]["content"]
+    description, first, second, third = env.gpt.complete.call_args.args[0][1]["content"]
     [[record]] = json.loads(description["text"])["groups"]
-    assert record["nodes"][0]["images"] == [1, 2]
+    assert record["nodes"][0]["images"] == [1, 2, 3]
+    assert record["nodes"][0]["animation_frames"] == [[2, 3]]
     assert first["image_url"]["url"].startswith("data:image/jpeg;")
     with Image.open(io.BytesIO(base64.b64decode(second["image_url"]["url"].split(",")[1]))) as image:
         r, g, b = image.getpixel((10, 10))
         assert r > 240 and g < 10 and b < 10
+    with Image.open(io.BytesIO(base64.b64decode(third["image_url"]["url"].split(",")[1]))) as image:
+        r, g, b = image.getpixel((10, 10))
+        assert r < 10 and g > 115 and b < 10
     env.cache.image.side_effect = [_image(), None]
     rejected = await env.run("gpt", [row], vision=True)
     assert not rejected["ids"] and rejected["skip_code"] == "media"
@@ -809,3 +823,84 @@ async def test_blind_accepts_both_special_types_with_identical_model_input(
         assert result["ids"] == ["opaque-1"] and result["category"] == category
     assert env.requests[-1] == env.gpt.complete.call_args.args[0]
     assert "插画" in env.requests[-1][0]["content"] and "上下文截图" in env.requests[-1][0]["content"]
+
+
+@pytest.mark.parametrize("total", [5, 6, 37, 129])
+@pytest.mark.parametrize(
+    ("lane", "category", "reason"), [("fun", "抽象梗图", "视觉错位"), ("art", "插画", "插画")]
+)
+async def test_per_rule_qwen_sample_without_ocr_is_five_previews_for_whole_item(
+    env, monkeypatch, total, lane, category, reason
+):
+    ocr = Mock(side_effect=AssertionError("OCR disabled"))
+    monkeypatch.setattr(document_text, "_ocr", ocr)
+    verified_schema(env)
+    env.answers = [_answer, classified(category, reason)]
+    assert (await env.ai.probe())["vision"]
+    row = item(1, "", image=True)
+    original = [f"opaque-image-{i}" for i in range(total)]
+    row["nodes"][0]["images"] = original.copy()
+    result = await env.ai.pick("qwen", [[row]], "", True, lambda: True, lane=lane, image_ocr=False)
+    assert result["ids"] == result["_screened"] == ["opaque-1"]
+    assert result["_rejected"] == {}
+    assert row["nodes"][0]["images"] == original
+    ocr.assert_not_called()
+    assert not env.gpt.complete.called
+    text, *pictures = env.requests[-1][1]["content"]
+    assert len(pictures) == 5
+    [[record]] = json.loads(text["text"])["groups"]
+    assert record["nodes"][0]["images"] == [1, 2, 3, 4, 5]
+    expected = [round(i * (total - 1) / 4) for i in range(5)]
+    assert [call.args[1] for call in env.cache.image.call_args_list] == [original[i] for i in expected]
+    if total > 5:
+        assert record["image_count"] == total and record["sample_positions"] == [i + 1 for i in expected]
+        assert record["nodes"][0]["unsampled"] == total - 5
+    assert "opaque-image" not in text["text"]
+
+
+async def test_unsampled_ocr_privacy_and_deferred_image_are_accounted_for_separately(env, monkeypatch):
+    ocr = Mock(side_effect=[""] * 5 + ["账号 123456789"] + [""] * 5)
+    monkeypatch.setattr(document_text, "_ocr", ocr)
+    rows = [item(i, "", image=True) for i in range(3)]
+    rows[0]["nodes"][0]["images"] = ["a"] * 9
+    rows[1]["nodes"][0]["images"] = ["b"] * 5
+    env.gpt_answer = classified("聊天截图", "神回复")
+    result = await env.run("gpt", rows, vision=True)
+    assert result["_rejected"] == {"opaque-0": "privacy"}
+    assert result["_screened"] == result["ids"] == ["opaque-1"]
+    assert ocr.call_count == 11
+    assert len(env.gpt.complete.call_args.args[0][1]["content"]) == 6
+
+
+async def test_dynamic_joke_needs_multiple_clean_views_and_actual_movement(env, monkeypatch):
+    gif = io.BytesIO()
+    Image.new("RGB", (40, 40), "red").save(
+        gif, "GIF", save_all=True, append_images=[Image.new("RGB", (40, 40), "green")]
+    )
+    env.cache.image.return_value = (gif.getvalue(), "image/gif")
+    ocr = Mock(side_effect=["", "QQ 12345678"])
+    monkeypatch.setattr(document_text, "_ocr", ocr)
+    row = item(1, "", image=True)
+    assert (await env.run("gpt", [row], vision=True))["_rejected"] == {"opaque-1": "privacy"}
+    assert not env.gpt.complete.called
+    env.gpt_answer = classified("动态梗图", "动作反差")
+    result = await env.ai.pick("gpt", [[row]], "", True, lambda: True, image_ocr=False)
+    assert result["ids"] == ["opaque-1"] and ocr.call_count == 2
+    assert _decode(env.gpt_answer, {1: ("fake", "image", True)}) == SKIP
+
+
+@pytest.mark.parametrize(
+    ("reason", "code"),
+    [
+        ("纯反应", "reaction"),
+        ("普通内容", "ordinary"),
+        ("缺少笑点", "weak_joke"),
+        ("仅插画", "illustration"),
+        ("不宜转发", "unsuitable"),
+    ],
+)
+def test_only_fixed_skip_codes_reach_diagnostics(reason, code):
+    result = _decode(json.dumps(dict(SKIP, reason=reason)), {}, diagnostics=True)
+    assert result == dict(SKIP, skip_code=code)
+    with pytest.raises(RelayAIError):
+        _decode(json.dumps(dict(SKIP, reason=reason + "额外说明")), {}, diagnostics=True)

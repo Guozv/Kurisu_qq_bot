@@ -23,6 +23,7 @@ from .relay_pool import pool
 from .relay_topics import cluster, eligible
 
 logger = logging.getLogger(__name__)
+_PRECHECK_CODES = ("precheck", "privacy", "media", "input_limit")
 
 
 def _body(row):
@@ -282,6 +283,7 @@ class RelayRuntime(RelayStore):
             and rule
             and model == "qwen"
             and rule["gpt_images"]
+            and rule.get("image_ocr", True) is True
             and cfg["probe"].get("available")
             and cfg["probe"].get("vision") is False
             and not self.ai.vision_ready
@@ -342,6 +344,8 @@ class RelayRuntime(RelayStore):
             self._report("正在用同一批候选生成两份结果，不会发群。")
         lane = "blind" if blind else rule.get("lane", "fun")
         pair = []
+        projected = keys
+        rejected_groups = {}
         compare = {} if blind else None
         # A busy GPT slot must not cause the same pictures to be sent to Qwen every
         # five seconds. Keep just the validated verdict and projection hash briefly.
@@ -366,6 +370,7 @@ class RelayRuntime(RelayStore):
                         guard,
                         compare=compare,
                         lane=lane,
+                        image_ocr=blind or rule.get("image_ocr", True) is not False,
                     )
                 finally:
                     PREVIEW.reset(silent)
@@ -388,17 +393,43 @@ class RelayRuntime(RelayStore):
                 raise
             if not guard():
                 return False
-            if pick.get("reason") == "没有可安全筛选的材料":
+            # Only automatic runs use per-item screening diagnostics. Never store
+            # internal IDs in a pick or blind ballot, or change the guard's keys.
+            detailed = mode == "auto" and "_screened" in pick
+            screened = pick.pop("_screened", None)
+            rejected = pick.pop("_rejected", {})
+            if detailed:
+                require(
+                    isinstance(screened, list)
+                    and all(key in keys for key in screened)
+                    and len(set(screened)) == len(screened)
+                    and isinstance(rejected, dict)
+                    and all(
+                        key in keys and key not in screened and why in _PRECHECK_CODES
+                        for key, why in rejected.items()
+                    ),
+                    "本次送模素材已发生变化。",
+                )
+                projected = screened
+                for key, why in rejected.items():
+                    rejected_groups.setdefault(why, []).append(key)
+            elif pick.get("reason") == "没有可安全筛选的材料":
                 if not trial:
                     code = pick.get("skip_code")
-                    if code not in ("precheck", "privacy", "media", "input_limit"):
+                    if code not in _PRECHECK_CODES:
                         code = "precheck"
                     with self.db.transaction() as c:
                         self._record(c, gid, rule_id, keys, None, "skipped", rule=rule, code=code)
                 return False
-            projected = compare.get("ids", keys) if blind else keys
-            require(projected and set(projected) <= set(keys), "本次送模素材已发生变化。")
-            require(len(pick["ids"]) <= 1 and set(pick["ids"]) <= set(projected), "模型返回的素材编号无效。")
+            if blind:
+                projected = compare.get("ids", keys)
+                require(projected and set(projected) <= set(keys), "本次送模素材已发生变化。")
+            require(
+                isinstance(pick.get("ids"), list)
+                and len(pick["ids"]) <= 1
+                and all(key in projected for key in pick["ids"]),
+                "模型返回的素材编号无效。",
+            )
             pair.append(dict(pick, model=chosen, lane=lane))
             if blind and chosen == "qwen" and compare.get("projection"):
                 self._first_pick = (batch, self.clock() + 120, pair[0], compare["projection"])
@@ -460,7 +491,6 @@ class RelayRuntime(RelayStore):
                     return False
                 # Only materials seen by both models belong on the ballot. Leave a
                 # budget-trimmed candidate available to be screened on its own.
-                projected = compare.get("ids", keys)
                 if compare.get("images_omitted"):
                     for side in pair:
                         side["images_omitted"] = True
@@ -483,6 +513,12 @@ class RelayRuntime(RelayStore):
                 )
                 save(c, self.s, current)
                 return True
+            # A batch budget can defer whole candidates. Leave them unconsumed
+            # so they can be considered when the next batch has room.
+            for why, rejected_keys in rejected_groups.items():
+                self._record(c, gid, rule_id, rejected_keys, None, "skipped", rule=rule, code=why)
+            if not projected:
+                return False
             pick = pair[0]
             status = "trial" if trial else "skipped"
             if pick["ids"] and not trial:
@@ -511,7 +547,7 @@ class RelayRuntime(RelayStore):
                 c,
                 gid,
                 rule_id,
-                keys,
+                projected,
                 pick if pick["ids"] else None,
                 status,
                 rule=rule,

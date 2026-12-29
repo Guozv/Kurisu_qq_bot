@@ -397,3 +397,317 @@ async def test_image_reply_keeps_only_the_picture_until_selected(app):
     assert all(r["context_required"] and r["reply"] == "" and r["kind"]=="image" for r in rows)
     assert "不得持久化" not in str(rows)
     cap.napcat.call.assert_not_awaited()
+
+
+async def test_padding_never_creates_a_reply_or_admits_a_caption(app):
+    cap = app.relay.capture
+    blank = seg("text", text=" \t\n\u3000")
+    pic = seg("image", file="one.png")
+    record = package(seg("text", text="打包原文"))
+    for mid, body in enumerate((
+        [blank, pic, blank, pic, blank],
+        [blank, *record, blank],
+        [blank, seg("reply", id="17"), blank, pic, blank],
+    ), 1):
+        assert _relay_only(app, event(mid=mid, body=body))
+        gid, rev, queued = cap.queue.get_nowait()
+        assert queued["reply"] is (mid == 3)
+        assert await cap.capture(gid, rev, queued) == "saved"
+        assert await cap.capture(100, 2, msg(mid+10, body=body), historical=True) == "saved"
+    rows, count = cap.cache.list()
+    assert count == 6
+    assert {r["mid"] for r in rows if r.get("context_required")} == {"3", "13"}
+    assert {r["mid"] for r in rows if r["kind"] == "forward"} == {"2", "12"}
+    cap.media._image_bytes.reset_mock()
+    for body in (
+        [blank, pic, seg("text", text=" 看这个 "), blank], [blank, *record, seg("text", text="#帮助")],
+        [blank, pic, seg("at", qq="800")], [pic, seg("text")], [pic, seg("text", text="\u200b")],
+        [blank, seg("reply", id="17"), *record], [blank, pic] * 65 + [seg("text", text="尾注")],
+        [pic, seg("text", text=" " * 16_001)], [blank, seg("mface", file="x")],
+    ):
+        assert _relay_only(app, event(mid=50, body=body))
+        assert await cap.capture(100, 2, msg(50, body=body)) == "skipped"
+    assert cap.queue.empty()
+    # A CQ string must not lose an unsupported suffix when split into segments.
+    too_many = "[CQ:face,id=1]" * 127 + "故事[CQ:video,file=hidden]"
+    oversized = [seg("node", uin="321", content=too_many)]
+    assert await cap.capture(100, 2, msg(51, body=oversized)) == "skipped"
+    cap.media._image_bytes.assert_not_awaited()
+    cap.napcat.call.assert_not_awaited()
+
+
+async def test_neronet_compound_resource_only_in_nested_native_forward(app, caplog):
+    from packages.core.message_images import _forward_id
+
+    cap = app.relay.capture
+    app.settings.qq_protocol_backend = "neronet"
+    resource = "A+" * 31 + "/B@00112233-4455-6677-8899-aabbccddeeff"
+    assert _forward_id(resource) is None
+    body = package(seg("forward", id=resource))
+    cap.napcat.call = AsyncMock(return_value={"messages": [
+        seg("node", uin="345", content=[seg("text", text="嵌套原文")])
+    ]})
+    assert await cap.capture(100, 2, msg(body=body)) == "saved"
+    assert cap.napcat.call.await_args.args == ("get_forward_msg", {"message_id": resource})
+    assert cap.napcat.call.await_count == 1
+    (item,), _ = cap.cache.list()
+    assert [n["text"] for n in item["nodes"]] == ["嵌套原文"]
+    assert resource not in str(item) and resource.encode() not in cap.cache.path.read_bytes()
+    assert resource not in caplog.text
+    cap.napcat.call.reset_mock()
+    assert await cap.capture(100, 2, msg(2, body=[seg("forward", id=resource)])) == "skipped"
+    assert await cap.capture(100, 2, msg(2, gid=200, body=body)) == "skipped"
+    assert await cap.capture(100, 1, msg(2, body=body)) == "skipped"
+    for bad in (resource[1:], "Z" + resource, resource + "\n", resource[:-1] + "z",
+                resource.replace("@", "@@"), resource.replace("+", "="), resource.replace("-", "_"),
+                resource.replace("+", " "), "https://example.org/" + resource):
+        assert await cap.capture(100, 2, msg(2, body=package(seg("forward", id=bad)))) == "skipped"
+    app.settings.qq_protocol_backend = "napcat"
+    assert await cap.capture(100, 2, msg(2, body=body)) == "skipped"
+    cap.napcat.call.assert_not_awaited()
+
+
+@pytest.mark.parametrize("encoded", [True, False])
+async def test_game_share_is_only_an_inert_placeholder_in_a_substantial_package(app, caplog, encoded):
+    cap = app.relay.capture
+    raw = {"app": "com.tencent.gamecenter.qqsy", "meta": {
+        "shareData": {"title": "隐藏的游戏标题", "url": "https://example.org/game"},
+        "news": {"jumpUrl": "https://example.org/alternate"},
+    }}
+    card = seg("json", data=json.dumps(raw) if encoded else raw)
+    nodes = [seg("node", uin=str(i), content=[part]) for i, part in enumerate((
+        seg("text", text="铺垫"), card, seg("text", text="反转"),
+    ), 321)]
+    assert await cap.capture(100, 2, msg(1, body=[seg("forward", content=nodes)])) == "saved"
+    (item,), count = cap.cache.list()
+    assert count == 1 and item["kind"] == "forward"
+    assert [n["text"] for n in item["nodes"]] == ["铺垫", "[QQ 游戏分享]", "反转"]
+    assert len({n["speaker"] for n in item["nodes"]}) == 3
+    for hidden in ("example.org", "隐藏的游戏标题", "gamecenter", "shareData"):
+        assert hidden not in str(item) and hidden not in caplog.text
+        assert hidden.encode() not in cap.cache.path.read_bytes()
+    for body in ([card], package(card), package(card, card, seg("face", id="3")),
+                 package(card, seg("text", text="#help")), package(card, seg("text", text="验证码1234")),
+                 package(card, seg("text", text="故事"), seg("json", data={"app": "unsupported"})),
+                 package(card, *[seg("image", file="pic")] * 128)):
+        assert await cap.capture(100, 2, msg(2, body=body)) == "skipped"
+    for invalid in (None, "", {}, "fake", ["bad"], {"title": "x"*64_001}):
+        bad = {"app": raw["app"], "meta": {"shareData": invalid, "news": raw["meta"]["news"]}}
+        bad_card = seg("json", data=json.dumps(bad) if encoded else bad)
+        assert await cap.capture(100, 2, msg(2, body=package(seg("text", text="故事"), bad_card))) == "skipped"
+    assert cap.cache.stats()["count"] == 1
+    cap.napcat.call.assert_not_awaited()
+    cap.media._image_bytes.assert_not_awaited()
+
+
+async def test_nested_neronet_record_keeps_all_37_originals_in_order(app):
+    cap = app.relay.capture
+    app.settings.qq_protocol_backend = "neronet"
+    resource = "A" * 64 + "@00112233-4455-6677-8899-aabbccddeeff"
+    body = [seg("forward", id="outer")]
+    pics = [seg("image", file=f"{i}.png") for i in range(37)]
+    cap.napcat.call = AsyncMock(side_effect=[
+        {"messages": [seg("node", uin="321", content=[seg("forward", id=resource)])]},
+        {"messages": [seg("node", uin="322", content=pics[i:i+4]) for i in range(0, len(pics), 4)]},
+    ])
+    expected = []
+
+    async def fetch(ref, *, limit, fallback_to_file):
+        assert limit == 8 * 1024**2 and fallback_to_file
+        assert ref.file_id == f"{len(expected)}.png"
+        out = io.BytesIO()
+        Image.new("RGB", (300, 300), (len(expected), 0, 0)).save(out, "PNG", compress_level=0)
+        original = out.getvalue()
+        expected.append(hashlib.sha256(original).hexdigest())
+        return original, "image/png"
+
+    cap.media._image_bytes.side_effect = fetch
+    assert _relay_only(app, event(body=body))
+    gid, revision, queued = cap.queue.get_nowait()
+    assert await cap.capture(gid, revision, queued) == "saved"
+    assert cap.napcat.call.await_args.args == ("get_forward_msg", {"message_id": resource})
+    (item,), count = cap.cache.list()
+    assert count == 1 and item["kind"] == "forward" and not item["incomplete"]
+    assert [len(n["images"]) for n in item["nodes"]] == [4] * 9 + [1]
+    assert len(expected) == len(item["phashes"]) == 37 and item["sha256s"] == expected
+    assert cap.cache.stats()["bytes"] > 8 * 1024**2
+    stored = [cap.cache.image(100, key) for n in item["nodes"] for key in n["images"]]
+    assert [hashlib.sha256(data).hexdigest() for data, _ in stored] == expected
+    assert list(cap.cache.path.parent.iterdir()) == [cap.cache.path]
+
+
+@pytest.mark.parametrize("reply", [False, True])
+async def test_image_messages_beyond_chat_segment_boundary(app, reply):
+    cap = app.relay.capture
+    parts = [seg("reply", id="3")] if reply else []
+    parts.extend(seg("image", file=f"{i}.png") for i in range(129))
+    assert _relay_only(app, event(body=parts))
+    gid, revision, queued = cap.queue.get_nowait()
+    assert await cap.capture(gid, revision, queued) == "saved"
+    (item,), _ = cap.cache.list()
+    assert item["kind"] == "image" and len(item["nodes"][0]["images"]) == 129
+    assert bool(item.get("context_required")) is reply
+    for tail in (seg("text", text="末尾不应截断"), seg("mface", file="x"), seg("image", type="flash"),
+                 seg("reply", id="55"), seg("image", file="x", emoji_id="a"*32), seg("video")):
+        assert await cap.capture(100, 2, msg(2, body=parts + [tail])) == "skipped"
+        assert await cap.capture(100, 2, msg(2, body=package(*parts, tail))) == "skipped"
+    assert cap.media._image_bytes.await_count == 129
+
+
+async def test_large_packages_still_reject_excess_nodes_missing_images_and_byte_overflow(app, monkeypatch):
+    cap = app.relay.capture
+    pics = [seg("image", file=f"{i}.png") for i in range(37)]
+    too_many_nodes = [seg("forward", content=[seg("node", uin="322", content=[pics[0]]) for _ in range(51)])]
+    assert await cap.capture(100, 2, msg(body=too_many_nodes)) == "skipped"
+    cap.media._image_bytes.assert_not_awaited()
+    cap.media._image_bytes.side_effect = [picture()] * 36 + [ValueError("missing final image")]
+    assert await cap.capture(100, 2, msg(body=package(*pics))) == "skipped"
+    assert cap.media._image_bytes.await_count == 37
+    assert cap.cache.stats()["count"] == 0
+    cap.media._image_bytes.reset_mock(side_effect=True)
+    monkeypatch.setattr(relay_cache, "MAX_BYTES", len(picture()[0]) * 10)
+    assert await cap.capture(100, 2, msg(body=package(*pics))) == "skipped"
+    assert cap.media._image_bytes.await_count == 11
+    assert cap.cache.stats()["count"] == 0
+    assert list(cap.cache.path.parent.iterdir()) == [cap.cache.path]
+
+
+@pytest.mark.parametrize("nickname, reply_id", [("游戏大王", "0"), ("Alice", None), ("小白Alice", "123")])
+async def test_only_native_reply_leading_name_is_anonymized_without_parent_lookup(app, nickname, reply_id):
+    cap = app.relay.capture
+    reply = seg("reply", id=reply_id, text="被引用的原文")
+    parts = [reply, seg("text", text=f"@{nickname} 这是ai吧"), seg("text", text="？")]
+    nodes = [seg("node", uin="322", content=parts if i == 1 else [seg("text", text="其他原文")])
+             for i in range(6)]
+    assert await cap.capture(100, 2, msg(body=[seg("forward", content=nodes)])) == "saved"
+    (item,), _ = cap.cache.list()
+    assert len(item["nodes"]) == 6
+    assert item["nodes"][1]["text"] == "[提及群友] 这是ai吧？"
+    assert nickname not in str(item) and "被引用的原文" not in str(item)
+    assert nickname.encode() not in cap.cache.path.read_bytes()
+    assert await cap.capture(100, 2, msg(2, body=parts)) == "skipped"
+    assert await cap.capture(100, 2, msg(2, body=package(*parts[1:]))) == "skipped"
+    cap.napcat.call.assert_not_awaited()
+
+
+async def test_reply_mentions_cannot_mask_private_data_commands_or_later_mentions(app):
+    cap = app.relay.capture
+    reply = seg("reply", id="0")
+    for text in (
+        "@123456 这是ai吧", "@Alice123 这是ai吧", "@小白这是ai吧", "@example.org 这是ai吧",
+        "test@example.org 这是ai吧", "@https://example.org 这是ai吧", "看看@昵称 这是ai吧",
+        "@游戏大王 @小白 这是ai吧", "@游戏大王 登录", "@游戏大王 123456", "@游戏大王 vx:guest",
+        "@游戏大王 #help", "@游戏大王 \u200b／reset", "@验证码 这是ai吧", "@游戏大王 验",
+    ):
+        tail = [seg("text", text="证码")] if text.endswith("验") else []
+        record = package(reply, seg("text", text=text), *tail, seg("image", file="pic"))
+        assert await cap.capture(100, 2, msg(body=record)) == "skipped", text
+    assert not cap.cache.stats()["count"]
+    cap.napcat.call.assert_not_awaited()
+    cap.media._image_bytes.assert_not_awaited()
+
+
+async def test_forward_at_relay_node_boundary(app):
+    cap = app.relay.capture
+    nodes = [seg("node", uin="322", content=[seg("text", text="原文")]) for _ in range(50)]
+    assert await cap.capture(100, 2, msg(body=[seg("forward", content=nodes)])) == "saved"
+    assert len(cap.cache.list()[0][0]["nodes"]) == 50
+    assert await cap.capture(100, 2, msg(2, body=[seg("forward", content=[*nodes, nodes[0]])])) == "skipped"
+
+
+async def test_oversized_pure_image_sets_use_bytes_and_never_drop_the_tail(app, monkeypatch):
+    from packages.core import relay_capture
+
+    cap = app.relay.capture
+    pics = [seg("image", file=f"{i}.png") for i in range(129)]
+    assert await cap.capture(100, 2, msg(body=package(*pics))) == "saved"
+    assert await cap.capture(100, 2, msg(2, body="[CQ:image,file=x.png]" * 129)) == "saved"
+    assert cap.media._image_bytes.await_count == 258
+    cap.media._image_bytes.reset_mock()
+    monkeypatch.setattr(relay_capture, "_FORWARD_BYTES", 1024)
+    assert await cap.capture(100, 2, msg(3, body=pics)) == "skipped"
+    assert await cap.capture(100, 2, msg(3, body=package(*pics))) == "skipped"
+    cap.media._image_bytes.assert_not_awaited()
+
+
+@pytest.mark.parametrize("exit_path", ["saved", "missing", "cancel", "revoked", "save_error"])
+async def test_spooled_originals_are_closed_after_every_exit(app, monkeypatch, exit_path):
+    from packages.core import relay_capture
+
+    cap = app.relay.capture
+    opened = []
+    make_stream = relay_capture.tempfile.SpooledTemporaryFile
+
+    def tracked_stream(*, max_size, dir):
+        stream = make_stream(max_size=1, dir=dir)
+        opened.append(stream)
+        return stream
+
+    monkeypatch.setattr(relay_capture.tempfile, "SpooledTemporaryFile", tracked_stream)
+    fetching_second = asyncio.Event()
+
+    async def fetch(ref, **kwargs):
+        if ref.file_id == "two.png":
+            fetching_second.set()
+            if exit_path == "cancel":
+                await asyncio.Event().wait()
+            if exit_path == "missing":
+                raise ValueError("missing attachment")
+            if exit_path == "revoked":
+                app.relay.sources[100]["rev"] += 1
+        return picture()
+
+    def save_error(*args, **kwargs):
+        raise OSError("cache not writable")
+
+    if exit_path == "save_error":
+        monkeypatch.setattr(cap.cache, "save", save_error)
+    cap.media._image_bytes.side_effect = fetch
+    row = msg(body=[seg("image", file="one.png"), seg("image", file="two.png")])
+    task = asyncio.create_task(cap.capture(100, 2, row))
+    if exit_path == "cancel":
+        await asyncio.wait_for(fetching_second.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif exit_path == "save_error":
+        with pytest.raises(OSError):
+            await task
+    else:
+        assert await task == ("saved" if exit_path == "saved" else "skipped")
+    assert len(opened) == 1 and opened[0]._rolled and opened[0].closed
+    assert cap.cache.stats()["count"] == int(exit_path == "saved")
+    assert list(cap.cache.path.parent.iterdir()) == [cap.cache.path]
+
+
+async def test_cancellation_waits_for_in_flight_spool_write(app, monkeypatch):
+    import threading
+    from packages.core import relay_capture
+
+    cap = app.relay.capture
+    started, release = threading.Event(), threading.Event()
+    add = relay_capture._StagedImages.add
+    opened = []
+    was_closed = []
+
+    def paused_add(images, *args):
+        images.stream.rollover()
+        opened.append(images.stream)
+        started.set()
+        if release.wait(timeout=5):
+            was_closed.append(images.stream.closed)
+            add(images, *args)
+
+    monkeypatch.setattr(relay_capture._StagedImages, "add", paused_add)
+    task = asyncio.create_task(cap.capture(100, 2, msg(body=[seg("image", file="image.png")])))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert was_closed == [False] and opened[0].closed
+    assert cap.cache.stats()["count"] == 0
+    assert list(cap.cache.path.parent.iterdir()) == [cap.cache.path]

@@ -339,3 +339,108 @@ async def test_probe_failure_does_not_relabel_an_already_scored_image(lab):
         lab.runtime._record(c, "101", rule["id"], [old, new], None, "prefiltered", rule=rule, code="vision")
     assert lab.runtime.view()["decisions"][0]["count"] == 1
     assert lab.runtime.view()["stats"]["prefiltered"] == 1
+
+
+@pytest.mark.parametrize("selected", [True, False])
+async def test_live_decisions_only_consume_projected_or_explicitly_rejected_material(lab, selected):
+    lab.source()
+    lab.live()
+    seen, unsafe, broken, deferred = [lab.add(f"第{i}份合并转发") for i in range(4)]
+    original = lab.models.pick
+    verdict(
+        lab,
+        _screened=[seen],
+        _rejected={unsafe: "privacy", broken: "media"},
+        ids=[seen] if selected else [],
+        reason="反转" if selected else "不推荐",
+    )
+    await lab.tick(60)
+    view = lab.runtime.view()
+    outcome = "queued" if selected else "model_skip"
+    assert {(d["code"], d["model"], d["count"]) for d in view["decisions"]} == {
+        (outcome, "qwen", 1),
+        ("privacy", "", 1),
+        ("media", "", 1),
+    }
+    with lab.db.transaction() as c:
+        rows = c.execute(
+            "SELECT code,batch,pick FROM relay_decisions JOIN relay_decision_details USING(scope,id)"
+        ).fetchall()
+    assert {row["code"]: json.loads(row["batch"]) for row in rows} == {
+        outcome: [seen],
+        "privacy": [unsafe],
+        "media": [broken],
+    }
+    assert all("_screened" not in row["pick"] and "_rejected" not in row["pick"] for row in rows)
+    lab.models.pick = original
+    await lab.tick(5)
+    await lab.tick(5)
+    assert len(lab.models.calls) == 2 and lab.models.calls[-1][1] == ((deferred,),)
+    assert [json.loads(row["ids"]) for row in lab.outbox()] == ([[seen]] if selected else []) + [[deferred]]
+
+
+async def test_live_local_rejections_are_grouped_without_an_empty_model_decision(lab):
+    lab.source()
+    lab.live()
+    a, b, c, d = [lab.add(f"第{i}份打包记录") for i in range(4)]
+    verdict(
+        lab,
+        _screened=[],
+        _rejected={a: "privacy", b: "input_limit", c: "privacy", d: "precheck"},
+        ids=[],
+        reason="没有可安全筛选的材料",
+    )
+    await lab.tick(60)
+    await lab.tick(5)
+    rows = lab.runtime.view()["decisions"]
+    assert len(rows) == 3 and len(lab.models.calls) == 1 and not lab.outbox()
+    assert {row["code"]: row["count"] for row in rows} == {"privacy": 2, "input_limit": 1, "precheck": 1}
+    assert all(not row["model"] and row["score"] is None and row["status"] == "skipped" for row in rows)
+
+
+@pytest.mark.parametrize(
+    "invalid", ["unseen", "foreign", "overlap", "duplicate", "unknown", "foreign_reject"]
+)
+async def test_invalid_projection_cannot_consume_material_or_queue_a_pick(lab, invalid):
+    lab.source()
+    lab.live()
+    seen, other = lab.add("第一份合并转发"), lab.add("另一份合并转发")
+    screened, rejected = {
+        "unseen": ([other], {}),
+        "foreign": ([seen, "foreign"], {}),
+        "overlap": ([seen], {seen: "privacy"}),
+        "duplicate": ([seen, seen], {}),
+        "unknown": ([seen], {other: "queued"}),
+        "foreign_reject": ([seen], {"foreign": "privacy"}),
+    }[invalid]
+    original = lab.models.pick
+    verdict(lab, _screened=screened, _rejected=rejected, ids=[seen])
+    await lab.tick(60)
+    assert not lab.runtime.view()["decisions"] and not lab.outbox()
+    lab.models.pick = original
+    await lab.tick(60)
+    assert len(lab.models.calls) == 2 and lab.models.calls[0][1] == lab.models.calls[1][1]
+    assert len(lab.outbox()) == 1
+
+
+@pytest.mark.parametrize("mode", ["blind", "trial"])
+async def test_projection_metadata_is_private_to_automatic_screening(lab, mode):
+    lab.source()
+    if mode == "blind":
+        lab.action("blind_start")
+    else:
+        rule = lab.live()
+        lab.action("trial", id=rule["id"], rev=rule["rev"])
+    seen = lab.add("一份打包记录")
+    other = lab.add("另一份打包记录")
+    verdict(lab, ids=[seen], _screened=[seen], _rejected={other: "privacy"})
+    await lab.tick(60)
+    assert not lab.runtime.view()["decisions"] and not lab.outbox()
+    with lab.db.transaction() as c:
+        if mode == "blind":
+            [row] = c.execute("SELECT first,second FROM relay_trials").fetchall()
+        else:
+            [row] = c.execute("SELECT pick FROM relay_decisions WHERE status='trial'").fetchall()
+    for encoded in row:
+        result = json.loads(encoded)
+        assert result["ids"] == [seen] and "_screened" not in result and "_rejected" not in result

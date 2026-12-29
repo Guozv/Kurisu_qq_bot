@@ -1,6 +1,11 @@
 """Owner diagnostics for automatic relay. No model prose, message content or private identifiers."""
 
 REASONS = {
+    "reaction": "只有表情或情绪反应",
+    "ordinary": "普通照片或日常内容",
+    "weak_joke": "笑点不足或缺少铺垫",
+    "illustration": "仅有插画，不属于搞笑类",
+    "unsuitable": "模型认为不适合转发",
     "legacy": "旧版未记录具体原因",
     "model_skip": "模型没有推荐本批素材",
     "category_mismatch": "模型所选分类与素材类型或规则不符",
@@ -8,7 +13,7 @@ REASONS = {
     "missing_context": "截图缺少可核验的关联讨论",
     "privacy": "未通过本地隐私检查",
     "media": "图片无法读取或识别",
-    "input_limit": "超出单次图片或上下文上限",
+    "input_limit": "图片解码或单份内容超出处理预算",
     "precheck": "本批没有通过本地检查的素材",
     "kind": "素材类型不在规则范围内",
     "sender": "发言人不在规则范围内",
@@ -23,7 +28,21 @@ REASONS = {
     "partial": "部分目标群已排队，其余触发去重或发送上限",
     "queued": "已进入发送队列，结果见投递记录",
 }
-MODEL_SKIPS = frozenset(("category_mismatch", "model_skip", "privacy", "media", "input_limit", "precheck"))
+MODEL_SKIPS = frozenset(
+    (
+        "reaction",
+        "ordinary",
+        "weak_joke",
+        "illustration",
+        "unsuitable",
+        "category_mismatch",
+        "model_skip",
+        "privacy",
+        "media",
+        "input_limit",
+        "precheck",
+    )
+)
 
 
 def record_details(c, scope, identifier, rule, code, model="", score=None):

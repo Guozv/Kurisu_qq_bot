@@ -48,7 +48,10 @@ def scope(s):
 
 
 def config(c, s):
-    return state(c, "relay", scope(s), {"sources": {}, "rules": {}, "probe": {}, "blind": {}, "revision": 0})
+    cfg = state(c, "relay", scope(s), {"sources": {}, "rules": {}, "probe": {}, "blind": {}, "revision": 0})
+    for rule in cfg["rules"].values():
+        rule.setdefault("image_ocr", True)
+    return cfg
 
 
 def save(c, s, cfg):
@@ -110,6 +113,8 @@ def rule_config(raw, cfg, valid_targets, now):
     require(not set(sources).intersection(dest), "来源和目标不能是同一个群。")
     require(set(dest) <= valid_targets and set(sources) <= cfg["sources"].keys(), "群未加入或尚未授权。", 403)
     enabled = bool_field(raw, "enabled")
+    image_ocr = raw.get("image_ocr", (old or {}).get("image_ocr", True))
+    require(type(image_ocr) is bool, "请明确选择是否启用图片 OCR。")
     rule = dict(
         id=rule_id or ident(),
         rev=(old or {}).get("rev", 0) + 1,
@@ -121,8 +126,10 @@ def rule_config(raw, cfg, valid_targets, now):
         enabled=enabled,
         since=now,
         standard=text(raw.get("standard", ""), 600),
+        image_ocr=image_ocr,
         gpt_images=bool_field(raw, "gpt_images"),
     )
+    require(image_ocr or not rule["gpt_images"], "关闭图片 OCR 时，不能将图片转交 GPT 兜底筛选。")
     require(rule["name"] and rule["model"] in ("qwen", "gpt") and rule["lane"] in ("fun", "art"))
     if old and rule["lane"] != old.get("lane", "fun"):
         require(not enabled, "切换分类时请重新选择目标，保存后再启用。")

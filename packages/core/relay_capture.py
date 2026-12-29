@@ -7,24 +7,28 @@ import json
 import logging
 import re
 import secrets
+import tempfile
 import unicodedata
 from collections import Counter
+from collections.abc import Mapping
 from types import SimpleNamespace
 
+from nonebot.adapters.onebot.v11 import Message
 from PIL import Image
 
+from . import relay_cache
 from .group_history import _timestamp
 from .link_intent import LinkIntentError, _decoded_component, _strip_link_end, normalize_link_url
 from .media import MediaService, extract_media
 from .memory_privacy import _PRIVACY_URL_RE, contains_private_link, safe_display_name
 from .message_images import (
-    MAX_DEPTH, MAX_LOOKUPS, MAX_NODES, MAX_SEGMENTS, _PRIVATE_RESULT, _forward_id, _integer,
+    MAX_DEPTH, MAX_LOOKUPS, MAX_SEGMENTS, _PRIVATE_RESULT, _forward_id, _integer,
     _message_id, _same_scope, _segment, _segments,
 )
 from .napcat import NapCatClient
 from .private_hybrid import clean
 from .relay_cache import TTL
-from .relay_topics import eligible
+from .relay_topics import GAME_SHARE, MAX_NODES, eligible
 from .share_cards import MAX_CARD_BYTES, SHARE_CARD_TYPES, parse_share_card
 
 logger = logging.getLogger(__name__)
@@ -42,7 +46,13 @@ _PRIVATE_URL = re.compile(
     r"/(?:login|sign[-_]?in|auth|sso|pay|payment|checkout|account)(?:[/?#]|$)", re.I,
 )
 _COMMAND = re.compile(r"^\s*(?:[#/]|-help\b)", re.I)
-MAX_IMAGES = 8
+_REPLY_NAME = re.compile(r"^\s*@([A-Za-z\u3400-\u4dbf\u4e00-\u9fff]{1,32})(?=\s)")
+_NERONET_NESTED_ID = re.compile(
+    r"[A-Za-z0-9+/]{62}(?:[A-Za-z0-9+/]{2}|[A-Za-z0-9+/]=|==)"
+    r"@[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+)
+_IMAGE_BYTES = 8 * 1024**2
+_FORWARD_BYTES = 4 * 1024**2
 MAX_TEXT = 16_000
 
 
@@ -90,15 +100,23 @@ def _sender(row):
     return uid
 
 
-def _multimsg(data):
-    # Only QQ's native package resource is authoritative. Never use a card's preview text.
+def _json_card(data):
     raw = data.get("data")
-    if isinstance(raw, str) and len(raw) <= MAX_CARD_BYTES:
-        try:
+    try:
+        if isinstance(raw, str):
+            if len(raw) > MAX_CARD_BYTES or len(raw.encode()) > MAX_CARD_BYTES:
+                return None
             raw = json.loads(raw)
-        except (ValueError, RecursionError):
+        elif isinstance(raw, dict) and len(json.dumps(raw, ensure_ascii=False).encode()) > MAX_CARD_BYTES:
             return None
-    if not isinstance(raw, dict) or raw.get("app") != "com.tencent.multimsg":
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _multimsg(raw):
+    # Only QQ's native package resource is authoritative. Never use a card's preview text.
+    if not raw or raw.get("app") != "com.tencent.multimsg":
         return None
     meta = raw.get("meta")
     detail = meta.get("detail") if isinstance(meta, dict) else None
@@ -113,31 +131,114 @@ def _image(data):
             and any(data.get(k) for k in ("file", "file_id", "url")))
 
 
-def _standalone(body):
-    """Admit a single QQ package or an image-only message before any lookup or download."""
+def _large_image_set(body):
+    """Only pure image lists can exceed the normal segment budget. Inspect the entire input."""
+    remaining = _FORWARD_BYTES
+    quoted = found = False
+    for segment in body:
+        kind, data = _segment(segment)
+        if kind == "image" and _image(data):
+            found = True
+        elif kind == "reply" and not found and not quoted and _message_id(data.get("id")):
+            quoted = True
+        elif kind != "text" or not isinstance(data.get("text"), str) or data["text"].strip():
+            return False
+        try:
+            raw = segment if isinstance(segment, dict) else {"type": kind, "data": data}
+            remaining -= len(json.dumps(raw, ensure_ascii=False).encode()) + 1
+        except (ValueError, TypeError, RecursionError):
+            return False
+        if remaining < 0:
+            return False
+    return found
+
+
+def _bounded_segments(body):
+    # Never let the ordinary chat helper truncate a trailing caption or unsupported segment.
+    if isinstance(body, str):
+        if len(body) > 64_000:
+            return ()
+        body = Message(body)
     if isinstance(body, (list, tuple)) and len(body) > MAX_SEGMENTS:
-        return None
-    segments = _segments(body)
+        return body if _large_image_set(body) else ()
+    return _segments(body)
+
+
+def _standalone(body):
+    """Return a package or pure images and an explicit reply flag, never a quote payload."""
+    segments = []
+    padding = 0
+    for segment in _bounded_segments(body):
+        kind, data = _segment(segment)
+        if kind == "text":
+            text = data.get("text")
+            if not isinstance(text, str) or text.strip():
+                return None
+            padding += len(text)
+            if padding > MAX_TEXT:
+                return None
+            continue
+        segments.append(segment)
     if not segments:
         return None
     parsed = [_segment(s) for s in segments]
     if parsed[0][0] == "reply":
         # Keep only images. Do not cache any quote payload or fetch a parent here.
-        if not _message_id(parsed[0][1].get("id")) or not 1 < len(parsed) <= MAX_IMAGES + 1:
+        if not _message_id(parsed[0][1].get("id")) or len(parsed) < 2:
             return None
-        return segments[1:] if all(k == "image" and _image(d) for k,d in parsed[1:]) else None
-    if len(parsed) <= MAX_IMAGES and all(kind == "image" and _image(data) for kind, data in parsed):
-        return segments
+        return (segments[1:], True) if all(k == "image" and _image(d) for k, d in parsed[1:]) else None
+    if all(kind == "image" and _image(data) for kind, data in parsed):
+        return segments, False
     if len(parsed) <= MAX_NODES and all(kind == "node" and (data.get("content") or data.get("message"))
                                        for kind, data in parsed):
-        return segments
+        return segments, False
     if len(parsed) == 1:
         kind, data = parsed[0]
         if kind == "forward" and (_forward_id(data.get("id")) or data.get("content") or data.get("messages")):
-            return segments
-        if kind == "json" and (rid := _multimsg(data)):
-            return [{"type": "forward", "data": {"id": rid}}]
+            return segments, False
+        if kind == "json" and (rid := _multimsg(_json_card(data))):
+            return [{"type": "forward", "data": {"id": rid}}], False
     return None
+
+
+async def _stage_io(fn, *args, **kwargs):
+    # Cancellation cannot stop a running thread. Finish any file access before closing the spool.
+    work = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.gather(work, return_exceptions=True)
+        raise
+
+
+class _StagedImages(Mapping):
+    """Let the cache read one original at a time while preserving QQ order."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.entries = {}
+
+    def add(self, key, body, mime):
+        offset = self.stream.tell()
+        if offset + len(body) > relay_cache.MAX_BYTES:
+            raise _Skip
+        digest = _image_hash(body)
+        self.stream.write(body)
+        self.entries[key] = offset, len(body), mime, digest
+
+    def __len__(self):
+        return len(self.entries)
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __getitem__(self, key):
+        offset, size, mime, digest = self.entries[key]
+        self.stream.seek(offset)
+        body = self.stream.read(size)
+        if len(body) != size:
+            raise _Skip
+        return body, mime, digest
 
 
 class _Material:
@@ -165,21 +266,50 @@ class _Material:
         self.nodes.append({"speaker": speaker, "text": text, "images": images})
 
     async def parse(self, body, speaker, depth=0):
-        if isinstance(body, (list, tuple)) and len(body) > MAX_SEGMENTS:
+        segments = _bounded_segments(body)
+        if not segments:
             raise _Skip
-        segments = _segments(body)
-        raw = "".join(d["text"] for kind, d in map(_segment, segments)
+        parsed = [_segment(s) for s in segments]
+        raw = "".join(d["text"] for kind, d in parsed
                       if kind == "text" and isinstance(d.get("text"), str))
-        if (len(raw) > MAX_TEXT or _COMMAND.search(unicodedata.normalize("NFKC", _clean(raw)))
-                or _sensitive(raw, self.capture.settings)):
+        if len(raw) > MAX_TEXT:
             raise _Skip
         parts, images = [], []
-        for segment in segments:
-            kind, data = _segment(segment)
+        # Some native forwards spell the reply mention as text. Check the remaining
+        # text without the marker, so a command or private value stays detectable.
+        # Embedded replies can lack a resolvable ID. Never look up their parent.
+        if (depth and len(parsed) >= 2 and parsed[0][0] == "reply"
+                and parsed[1][0] == "text" and not any(k == "reply" for k, _ in parsed[1:])):
+            text = parsed[1][1].get("text")
+            if isinstance(text, str) and text.lstrip().startswith("@"):
+                mention = _REPLY_NAME.match(text)
+                if not mention or _sensitive(mention[1], self.capture.settings):
+                    raise _Skip
+                parsed[1] = "text", {"text": text[mention.end():]}
+                raw = raw[mention.end():]
+                parts.append("[提及群友]")
+        if (_COMMAND.search(unicodedata.normalize("NFKC", _clean(raw)))
+                or _sensitive(raw, self.capture.settings)):
+            raise _Skip
+        for segment, (kind, data) in zip(segments, parsed, strict=True):
             if kind == "reply":
                 continue
-            if kind == "json" and (rid := _multimsg(data)):
-                kind, data = "forward", {"id": rid}
+            if kind == "json":
+                card_data = _json_card(data)
+                if not card_data:
+                    raise _Skip
+                if card_data.get("app") == "com.tencent.gamecenter.qqsy":
+                    meta = card_data.get("meta")
+                    share = meta.get("shareData") if isinstance(meta, dict) else None
+                    if not depth or not isinstance(share, dict) or not share:
+                        raise _Skip
+                    # Neither the game payload nor any alternate link is part of the record.
+                    self._append(speaker, parts, images)
+                    self._append(speaker, [GAME_SHARE], [])
+                    parts, images = [], []
+                    continue
+                if rid := _multimsg(card_data):
+                    kind, data = "forward", {"id": rid}
             if kind in ("forward", "node"):
                 self._append(speaker, parts, images)
                 parts, images = [], []
@@ -189,7 +319,7 @@ class _Material:
                 if not _image(data):
                     raise _Skip
                 refs = extract_media([segment], include_market=True)
-                if not refs or len(self.refs) >= MAX_IMAGES:
+                if not refs:
                     raise _Skip
                 key = secrets.token_hex(8)
                 images.append(key)
@@ -221,7 +351,11 @@ class _Material:
             raise _Skip
         nodes = [data] if kind == "node" else data.get("content") or data.get("messages")
         if not nodes:
-            identifier = _forward_id(data.get("id"))
+            resource = data.get("id")
+            identifier = _forward_id(resource)
+            if (kind == "forward" and depth == 2 and self.capture.settings.qq_protocol_backend == "neronet"
+                    and isinstance(resource, str) and _NERONET_NESTED_ID.fullmatch(resource)):
+                identifier = resource
             if not identifier or identifier in self.visited or self.lookups >= MAX_LOOKUPS:
                 raise _Skip
             if not self.allowed():
@@ -229,7 +363,7 @@ class _Material:
             self.visited.add(identifier)
             self.lookups += 1
             response = await self.capture.napcat.call("get_forward_msg", {"message_id": identifier},
-                                                      timeout=10, max_response_bytes=4*1024**2)
+                                                      timeout=10, max_response_bytes=_FORWARD_BYTES)
             nodes = response.get("messages") if isinstance(response, dict) else None
         if not nodes or not isinstance(nodes, list):
             raise _Skip
@@ -255,17 +389,17 @@ class _Material:
             if len(self.nodes) == prior:
                 raise _Skip
 
-    async def download(self):
-        images = {}
+    async def download(self, images):
+        # Sequential reads bound decoded memory and preserve the order of every original.
         for key, ref in self.refs.items():
             if not self.allowed():
                 raise _Skip
             try:
-                body, mime = await self.capture.media._image_bytes(ref, limit=8*1024**2, fallback_to_file=True)
-                images[key] = body, mime, await asyncio.to_thread(_image_hash, body)
+                body, mime = await self.capture.media._image_bytes(ref, limit=_IMAGE_BYTES, fallback_to_file=True)
+                await _stage_io(images.add, key, body, mime)
+                del body
             except Exception:
                 raise _Skip from None
-        return images
 
 
 class RelayCapture:
@@ -291,7 +425,7 @@ class RelayCapture:
         if event.self_id != self.settings.bot_qq or event.user_id == event.self_id:
             return
         gid = event.group_id
-        segments = _standalone(event.original_message)
+        segments, quoted = _standalone(event.original_message) or (None, False)
         if not segments or (getattr(event, "reply", None) and _segment(segments[0])[0] != "image"):
             return
         revision = self._revision(gid)
@@ -299,7 +433,7 @@ class RelayCapture:
             return
         row = dict(message_type="group", group_id=gid, self_id=event.self_id, message_id=event.message_id,
                    time=event.time, user_id=event.user_id, message=segments,
-                   reply=bool(getattr(event, "reply", None) or len(segments) < len(event.original_message)),
+                   reply=bool(getattr(event, "reply", None) or quoted),
                    sender=dict(user_id=event.sender.user_id or event.user_id, card=event.sender.card,
                                nickname=event.sender.nickname))
         try:
@@ -346,7 +480,7 @@ class RelayCapture:
     async def capture(self, gid, revision, row, *, historical=False):
         if revision is None or not self._same_group(row, gid):
             return "skipped"
-        segments = _standalone(row.get("message"))
+        segments, quoted = _standalone(row.get("message")) or (None, False)
         if not segments or (row.get("reply") and _segment(segments[0])[0] != "image"):
             return "skipped"
         uid, mid, at = _sender(row), _message_id(row.get("message_id")), _timestamp(row.get("time"))
@@ -369,20 +503,25 @@ class RelayCapture:
                 kind = "forward" if material.forward else "image"
                 if not eligible({"kind": kind, "nodes": material.nodes}):
                     return "skipped"
-                images = await material.download()
             sender = row.get("sender") if isinstance(row.get("sender"), dict) else {}
             name = safe_display_name(sender.get("card") or sender.get("nickname"), uid, known_ids=(gid,))
             item = dict(gid=str(gid), mid=mid, uid=str(uid), at=min(at, now),
                         name="" if _sensitive(name, self.settings) else name,
                         reply="", kind=kind, nodes=material.nodes,
                         historical=historical, incomplete=False)
-            if kind == "image" and (row.get("reply") or len(segments) < len(_segments(row["message"]))):
+            if kind == "image" and (row.get("reply") or quoted):
                 item["context_required"] = True
-            self.check_sender(gid, uid)
-            for forwarded in material.speakers:
-                if forwarded > 0:
-                    self.check_sender(gid, forwarded)
-            return await asyncio.to_thread(self.cache.save, item, images, allowed, collected=now)
+            # Roll larger bundles to a private temporary file, closed on every exit path.
+            with tempfile.SpooledTemporaryFile(max_size=_IMAGE_BYTES, dir=self.cache.path.parent) as stream:
+                images = _StagedImages(stream)
+                # MediaService still enforces the configured per-image deadline.
+                async with asyncio.timeout(min(900, max(60, len(material.refs) * self.media.timeout))):
+                    await material.download(images)
+                self.check_sender(gid, uid)
+                for forwarded in material.speakers:
+                    if forwarded > 0:
+                        self.check_sender(gid, forwarded)
+                return await _stage_io(self.cache.save, item, images, allowed, collected=now)
         except _Skip:
             return "skipped"
 

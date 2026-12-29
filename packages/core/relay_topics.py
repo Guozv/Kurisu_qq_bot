@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import re
 
+# Relay delivery supports 50 nodes. Ordinary chat lookups have their own limits.
+MAX_NODES = 50
+GAME_SHARE = "[QQ 游戏分享]"
+
 
 def _words(node):
-    text = re.sub(r"https?://\S+|\[表情\]|\[提及群友\]", "", node["text"], flags=re.I)
+    text = re.sub(r"https?://\S+|\[表情\]|\[提及群友\]", "", node["text"].replace(GAME_SHARE, ""), flags=re.I)
     return sum(ch.isalnum() for ch in text)
 
 
@@ -18,7 +22,7 @@ def eligible(item):
         or item.get("incomplete")
         or item.get("kind") not in ("forward", "image")
         or not isinstance(nodes, list)
-        or not 1 <= len(nodes) <= 32
+        or not 1 <= len(nodes) <= MAX_NODES
     ):
         return False
     for node in nodes:
@@ -30,17 +34,15 @@ def eligible(item):
             or not (node["text"].strip() or node["images"])
         ):
             return False
-    images = sum(len(n["images"]) for n in nodes)
-    if images > 8:
-        return False
+    images = any(n["images"] for n in nodes)
     if item["kind"] == "image":
-        return bool(images) and not any(n["text"].strip() for n in nodes)
+        return images and not any(n["text"].strip() for n in nodes)
     # Older capture versions also stored top-level comments alongside nested forward nodes.
     # Refuse the entire entry if both are present instead of extracting a partial record.
     forwarded = [str(n.get("speaker", "")).startswith("f:") for n in nodes]
     if any(forwarded) and not all(forwarded):
         return False
-    return bool(images) or any(_words(n) for n in nodes)
+    return images or any(_words(n) for n in nodes)
 
 
 def text_candidate(item):

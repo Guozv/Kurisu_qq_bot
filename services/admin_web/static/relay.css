@@ -1,0 +1,130 @@
+.relay,.relay-dialog { font-variant-numeric:tabular-nums; overflow-wrap:anywhere; min-width:0 }
+.relay,.relay-stack,.relay-content,.relay-fields,.relay-columns {
+  display:grid; grid-template-columns:minmax(0,1fr); align-content:start; gap:14px
+}
+.relay { gap:18px }
+.relay .workspace-card { margin:0; min-width:0 }
+.relay .workspace-card h2,.relay h3,.relay-dialog h3 { margin:0 }
+.relay .workspace-card h2:not(:only-child) { margin-right:auto }
+.relay-head,.relay-actions,.relay-row,.relay-check,.relay-choices { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
+.relay-head,.relay-row { gap:12px }
+.relay-head { justify-content:space-between }
+.relay-head .control-link { display:inline-flex; align-items:center; min-height:40px; text-decoration:none }
+.relay-head .control-link::after { content:"›"; margin-left:8px; font-size:19px }
+.relay-note,.relay label,.relay-dialog label,.relay-dialog legend { font-size:13px; color:var(--muted) }
+.relay-row { padding:16px 0; border-bottom:1px solid var(--hairline) }
+.relay-row:last-child { border-bottom:0; padding-bottom:0 }
+.relay-row>div:first-child { min-width:0; flex:1 1 170px }
+.relay-row h3,.relay-dialog h3 { font-size:15px }
+.relay-row .relay-note { margin-top:4px }
+.relay .status-tag { border:0; font-weight:600; white-space:nowrap }
+.relay .button,.relay-dialog .button { font-size:14px; padding:9px 14px }
+.relay .button:disabled,.relay-dialog .button:disabled { opacity:.65; cursor:not-allowed }
+.relay .button-danger { background:transparent; border-color:transparent!important }
+.relay .button-danger:hover { background:var(--danger-soft) }
+.relay-dialog { width:min(720px,calc(100vw - 24px)); max-height:92dvh; overscroll-behavior:contain }
+.relay-dialog[open] { display:flex; flex-direction:column; overflow:hidden }
+.relay-dialog header { align-items:center }
+.relay-dialog>.relay-stack { min-height:0; overflow:auto; padding:6px; margin:-6px; scroll-padding:10px }
+.relay-dialog :is(header,footer,.error-message) { flex:none }
+.relay-dialog .error-message { max-height:18dvh; overflow:auto }
+.relay-dialog footer:empty { display:none }
+.relay-dialog .relay-stack>img { width:auto; max-height:72dvh; object-fit:contain }
+.relay-dialog footer:not(:empty) {
+  padding-top:14px;
+  background:var(--panel); border-top:1px solid var(--hairline); z-index:1
+}
+.relay-dialog .error-message:not(:empty) { padding:12px; margin-top:12px; background:var(--danger-soft); border-radius:10px; scroll-margin-bottom:100px }
+.relay-fields,.relay-columns { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.relay-fields>* { min-width:0 }
+.relay label:not(.relay-check),.relay-dialog label:not(.relay-check) { display:grid; gap:5px; min-width:0 }
+.relay-dialog :is(input,select,textarea),.relay :is(input,select) { min-width:0; font-size:14px }
+.relay-dialog textarea { resize:vertical; min-height:90px }
+.relay-check { flex-wrap:nowrap; min-height:42px; cursor:pointer }
+.relay-check input { width:18px; height:18px; margin:0; flex:none; accent-color:var(--accent) }
+.relay-check:has(:checked) { color:var(--accent) }
+.relay-options { min-width:0; padding:0; border:0; margin:0 }
+.relay-options legend { padding:0 0 6px }
+.relay-choices { max-height:204px; overflow:auto }
+.relay-choices .relay-check { border-radius:9px; border:1px solid var(--line); padding:7px 11px }
+.relay-choices .relay-check:has(:checked) { background:var(--accent-soft); border-color:#b56882 }
+.relay-content { gap:10px; max-height:320px; overflow:auto; overscroll-behavior:contain }
+.relay-part p { white-space:pre-wrap }
+.relay-part p+.relay-actions { margin-top:8px }
+.relay-part+.relay-part { border-top:1px solid var(--hairline); padding-top:10px }
+.relay-photo { display:block; padding:0; border:0; background:none; cursor:zoom-in }
+.relay-photo img { display:block; max-width:170px; max-height:150px; border-radius:9px }
+.relay-dialog img { max-width:100%; margin:auto }
+@media(max-width:1100px) {
+  .relay-columns { grid-template-columns:minmax(0,1fr) }
+}
+@media(max-width:900px) {
+  .relay { gap:12px }
+  .shell-rail .workspace-tabs.relay-tabs:not(:empty) { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); overflow:visible }
+  .shell-rail .relay-tabs a { justify-content:center; padding:7px 2px }
+  .relay-dialog :is(input,select,textarea),.relay :is(input,select) { font-size:16px }
+  .relay .button,.relay-dialog .button { font-size:13px; padding:8px 11px }
+}
+@media(max-width:560px) {
+  .relay-fields { gap:10px; grid-template-columns:minmax(0,1fr) }
+  .relay-photo img { max-width:120px }
+  .relay-dialog h2 { font-size:18px }
+}
+
+.relay-metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-radius:16px; border:1px solid var(--hairline); background:var(--panel); padding:16px 0 }
+.relay-metrics>.relay-note { grid-column:1/-1; border-top:1px solid var(--hairline); margin:14px 20px 0; padding-top:12px }
+.relay-metrics a { padding:0 22px; text-decoration:none; color:var(--text) }
+.relay-metrics a+a { border-left:1px solid var(--hairline) }
+.relay-metrics strong { display:block; font-size:25px; line-height:1.4; margin-top:3px }
+.relay-metrics a:nth-child(2) strong,.relay-metrics a:hover p { color:var(--accent) }
+.relay-metrics a:nth-child(3) strong { color:var(--green) }
+.relay-step { display:grid; grid-template-columns:1fr auto; padding:15px 0; text-decoration:none; gap:4px 12px }
+.relay-step+.relay-step { border-top:1px solid var(--hairline) }
+.relay-step:last-child { padding-bottom:0 }
+.relay-step strong { color:var(--text); font-size:15px }
+.relay-step:hover strong { color:var(--accent) }
+.relay-step span { grid-area:1/2/3/3; align-self:center; font-size:22px }
+.relay-progress progress { width:100%; border:0; border-radius:8px; height:8px; overflow:hidden; background:var(--raised); accent-color:var(--accent) }
+.relay-progress progress::-webkit-progress-bar { background:var(--raised) }
+.relay-progress progress::-webkit-progress-value { background:var(--accent); border-radius:8px }
+.relay-row .relay-stack { gap:0 }
+.relay-warning { color:var(--amber); font-size:13px }
+.relay-head+.relay-note,.relay .relay-note+label,.relay .workspace-empty,.relay .workspace-card h2+.relay-note,.relay-note+.relay-columns { margin-top:12px }
+.relay-stack>.relay-head+.relay-note,.relay-stack>.relay-note+label { margin-top:0 }
+.relay-option,.relay-tools,.relay-item { background:var(--panel); border:1px solid var(--hairline); border-radius:14px; padding:16px }
+.relay-option { background:var(--input); display:grid; gap:10px; align-content:start }
+.relay-option h3 { color:var(--accent) }
+.relay-option+.relay-option h3 { color:#9dc7ff }
+.relay details>.relay-content+.relay-content,.relay-option>.relay-content+.relay-content,.relay-dialog .relay-content+.relay-content { border-top:1px solid var(--hairline); padding-top:10px; margin-top:10px }
+.relay-filters { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) auto; align-items:end; gap:12px }
+.relay-filters .button { min-height:47px }
+.relay-tools { display:flex; gap:6px; align-items:center; flex-wrap:wrap; position:sticky; top:88px; z-index:2; padding:10px 14px; box-shadow:var(--shadow) }
+.relay-tools strong { margin-right:auto }
+.relay-list { display:grid; grid-template-columns:minmax(0,1fr); gap:10px }
+.relay-item { padding:8px 16px 14px }
+.relay-item .relay-check { padding-right:6px }
+.relay-item:has(:checked) { border-color:var(--accent) }
+.relay-item>.relay-actions { gap:4px 12px }
+.relay-item>.relay-actions>.relay-note { margin-left:auto }
+.relay-item>.relay-content { margin-top:6px }
+@media(max-width:900px) {
+  .relay-tools { top:68px }
+  .relay-columns { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}
+@media(max-width:720px) {
+  .relay-columns { grid-template-columns:minmax(0,1fr) }
+  .relay-filters { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .relay-filters .button { min-height:50px }
+  .relay-metrics a { padding:0 8px; text-align:center }
+  .relay-metrics strong { font-size:20px }
+  .relay-metrics .relay-note { font-size:12px }
+  .relay-tools { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; padding:8px }
+  .relay-tools strong { font-size:13px; margin:0; text-align:center }
+  .relay-tools .button { padding:8px 3px }
+  .relay-item>.relay-actions>.relay-note { width:100% }
+}
+
+.workspace-main:has(.relay-tools) .workspace-notice:not([hidden]) { position:static }
+.relay-item { scroll-margin-top:140px }
+.relay .relay-filters select { max-width:100% }
+.relay .relay-option { min-width:0; grid-template-columns:minmax(0,1fr) }

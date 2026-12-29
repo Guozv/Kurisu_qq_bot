@@ -231,7 +231,7 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
             length = int(request.headers.get("content-length", "0"))
         except ValueError:
             return JSONResponse({"detail": "请求格式错误。"}, 400)
-        body_limit = 16384 if request.url.path.startswith(("/api/profiles/","/api/management/","/api/workspace/agent/patrol/","/api/workspace/agent/goals/")) else 4096
+        body_limit = 16384 if request.url.path.startswith(("/api/profiles/","/api/workspace/relay/","/api/management/","/api/workspace/agent/patrol/","/api/workspace/agent/goals/")) else 4096
         if request.url.path=="/api/workspace/agent/documents/upload":
             body_limit=20*1024*1024
         if request.url.path=="/api/management/uploads":

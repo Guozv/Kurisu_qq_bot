@@ -1,0 +1,243 @@
+"""Persistent relay permissions and work references. Never store chat bodies here."""
+
+from datetime import datetime, timedelta, timezone
+import json
+import re
+import secrets
+
+from .personal_delivery import put, state
+from .profile_memory import ProfileError, number, text
+
+BJ = timezone(timedelta(hours=8))
+KINDS = {"text", "link", "image", "sticker", "mixed", "card", "forward"}
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS relay_requests (
+ scope TEXT, op TEXT, action TEXT, digest TEXT, params TEXT, status TEXT, message TEXT,
+ at REAL, PRIMARY KEY(scope,op)
+);
+CREATE INDEX IF NOT EXISTS relay_queue ON relay_requests(scope,status,at);
+CREATE TABLE IF NOT EXISTS relay_trials (
+ scope TEXT, id TEXT, gid TEXT, at REAL, candidates TEXT, first TEXT, second TEXT, vote TEXT DEFAULT '',
+ PRIMARY KEY(scope,id)
+);
+CREATE TABLE IF NOT EXISTS relay_decisions (
+ scope TEXT, id TEXT, gid TEXT, at REAL, rule TEXT, batch TEXT, pick TEXT, status TEXT,
+ PRIMARY KEY(scope,id)
+);
+CREATE INDEX IF NOT EXISTS relay_decisions_time ON relay_decisions(scope,at);
+CREATE TABLE IF NOT EXISTS relay_deliveries (
+ scope TEXT, id TEXT, gid TEXT, target TEXT, at REAL, ids TEXT, rule TEXT, revision INTEGER, source_rev INTEGER,
+ fingerprint TEXT, hashes TEXT, receipt TEXT, attempted REAL, PRIMARY KEY(scope,id)
+);
+CREATE INDEX IF NOT EXISTS relay_deliveries_time ON relay_deliveries(scope,target,at);
+"""
+
+
+def ident():
+    return secrets.token_hex(12)
+
+
+def scope(s):
+    return f"{s.bot_qq}:{s.owner_qq}"
+
+
+def config(c, s):
+    return state(c, "relay", scope(s), {"sources": {}, "rules": {}, "probe": {}, "blind": {}, "revision": 0})
+
+
+def save(c, s, cfg):
+    put(c, "relay", scope(s), cfg)
+
+
+def require(test, message="操作参数无效。", status=422):
+    if not test:
+        raise ProfileError(message, status)
+
+
+def directory(c, s, *, fresh=None):
+    data = state(c, "admin_workspace", f"{s.bot_qq}:groups", {})
+    if fresh is not None:
+        require(
+            not data.get("error") and data.get("at", 0) >= fresh - 300,
+            "请先刷新 QQ 群目录，再确认机器人仍在群内。",
+            409,
+        )
+    return {str(r["id"]): r["name"] for r in data.get("items", [])}
+
+
+def allowed(c, s):
+    return {str(g) for g in state(c, "access", "groups", s.group_ids)}
+
+
+def targets(c, s):
+    return allowed(c, s).intersection(directory(c, s))
+
+
+def ids(values, limit=40):
+    require(isinstance(values, list) and 1 <= len(values) <= limit)
+    require(all(isinstance(x, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", x) for x in values))
+    require(len(set(values)) == len(values), "请勿重复选择。")
+    return values
+
+
+def group_ids(values):
+    return [str(number(x)) for x in ids(values, 10)]
+
+
+def bool_field(data, key):
+    value = data.get(key)
+    require(type(value) is bool)
+    return value
+
+
+def rule_config(raw, cfg, valid_targets, now):
+    require(isinstance(raw, dict))
+    rule_id = text(raw.get("id", ""), 64)
+    old = cfg["rules"].get(rule_id)
+    require(
+        (not rule_id or old) and number(raw.get("rev"), zero=True) == (old or {}).get("rev", 0),
+        "规则已更新，请刷新后再试。",
+        409,
+    )
+    sources = group_ids(raw.get("sources"))
+    dest = group_ids(raw.get("targets"))
+    require(not set(sources).intersection(dest), "来源和目标不能是同一个群。")
+    require(set(dest) <= valid_targets and set(sources) <= cfg["sources"].keys(), "群未加入或尚未授权。", 403)
+    enabled = bool_field(raw, "enabled")
+    rule = dict(
+        id=rule_id or ident(),
+        rev=(old or {}).get("rev", 0) + 1,
+        name=text(raw.get("name"), 48),
+        sources=sources,
+        targets=dest,
+        model=raw.get("model"),
+        enabled=enabled,
+        since=now,
+        standard=text(raw.get("standard", ""), 600),
+        gpt_images=bool_field(raw, "gpt_images"),
+    )
+    require(rule["name"] and rule["model"] in ("qwen", "gpt"))
+    for k in ("include", "exclude", "keywords", "blocked", "domains", "kinds"):
+        values = raw.get(k, [])
+        require(isinstance(values, list) and len(values) <= 40)
+        rule[k] = list(
+            dict.fromkeys(str(number(v)) if k in ("include", "exclude") else text(v, 80) for v in values)
+        )
+        require(all(rule[k]))
+    require(set(rule["kinds"]) <= KINDS and not set(rule["include"]).intersection(rule["exclude"]))
+    require(
+        all(re.fullmatch(r"[a-zA-Z0-9.-]+", d) for d in rule["domains"]), "请填写域名，不要包含网址路径。"
+    )
+    for key, low, high, default in [
+        ("threshold", 1, 100, 75),
+        ("repeats", 0, 999, 0),
+        ("replies", 0, 999, 0),
+        ("delay", 60, 3600, 60),
+        ("hourly", 1, 6, 6),
+    ]:
+        value = raw.get(key, default)
+        require(type(value) is int and low <= value <= high, "请检查分数、次数或延迟范围。")
+        rule[key] = value
+    for key in ("start", "end"):
+        value = raw.get(key, "00:00")
+        require(isinstance(value, str) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value))
+        rule[key] = value
+    if enabled:
+        require(cfg["blind"].get("model") == rule["model"], "请完成 20 组盲测并选择对应的正式模型。", 409)
+        require(
+            all(cfg["sources"][g]["enabled"] and cfg["sources"][g]["models"] for g in sources),
+            "请先启用来源并授权模型筛选。",
+            409,
+        )
+        require(
+            not rule["gpt_images"] or all(cfg["sources"][g]["images"] for g in sources),
+            "请先给所有选中的来源授权发送图片。",
+        )
+        # An active path from any destination back to a source makes a forwarding loop.
+        reachable = set(dest)
+        while True:
+            prior = len(reachable)
+            for r in cfg["rules"].values():
+                if r["id"] != rule_id and r["enabled"] and reachable.intersection(r["sources"]):
+                    reachable.update(r["targets"])
+            require(not reachable.intersection(sources), "这条规则会形成循环搬运。")
+            if len(reachable) == prior:
+                break
+    return rule
+
+
+def in_hours(rule, now):
+    a, b = rule["start"], rule["end"]
+    current = datetime.fromtimestamp(now, BJ).strftime("%H:%M")
+    return (a <= current < b) if a < b else (current >= a or current < b)
+
+
+def invalidate(c, s, *, gid=None, rule_id=None):
+    """Cancel pending deliveries. A sender already rendering checks again before QQ I/O."""
+    sql = "SELECT 'relay:'||id FROM relay_deliveries WHERE scope=?"
+    args = [scope(s)]
+    if gid:
+        sql += " AND (gid=? OR target=?)"
+        args.extend([gid, gid])
+    if rule_id:
+        sql += " AND rule=?"
+        args.append(rule_id)
+    c.execute(
+        "UPDATE outbox SET status='cancelled' WHERE status='pending' AND dedupe_key IN (" + sql + ")", args
+    )
+
+
+def detach(c, s, cfg, gid, *, remove=False):
+    invalidate(c, s, gid=gid)
+    for r in cfg["rules"].values():
+        if gid in r["sources"] or gid in r["targets"]:
+            r.update(enabled=False, rev=r["rev"] + 1)
+    if remove:
+        cfg["sources"].pop(gid, None)
+        c.execute("DELETE FROM relay_decisions WHERE scope=? AND gid=?", (scope(s), gid))
+        c.execute("DELETE FROM relay_trials WHERE scope=? AND gid=? AND vote=''", (scope(s), gid))
+    cfg["revision"] += 1
+
+
+def blind_stats(c, s, now):
+    rows = c.execute(
+        "SELECT first,second,vote,at FROM relay_trials WHERE scope=? AND vote!=''", (scope(s),)
+    ).fetchall()
+    if len(rows) < 20:
+        return None
+    elapsed = max(3600, now - min(r["at"] for r in rows))
+    report = dict(both=0, neither=0, same=0)
+    for m in ("qwen", "gpt"):
+        report[m] = dict(wins=0, calls=0, tokens=0, errors=0, ms=0, p95=0, daily=0)
+    times = {"qwen": [], "gpt": []}
+    for row in rows:
+        a, b = json.loads(row["first"]), json.loads(row["second"])
+        report["same"] += int(a["ids"] == b["ids"])
+        vote = row["vote"]
+        if vote in ("a", "b"):
+            report[(a if vote == "a" else b)["model"]]["wins"] += 1
+        else:
+            report[vote] += 1
+        for x in (a, b):
+            model = x["model"]
+            report[model]["tokens"] += x.get("tokens") or 0
+            times[model].append(x["ms"])
+    for key, values in times.items():
+        errors = c.execute(
+            "SELECT count(*) FROM relay_decisions WHERE scope=? AND status=?", (scope(s), key + "_error")
+        ).fetchone()[0]
+        if any(
+            json.loads(row[side]).get("tokens") is None
+            for row in rows
+            for side in ("first", "second")
+            if json.loads(row[side])["model"] == key
+        ):
+            report[key]["tokens"] = None
+        report[key].update(
+            ms=round(sum(values) / len(values)),
+            p95=sorted(values)[18],
+            calls=len(values),
+            errors=errors,
+            daily=round(len(values) * 86400 / elapsed, 1),
+        )
+    return report

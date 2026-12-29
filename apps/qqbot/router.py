@@ -191,6 +191,8 @@ class Router:
         self.profile_learner.hybrid = self.hybrid
         self.stickers.auto.hybrid = self.hybrid
         self.stickers.interactions = self.chat.interactions
+        from packages.core.relay_engine import RelayRuntime
+        self.relay = RelayRuntime(self)
 
     @property
     def personal(self):
@@ -238,6 +240,8 @@ class Router:
                 put(c, "access", "groups", groups)
                 xhs_reader.forget_group(c,self.settings,group)
                 self.quiz.revoke(c, group)
+                self.relay.revoke(c, group)
+            self.relay.cache.clear(group)
             self.reply_tasks.advance(f"{self.settings.bot_qq}:group:{group}")
             self.turns.clear(ConversationScope(self.settings.bot_qq, "group", group))
             self.resets.remove_group(group)

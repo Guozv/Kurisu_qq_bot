@@ -55,7 +55,15 @@ window.KurisuShell=(()=>{
       if(active)a.setAttribute('aria-current','page');
       n.append(a);
     };
-    if(route.kind==='group'){
+    if(route.kind==='groups'||route.kind==='relay'){
+      tabs.setAttribute('aria-label',route.kind==='groups'?'群管理栏目':'搬屎中心栏目');
+      if(route.kind==='relay')tabs.classList.add('relay-tabs');
+      add(tabs,'群目录','#groups',route.kind==='groups');
+      if(route.kind==='groups')add(tabs,'搬屎中心','#groups/relay',false);
+      else for(const [key,label] of window.KurisuRelay.pages){
+        add(tabs,label,window.KurisuRelay.href(key),route.page===key);
+      }
+    }else if(route.kind==='group'){
       const active=route.tab==='member'?'members':route.tab;
       tabs.setAttribute('aria-label','群设置栏目');
       for(const [key,label] of U.groupTabs)add(tabs,label,'#group/'+route.group+'/'+key,key===active);
@@ -196,6 +204,7 @@ window.KurisuShell=(()=>{
     if(!groupsOnly){
       add('首页','#home','概览');
       add('群管理','#groups','群聊',aliases.groups);
+      add('搬屎中心','#groups/relay','群管理','跨群转发 消息采集 素材库 AI 精选 盲测 投递记录');
       for(const [key,name] of U.globalTabs)add(name,'#global/'+key,'功能',aliases[key]);
       for(const [key,name] of Object.entries(window.KurisuAgent.links))add(name,'#global/agent/'+key,'个人助手',aliases[key]);
       add('小红书','#global/connections/xhs','账号','XHS 小红书笔记 扫码');

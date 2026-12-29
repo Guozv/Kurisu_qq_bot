@@ -29,6 +29,21 @@ from packages.core.qq_probe import probe
 from packages.core.share_cards import extract_share_cards
 
 
+def _relay_only(router, event):
+    """Enrollment is separate from chat access, even while a source is paused."""
+    try:
+        if not router.relay.configured(event.group_id):
+            return False
+        try:
+            router.relay.capture.offer(event)
+        except Exception as exc:
+            logger.warning("Relay queue error: {}", type(exc).__name__)
+        return event.group_id not in router.groups
+    except Exception as exc:
+        logger.warning("Relay lookup error: {}", type(exc).__name__)
+        return event.group_id not in router.groups
+
+
 def main():
     settings = Settings()
     db = Database(settings.database_path)
@@ -96,6 +111,8 @@ def main():
         tasks.append(asyncio.create_task(router.turns.maintain()))
         tasks.append(asyncio.create_task(router.hybrid.detect_llama()))
         tasks.append(asyncio.create_task(background()))
+        tasks.append(asyncio.create_task(router.relay.capture.run()))
+        tasks.append(asyncio.create_task(router.relay.run()))
         tasks.append(asyncio.create_task(heartbeat()))
         tasks.append(asyncio.create_task(compact_group_context()))
         tasks.append(asyncio.create_task(flush_model_stats()))
@@ -137,6 +154,7 @@ def main():
                 getattr(getattr(router, "stickers", None), "media", None),
                 getattr(getattr(router, "chat", None), "media", None),
                 getattr(router, "group_history", None),
+                router.relay.capture,
             ):
                 client = getattr(owner_obj, "napcat", None)
                 if client is None or id(client) in seen_clients:
@@ -170,6 +188,12 @@ def main():
             observe_event(db, settings, event)
         except Exception as exc:
             logger.warning("QQ diagnostics error: {}", type(exc).__name__)
+        if getattr(event, "notice_type", None) == "group_recall":
+            try:
+                if router.relay.configured(event.group_id):
+                    await router.relay.capture.recall(event, registered=True)
+            except Exception as exc:
+                logger.warning("Relay recall error: {}", type(exc).__name__)
         if getattr(event, "post_type", None) == "message" and not isinstance(event, MessageEvent):
             # The typed handler cannot process a generic fallback event. Stop
             # before framework command parsing can log its private raw payload.
@@ -201,6 +225,8 @@ def main():
         try:
             owner_phase(db, settings, event, "received")
             group = isinstance(event, GroupMessageEvent)
+            if group and _relay_only(router, event):
+                return
             reply_id, forward_ids = extract_message_links(event.original_message, event.reply)
             req = Request(bot_id=int(event.self_id), user_id=event.user_id,
                           kind="group" if group else "private", target_id=event.group_id if group else event.user_id,

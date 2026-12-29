@@ -1,4 +1,4 @@
-"""Opt-in text-only auxiliary inference. Never sends messages or commits model output."""
+"""Opt-in auxiliary inference. Only separately authorized relay tasks accept images. Never sends messages or commits model output."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ from packages.core.hybrid_state import HybridStore, NS
 from packages.core.link_intent import _PRIVATE_DATA
 from packages.core.memory_privacy import redact_private_links, redact_privacy
 
-BUDGET = {"judge": 6, "sticker": 10, "url": 15, "memory": 18, "learning": 25, "history": 15}
-BACKGROUND = {"memory", "history", "learning"}
+BUDGET = {"judge": 6, "sticker": 10, "url": 15, "memory": 18, "learning": 25, "history": 15, "relay": 30, "relay_probe": 25}
+BACKGROUND = {"memory", "history", "learning", "relay", "relay_probe"}
 # Strip contact data before truncating text. Do not send any URLs, files or raw segment objects.
 _CONTACT = re.compile(
     r"(?i)(?:https?://|www\.)[^\s<>]+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|"
@@ -176,6 +176,9 @@ class AuxiliaryClient:
                 body["chat_template_kwargs"] = {"enable_thinking": False}
         headers = {"Authorization": "Bearer " + self.key.get_secret_value().strip()}
         async def timing(name, info):
+            if name.endswith(("send_request_headers.started", "send_request_body.started")):
+                if (allowed := trace.get("allowed")) and not allowed():
+                    raise Revoked()
             if name.endswith("send_request_headers.complete"):
                 trace["connected"] = True
 
@@ -460,7 +463,7 @@ class AuxiliaryModelRouter:
             mode = self.task_modes.get(task, self.llama_mode)
             if self.identity != (self.local.url, self.local.model):
                 mode = "default"
-        if task not in llama_tasks.TASKS:
+        if task not in llama_tasks.TASKS and task not in ("relay", "relay_probe"):
             mode = "default"
         count = len(call.payload.get("candidates", []))
         constrained = (self.capabilities.get(task) and self.identity == (self.local.url, self.local.model)
@@ -481,6 +484,8 @@ class AuxiliaryModelRouter:
                 result = call.decode(raw)
                 if result is None:
                     raise RemoteError("bad_shape")
+        except Revoked:
+            raise
         except RemoteError as exc:
             reason = exc.code
         except (TimeoutError, httpx.TimeoutException) as exc:

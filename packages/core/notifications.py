@@ -40,6 +40,7 @@ class Dispatcher:
         self.pixiv_client = PixivClient(settings)
         self.blacklist = GroupReplyBlacklist(db, getattr(settings, "bot_qq", 0))
         self.hustrun = HustStore(settings, db)
+        self.relay_cache = None
         self.rate_lock = asyncio.Lock()
         self.next_send = 0
         db.execute_script(personal_delivery.SCHEMA)
@@ -69,6 +70,12 @@ class Dispatcher:
             return allowed(self.settings,self.db,row)
         if feature == "hustrun":
             return self.hustrun.notification_allowed(row)
+        if feature == "relay":
+            from .relay_cache import RelayCache
+            from .relay_delivery import permitted
+            if self.relay_cache is None:
+                self.relay_cache = RelayCache(self.settings)
+            return permitted(self.settings, self.db, self.relay_cache, row)
         if feature == "quiz":
             from packages.core.quiz import delivery_allowed
             return row["target_kind"] == "group" and delivery_allowed(self.settings, self.db, row)
@@ -205,7 +212,10 @@ class Dispatcher:
             pixiv_delivery = feature == "pixiv" and row["message_format"] in {"image", "image_forward", "file"}
             gemini_image = feature == 'geminimail' and row['message_format'] == 'image'
             poster = row['dedupe_key'].startswith('cs:top20:') and row['message_format']=='image'
-            if feature == "quiz":
+            if feature == "relay":
+                from .relay_delivery import prepare
+                prepared = await asyncio.to_thread(prepare, self.settings, self.db, self.relay_cache, row)
+            elif feature == "quiz":
                 from packages.core.quiz_cards import prepare
                 prepared = await asyncio.to_thread(prepare, row)
             elif poster:
@@ -242,7 +252,7 @@ class Dispatcher:
                 current = conn.execute("SELECT * FROM outbox WHERE id=?", (row["id"],)).fetchone()
                 if not current or current["status"] != "sending":
                     return
-                if feature == "quiz" and any(
+                if feature in ("quiz", "relay") and any(
                     current[k] != row[k] for k in ("dedupe_key", "body", "target_kind", "target_id", "message_format")
                 ):
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
@@ -261,7 +271,15 @@ class Dispatcher:
                 if not self.permitted(row):
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
-            if feature == "personal":
+                if feature == "relay":
+                    conn.execute("UPDATE relay_deliveries SET attempted=? WHERE id=?", (time.time(), row["body"]))
+            if feature == "relay":
+                action, params = prepared
+                receipt = await self.client._media_call(action, params, timeout=60)
+                message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+                if not re.fullmatch(r"-?[1-9][0-9]{0,19}", str(message_id)):
+                    raise SendUncertain("Missing relay receipt")
+            elif feature == "personal":
                 message_id = await personal_delivery.transmit(self.settings, self.db, self.client, row)
                 if message_id is None:
                     with self.db.transaction() as conn:
@@ -384,6 +402,8 @@ class Dispatcher:
         with self.db.transaction() as conn:
             updated = conn.execute("UPDATE outbox SET status=?,last_error=?,next_attempt=? WHERE id=? AND status='sending'",
                                    (status, error, next_attempt, row["id"]))
+            if status == "sent" and updated.rowcount and feature == "relay":
+                conn.execute("UPDATE relay_deliveries SET receipt=? WHERE id=?", (str(message_id), row["body"]))
             if status == "sent" and updated.rowcount and feature == "quiz":
                 from packages.core.quiz import acknowledge
                 acknowledge(conn, row, message_id)

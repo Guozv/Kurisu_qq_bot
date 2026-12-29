@@ -50,6 +50,10 @@ window.KurisuUI=(()=>{
       const tab=parts[2]==='member'||groupTabs.some(t=>t[0]===parts[2])?parts[2]:'settings';
       return {kind:'group',group:parts[1],tab,member:parts[3]};
     }
+    if(parts[0]==='groups'&&parts[1]==='relay'){
+      const page=window.KurisuRelay.pages.some(([key])=>key===parts[2])?parts[2]:'';
+      return {kind:'relay',page};
+    }
     if(parts[0]==='global'){
       return {kind:'global',page:parts[2],item:parts[3],tab:globalTabs.some(t=>t[0]===parts[1])?parts[1]:'settings'};
     }
@@ -68,6 +72,8 @@ window.KurisuUI=(()=>{
     try{
       if(route.kind==='home'){
         await shell.home(token);
+      }else if(route.kind==='relay'){
+        await window.KurisuRelay.render(target,route.page,token);
       }else if(route.kind==='groups'||route.kind==='group'){
         if(!state.directory){
           const groups=await api('groups');

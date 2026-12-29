@@ -39,6 +39,27 @@ def install(app, settings, db, authenticated):
         except QuizError as exc:
             raise HTTPException(exc.status, str(exc)) from None
 
+    from packages.core.relay import RelayStore
+
+    relay = RelayStore(settings, db)
+
+    @app.get("/api/workspace/relay", dependencies=[Depends(authenticated)])
+    def relay_overview():
+        return call(relay.view)
+
+    @app.get("/api/workspace/relay/items", dependencies=[Depends(authenticated)])
+    def relay_library(gid: str = "", kind: str = "", query: str = "", offset: int = 0, limit: int = 40):
+        return call(relay.items, gid, kind, query, offset, limit)
+
+    @app.get("/api/workspace/relay/image/{gid}/{key}", dependencies=[Depends(authenticated)])
+    def relay_image(gid: str, key: str):
+        raw, mime = call(relay.image, gid, key)
+        return Response(raw, media_type=mime)
+
+    @app.post("/api/workspace/relay/{action}", dependencies=[Depends(authenticated)])
+    def relay_action(action: str, body: dict):
+        return call(relay.action, action, body)
+
     store = WorkspaceStore(settings, db)
     group_memory = GroupMemoryStore(settings, db)
     group_archive = GroupContextArchive(settings, db, memory_store=group_memory)

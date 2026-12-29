@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 
+from packages.core.llama_tasks import BadCandidate
 from packages.core.hybrid import LocalCall, auxiliary, json_object
 from packages.core.outbound_media import MediaReply
 from packages.core.profile_memory import packed
@@ -210,7 +211,7 @@ class AutoSticker:
             ids = [c.pop("asset") for c in choices]
 
             def decode(text):
-                if text in "012345678" and len(text)==1:
+                if text.isascii() and text.isdigit() and len(text)==1:
                     data = {"asset_id": int(text) or None}
                 else:
                     data = json_object(text)
@@ -222,7 +223,7 @@ class AutoSticker:
                 if data.get("reason") not in (None, "matched"):
                     return packed({"asset_id": None, "reason": "no_match"})
                 if type(selected) is not int or not 1 <= selected <= len(choices):
-                    raise ValueError("unknown sticker")
+                    raise BadCandidate("unknown sticker")
                 return packed({"asset_id": ids[selected - 1]})
 
             policy_text = ("为已发回复选一张贴切表情。避开avoid场景；严肃、无匹配或拿不准选0。"

@@ -22,7 +22,11 @@ CONTEXTS = (8192, 16384, 32768)
 THINKING = ("auto", "none", "template", "stream", "default")
 TASK_KEYS = {"qwen_"+key: title for key, title in TASKS.items()}
 SUCCESS = {"hit", "sent", "done", "success", "ok", "ignored", "quiet_saved", "quiet_ignored"}
-REASONS = ERRORS | SUCCESS | {
+BYPASS = {"busy", "paused", "privacy", "input_limit", "blocked", "unconfigured", "foreground"}
+TIMEOUT = {"timeout", "connect_timeout", "first_timeout", "generation_timeout"}
+FORMAT = {"invalid", "candidate", "bad_shape", "invalid_json", "invalid_response", "empty"}
+REASONS = ERRORS | SUCCESS | TIMEOUT | FORMAT | {
+    "connect_failed", "incomplete_stream", "thinking_limit", "unsafe_output", "probe_failed",
     "invalid_json", "timeout", "invalid_response", "provider_error", "network", "rate_limit",
     "busy", "server", "invalid", "auth", "model", "unconfigured", "http", "paused", "privacy",
     "foreground", "truncated", "empty", "failed", "uncertain", "expired", "blocked", "fallback",
@@ -123,6 +127,8 @@ def _numeric(value):
 class _Stats:
     def __init__(self):
         self.latencies, self.first, self.outcomes = Counter(), Counter(), Counter()
+        self.fallback_ms, self.fallback_outcomes = Counter(), Counter()
+        self.thinking = 0
         self.units = self.usage = self.input = self.output = self.cuts = 0
 
     def add(self, outcome, ms=None, first=None, tokens_in=None, tokens_out=None, n=1):
@@ -141,12 +147,28 @@ class _Stats:
     def summary(self, *, routed=False):
         total = sum(self.outcomes.values())
         ok = sum(self.outcomes[key] for key in SUCCESS)
-        cuts = self.cuts + self.outcomes["truncated"] + self.outcomes["length"]
+        cuts = self.cuts + self.outcomes["truncated"] + self.outcomes["length"] + self.outcomes["thinking_limit"]
+        timeouts = sum(self.outcomes[k] for k in TIMEOUT)
+        extra = {}
+        if routed:
+            attempts = total - sum(self.outcomes[k] for k in BYPASS)
+            errors = sum(self.outcomes[k] for k in FORMAT)
+            fallback = sum(self.fallback_outcomes.values())
+            extra = {
+                "attempts": attempts, "accepted_rate": _rate(ok, attempts),
+                "format_errors": errors, "format_rate": _rate(errors, attempts),
+                "timeout_rate": _rate(timeouts, attempts), "thinking": self.thinking,
+                "fallback_rate": _rate(total-ok, total), "fallback_events": fallback,
+                "fallback_success": self.fallback_outcomes["success"],
+                "fallback_success_rate": _rate(self.fallback_outcomes["success"], fallback),
+                "fallback_latency": _quantiles(self.fallback_ms),
+                "fallback_reasons": {k: v for k, v in self.fallback_outcomes.items() if k != "success"},
+            }
         return {
             "success_rate": _rate(ok, total), "truncation_rate": _rate(cuts, total),
             "events": total, "units": self.units, "success": ok, "ignored": self.outcomes["ignored"] + self.outcomes["quiet_ignored"],
             "quiet_saved": self.outcomes["quiet_saved"],
-            "timeouts": self.outcomes["timeout"], "fallbacks": total-ok if routed else self.outcomes["fallback"],
+            **extra, "timeouts": timeouts, "fallbacks": total-ok if routed else self.outcomes["fallback"],
             "truncated": cuts,
             "latency": _quantiles(self.latencies), "first": _quantiles(self.first),
             "usage": self.usage, "input": self.input if self.usage else None,
@@ -179,6 +201,18 @@ def _events(conn, bot, gids, since, now):
             stats[outcome].cuts += n
             if outcome in TASK_KEYS:
                 stats["qwen"].cuts += n
+        if kind.startswith(("fallback_", "thinking_")):
+            task = "qwen_" + kind.partition("_")[2]
+            if task in TASK_KEYS:
+                for scope in (task, "qwen"):
+                    if kind.startswith("thinking_"):
+                        stats[scope].thinking += 1
+                    else:
+                        key = outcome if outcome in REASONS else "other"
+                        stats[scope].fallback_outcomes[key] += 1
+                        if _numeric(ms):
+                            stats[scope].fallback_ms[round(ms)] += 1
+            continue
         if kind not in stats:
             continue
         stats[kind].add(outcome, ms, first, token_in, token_out, n)

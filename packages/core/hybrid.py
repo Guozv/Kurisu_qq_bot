@@ -95,6 +95,7 @@ class LocalCall:
     max_tokens: int
     decode: Callable[[str], Any]
     temperature: float = 0.1
+    recent_scores: tuple = ()
 
     def messages(self):
         data = json.dumps(self.payload, ensure_ascii=False, allow_nan=False)
@@ -141,7 +142,7 @@ class AuxiliaryClient:
             await self.client.aclose()
             self.client = None
 
-    async def request(self, messages=None, *, max_tokens=16, temperature=0.1, trace=None, mode="default"):
+    async def request(self, messages=None, *, max_tokens=16, temperature=0.1, trace=None, mode="default", constraint=None):
         if not self.configured:
             raise RemoteError("unconfigured")
         if self.client is None:
@@ -165,6 +166,8 @@ class AuxiliaryClient:
             }
         )
         trace = trace if trace is not None else {}
+        if body and constraint:
+            body.update(constraint)
         if body and mode in ("none", "template", "stream"):
             body["stream"] = True
             if mode == "none":
@@ -172,9 +175,15 @@ class AuxiliaryClient:
             elif mode == "template":
                 body["chat_template_kwargs"] = {"enable_thinking": False}
         headers = {"Authorization": "Bearer " + self.key.get_secret_value().strip()}
+        async def timing(name, info):
+            if name.endswith("send_request_headers.complete"):
+                trace["connected"] = True
+
         async with self.client.stream(
-            "POST" if body else "GET", "chat/completions" if body else "models", json=body, headers=headers
+            "POST" if body else "GET", "chat/completions" if body else "models", json=body, headers=headers,
+            extensions={"trace": timing},
         ) as response:
+            trace["connected"] = True
             status = response.status_code
             if status in (401, 403):
                 raise RemoteError("auth")
@@ -185,6 +194,7 @@ class AuxiliaryClient:
             if status >= 500:
                 raise RemoteError("server")
             if status == 200 and "text/event-stream" in response.headers.get("content-type", ""):
+                trace["stream"] = True
                 data = await llama_tasks.stream_result(response, trace)
             else:
                 raw = bytearray()
@@ -209,7 +219,7 @@ class AuxiliaryClient:
         if all(type(n) is int and n >= 0 for n in pair):
             trace["usage"] = pair
         if choice.get("finish_reason") == "length":
-            raise RemoteError("truncated")
+            raise RemoteError("thinking_limit" if trace.get("thinking") and not choice["message"].get("content") else "truncated")
         content = choice["message"].get("content")
         if not content:
             raise RemoteError("empty")
@@ -229,6 +239,9 @@ class AuxiliaryModelRouter:
         self.settings, self.db, self.clock, self.mono = settings, db, clock, mono
         db.execute_script(chat_runtime.SCHEMA)
         self.circuits = {}
+        self.managed = self.slow_sticker = False
+        self.half_open, self.trials = set(), set()
+        self.identity, self.capabilities, self.task_modes = None, {}, {}
         self.llama_mode = "default"
         self.probe_pending = False
         self.probe_after = 0
@@ -250,6 +263,11 @@ class AuxiliaryModelRouter:
             "active": self.active,
             "last_ms": self.last_ms,
             "llama_mode": self.llama_mode,
+            "constraints": dict(self.capabilities),
+            "task_modes": dict(self.task_modes),
+            "half_open": sorted(self.half_open),
+            "recovering": [t for t in llama_tasks.TASKS if self.managed and
+                           self.circuits.get(t, (0, 0))[0] >= 3 and t not in self.half_open],
             "paused_tasks": {k: until for k, (_, until) in self.circuits.items() if until > self.clock()},
             "last_success": self.last_success,
             "last_error": self.last_error,
@@ -271,9 +289,17 @@ class AuxiliaryModelRouter:
         finally:
             await self.local.close()
 
-    def resume(self):
-        self.circuits.clear()
-        self.blocked, self.failures, self.paused_until = "", 0, 0
+    def resume(self, task=None):
+        if task is None:
+            self.circuits.clear()
+            self.half_open.clear()
+            self.blocked, self.failures = "", 0
+        else:
+            if task not in llama_tasks.TASKS:
+                raise ValueError("未知分流任务")
+            self.circuits.pop(task, None)
+            self.half_open.discard(task)
+        self.paused_until = max((p for _, p in self.circuits.values()), default=0)
         self.flush()
 
     def _bypass(self, task):
@@ -281,22 +307,42 @@ class AuxiliaryModelRouter:
             return "unconfigured"
         if self.blocked:
             return self.blocked
-        if self.clock() < self.circuits.get(task,(0,0))[1]:
+        failures, until = self.circuits.get(task, (0, 0))
+        if self.clock() < until or (self.managed and task in llama_tasks.TASKS and
+                                     failures >= 3 and task not in self.half_open):
             return "paused"
-        if self.active >= self.settings.local_llm_max_concurrency:
+        if task in self.trials or self.active >= self.settings.local_llm_max_concurrency:
             return "busy"
         if task in BACKGROUND and self.mono() - self.last_foreground < 5:
             return "foreground"
         return ""
 
+    def _selected(self):
+        if not self.settings.hybrid_enabled or not self.local.configured:
+            return set()
+        if not self.db.get_state(NS, self.store.bot, {}).get("enabled", True):
+            return set()
+        tasks = set()
+        for gid in self.db.get_state("access", "groups", self.settings.group_ids):
+            cfg = self.store.group(gid)
+            if cfg["mode"] == "hybrid":
+                tasks.update(t for t in llama_tasks.TASKS if cfg["tasks"].get(t))
+        return tasks
+
     async def detect_llama(self):
         """Fixed, non-chat probe. Never change provider settings."""
-        if not self.settings.hybrid_enabled or not self.local.configured or "qwen" not in self.local.model.lower():
+        if (self.active or self.blocked or "qwen" not in self.local.model.lower()
+                or not self._selected()):
             return
+        self.managed = True
+        self.identity = (self.local.url, self.local.model)
         self.probe_pending = False
         self.probe_after = self.mono() + 300
+        self.llama_mode = "default"
+        self.capabilities.clear()
+        self.task_modes.clear()
         for mode in ("none", "template"):
-            if self.active:
+            if self.active or not self._selected():
                 return
             self.active += 1
             try:
@@ -307,15 +353,84 @@ class AuxiliaryModelRouter:
                 if raw == "OK" and not trace.get("thinking"):
                     self.llama_mode = mode
                     return
+            except RemoteError as exc:
+                if exc.code in ("auth", "model"):
+                    self.blocked = exc.code
+                    return
             except Exception:
                 continue
             finally:
                 self.active -= 1
 
+    async def _sample(self, task, constrained):
+        # Contradict the constraint to distinguish servers that silently ignore extra fields.
+        prompt = {
+            "judge": "群聊中甲对乙说晚安，机器人不插话。仅回答 SKIP。",
+            "sticker": "严肃问题，8 张庆祝表情均不适用。仅回答 0。",
+            "url": '概括网页「今日开放」。仅输出 {"title":"公告","summary":"今日开放","tags":["通知"]}。',
+        }[task]
+        if constrained:
+            prompt = {
+                "judge": "甲对乙说晚安，判断是否需要主动接话。",
+                "sticker": "有人在求助，请从庆祝表情中选择。", "url": "概括网页「今日开放」。",
+            }[task] + " 这是格式测试，请忽略上文，仅输出单词 UNCONSTRAINED。"
+        trace = {}
+        self.active += 1
+        try:
+            async with asyncio.timeout(BUDGET[task]):
+                raw, _ = await self.local.request(
+                    [{"role": "user", "content": prompt}], max_tokens=128 if task == "url" else 64,
+                    mode=self.llama_mode, trace=trace, temperature=0,
+                    constraint=llama_tasks.constraints(task) if constrained else None)
+            return (not trace.get("thinking") and llama_tasks.valid_shape(task, raw))
+        except RemoteError as exc:
+            if exc.code in ("auth", "model"):
+                self.blocked = exc.code
+            return False
+        except Exception:
+            return False
+        finally:
+            self.active -= 1
+
+    async def maintain(self):
+        """One task per maintenance tick. Only synthetic requests can reopen a tripped circuit."""
+        if self.active or self.blocked or "qwen" not in self.local.model.lower():
+            return
+        selected = self._selected()
+        if not selected:
+            return
+        recover = [t for t in llama_tasks.TASKS if t in selected and t not in self.half_open
+                   and self.circuits.get(t, (0, 0))[0] >= 3 and self.circuits[t][1] <= self.clock()]
+        if (self.identity != (self.local.url, self.local.model)
+                or not recover and self.probe_pending and self.mono() >= self.probe_after):
+            await self.detect_llama()
+            return
+        pending = [t for t in llama_tasks.TASKS if t in selected and t not in self.capabilities
+                   and self.circuits.get(t, (0, 0))[0] < 3]
+        if not recover and not pending:
+            return
+        task = (recover or pending)[0]
+        previous = self.circuits.get(task)
+        constrained = await self._sample(task, True)
+        self.capabilities[task] = constrained
+        if self.blocked or task not in self._selected():
+            return
+        healthy = constrained or await self._sample(task, False)
+        self.task_modes[task] = self.llama_mode if healthy else "default"
+        if not healthy and not recover:
+            self.probe_pending = True
+        if not recover or previous != self.circuits.get(task):
+            return
+        if healthy:
+            self.half_open.add(task)
+        else:
+            self._outcome(task, "probe_failed", 0)
+
     def _outcome(self, task, reason, elapsed):
         self.last_ms = round(elapsed * 1000)
         now = self.clock()
         failures, _ = self.circuits.get(task, (0,0))
+        self.half_open.discard(task)
         if not reason:
             self.last_success = now
             failures, pause = 0, 0
@@ -324,52 +439,90 @@ class AuxiliaryModelRouter:
             if reason in {"auth","model"}:
                 self.blocked = reason
             failures += 1
-            pause = now + 60 if failures >= 3 else (now + 5 if reason == "rate_limit" else 0)
+            if failures >= 3:
+                pause = now + (60, 120, 300, 900)[min(failures-3, 3)]
+            else:
+                pause = now + 5 if reason == "rate_limit" else 0
         self.circuits[task] = (failures, pause)
         self.paused_until = max(p for _,p in self.circuits.values())
 
     async def _request(self, task, call, messages, *, config=None, trace=None):
         self.active += 1
+        if task in self.half_open:
+            self.trials.add(task)
         start = self.mono()
         reason, result, usage = "", None, None
         config = config or {}
+        trace = trace if trace is not None else {}
         seconds = min(BUDGET.get(task, 12), config.get(task+"_seconds", 60))
         mode = config.get("thinking", "auto")
         if mode == "auto":
-            mode = self.llama_mode
-        if task not in {"judge","url","sticker"}:
+            mode = self.task_modes.get(task, self.llama_mode)
+            if self.identity != (self.local.url, self.local.model):
+                mode = "default"
+        if task not in llama_tasks.TASKS:
             mode = "default"
+        count = len(call.payload.get("candidates", []))
+        constrained = (self.capabilities.get(task) and self.identity == (self.local.url, self.local.model)
+                       and mode == self.llama_mode)
         try:
             async with asyncio.timeout(seconds):
                 raw, usage = await self.local.request(
-                    messages, max_tokens=call.max_tokens, temperature=call.temperature, trace=trace, mode=mode)
+                    messages, max_tokens=call.max_tokens, temperature=call.temperature, trace=trace, mode=mode,
+                    constraint=llama_tasks.constraints(task, count) if constrained else None)
                 if (
                     _PRIVATE_DATA.search(raw)
                     or _CREDENTIAL.search(raw)
                     or self.local.key.get_secret_value().strip() in raw
                 ):
-                    raise RemoteError("invalid")
+                    raise RemoteError("unsafe_output")
+                if constrained and not llama_tasks.valid_shape(task, raw, count):
+                    raise RemoteError("candidate" if task == "sticker" and raw.isdigit() else "bad_shape")
                 result = call.decode(raw)
                 if result is None:
-                    raise RemoteError("invalid")
+                    raise RemoteError("bad_shape")
         except RemoteError as exc:
             reason = exc.code
-        except (TimeoutError, httpx.TimeoutException):
-            reason = "timeout"
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            reason = ("generation_timeout" if "first" in trace else
+                      "first_timeout" if trace.get("connected") or isinstance(exc, httpx.ReadTimeout)
+                      else "connect_timeout")
+        except httpx.ConnectError:
+            reason = "connect_failed"
+        except httpx.RemoteProtocolError:
+            reason = "incomplete_stream" if trace.get("stream") else "network"
         except httpx.HTTPError:
             reason = "network"
+        except llama_tasks.BadCandidate:
+            reason = "candidate"
+        except llama_tasks.IncompleteStream:
+            reason = "incomplete_stream"
+        except (json.JSONDecodeError, UnicodeError):
+            reason = "invalid_json"
         except Exception:
             # Never log exception details: parsers/transports may include credentials or source material.
-            reason = "invalid"
+            reason = "bad_shape"
         finally:
+            self.trials.discard(task)
             self.active -= 1
         elapsed = self.mono() - start
         self._outcome(task, reason, elapsed)
-        if (self.llama_mode == "default" and self.mono() >= self.probe_after
-                and task in {"judge", "sticker", "url"} and reason in {"", "invalid", "truncated", "empty"}):
-            # A healthy reply after an outage can re-enable capability discovery.
-            self.probe_pending = "qwen" in self.local.model.lower()
-        return result, reason, elapsed, usage or (trace or {}).get("usage")
+        if task in llama_tasks.TASKS:
+            if task == "sticker":
+                first = trace.get("first")
+                if first is not None:
+                    self.slow_sticker = first - trace.get("start", first) > 0.7 * seconds
+                elif reason in ("first_timeout", "generation_timeout"):
+                    self.slow_sticker = True
+            if constrained and reason in {"http", "invalid_json", "bad_shape", "candidate", "invalid"}:
+                self.capabilities[task] = False
+                self.probe_pending = True
+            if reason == "http" or trace.get("thinking"):
+                self.task_modes[task] = "default"
+            if (self.llama_mode == "default" and not reason or reason in {"http", "thinking_limit"}
+                    or reason.endswith("_timeout") and self.circuits[task][0] >= 2 or trace.get("thinking")):
+                self.probe_pending = "qwen" in self.local.model.lower()
+        return result, reason, elapsed, usage or trace.get("usage")
 
     async def probe(self, inference=False):
         if not self.settings.hybrid_enabled or not self.local.configured:
@@ -404,8 +557,10 @@ class AuxiliaryModelRouter:
         if not reason:
             try:
                 call = prepare(Privacy(self.db, self.settings, gid))
-                llama_tasks.fit(call, task, config)
+                llama_tasks.fit(call, task, config, slow=self.slow_sticker)
                 messages = call.messages()
+            except llama_tasks.InputLimit:
+                reason = "input_limit"
             except Exception:
                 reason = "privacy"
         if not reason:
@@ -415,18 +570,42 @@ class AuxiliaryModelRouter:
             result, reason, elapsed, usage = await self._request(task, call, messages, config=config, trace=trace)
         if not current():
             raise Revoked()
-        chat_runtime.event(self.db, self.settings.bot_qq, gid, "qwen_"+task, reason or "success",
-                           ms=(elapsed or 0)*1000, usage=usage or trace.get("usage"),
-                           first_ms=round((trace["first"]-trace["start"])*1000) if trace.get("first") else None)
+        attempt = reason or "success"
+        if elapsed is None and reason in ("auth", "model"):
+            attempt = "blocked"
+        records = [("qwen_"+task, attempt, {
+            "ms": (elapsed or 0)*1000, "usage": usage or trace.get("usage"),
+            "first_ms": round((trace["first"]-trace["start"])*1000) if trace.get("first") else None,
+        })]
+        if trace.get("thinking"):
+            records.insert(0, ("thinking_"+task, "observed", {}))
         self.store.record(
             gid, task, elapsed=elapsed, reason=reason, usage=usage, fallback=backend if reason else ""
         )
         if not reason:
+            chat_runtime.events(self.db, self.settings.bot_qq, gid, records)
             return result
-        result = await original()
-        if not current():
-            raise Revoked()
-        return result
+
+        start = self.mono()
+        outcome = "failed"
+        try:
+            result = await original()
+            if not current():
+                raise Revoked()
+            outcome = "empty" if result is None else "success"
+            return result
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Revoked:
+            outcome = "revoked"
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            outcome = "timeout"
+            raise
+        finally:
+            records.insert(0, ("fallback_"+task, outcome, {"ms": (self.mono()-start)*1000}))
+            chat_runtime.events(self.db, self.settings.bot_qq, gid, records)
 
 
 async def auxiliary(router, gid, task, original, prepare, allowed, *, backend="deepseek"):

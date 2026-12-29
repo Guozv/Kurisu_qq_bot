@@ -342,12 +342,12 @@ def _local_judge(privacy, req, group_context, level):
     privacy.add(req.user_id, req.nickname)
     for row in rows:
         privacy.add(row.get("speaker_id"), row.get("speaker_name"))
-    rows = relevant_rows(rows, req)
+    scores = []
+    rows = relevant_rows([r for r in rows if req.message_id is None or
+                          str(r.get("message_id")) != str(req.message_id)], req, scores=scores)
     people = {req.user_id: "当前成员", req.bot_id: "机器人"}
     recent = []
     for row in rows:
-        if req.message_id is not None and str(row.get("message_id")) == str(req.message_id):
-            continue
         who = people.setdefault(row.get("speaker_id"), f"成员{len(people)}")
         recent.append(who + "：" + privacy.text(row.get("text") or "", 160))
     payload = {"recent": recent[-20:], "latest": privacy.required(req.text, 400)}
@@ -359,7 +359,7 @@ def _local_judge(privacy, req, group_context, level):
             raise ValueError("invalid decision")
         return raw.upper() == "REPLY"
 
-    return LocalCall(system, payload, 64, decide)
+    return LocalCall(system, payload, 64, decide, recent_scores=tuple(scores))
 
 
 async def should_auto_reply(

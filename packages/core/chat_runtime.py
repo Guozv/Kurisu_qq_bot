@@ -39,13 +39,18 @@ def record(conn, bot, gid, kind, outcome, *, ms=0, first_ms=None, usage=None, n=
 
 
 def event(db, bot, gid, kind, outcome, **fields):
+    events(db, bot, gid, [(kind, outcome, fields)])
+
+
+def events(db, bot, gid, entries):
     try:
         with db.transaction() as conn:
             if gid:
                 row = conn.execute("SELECT value FROM state WHERE namespace='access' AND key='groups'").fetchone()
                 if row and gid not in json.loads(row[0]):
                     return
-            record(conn, bot, gid, kind, outcome, **fields)
+            for kind, outcome, fields in entries:
+                record(conn, bot, gid, kind, outcome, **fields)
     except Exception:
         # Telemetry must never cause retries or interfere with user delivery.
         return

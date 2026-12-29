@@ -82,8 +82,7 @@ def main():
                 await asyncio.sleep(15)
                 try:
                     router.hybrid.flush()
-                    if router.hybrid.probe_pending and not router.hybrid.active:
-                        await router.hybrid.detect_llama()
+                    await router.hybrid.maintain()
                 except Exception as exc:
                     logger.warning("Hybrid stats flush error: {}", type(exc).__name__)
                 try:

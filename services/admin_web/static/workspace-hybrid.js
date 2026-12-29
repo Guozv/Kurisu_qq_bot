@@ -2,7 +2,10 @@
 window.KurisuHybrid = (() => {
   const U = window.KurisuUI;
   const reasons = {
-    network:'网络异常', timeout:'超时', rate_limit:'接口繁忙', busy:'并发已满',
+    connect_failed:'连接失败', connect_timeout:'连接超时', first_timeout:'首段正文超时', generation_timeout:'正文生成超时',
+    incomplete_stream:'流式响应提前结束', thinking_limit:'思考耗尽额度', bad_shape:'输出格式错误',
+    candidate:'候选编号越界', unsafe_output:'输出含隐私信息', probe_failed:'合成测试未通过',
+    input_limit:'输入超限', invalid_json:'解码失败', network:'网络异常', timeout:'超时', rate_limit:'接口繁忙', busy:'并发已满',
     server:'上游服务异常', invalid:'结果校验失败', auth:'密钥或权限异常', model:'未找到模型',
     unconfigured:'服务未配置', http:'接口错误', paused:'暂时停用', privacy:'脱敏未通过',
     foreground:'为前台请求留出资源', truncated:'回答被截断', empty:'没有返回正文',
@@ -113,6 +116,21 @@ window.KurisuHybrid = (() => {
         controls.append(U.button('全部停用', () => U.job('ui.hybrid.enabled',{enabled:false},{label:'全部停用'}),
           {danger:true,disabled:!data.enabled}));
         card.append(controls);
+        for (const task of ['judge','sticker','url']) {
+          const label = data.labels[task];
+          const until = info.paused_tasks?.[task];
+          const recovering = info.recovering?.includes(task);
+          const trial = info.half_open?.includes(task);
+          const state = until > now ? '暂停至 '+U.stamp(until) :
+            recovering ? '等待合成测试' : trial ? '等待单次试运行' : '正常';
+          const support = info.constraints?.[task];
+          const output = support == null ? '待检测' : support ? '已验证输出约束' : '本地校验';
+          note(card, label+' · '+state+' · '+output);
+          if (until > now || recovering || trial) {
+            card.append(U.button('恢复'+label, () => U.job('ui.hybrid.resume',{kind:task},
+              {label:'恢复'+label}), {disabled:!!info.blocked || !configured}));
+          }
+        }
         note(card,'测试连接仅检查模型列表。测试推理只发送固定测试文字，即使分流开关关闭也可手动测试。恢复分流仅清除暂停状态。');
       }
     }

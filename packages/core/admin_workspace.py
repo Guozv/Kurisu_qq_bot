@@ -40,7 +40,7 @@ OPERATIONS = {
     "ui.group.hybrid": ({"group", "changes"}, set(), False),
     "ui.hybrid.enabled": ({"enabled"}, set(), False),
     "ui.hybrid.check": ({"kind"}, set(), False),
-    "ui.hybrid.resume": (set(), set(), False),
+    "ui.hybrid.resume": (set(), {"kind"}, False),
     "ui.group.backend": ({"group", "backend"}, set(), False),
     "ui.group.autoreply": ({"group", "changes"}, set(), False),
     "ui.group.url_auto_summary": ({"group", "changes"}, set(), False),
@@ -100,6 +100,8 @@ def validate_operation(action, params, confirmed=False):
         except ValueError as exc:
             raise ProfileError(str(exc)) from None
         danger = params["changes"].get("mode") == "hybrid"
+    if action == "ui.hybrid.resume" and "kind" in params and params["kind"] not in ("judge", "sticker", "url"):
+        raise ProfileError("请选择要恢复的分流任务。")
     if action == "ui.hybrid.check" and params["kind"] not in ("models", "inference"):
         raise ProfileError("请选择连接测试或推理测试。")
     if danger and confirmed is not True:
@@ -816,7 +818,7 @@ async def execute(app, action, params, operation_id):
         return {"message": "已启用分流，只有选用混合模式的群会生效。" if params["enabled"]
                 else "已停用全部分流，各群设置保留。", "data": {}}
     if action == "ui.hybrid.resume":
-        app.hybrid.resume()
+        app.hybrid.resume(params.get("kind"))
         return {"message": "已清除暂停状态，原有开关保持不变。", "data": {}}
     if action == "ui.hybrid.check":
         if params["kind"] not in ("models", "inference"):

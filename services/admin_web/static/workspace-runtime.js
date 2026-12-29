@@ -7,6 +7,9 @@ window.KurisuRuntime = (() => {
     quiet_memory:'提取低频群的长期记忆',
   };
   const reasons = {
+    connect_failed:'连接失败', connect_timeout:'连接超时', first_timeout:'首段正文超时', generation_timeout:'正文生成超时',
+    incomplete_stream:'流式响应提前结束', thinking_limit:'思考耗尽额度', bad_shape:'输出格式错误',
+    candidate:'候选编号越界', unsafe_output:'输出含隐私信息', probe_failed:'合成测试未通过',
     timeout:'超时', network:'网络异常', rate_limit:'接口限流', server:'服务端异常', busy:'并发已满',
     auth:'授权失败', model:'找不到模型', unconfigured:'服务未配置', http:'接口错误', paused:'暂时停用',
     privacy:'脱敏或预算校验失败', foreground:'为前台任务让出资源', truncated:'输出截断', length:'输出达到上限',
@@ -37,10 +40,22 @@ window.KurisuRuntime = (() => {
   function summary(node, stats, type) {
     node.append(metrics([
       [type === 'compression' ? '批次' : '任务',stats.events],
-      ['成功 / 成功率',stats.success+' / '+percent(stats.success_rate)], ['耗时 P50 / P95',timing(stats.latency)],
+      [stats.attempts == null ? '成功 / 成功率' : '分流成功 / 全部任务占比',stats.success+' / '+percent(stats.success_rate)], ['耗时 P50 / P95',timing(stats.latency)],
       ['首包 P50 / P95',timing(stats.first)], ['输入 / 输出 Token',usage(stats)],
       ['截断 / 截断率',stats.truncated+' / '+percent(stats.truncation_rate)],['超时',stats.timeouts],['回退',stats.fallbacks],
     ]));
+    if (stats.attempts != null) {
+      node.append(metrics([
+        ['实际请求 / 成功率',stats.attempts+' / '+percent(stats.accepted_rate)],
+        ['请求超时率',percent(stats.timeout_rate)],
+        ['格式错误 / 占比',stats.format_errors+' / '+percent(stats.format_rate)],
+        ['含思考内容',stats.thinking],['回退率',percent(stats.fallback_rate)],
+        ['回退成功 / 已记录',stats.fallback_success+' / '+stats.fallback_events+' · '+percent(stats.fallback_success_rate)],
+        ['回退额外耗时 P50 / P95',timing(stats.fallback_latency)],
+      ]));
+      const errors = Object.entries(stats.fallback_reasons).map(([k,n]) => (reasons[k]||'其他原因')+' '+n);
+      if (errors.length) node.append(U.node('p','回退异常 · '+errors.join(' / '),'muted'));
+    }
     if (stats.events) {
       node.append(U.node('p','耗时样本 '+stats.latency.samples+' · 首包样本 '+stats.first.samples+
         ' · 用量样本 '+stats.usage,'muted'));

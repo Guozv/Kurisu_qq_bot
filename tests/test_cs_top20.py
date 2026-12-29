@@ -175,7 +175,7 @@ def _make_env(tmp_path, *, clock_now, rss_items=(), archive_html=b"", article_ht
     return SimpleNamespace(settings=settings, db=db, router=router, state=state, gpt=gpt_stub, dispatcher=dispatcher, sent=sent)
 
 
-async def test_top20_tick_anti_spam_freshness_delivery_and_fallback(tmp_path):
+async def test_top20_tick_anti_spam_freshness_delivery_and_fallback(tmp_path, monkeypatch):
     base_now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc).timestamp()
     stale_ts = base_now - 3 * 86400  # older than 24h freshness window & before sub
     fresh_ts = base_now - 60
@@ -204,6 +204,10 @@ async def test_top20_tick_anti_spam_freshness_delivery_and_fallback(tmp_path):
     assert "https://www.hltv.org/news/47020/top-20-players-of-2026-zywoo-1" in rows[0]["body"]
     env.gpt.complete.assert_awaited_once()
 
+    # Use the same simulated release clock for both the feed and its six-hour delivery window.
+    import time
+    from packages.core import notifications
+    monkeypatch.setattr(notifications, "time", SimpleNamespace(time=env.router.cs.top20.clock, monotonic=time.monotonic))
     # Dispatcher verifies through CsResults.delivery_allowed and sends to group 101.
     assert await env.dispatcher.tick() == "ok"
     assert len(env.sent) == 1

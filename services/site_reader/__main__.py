@@ -14,7 +14,8 @@ from playwright.async_api import async_playwright, TimeoutError as BrowserTimeou
 
 from packages.core.site_reader import KEY, TARGETS
 from . import qr
-from .hub import APP, Rejected, address, browser, inspect_page, replay
+from .callback import ReturnToHub
+from .hub import Rejected, address, browser, inspect_page, replay
 
 
 class Vault:
@@ -68,6 +69,7 @@ class Service:
         self.portal = None
         self.finished = set()
         self.instance = None
+        self.callback = ReturnToHub()
 
     async def close(self):
         login = self.login
@@ -110,7 +112,11 @@ class Service:
                     raise
                 async with asyncio.timeout(remaining):
                     await qr.open_page(self.page)
-            return await qr.status(self.page)
+            result = await qr.status(self.page)
+            self.callback = ReturnToHub()
+            if self.ctx is not None:
+                self.callback.observe(self.page)
+            return result
         except BaseException:
             await self.close()
             raise
@@ -208,6 +214,13 @@ class Service:
         return {"count": len(before), "renew": same["account"] if same else ""}
 
     async def handle(self, d, admin):
+        if admin and d == {"action": "diagnosis"}:
+            return {
+                "stage": self.callback.stage,
+                "failure": self.callback.failed,
+                "recovery": self.callback.recovered,
+                "open": self.login is not None,
+            }
         scope = d["scope"]
         if not admin:
             if not self.token or not hmac.compare_digest(d.get("token", ""), self.token):
@@ -242,14 +255,7 @@ class Service:
             await self.close()
             raise Rejected("closed")
         if act == "poll":
-            # Authentication can navigate between URL and DOM reads. Treat
-            # that single transient as awaiting confirmation, not QR expiry.
-            try:
-                state = await qr.status(self.page)
-            except Exception:
-                if not self.page.is_closed() and address(self.page.url).netloc in APP:
-                    return {"phase": "confirm"}
-                raise
+            state = await self.callback.poll(self.page)
             if state["phase"] == "verified" and self.portal is None:
                 qr.eligible_url(self.page.url)
                 self.portal = self.page.url

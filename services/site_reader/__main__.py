@@ -13,8 +13,9 @@ from cryptography.fernet import Fernet
 from playwright.async_api import async_playwright, TimeoutError as BrowserTimeout
 
 from packages.core.site_reader import KEY, TARGETS
-from . import qr
+from . import academic, qr
 from .callback import ReturnToHub
+from .portal import Shape
 from .hub import Rejected, address, browser, inspect_page, replay
 
 
@@ -69,6 +70,7 @@ class Service:
         self.portal = None
         self.finished = set()
         self.instance = None
+        self.shape = Shape()
         self.callback = ReturnToHub()
 
     async def close(self):
@@ -114,8 +116,10 @@ class Service:
                     await qr.open_page(self.page)
             result = await qr.status(self.page)
             self.callback = ReturnToHub()
+            self.shape = Shape()
             if self.ctx is not None:
                 self.callback.observe(self.page)
+                self.shape.observe(self.page)
             return result
         except BaseException:
             await self.close()
@@ -136,8 +140,20 @@ class Service:
             if self.page.url != self.portal:
                 raise Rejected("changed")
             qr.eligible_url(self.page.url)
+            self.shape.targets[target] = "menu"
+            await self.shape.portal(self.page)
             student = await qr.subject(self.page)
-            page = await qr.destination(self.ctx, self.page, target)
+            try:
+                page = await qr.destination(self.ctx, self.page, target)
+            except Rejected as exc:
+                if (
+                    target == "notice"
+                    and exc.args == ("page",)
+                    and self.shape.info.get("matches")
+                    and not self.shape.info["matches"].get("notice")
+                ):
+                    raise Rejected("no_notice") from None
+                raise
             if not student and self.page.url == self.portal:
                 student = await qr.subject(self.page)
             return await self.save(page, d, student)
@@ -149,11 +165,13 @@ class Service:
 
     async def save(self, page, d, student):
         target, scope = d["target"], d["scope"]
+        self.shape.targets[target] = "address"
         url = page.url
         base = url.split("#", 1)[0]
         host = qr.eligible_url(url)
         if base not in self.observed:
             raise Rejected("page")
+        self.shape.targets[target] = "session"
         cookies = [
             item
             for item in (await self.ctx.cookies([url]))
@@ -162,7 +180,10 @@ class Service:
         ]
         if not cookies:
             raise Rejected("page")
-        await page.wait_for_selector("table tr", timeout=5500)
+        self.shape.targets[target] = "table"
+        await academic.load(page, target)
+        if not academic.view(page.url, "exam"):
+            await page.wait_for_selector("table tr", timeout=5500)
         subject = await qr.subject(page)
         if student and subject and subject != student:
             raise Rejected("changed")
@@ -199,9 +220,13 @@ class Service:
             allowed=sorted(u for u in self.observed if address(u).netloc == host),
         )
         try:
+            self.shape.targets[target] = "fields"
             before = await inspect_page(page, target, bytes.fromhex(record["salt"]), False)
             if page.url != url or await qr.filters(page) != selected:
                 raise Rejected("changed")
+            # Async data reads may only have completed while inspecting the live table.
+            record["allowed"] = sorted(u for u in self.observed if address(u).netloc == host)
+            self.shape.targets[target] = "replay"
             after = await replay(self.pw, record)
             if before != after:
                 raise Rejected("changed")
@@ -210,10 +235,13 @@ class Service:
         if time.monotonic() >= self.until:
             raise Rejected("closed")
         self.vault.save(record)
+        self.shape.targets[target] = "ok"
         self.finished.add(target)
         return {"count": len(before), "renew": same["account"] if same else ""}
 
     async def handle(self, d, admin):
+        if admin and d == {"action": "layout"}:
+            return self.shape.report()
         if admin and d == {"action": "diagnosis"}:
             return {
                 "stage": self.callback.stage,

@@ -16,9 +16,10 @@ from packages.core.link_intent import _PRIVATE_DATA
 from packages.core.link_reader import LinkReader
 from packages.core.memory_privacy import redact_privacy
 from packages.core.site_reader import TARGETS
+from . import academic
 
 HOME = "https://hubs.hust.edu.cn/"
-APP = {"hub.hust.edu.cn", "hubs.hust.edu.cn"}
+APP = {"hub.hust.edu.cn", "hubs.hust.edu.cn", academic.EXAM_HOST}
 SSO = {"pass.hust.edu.cn"}
 HOSTS = APP | SSO
 STATIC = {"stylesheet", "script", "image", "font"}
@@ -46,11 +47,24 @@ LABELS = {
     ),
     "timetable": (
         ["课程名称", "课程名"],
-        ["周次", "上课时间", "上课地点", "星期", "节次", "教学周", "上课周次", "时间", "地点", "教室"],
+        [
+            "周次",
+            "日期",
+            "起始时间",
+            "上课时间",
+            "上课地点",
+            "星期",
+            "节次",
+            "教学周",
+            "上课周次",
+            "时间",
+            "地点",
+            "教室",
+        ],
     ),
     "exam": (
         ["课程名称", "课程名", "考试科目"],
-        ["考试时间", "考试日期", "考试地点", "考试教室", "考场", "考试场次", "考试校区"],
+        ["考试时间", "考试日期", "考试教室", "考试地点", "考试教室", "考场", "考试场次", "考试校区"],
     ),
 }
 IDENTITY = {"学年", "学年学期", "学期"}
@@ -91,6 +105,12 @@ def admitted(request, manual):
         )
     if request.method != "GET":
         return False
+    if u.netloc == academic.EXAM_HOST:
+        if BLOCK.search(unquote(request.url)):
+            return False
+        if request.resource_type in STATIC:
+            return bool(re.search(r"\.(png|svg|gif|webp|jpe?g|css|js|mjs|woff2?|ttf|ico)$", path, re.I))
+        return request.resource_type == "document" and academic.view(request.url, "exam")
     if request.resource_type in STATIC:
         return bool(
             manual
@@ -241,8 +261,14 @@ def table_data(target, tables, salt, local=False, *, proof=None):
 async def inspect_page(page, target, salt, local):
     if address(page.url).netloc not in APP or LOGIN.search(urlsplit(page.url).path):
         raise Rejected("expired")
+    if target == "exam" and academic.view(page.url, target):
+        return table_data(target, [await academic.exam_rows(page)], salt, local)
     try:
-        await page.wait_for_selector("table tr", timeout=5500)
+        # Element UI can mount its header well before the first data row.
+        await page.wait_for_selector(
+            "table:not(.el-table table) tr, .el-table__body-wrapper tbody tr, table.el-table__body tbody tr",
+            timeout=5500,
+        )
     except Exception:
         if await page.locator("input[type=password]").count() or LOGIN.search(
             (await page.locator("body").inner_text(timeout=1200))[:300]
@@ -253,8 +279,48 @@ async def inspect_page(page, target, salt, local):
     # term loaded during a separate await cannot be bound to the old rows.
     tables, proof = await page.locator("table:visible").evaluate_all(
         r"""(tables,scheduled)=>{
-        const rows=tables.slice(0,20).map(t=>Array.from(t.rows).slice(0,502).map(row=>
-            Array.from(row.cells).slice(0,32).map(c=>c.innerText.slice(0,251))));
+        const rows=[], groups=new Map();
+        const fixed='.el-table__fixed,.el-table__fixed-right,.el-table__fixed-header-wrapper,.el-table__fixed-body-wrapper';
+        const visible=n=>n.getClientRects().length && getComputedStyle(n).visibility==='visible'
+            && !n.closest('[aria-hidden=true],[hidden],.is-hidden');
+        const cellText=c=>c.innerText.slice(0,251);
+        for(const table of tables.slice(0,20)){
+            if(table.closest(fixed))continue;
+            const root=table.closest('.el-table');
+            if(!root){
+                rows.push(Array.from(table.rows).slice(0,502).map(row=>
+                    Array.from(row.cells).slice(0,32).map(cellText)));
+                continue;
+            }
+            if(!groups.has(root))groups.set(root,{heads:[],bodies:[]});
+            const group=groups.get(root);
+            if(table.matches('.el-table__header') || table.closest('.el-table__header-wrapper'))group.heads.push(table);
+            if(table.matches('.el-table__body') || table.closest('.el-table__body-wrapper'))group.bodies.push(table);
+        }
+        // Do not infer a column by matching widths across unrelated tables.
+        // Fixed columns are independent clones and a gutter is only scrollbar padding.
+        if(groups.size && tables.length>20)return [[],{}];
+        for(const {heads,bodies} of groups.values()){
+            if(heads.length!==1 || bodies.length!==1 || heads[0]===bodies[0])return [[],{}];
+            const head=heads[0],body=bodies[0];
+            if(head.rows.length!==1 || body.rows.length>500 || !body.rows.length)return [[],{}];
+            const header=Array.from(head.rows[0].cells);
+            if(header.at(-1)?.classList.contains('gutter') && !header.at(-1).textContent.trim())header.pop();
+            const simple=c=>c.colSpan===1 && c.rowSpan===1 && !c.querySelector('table');
+            if(!header.length || header.length>32 || !header.every(c=>c.tagName==='TH' && simple(c)))return [[],{}];
+            const mask=header.map(visible);
+            const names=header.filter((c,i)=>mask[i]).map(cellText);
+            const labels=names.map(s=>s.replace(/\s+/g,'')).filter(Boolean);
+            if(labels.length!==new Set(labels).size)return [[],{}];
+            const table=[names];
+            for(const row of body.rows){
+                const cells=Array.from(row.cells);
+                if(!visible(row) || cells.length!==header.length || !cells.every((c,i)=>
+                    c.tagName==='TD' && simple(c) && visible(c)===mask[i]))return [[],{}];
+                table.push(cells.filter((c,i)=>mask[i]).map(cellText));
+            }
+            rows.push(table);
+        }
         if(!scheduled)return [rows,{}];
         const text=document.body.innerText;
         const totals=Array.from(text.matchAll(/(?:共|总计|合计)\s*(\d+)\s*(?:条|项|门|条记录)/g),m=>Number(m[1]));
@@ -268,6 +334,8 @@ async def inspect_page(page, target, salt, local):
     }""",
         target in SCHEDULE,
     )
+    if target == "credit" and academic.view(page.url, target):
+        tables = academic.project_credit(tables)
     return table_data(target, tables, salt, local, proof=proof)
 
 
@@ -476,6 +544,7 @@ async def replay(pw, saved, *, local=False):
     async with browser(pw, saved=saved) as (_, page, used, issues):
         try:
             await page.goto(saved["url"], wait_until="domcontentloaded", timeout=12000)
+            await academic.load(page, saved["target"])
             rows = await inspect_page(page, saved["target"], bytes.fromhex(saved["salt"]), local)
         except Exception:
             if "expired" in issues:

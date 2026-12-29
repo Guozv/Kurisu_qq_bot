@@ -7,6 +7,7 @@ import base64
 import re
 from urllib.parse import parse_qs, unquote
 
+from . import academic
 from .hub import APP, BLOCK, HOME, LOGIN, SSO, Rejected, address
 
 # Labels only. Never execute JavaScript, URLs or selectors supplied by a caller.
@@ -130,6 +131,44 @@ async def destination(ctx, page, target):
     the replay must still independently retrieve the selected table from its URL.
     """
     eligible_url(page.url)
+    # The home page repeats favorites above the official service cards.
+    # Use an exact service-card label and its independently known destination.
+    if target in academic.TILES and page.url == HOME:
+        tiles = page.locator("a.app-name.type-1:visible").filter(
+            has_text=re.compile(r"^\s*" + re.escape(academic.TILES[target]) + r"\s*$")
+        )
+        if not await tiles.count() and not await page.locator("a,button").count():
+            try:
+                await tiles.first.wait_for(timeout=3500)
+            except Exception:
+                pass
+        if await tiles.count() > 1:
+            raise Rejected("page")
+        if await tiles.count() == 1:
+            entry = tiles.first
+            if await entry.evaluate("n=>!!n.closest('form,table') || n.hasAttribute('download')"):
+                raise Rejected("blocked")
+            if target != "exam":
+                dest = await ctx.new_page()
+                response = await dest.goto(
+                    HOME.rstrip("/") + academic.VIEWS[target], wait_until="domcontentloaded", timeout=10000
+                )
+                if not response or not response.ok or not academic.view(dest.url, target):
+                    raise Rejected("page")
+                return dest
+            opened = set(ctx.pages)
+            await entry.click(timeout=4000)
+            for _ in range(45):
+                extras = list(set(ctx.pages) - opened)
+                if len(extras) > 1:
+                    raise Rejected("page")
+                dest = extras[0] if extras else page
+                if academic.view(dest.url, "exam"):
+                    await dest.wait_for_load_state("domcontentloaded", timeout=6000)
+                    if academic.view(dest.url, target):
+                        return dest
+                await asyncio.sleep(0.15)
+            raise Rejected("page")
     selector = "a,[role=menuitem],.el-menu-item,button"
     pattern = re.compile(r"^\s*(?:" + "|".join(re.escape(x) for x in LINKS[target]) + r")\s*$")
     options = page.locator(selector).filter(has_text=pattern)

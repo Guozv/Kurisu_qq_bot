@@ -182,7 +182,9 @@ class Service:
             raise Rejected("page")
         self.shape.targets[target] = "table"
         await academic.load(page, target)
-        if not academic.view(page.url, "exam"):
+        if academic.view(page.url, "timetable"):
+            await page.locator(".el-table__body-wrapper tbody tr:visible").first.wait_for(timeout=6500)
+        elif not academic.view(page.url, "exam"):
             await page.wait_for_selector("table tr", timeout=5500)
         subject = await qr.subject(page)
         if student and subject and subject != student:
@@ -228,6 +230,7 @@ class Service:
             record["allowed"] = sorted(u for u in self.observed if address(u).netloc == host)
             self.shape.targets[target] = "replay"
             after = await replay(self.pw, record)
+            self.shape.targets[target] = "compare"
             if before != after:
                 raise Rejected("changed")
         except Exception:

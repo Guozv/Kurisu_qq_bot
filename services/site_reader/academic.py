@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from urllib.parse import parse_qsl
 from urllib.parse import urlsplit
 
 GRADE = "/academicServices/personalAchievement/index"
@@ -26,6 +29,42 @@ def view(url, target):
     )
 
 
+def daily(url):
+    u = urlsplit(url)
+    if u.scheme != "https" or u.netloc != PORTAL or u.fragment:
+        return None
+    key = {"/schedule/selectZzc": "dateTime", "/schedule/getStudentScheduleByDate": "DATE"}.get(u.path)
+    pairs = parse_qsl(u.query, keep_blank_values=True)
+    if not key or len(pairs) != 1 or pairs[0][0] != key:
+        return None
+    value = pairs[0][1]
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d", value):
+        return None
+    return u.path, value
+
+
+def permitted(saved, url):
+    if url in saved["allowed"]:
+        return True
+    # Only a bound daily timetable may roll its observed DATE to today's Beijing date.
+    if saved["target"] != "timetable" or not view(saved["url"], "timetable"):
+        return False
+    candidate = daily(url)
+    if not candidate or candidate[1] != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat():
+        return False
+    return any((day := daily(old)) and day[0] == candidate[0] for old in saved["allowed"])
+
+
+def incidental(url, method):
+    # These are never needed to read a table. They are never sent in a replay.
+    u = urlsplit(url)
+    return (
+        u.scheme == "https"
+        and u.netloc == PORTAL
+        and (u.path, method) in {("/student/grxx/showPhoto", "GET"), ("/news/saveFavorites", "POST")}
+    )
+
+
 async def load(page, target):
     if target not in ("grade", "credit") or not view(page.url, target):
         return
@@ -37,8 +76,19 @@ async def load(page, target):
     button = page.locator("button.el-button[type=button]:visible").filter(
         has_text=re.compile(r"^\s*查询成绩\s*$")
     )
-    if await button.count() == 1 and await button.evaluate("b=>!b.form && !b.closest('form') && !b.disabled"):
+    # The normal query is a type=button inside an Element UI form.
+    # Wait for the selected term before clicking, then wait for actual body rows.
+    inputs = page.locator(".el-select input:visible")
+    if await inputs.count():
+        await page.wait_for_function(
+            "()=>Array.from(document.querySelectorAll('.el-select input')).some(i=>i.getClientRects().length && i.value.trim())",
+            timeout=5000,
+        )
+    if await button.count() == 1 and await button.evaluate(
+        "b=>b.type==='button'&&!b.disabled&&!b.hasAttribute('formaction')"
+    ):
         await button.click(timeout=3000)
+    await page.locator(".el-table__body-wrapper tbody tr:visible").first.wait_for(timeout=6500)
 
 
 async def exam_rows(page):

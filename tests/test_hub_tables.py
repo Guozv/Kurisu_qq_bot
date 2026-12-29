@@ -124,3 +124,70 @@ async def test_mhub_exam_cards_and_limited_origin(table_page):
     assert [r["title"] for r in results] == ["英语", "几何"] and "U123456" not in str(results)
     assert not results[0]["complete"]
     assert academic.view(page.url, "exam")
+
+
+async def test_replay_real_layout_queries_and_no_portal_writes(monkeypatch):
+    from services.site_reader import academic
+    import httpx
+    from playwright.async_api import async_playwright
+    from unittest.mock import AsyncMock
+
+    origin = "https://hubs.hust.edu.cn"
+    view = origin + academic.GRADE
+    query = origin + "/student/gradeSelect/queryResults?XQH=demo"
+    markup = """<form onsubmit="throw Error()"><div class="el-select"><input value="学期"></div>
+    <button type=button class="el-button" onclick="lookup()">查询成绩</button></form>
+    <div class=el-table><div class=el-table__header-wrapper>
+    <table><thead><tr><th>课程名称</th><th>成绩</th><th>学分</th><th>备注</th></tr></thead></table></div>
+    <div class=el-table__body-wrapper><table><tbody id=rows></tbody></table></div></div>
+    <script>
+    fetch("/news/saveFavorites",{method:"POST"}).catch(()=>{})
+    async function lookup(){
+      const r=await fetch('/student/gradeSelect/queryResults?XQH=demo');
+      if(r.ok)document.getElementById('rows').innerHTML='<tr><td>示例课程</td><td>99</td><td>3</td><td></td></tr>'
+    }</script>"""
+    sent = []
+
+    async def send(client, request, **kwargs):
+        assert request.method == "GET"
+        sent.append(request.url.path)
+        body = markup if request.url.path == academic.GRADE else "{}"
+        return httpx.Response(
+            200, headers={"content-type": "text/html;charset=UTF-8"}, stream=httpx.ByteStream(body.encode())
+        )
+
+    monkeypatch.setattr(hub, "resolve", AsyncMock(return_value={academic.PORTAL: "192.0.2.1"}))
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    async with async_playwright() as pw:
+        for target, n in [("credit", "学分 3"), ("grade", "成绩 99")]:
+            saved = dict(
+                url=view,
+                host=academic.PORTAL,
+                target=target,
+                salt=b"test".hex(),
+                allowed=[view, query],
+                state=dict(cookies=[], origins=[]),
+            )
+            assert await hub.replay(pw, saved, local=True) == ["示例课程 · " + n]
+        assert sent == [academic.GRADE, "/student/gradeSelect/queryResults"] * 2
+
+
+def test_observed_date_rolls_to_today_only():
+    from services.site_reader import academic
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    prefix = "https://hubs.hust.edu.cn"
+    url = prefix + "/schedule/getStudentScheduleByDate?DATE="
+    saved = dict(target="timetable", url=prefix + academic.TIMETABLE, allowed=[url + "2020-12-01"])
+    today = url + datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    assert academic.permitted(saved, today)
+    for denied in (
+        url + "2020-12-02",
+        today + "&term=1",
+        today.replace("hubs.", "hub."),
+        today.replace("DATE", "XQH"),
+    ):
+        assert not academic.permitted(saved, denied)
+    assert not academic.permitted(dict(saved, target="grade"), today)
+    assert not academic.permitted(dict(saved, allowed=[]), today)

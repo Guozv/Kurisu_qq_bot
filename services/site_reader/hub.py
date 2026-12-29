@@ -105,6 +105,8 @@ def admitted(request, manual):
         )
     if request.method != "GET":
         return False
+    if u.netloc == academic.PORTAL and u.path == "/base/ui/json/shuchu.json" and not u.query:
+        return request.resource_type in {"xhr", "fetch"}
     if u.netloc == academic.EXAM_HOST:
         if BLOCK.search(unquote(request.url)):
             return False
@@ -465,6 +467,9 @@ async def launch(playwright, ips, saved, port):
                 req = route.request
                 try:
                     budget[0] -= 1
+                    if academic.incidental(req.url, req.method):
+                        await route.abort()
+                        return
                     if budget[0] < 0 or not admitted(req, manual):
                         raise Rejected("blocked")
                     u = address(req.url)
@@ -475,7 +480,7 @@ async def launch(playwright, ips, saved, port):
                         return
                     # Replay has no native network. Only previously observed GETs,
                     # with fresh public-address pinning and no cross-origin redirects.
-                    if u.netloc != saved["host"] or req.url not in saved["allowed"]:
+                    if u.netloc != saved["host"] or not academic.permitted(saved, req.url):
                         raise Rejected("blocked")
                     authorized.add(req.url)
                     headers = await req.all_headers()
@@ -500,7 +505,7 @@ async def launch(playwright, ips, saved, port):
                                 issues.add("expired")
                             raise Rejected("changed")
                         body = bytearray()
-                        async for chunk in res.aiter_raw():
+                        async for chunk in res.aiter_bytes():
                             budget[1] -= len(chunk)
                             if budget[1] < 0 or len(body) + len(chunk) > 6 * 1024 * 1024:
                                 raise Rejected("changed")

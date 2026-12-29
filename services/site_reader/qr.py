@@ -156,18 +156,14 @@ async def destination(ctx, page, target):
                 if not response or not response.ok or not academic.view(dest.url, target):
                     raise Rejected("page")
                 return dest
-            opened = set(ctx.pages)
-            await entry.click(timeout=4000)
-            for _ in range(45):
-                extras = list(set(ctx.pages) - opened)
-                if len(extras) > 1:
-                    raise Rejected("page")
-                dest = extras[0] if extras else page
-                if academic.view(dest.url, "exam"):
-                    await dest.wait_for_load_state("domcontentloaded", timeout=6000)
-                    if academic.view(dest.url, target):
-                        return dest
-                await asyncio.sleep(0.15)
+            # Do not fire the portal's "save favorite" action. Enter the
+            # read-only exam view directly in this same SSO browser context.
+            dest = await ctx.new_page()
+            res = await dest.goto(
+                "https://" + academic.EXAM_HOST + academic.EXAM, wait_until="domcontentloaded", timeout=10000
+            )
+            if res and res.ok and academic.view(dest.url, "exam"):
+                return dest
             raise Rejected("page")
     selector = "a,[role=menuitem],.el-menu-item,button"
     pattern = re.compile(r"^\s*(?:" + "|".join(re.escape(x) for x in LINKS[target]) + r")\s*$")

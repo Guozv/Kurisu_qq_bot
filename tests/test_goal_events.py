@@ -330,3 +330,22 @@ def test_late_forward_does_not_overwrite_new_schedule(scope):
         assert events.deadlines(c, goal, NOW + 100) == [date(5)]
         (event,) = events.detail(c, s, goal, NOW + 100)["events"]
         assert event["evidence"][0]["status"] == "historical"
+
+
+@pytest.mark.parametrize(
+    "older",
+    [
+        source("选课截止时间延期至1月4日17:00。", key="earlier-change"),
+        source("本轮选课取消。", key="earlier-cancellation", mail=True),
+    ],
+)
+def test_first_seen_newer_notice_survives_older_change_from_another_origin(scope, older):
+    db, service, goal = scope
+    with db.transaction() as c:
+        (first,) = events.process(c, service.settings, goal, [SAT], NOW + 60)
+        assert not events.process(c, service.settings, goal, [older], NOW + 61)
+        view = events.detail(c, service.settings, goal, NOW + 61)
+        (event,) = view["events"]
+        assert event["status"] == "verified" and event["version"] == 1 and event["due"] == date(5)
+        assert event["evidence"][0]["status"] == "historical"
+        assert [d["id"] for d in view["drafts"]] == [first["draft"]]

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import re
 import time
 from datetime import datetime, timedelta
 
-from . import goal_store, goal_tools, personal_delivery
+from . import goal_store, personal_delivery
 from .agent_metrics import ZONE
 
 SCHEMA = (
@@ -118,8 +117,8 @@ def _valid(c, s, pkg, now):
         return None
     if ref["event"] == "fault":
         return ref
-    spec = c.execute("SELECT spec FROM agent_goals WHERE id=?", (ref["goal"],)).fetchone()
-    if not spec or not all(goal_tools.allowed(c, s, source) for source in json.loads(spec[0])["sources"]):
+    goal = c.execute("SELECT * FROM agent_goals WHERE id=?", (ref["goal"],)).fetchone()
+    if not goal or ref["event"] in goal_store.blocked_events(c, s, goal_store.decode(goal)):
         return None
     if not _event(c, ref):
         return None

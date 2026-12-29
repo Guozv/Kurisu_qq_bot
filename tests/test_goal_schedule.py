@@ -45,7 +45,7 @@ async def test_adaptive_live_ddl_and_expiry(agent):
     from services.ddl_reminder import ReminderService
 
     now = [agent.store.clock()]
-    ReminderService(agent.settings,agent.db)
+    ReminderService(agent.settings, agent.db)
     g = create(agent, now)
     with agent.db.transaction() as c:
         c.execute(
@@ -90,3 +90,13 @@ async def test_no_old_lease_restored_after_pause_or_reboot(agent):
     assert service.claim()["run"] == first["run"]
     service.control(gid, 1, "cancel")
     assert not service.claim()
+
+
+def test_personal_reenable_cannot_revive_old_goal(agent):
+    now = [agent.store.clock()]
+    create(agent, now)
+    g = agent.goals.claim()
+    agent.db.set_state("features", "personal_agent", False)
+    agent.db.set_state("features", "personal_agent", True)
+    with closing(agent.db.connect()) as c:
+        assert not current(c, agent.settings, g, now[0])

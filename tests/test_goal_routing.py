@@ -26,4 +26,5 @@ async def test_private_goal_before_old_patrol_and_management(agent):
         assert g["id"] in result.text
     assert agent.goals.detail(g["id"])["state"] == "cancelled"
     assert not agent.store.claim()
+    assert "还没有后台任务" in await agent.execute(q("任务列表", mid=150))
     agent.router.chat.gpt_llm.complete_message.assert_not_awaited()

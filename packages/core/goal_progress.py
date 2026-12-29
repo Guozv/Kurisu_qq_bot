@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import goal_store, goal_tools
+from . import goal_events, goal_store, goal_tools
 from .personal_delivery import DAY
 
 
@@ -22,28 +22,20 @@ def observations(c, s, cfg, now):
         (s.bot_qq, s.owner_qq, now - DAY, now, now),
     ):
         goal = goal_store.decode(row)
-        if not goal_store.authorized(c, s, goal) or not all(
-            goal_tools.allowed(c, s, src) for src in goal["spec"]["sources"]
-        ):
+        if not goal_store.authorized(c, s, goal, allow_expired=True):
+            continue
+        blocked = goal_store.blocked_events(c, s, goal)
+        counts = goal_events.counts(c, goal, now, blocked)
+        if blocked and not counts["total"]:
             continue
         status = {"done": "已结束", "expired": "已到期"}.get(goal["state"], "跟进中")
         key = (goal["id"], goal["version"], goal["changes"], status)
         objective = goal_tools.safe_text(goal["spec"]["objective"], s, 36) or "#" + goal["id"]
-        verified, open_issues = c.execute(
-            """SELECT count(*) FILTER(WHERE status='verified'),
-            count(*) FILTER(WHERE status IN ('unclear','conflict'))
-            FROM agent_events WHERE goal=? AND goal_version=?""",
-            (goal["id"], goal["version"]),
-        ).fetchone()
-        parts = [f"长期目标 · {objective} · {status}", f"已核实 {verified} 项"]
-        if open_issues:
-            parts.append(f"待核对 {open_issues} 项")
+        parts = [f"长期目标 · {objective} · {status}", f"已核实 {counts['verified']} 项"]
+        if counts["open_issues"]:
+            parts.append(f"待核对 {counts['open_issues']} 项")
         if goal["state"] in goal_store.ACTIVE:
-            pending = c.execute(
-                """SELECT count(*) FROM agent_goal_drafts WHERE goal=? AND goal_version=?
-                AND status='pending' AND due>?""",
-                (goal["id"], goal["version"], now),
-            ).fetchone()[0]
+            pending = counts["pending"]
             if pending:
                 parts.append(f"待确认提醒 {pending} 项")
         # Priority 2 participates only in morning and evening collections.

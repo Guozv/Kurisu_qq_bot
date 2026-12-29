@@ -142,7 +142,7 @@ class PersonalAgent:
             if TASKS.fullmatch(text):
                 with closing(self.db.connect()) as c:
                     rows = c.execute(
-                        "SELECT id,title,state FROM agent_jobs WHERE bot=? AND owner=? ORDER BY updated DESC LIMIT 8",
+                        "SELECT id,title,state FROM agent_jobs WHERE bot=? AND owner=? AND kind!='goal' ORDER BY updated DESC LIMIT 8",
                         self.store.scope,
                     )
                     return (
@@ -520,7 +520,7 @@ class PersonalAgent:
             )
             c.execute(
                 """DELETE FROM agent_steps WHERE at<? AND job IN
-                (SELECT id FROM agent_jobs WHERE bot=? AND owner=? AND (state IN ('done','cancelled','failed')
+                (SELECT id FROM agent_jobs WHERE bot=? AND owner=? AND kind!='goal' AND (state IN ('done','cancelled','failed')
                 OR agent_steps.run<agent_jobs.run))""",
                 (now - 86400, *self.store.scope),
             )

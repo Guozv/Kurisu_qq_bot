@@ -164,7 +164,7 @@ def _record(c, goal, fact, now, changes):
         # A delayed copy of an earlier announcement is supporting history,
         # never a conflicting replacement for a newer published revision.
         historical = 0 < evidence["at"] < event["published"] and (
-            same_source is not None or event["version"] > 1
+            same_source is not None or event["version"] > 1 or fact["change"] or fact["status"] == "cancelled"
         )
         if fact["due"] and fact["due"] != event["due"] and not fact["change"]:
             historical |= any(
@@ -270,14 +270,28 @@ def deadlines(c, goal, now):
     ]
 
 
-def detail(c, s, goal, now):
+def counts(c, goal, now, blocked):
+    """Use the same evidence and draft versions in the owner console and daily digests."""
+    return c.execute(
+        """SELECT count(*) AS total, count(*) FILTER(WHERE e.status='verified') AS verified,
+        count(*) FILTER(WHERE e.status IN ('unclear','conflict')) AS open_issues,
+        count(*) FILTER(WHERE e.status='conflict') AS conflicts,
+        count(*) FILTER(WHERE e.status='verified' AND d.status='pending' AND d.due>?) AS pending
+        FROM agent_events e LEFT JOIN agent_goal_drafts d
+        ON d.event=e.id AND d.version=e.version AND d.goal_version=e.goal_version
+        WHERE e.goal=? AND e.goal_version=? AND e.id NOT IN (SELECT value FROM json_each(?))""",
+        (now, goal["id"], goal["version"], json.dumps(list(blocked))),
+    ).fetchone()
+
+
+def detail(c, s, goal, now, *, blocked=()):
     if (goal["owner"], goal["bot"]) != (s.owner_qq, s.bot_qq):
         raise PermissionError("长期目标账号已变化。")
     events = []
     for row in c.execute(
         """SELECT * FROM agent_events WHERE goal=? AND goal_version=?
-        ORDER BY updated DESC,rowid DESC LIMIT 100""",
-        (goal["id"], goal["version"]),
+        AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY updated DESC,rowid DESC LIMIT 100""",
+        (goal["id"], goal["version"], json.dumps(list(blocked))),
     ):
         event = dict(row)
         event.pop("identity")
@@ -293,7 +307,8 @@ def detail(c, s, goal, now):
             )
         ]
         events.append(event)
-    return dict(events=events, drafts=goal_drafts.pending(c, s, goal, now))
+    drafts = [d for d in goal_drafts.pending(c, s, goal, now) if d["event"] not in blocked]
+    return dict(events=events, drafts=drafts)
 
 
 def decide(c, s, goal, draft_id, action, now):

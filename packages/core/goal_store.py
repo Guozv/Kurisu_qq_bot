@@ -47,6 +47,12 @@ END;
 # A later return to an earlier owner or a revoked site grant must not
 # revive the previous plan. Renewing an expired login preserves the grant.
 _GRANTS = """
+CREATE TRIGGER IF NOT EXISTS goal_personal_disabled BEFORE INSERT ON state
+WHEN NEW.namespace='features' AND NEW.key='personal_agent' AND json_extract(NEW.value,'$')=0
+BEGIN
+ INSERT INTO agent_goal_grants VALUES(NEW.namespace,NEW.key,1)
+ ON CONFLICT(namespace,key) DO UPDATE SET generation=generation+1;
+END;
 CREATE TRIGGER IF NOT EXISTS goal_owner_switch BEFORE INSERT ON state
 WHEN NEW.namespace='personal_delivery' AND NEW.key='active' AND EXISTS (
  SELECT 1 FROM state WHERE namespace=NEW.namespace AND key=NEW.key AND
@@ -73,12 +79,27 @@ END;
 
 
 def _grants(c, s, sources, links):
-    keys = {("personal_delivery", "active")}
+    keys = {("personal_delivery", "active"), ("features", "personal_agent")}
     for item in sources:
         if item["kind"] == "site":
             keys.add((site_reader.NS, private_scope(s) + ":" + item["account"]))
-    if links:
-        keys.update({("features", "websearch"), ("features", "linkreader"), ("features", "ddl")})
+    for link in links:
+        job = c.execute(
+            "SELECT kind,spec FROM agent_jobs WHERE id=? AND version=? AND bot=? AND owner=?",
+            (link["id"], link["version"], s.bot_qq, s.owner_qq),
+        ).fetchone()
+        if not job:
+            raise ValueError("关联任务已失效。")
+        if job["kind"] == "patrol":
+            kinds = {src["kind"] for src in json.loads(job["spec"])["sources"]}
+            if "ddl" in kinds:
+                keys.add(("features", "ddl"))
+        else:
+            kinds = {job["kind"]}
+        if kinds & {"web", "search", "research", "github", "papers", "read", "watch", "schedule"}:
+            keys.add(("features", "linkreader"))
+        if kinds & {"search", "research", "github", "papers"}:
+            keys.add(("features", "websearch"))
     return {ns + ":" + k: n for ns, k in keys if (n := goal_tools._generation(c, ns, k))}
 
 
@@ -115,6 +136,27 @@ def authorized(c, s, g, *, allow_expired=False):
         return True
     except (KeyError, ValueError, TypeError):
         return False
+
+
+def blocked_events(c, s, goal):
+    """Call after the goal-wide grant check. Login expiry only affects its own evidence."""
+    expired = [
+        idx
+        for idx, src in enumerate(goal["spec"]["sources"])
+        if src["kind"] == "site" and not goal_tools.allowed(c, s, src)
+    ]
+    if not expired:
+        return set()
+    # An event can include multiple sources, including prior values in a change
+    # notice or conflict. Keep the entire record private until all are usable.
+    return {
+        row[0]
+        for row in c.execute(
+            """SELECT DISTINCT e.id FROM agent_events e JOIN agent_event_evidence p ON p.event=e.id
+            WHERE e.goal=? AND e.goal_version=? AND p.source IN (SELECT value FROM json_each(?))""",
+            (goal["id"], goal["version"], packed(expired)),
+        )
+    }
 
 
 def current(c, s, goal, now, preview=False):
@@ -393,8 +435,19 @@ class Goals:
             now = self.clock()
             if type(version) is not int or g["state"] not in ACTIVE or not g["starts"] <= now < g["ends"]:
                 raise ValueError("目标未运行或已结束。")
-            if not authorized(c, self.s, g):
+            if not authorized(c, self.s, g, allow_expired=True):
                 raise PermissionError("来源授权已变更，请编辑后重新确认。")
+            blocked = blocked_events(c, self.s, g)
+            if blocked:
+                event = args[0]
+                if operation is goal_events.decide:
+                    row = c.execute(
+                        "SELECT event FROM agent_goal_drafts WHERE goal=? AND goal_version=? AND id=?",
+                        (gid, version, args[0]),
+                    ).fetchone()
+                    event = row[0] if row else None
+                if event in blocked:
+                    raise PermissionError("相关教务来源登录已过期，请重新登录后核对。")
             result = operation(c, self.s, g, *args, now)
             c.execute("UPDATE agent_goals SET updated=?,dirty=1 WHERE id=?", (now, gid))
             return result
@@ -434,19 +487,15 @@ class Goals:
         ).fetchone()
         data["gpt"] = usage[0] if usage else 0
         now = self.clock()
-        valid = authorized(c, self.s, g)
+        valid = authorized(c, self.s, g, allow_expired=True)
+        blocked = blocked_events(c, self.s, g) if valid else set()
         active = valid and g["state"] in ACTIVE and g["starts"] <= now < g["ends"]
         if active:
-            data["pending"] = c.execute(
-                """SELECT count(*) FROM agent_events e LEFT JOIN agent_goal_drafts d
-                ON d.event=e.id AND d.version=e.version AND d.goal_version=e.goal_version
-                WHERE e.goal=? AND e.goal_version=? AND
-                (e.status='conflict' OR (e.status='verified' AND d.status='pending' AND d.due>?))""",
-                (gid, g["version"], now),
-            ).fetchone()[0]
+            counts = goal_events.counts(c, g, now, blocked)
+            data["pending"] = counts["conflicts"] + counts["pending"]
         if full:
             if valid:
-                data.update(goal_events.detail(c, self.s, g, now))
+                data.update(goal_events.detail(c, self.s, g, now, blocked=blocked))
                 if not active:
                     data["drafts"] = []
             sources = data["spec"]["sources"] + [

@@ -246,7 +246,7 @@ class PersonalTools:
                     data = [
                         dict(r)
                         for r in c.execute(
-                            "SELECT id,title,state,version FROM agent_jobs WHERE bot=? AND owner=? ORDER BY updated DESC LIMIT 10",
+                            "SELECT id,title,state,version FROM agent_jobs WHERE bot=? AND owner=? AND kind!='goal' ORDER BY updated DESC LIMIT 10",
                             self.app.store.scope,
                         )
                     ]

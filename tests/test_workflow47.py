@@ -297,6 +297,13 @@ async def test_unclear_or_repeating_mail_never_downloads(agent, text):
     api.attachment.assert_not_awaited()
 
 
+def test_reminder_target_period_is_not_execution_time():
+    for text in ("帮我查一下下周有哪些提醒", "现在查看下个月的日程", "看看明天的待办"):
+        assert not workflow_dialogue.is_scheduled(text)
+    for text in ("下周帮我查一下有哪些提醒", "帮我查一下下周有哪些提醒，明早再查一次"):
+        assert workflow_dialogue.is_scheduled(text)
+
+
 def test_schedule_guard_ignores_gmail_filter():
     assert not workflow_dialogue.is_scheduled("查询邮件 subject:明天上午九点")
     assert not workflow_dialogue.is_scheduled("找最新一封主题为“每天十点查询”的邮件，把表格汇总给我")

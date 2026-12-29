@@ -39,6 +39,16 @@ def _masked(text):
 
 def is_scheduled(text):
     body = _masked(text)
+    # A time range after a read verb qualifies the requested reminders.
+    # Require the entire utterance to be a query, so an extra delayed
+    # instruction cannot be smuggled into the immediate path.
+    if re.fullmatch(
+        r"(?:请|麻烦|给我|帮我|现在|想|我|能不能|可以|先|\s)*(?:看看|看一下|查看|查询|查查|列出|查一下|查|核对)"
+        r"(?:我|的|\s)*(?:下周|明天|后天|明日|下个月|下星期|下礼拜)(?:[一二三四五六日天])?"
+        r"(?:我|的|都|有|哪些|什么|多少|几条|几个|\s)*(?:提醒|日程|待办|任务|DDL)(?:事项|安排|吗|呢|[？?。！!\s])*",
+        body, re.I,
+    ):
+        return False
     if (
         CHANGE.fullmatch(body)
         or not (_ACTION.search(body) or workflow_private.TABLE_ACTION.search(body) or _EN_ACTION.search(body))

@@ -12,12 +12,15 @@ SESSION_SECONDS = 12 * 3600
 class Session:
     csrf_token: str = field(repr=False)
     expires_at: float
+    device: str = ""
 
 
 class BrowserSessions:
     def __init__(self, *, clock=time.time):
         self.clock = clock
         self.entries = {}
+        self.device_active = lambda identifier: True
+        self.on_drop = lambda session: None
 
     @staticmethod
     def key(token):
@@ -27,24 +30,31 @@ class BrowserSessions:
         if not isinstance(token, str) or not 20 <= len(token) <= 128:
             return None
         session = self.entries.get(self.key(token))
-        if session and session.expires_at > self.clock():
+        if session and session.expires_at > self.clock() and self.device_active(session.device):
             return session
-        self.entries.pop(self.key(token), None)
+        self.revoke(token)
         return None
 
-    def create(self):
-        self.entries = {key: value for key, value in self.entries.items() if value.expires_at > self.clock()}
+    def create(self, device=""):
+        for key, value in list(self.entries.items()):
+            if value.expires_at <= self.clock():
+                self.on_drop(self.entries.pop(key))
         if len(self.entries) >= 16:
             oldest = min(self.entries, key=lambda key: self.entries[key].expires_at)
-            self.entries.pop(oldest)
+            self.on_drop(self.entries.pop(oldest))
         token = secrets.token_urlsafe(32)
-        session = Session(secrets.token_urlsafe(32), self.clock() + SESSION_SECONDS)
+        session = Session(secrets.token_urlsafe(32), self.clock() + SESSION_SECONDS, device)
         self.entries[self.key(token)] = session
         return token, session
 
     def revoke(self, token):
-        if isinstance(token, str):
-            self.entries.pop(self.key(token), None)
+        if isinstance(token, str) and (s := self.entries.pop(self.key(token), None)):
+            self.on_drop(s)
+
+    def invalidate(self, device):
+        for key, s in list(self.entries.items()):
+            if device == "all" or s.device == device:
+                self.on_drop(self.entries.pop(key))
 
 
 class LoginBudget:

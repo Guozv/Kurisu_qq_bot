@@ -37,7 +37,9 @@
     <script src="/static/gemini-mail.js" defer></script>
     <link rel="stylesheet" href="/static/shell.css?v=481" />
     <script src="/static/shell.js?v=481" defer></script>
-    <script src="/static/app.js?v=481" defer></script>
+    <script src="/static/devices.js?v=485" defer></script>
+    <link rel="stylesheet" href="/static/devices.css?v=485" />
+    <script src="/static/app.js?v=485" defer></script>
   </head>
   <body>
     <div class="ambient" aria-hidden="true"></div>
@@ -90,6 +92,7 @@
               maxlength="256"
               placeholder="输入管理密码"
             />
+            <label class="remember-device"><input id="remember" type="checkbox" />仅在我的设备上记住登录 30 天</label>
             <button
               id="login-button"
               class="button button-primary button-full"

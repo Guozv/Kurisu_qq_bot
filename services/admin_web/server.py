@@ -26,7 +26,7 @@ from services.qq_supervisor.login_qr import LoginQRProvider
 from services.qq_supervisor.mail import QrUnavailable
 from services.qq_supervisor.probes import SCAN_IN_PROGRESS, HostProbe, can_manually_recover, sample_after_network_check
 
-from .auth import SESSION_SECONDS, BrowserSessions, LoginBudget, valid_password_hash, verify_password
+from .auth import BrowserSessions, LoginBudget, valid_password_hash, verify_password
 from .recovery import ManualRecovery
 from .neronet_qr import NeroNetQR
 
@@ -77,6 +77,7 @@ def load_config(path):
 class LoginBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     password: SecretStr = Field(min_length=1, max_length=256)
+    remember: bool = Field(False, strict=True)
 
 
 class AdminBackend:
@@ -212,6 +213,10 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[urlsplit(origin).hostname, "127.0.0.1", "localhost"])
     app.state.sessions, app.state.backend = sessions, backend
+    from . import devices
+    from packages.core.account_links import digest
+    trusted = devices.Devices(root, config, settings, clock)
+    sessions.device_active = trusted.active
 
     @app.middleware("http")
     async def protect(request, call_next):
@@ -270,8 +275,10 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     @app.get("/api/session")
     async def session_info(request: Request):
         session = sessions.get(request.cookies.get(COOKIE_NAME))
-        return ({"authenticated": True, "csrf_token": session.csrf_token} if session
-                else {"authenticated": False})
+        if session:
+            return {"authenticated": True, "csrf_token": session.csrf_token}
+        proof = trusted.proof(request.cookies.get(devices.DEVICE_COOKIE))
+        return {"authenticated": False, **({"restore": proof} if proof else {})}
 
     @app.post("/api/login")
     async def login(request: Request):
@@ -292,28 +299,21 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
         valid = await asyncio.to_thread(verify_password, body.password.get_secret_value(), config.password_hash)
         if not valid:
             raise HTTPException(401, "管理密码不正确。")
-        from packages.core.account_links import digest
         previous = sessions.get(request.cookies.get(COOKIE_NAME))
-        if previous:
-            connections.close_session(digest(previous.csrf_token))
-            getattr(app.state, "hub_drop", lambda _: None)(previous)
+        saved = request.cookies.get(devices.DEVICE_COOKIE)
+        trusted.forget(saved, previous.device if previous else "")
         sessions.revoke(request.cookies.get(COOKIE_NAME))
-        token, session = sessions.create()
-        response = JSONResponse({"authenticated": True, "csrf_token": session.csrf_token})
-        response.set_cookie(COOKIE_NAME, token, max_age=SESSION_SECONDS, secure=True, httponly=True,
-                            samesite="strict", path="/")
-        return response
+        device = trusted.register(request.headers.get("user-agent", "")) if body.remember else None
+        return devices.signed_in(sessions, COOKIE_NAME, device, forget=bool(saved))
 
-    @app.post("/api/logout", dependencies=[Depends(authenticated)])
-    async def logout(request: Request):
-        from packages.core.account_links import digest
-        previous = sessions.get(request.cookies.get(COOKIE_NAME))
-        if previous:
-            connections.close_session(digest(previous.csrf_token))
-            getattr(app.state, "hub_drop", lambda _: None)(previous)
+    @app.post("/api/logout")
+    async def logout(request: Request, session=Depends(authenticated)):
+        trusted.forget(request.cookies.get(devices.DEVICE_COOKIE), session.device)
         sessions.revoke(request.cookies.get(COOKIE_NAME))
         response = JSONResponse({"ok": True})
-        response.delete_cookie(COOKIE_NAME, path="/", secure=True, httponly=True, samesite="strict")
+        devices.clear(response, COOKIE_NAME)
+        if session.device or request.cookies.get(devices.DEVICE_COOKIE):
+            devices.clear(response, devices.DEVICE_COOKIE)
         return response
 
     @app.get("/api/status", dependencies=[Depends(authenticated)])
@@ -344,6 +344,11 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     from .connections import install as install_connections
     shared_db=getattr(backend,"db",None) or Database(settings.database_path)
     connections = install_connections(app, root, settings, shared_db, authenticated, clock)
+    def drop(entry):
+        connections.close_session(digest(entry.csrf_token))
+        getattr(app.state, "hub_drop", lambda _: None)(entry)
+    sessions.on_drop = drop
+    devices.install(app, trusted, sessions, authenticated, COOKIE_NAME)
     from .sports import install
     install(app, root, config, settings, getattr(backend, "db", None) or Database(settings.database_path), admin_auth=authenticated)
     from .profiles import install as install_profiles

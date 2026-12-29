@@ -87,14 +87,40 @@ function showDashboard() {
   element("logout").hidden = false;
   element("shell-search").hidden = false;
   element("password").value = "";
+  element("remember").checked = false;
   showMessage("login-error", "");
   window.KurisuConsole?.activate();
 }
 
+let sessionRecovery=null;
+async function readSession(){
+  const data=await (await request("/api/session")).json();
+  if(data.authenticated||!data.restore)return data;
+  const restored=await (await request("/api/session/restore",{
+    method:"POST",headers:{"X-CSRF-Token":data.restore}
+  })).json();
+  // Another tab may already have exchanged the same one-time device cookie.
+  return restored.authenticated?restored:(await request("/api/session")).json();
+}
+
+async function recoverSession(previous){
+  if(!authenticated)return false;
+  if(previous!==csrfToken)return true;
+  if(!sessionRecovery){
+    sessionRecovery=readSession().then(data=>{
+      if(!authenticated||!data.authenticated||!data.csrf_token)return false;
+      if(previous===csrfToken)csrfToken=data.csrf_token;
+      return true;
+    }).finally(()=>{sessionRecovery=null;});
+  }
+  return sessionRecovery;
+}
+
 async function request(path, options = {}) {
-  const { timeoutMs: customTimeout, ...fetchOptions } = options;
+  const { timeoutMs: customTimeout, restored=false, ...fetchOptions } = options;
+  const initialToken=csrfToken;
   const headers = new Headers(fetchOptions.headers || {});
-  if (fetchOptions.method && fetchOptions.method !== "GET" && path !== "/api/login") {
+  if (fetchOptions.method && fetchOptions.method !== "GET" && path !== "/api/login" && path !== "/api/session/restore") {
     headers.set("X-CSRF-Token", csrfToken);
   }
   const controller = new AbortController();
@@ -109,6 +135,11 @@ async function request(path, options = {}) {
       signal: controller.signal,
     });
     if (response.status === 401) {
+      if(!restored && authenticated && initialToken && !["/api/login","/api/session","/api/session/restore"].includes(path)
+          && await recoverSession(initialToken)){
+        if(!fetchOptions.method||fetchOptions.method==="GET")return request(path,{...options,restored:true});
+        throw new Error("已恢复登录。刚才的操作未自动重试，请核对状态后再操作。");
+      }
       showLogin();
       throw new Error(
         path === "/api/login"
@@ -359,7 +390,7 @@ element("login-form").addEventListener("submit", async (event) => {
     const response = await request("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: element("password").value }),
+      body: JSON.stringify({ password: element("password").value, remember: element("remember").checked }),
     });
     const data = await response.json();
     csrfToken = data.csrf_token || "";
@@ -460,8 +491,7 @@ element("refresh-qr").addEventListener("click", () => loadQr(true));
 
 async function initialize() {
   try {
-    const response = await request("/api/session");
-    const data = await response.json();
+    const data=await readSession();
     if (!data.authenticated) {
       showLogin();
       return;

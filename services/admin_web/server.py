@@ -292,8 +292,11 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
         valid = await asyncio.to_thread(verify_password, body.password.get_secret_value(), config.password_hash)
         if not valid:
             raise HTTPException(401, "管理密码不正确。")
-        if prior := sessions.get(request.cookies.get(COOKIE_NAME)):
-            getattr(app.state, "hub_drop", lambda _: None)(prior)
+        from packages.core.account_links import digest
+        previous = sessions.get(request.cookies.get(COOKIE_NAME))
+        if previous:
+            connections.close_session(digest(previous.csrf_token))
+            getattr(app.state, "hub_drop", lambda _: None)(previous)
         sessions.revoke(request.cookies.get(COOKIE_NAME))
         token, session = sessions.create()
         response = JSONResponse({"authenticated": True, "csrf_token": session.csrf_token})
@@ -303,8 +306,11 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
 
     @app.post("/api/logout", dependencies=[Depends(authenticated)])
     async def logout(request: Request):
-        if prior := sessions.get(request.cookies.get(COOKIE_NAME)):
-            getattr(app.state, "hub_drop", lambda _: None)(prior)
+        from packages.core.account_links import digest
+        previous = sessions.get(request.cookies.get(COOKIE_NAME))
+        if previous:
+            connections.close_session(digest(previous.csrf_token))
+            getattr(app.state, "hub_drop", lambda _: None)(previous)
         sessions.revoke(request.cookies.get(COOKIE_NAME))
         response = JSONResponse({"ok": True})
         response.delete_cookie(COOKIE_NAME, path="/", secure=True, httponly=True, samesite="strict")
@@ -335,12 +341,14 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
         png = await backend.neronet_qr_image() if use_neronet else backend.qr_image()
         return Response(png, media_type="image/png")
 
+    from .connections import install as install_connections
+    shared_db=getattr(backend,"db",None) or Database(settings.database_path)
+    connections = install_connections(app, root, settings, shared_db, authenticated, clock)
     from .sports import install
     install(app, root, config, settings, getattr(backend, "db", None) or Database(settings.database_path), admin_auth=authenticated)
     from .profiles import install as install_profiles
     from .management import install as install_management
     from .workspace import install as install_workspace
-    shared_db=getattr(backend,"db",None) or Database(settings.database_path)
     install_profiles(app,settings,shared_db,authenticated)
     install_management(app,settings,shared_db,authenticated)
     install_workspace(app,settings,shared_db,authenticated)

@@ -263,3 +263,47 @@ async def test_threshold_is_a_snapshot_and_clearing_a_source_removes_diagnostics
     assert not lab.runtime.view()["decisions"]
     with lab.db.transaction() as c:
         assert not c.execute("SELECT 1 FROM relay_decision_details WHERE id=?", (row["id"],)).fetchone()
+
+
+async def test_busy_startup_probe_recovers_without_marking_the_image_used(lab):
+    lab.source()
+    lab.live(gpt_images=True)
+    lab.models.available = False
+    key = lab.add("", image=True)
+    verdict(lab, category="聊天截图", score=85)
+    await lab.tick(60)
+    assert not lab.models.calls and not lab.outbox()
+    assert lab.models.probes == 1
+    view = lab.runtime.view()
+    assert view["decisions"][0]["code"] == "vision"
+    assert view["probe"]["retry_at"] == lab.now + 30
+    lab.models.available = True
+    await lab.tick(29)
+    assert lab.models.probes == 1 and not lab.outbox()
+    await lab.tick(1)
+    assert lab.models.probes == 2
+    assert [(model, groups, vision) for model, groups, vision, _ in lab.models.calls] == [
+        ("qwen", ((key,),), True)
+    ]
+    assert lab.runtime.view()["decisions"][0]["code"] == "queued"
+    assert len(lab.outbox()) == 1
+    await lab.tick(600)
+    assert lab.models.probes == 2 and len(lab.outbox()) == 1
+
+
+async def test_probe_respects_provider_retry_time_without_falling_back(lab):
+    lab.source()
+    lab.live(gpt_images=True)
+    lab.add("", image=True)
+    original = lab.models.probe
+    retry_at = lab.now + 150
+    lab.models.probe = AsyncMock(
+        return_value=dict(available=False, vision=False, detail="稍后重试", retry_at=retry_at)
+    )
+    await lab.tick(60)
+    await lab.tick(89)
+    lab.models.probe.assert_awaited_once()
+    assert not lab.models.calls and not lab.outbox()
+    lab.models.probe = original
+    await lab.tick(1)
+    assert len(lab.models.calls) == 1 and lab.models.calls[0][0] == "qwen"

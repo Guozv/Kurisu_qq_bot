@@ -106,7 +106,8 @@ class RelayRuntime(RelayStore):
         super().__init__(app.settings, app.db, clock=clock)
         self.capture = RelayCapture(app, self.cache, self.source)
         self.ai = RelayAI(app, self.cache)
-        self.next_cleanup = self.blocked_until = self.probed = 0
+        self.next_cleanup = self.blocked_until = self.next_probe = 0
+        self.probe_backoff = 30
         # Do not reconsider material captured before this classifier was introduced.
         # A normal restart must not advance this boundary or reset the owner's rules.
         with self.db.transaction() as c:
@@ -217,10 +218,19 @@ class RelayRuntime(RelayStore):
 
     async def _probe(self):
         outcome = await self.ai.probe()
-        self.probed = self.clock()
+        now = self.clock()
+        if outcome["available"]:
+            self.next_probe = now + 6 * 3600
+            self.probe_backoff = 30
+        else:
+            # Foreground startup probes can briefly occupy Qwen. An inconclusive
+            # check is not a verified text-only result and cannot permit fallback.
+            self.next_probe = max(now + self.probe_backoff, outcome.get("retry_at", 0))
+            self.probe_backoff = min(300, self.probe_backoff * 2)
+            outcome = dict(outcome, retry_at=self.next_probe)
         with self.db.transaction() as c:
             cfg = config(c, self.s)
-            cfg["probe"] = dict(outcome, at=self.probed)
+            cfg["probe"] = dict(outcome, at=now)
             save(c, self.s, cfg)
         return outcome
 
@@ -256,11 +266,10 @@ class RelayRuntime(RelayStore):
             not local
             and model == "qwen"
             and (blind or src["images"])
-            and (not self.probed or self.clock() - self.probed > 6 * 3600)
+            and (self.clock() >= self.next_probe or (cfg["probe"].get("vision") and not self.ai.vision_ready))
         ):
             cfg["probe"] = await self._probe()
         if blind and not cfg["probe"].get("available"):
-            self.probed = 0
             raise RelayAIError(
                 cfg["probe"].get("detail") or "Qwen 不可用，稍后重试，不计入盲测。",
                 deferred=True,

@@ -210,10 +210,23 @@ async def test_selected_mail_attachment_calc_and_file(agent, monkeypatch, timed)
             due = c.execute("select next_at from agent_jobs").fetchone()[0]
             assert stamp(due).endswith("09:00")
             assert not c.execute("select 1 from mail_reads").fetchone()
-        monkeypatch.setattr(agent.store, "clock", lambda: due + 1)
         import time
+        from functools import partial
+        from packages.core import private_memory
 
+        # The reader creates its own document library after the scheduled time jump.
+        # Its default clock was bound at import, which can put the upload over a day in the past.
         monkeypatch.setattr(time, "time", lambda: due + 1)
+
+        def current_time():
+            return time.time()
+
+        monkeypatch.setattr(agent.store, "clock", current_time)
+        monkeypatch.setattr(agent.memory, "clock", current_time)
+        monkeypatch.setattr(agent.memory.library, "clock", current_time)
+        monkeypatch.setattr(
+            private_memory, "PrivateMemory", partial(private_memory.PrivateMemory, clock=current_time)
+        )
     job = agent.store.claim()
     assert view(agent, job)["goals"][1]["depends_on"] == ["mail_1"]
     sandbox = AsyncMock(
@@ -233,6 +246,8 @@ async def test_selected_mail_attachment_calc_and_file(agent, monkeypatch, timed)
     assert "不能作为证据" not in str(model.await_args_list)
     assert view(agent, job)["outcome"] == "done", dict(agent.store.get(job["id"]))
     with closing(agent.db.connect()) as c:
+        if timed:
+            assert c.execute("select uploaded from private_documents").fetchone()[0] == due + 1
         assert c.execute("select body from owner_artifacts").fetchone()[0] == OUTPUT.encode()
         uploads = c.execute("select * from outbox where message_format='file'").fetchall()
         assert len(uploads) == 1

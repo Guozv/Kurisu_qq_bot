@@ -68,7 +68,8 @@ window.KurisuShell=(()=>{
         }
       }
       if(area==='connections'){
-        add(tabs,'账号总览','#global/connections',route.tab==='connections');
+        add(tabs,'账号总览','#global/connections',route.tab==='connections'&&route.page!=='xhs');
+        add(tabs,'小红书','#global/connections/xhs',route.tab==='connections'&&route.page==='xhs');
         add(tabs,'网站与账号','#global/agent/sites',route.page==='sites');
         add(tabs,'QQ 登录','#global/status',false);
         add(tabs,'校园跑账户','#global/accounts',route.tab==='accounts');
@@ -197,6 +198,7 @@ window.KurisuShell=(()=>{
       add('群管理','#groups','群聊',aliases.groups);
       for(const [key,name] of U.globalTabs)add(name,'#global/'+key,'功能',aliases[key]);
       for(const [key,name] of Object.entries(window.KurisuAgent.links))add(name,'#global/agent/'+key,'个人助手',aliases[key]);
+      add('小红书','#global/connections/xhs','账号','XHS 小红书笔记 扫码');
       add('校园跑个人管理','/sports/','账号');
     }
     let timer,seq=0,groups=state.directory?.items,selection=-1,found=[];

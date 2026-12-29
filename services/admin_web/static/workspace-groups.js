@@ -74,6 +74,7 @@ window.KurisuGroupWorkspace=(()=>{
     if(urlStats.last_sent_at)urlCard.append(U.node('p','最近发送：'+U.stamp(urlStats.last_sent_at),'muted'));
     if(urlStats.last_skip_reason)urlCard.append(U.node('p','最近跳过：'+urlStats.last_skip_reason+'（'+U.stamp(urlStats.last_skip_at||0)+'）','muted'));
     root.append(urlCard);
+    window.KurisuXhs.group(root,gid);
     const stickers=U.card('聊天配图','只给已经发出的闲聊回复配图，不增加接话次数。'),override=data.stickers.override;
     stickers.append(U.toggle('本群允许自动配图',override.enabled??true,value=>U.job('ui.group.stickers',{group:gid,enabled:value,level:override.level||'default'},{label:'更新本群配图'}),
       '当前生效：'+(data.stickers.effective.enabled&&data.flags.sticker?'开启':'关闭（请同时留意全局开关）')));

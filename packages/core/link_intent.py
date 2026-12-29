@@ -9,6 +9,16 @@ from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from packages.core.network import destination_allowed
 
+# urlsplit normally retains the last 128 input strings, including secrets from
+# rejected requests. Use the same parser without its process-wide cache.
+_split_untrusted = getattr(urlsplit, "__wrapped__", urlsplit)
+# Only the dedicated, transient note reader handles these navigation targets.
+# A short code may itself resolve to a signed share. Keep bare permalinks public.
+_XHS_SHARE = re.compile(
+    r"https?://(?:www\.)?(?:xhslink\.com\.?(?=[:/?#]|$)|"
+    r"(?:xiaohongshu|rednote)\.com\.?(?=[:/?#])[^?#]*[?#])", re.I,
+)
+
 MAX_LINK_LENGTH = 2048
 MAX_QUESTION_LENGTH = 1000
 USAGE = "请发一个公开网页链接，例如 #读链接 https://example.org/ 讲了什么？"
@@ -76,10 +86,11 @@ def _decoded_component(value: str) -> str:
 
 def _validate_parameters(path: str, query: str) -> None:
     path = _decoded_component(path)
-    if _PRIVATE_PATH.search(path) or _PRIVATE_DATA.search(path):
+    query = _decoded_component(query)
+    if _PRIVATE_PATH.search(path) or _PRIVATE_DATA.search(path) or _XHS_SHARE.search(path) or _XHS_SHARE.search(query):
         raise LinkIntentError(_PRIVATE_LINK)
     # Split again after decoding so both ordinary and escaped names are checked.
-    for component in re.split(r"[?&;]", _decoded_component(query)):
+    for component in re.split(r"[?&;]", query):
         name, separator, value = component.partition("=")
         key = re.sub(r"[^a-z0-9]", "", name.casefold())
         if _PRIVATE_DATA.search(component) or (
@@ -120,8 +131,10 @@ def normalize_link_url(value: str) -> str:
     if (not isinstance(value, str) or not 1 <= len(value) <= MAX_LINK_LENGTH or "\\" in value
             or any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in value)):
         raise LinkIntentError(_PUBLIC_ONLY)
+    if _XHS_SHARE.search(value):
+        raise LinkIntentError(_PRIVATE_LINK)
     try:
-        parsed = urlsplit(value)
+        parsed = _split_untrusted(value)
     except ValueError as exc:
         raise LinkIntentError(_PUBLIC_ONLY) from exc
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:

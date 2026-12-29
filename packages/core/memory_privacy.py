@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from urllib.parse import urlsplit
 
 from packages.core.link_intent import (
     LinkIntentError,
     _PRIVATE_DATA,
     _PRIVATE_LINK,
+    _XHS_SHARE,
+    _split_untrusted,
     _strip_link_end,
     _validate_parameters,
     normalize_link_url,
@@ -19,6 +20,12 @@ PRIVATE_LINK_PLACEHOLDER = "[已隐藏私密链接]"
 _PRIVACY_URL_RE = re.compile(
     r"https?://[^\s<>\"'`「」『』〈〉《》【】（）“”‘’，。！？、；：]+",
     re.I,
+)
+# Official short codes and xsec values are ASCII. Preserve an adjacent Chinese
+# question that would otherwise be swallowed by the broad URL scanner.
+_XHS_TAIL = re.compile(
+    r"(?:https?://xhslink\.com/[a-z0-9/_-]+|[?&#]xsec_(?:token|source)=[a-z0-9%_~+./=-]+)"
+    r"([\u3400-\u9fff]+)$", re.I,
 )
 _QQ_PREFIX_RE = re.compile(r"(?:QQ|qq|扣扣|企鹅号?)[\s:：#]*\d{5,13}")
 _AT_QQ_RE = re.compile(r"@\d{5,13}(?!\d)")
@@ -58,13 +65,15 @@ def is_private_link_url(value: object) -> bool:
     candidate = _strip_link_end(value.strip())
     if not candidate:
         return False
+    if _XHS_SHARE.search(candidate):
+        return True
     try:
         normalize_link_url(candidate)
     except LinkIntentError as exc:
         if str(exc) == _PRIVATE_LINK:
             return True
     try:
-        parsed = urlsplit(candidate)
+        parsed = _split_untrusted(candidate)
     except ValueError:
         return False
     if parsed.scheme.casefold() not in {"http", "https"} or not parsed.netloc:
@@ -102,6 +111,8 @@ def redact_private_links(value: object, *, placeholder: str = PRIVATE_LINK_PLACE
         stripped = _strip_link_end(raw)
         suffix = raw[len(stripped):]
         if is_private_link_url(stripped):
+            if _XHS_SHARE.match(stripped) and (tail := _XHS_TAIL.search(stripped)):
+                suffix = tail[1] + suffix
             return placeholder + suffix
         return raw
 

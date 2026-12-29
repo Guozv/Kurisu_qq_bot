@@ -36,6 +36,7 @@ class GroupContext:
     verify_earlier: Callable | None = field(default=None, repr=False, compare=False)
     recent_images: tuple[dict, ...] = field(default=(), repr=False)
     earlier_summary: str = ""
+    recent_posts: tuple = field(default=(), repr=False, compare=False)
     background: str = field(default="", repr=False, compare=False)
 
     def validate(self, scope):
@@ -118,7 +119,7 @@ class GroupHistoryClient:
         return [m for m in messages if m["message_id"] not in hidden and not (
             m["role"] == "assistant" and m["reply_to_message_id"] in hidden)]
 
-    async def fetch(self, scope, *, message_id=None, message_time=None):
+    async def fetch(self, scope, *, message_id=None, message_time=None, include_posts=False):
         if scope.kind != "group" or scope.bot_id != self.settings.bot_qq or not scope.key:
             raise ValueError("A current-bot group scope is required")
         if not self.configured:
@@ -146,15 +147,16 @@ class GroupHistoryClient:
             if not isinstance(raw, list):
                 raise ValueError("Invalid group history response")
             cutoff = _timestamp(message_time) or self.clock()
+            posts = [] if include_posts else None
             messages, recent_images = self._parse_with_images(
-                scope, raw, current_id, cutoff,
+                scope, raw, current_id, cutoff, posts=posts,
                 unanchored_neronet=neronet and anchor not in parameters,
             )
             oldest_live = min((m["time"] for m in messages if m.get("time")), default=cutoff)
             earlier_summary = self.archive.get_summary(scope.target_id, before_at=oldest_live) if self.archive is not None else ""
             return GroupContext(scope.key, tuple(messages), as_of=cutoff,
                                 verify_earlier=self.verify_earlier if neronet else None,
-                                recent_images=recent_images, earlier_summary=earlier_summary)
+                                recent_images=recent_images, earlier_summary=earlier_summary, recent_posts=tuple(posts or ()))
         except (TimeoutError, httpx.HTTPError, SendRejected, ValueError, TypeError, KeyError):
             cutoff = _timestamp(message_time) or self.clock()
             earlier_summary = self.archive.get_summary(scope.target_id, before_at=cutoff) if self.archive is not None else ""
@@ -217,7 +219,8 @@ class GroupHistoryClient:
             scope, raw, current_id, cutoff_time, unanchored_neronet=unanchored_neronet
         )[0]
 
-    def _parse_with_images(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False):
+    def _parse_with_images(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False, posts=None):
+        post_segments = {}
         candidates = []
         seen = set()
         image_refs_by_id: dict[str, tuple] = {}
@@ -235,6 +238,8 @@ class GroupHistoryClient:
                 continue
             seen.add(identifier)
             raw_segments = _segments(message.get("message"))
+            if posts is not None:
+                post_segments[identifier] = raw_segments
             text, mentioned, reply_id = _text(raw_segments)
             from packages.core.chat_runtime import PROGRESS_TEXT
             if speaker_id == scope.bot_id and text.strip() == PROGRESS_TEXT:
@@ -271,6 +276,11 @@ class GroupHistoryClient:
         # Keep the scoped media index independent of the (much smaller) text budget.
         # Offsets count intervening turns even if their text does not fit in the prompt.
         window = candidates[-self.settings.group_context_messages:]
+        if posts is not None:
+            from .shared_posts import candidates
+            for index, row in enumerate(window):
+                if row["role"] == "user":
+                    posts.extend(candidates(post_segments[row["message_id"]], row, index-len(window)))
         recent_images = tuple(
             {
                 "message_id": item["message_id"],

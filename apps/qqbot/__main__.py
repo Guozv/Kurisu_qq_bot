@@ -90,6 +90,8 @@ def main():
                 except Exception as exc:
                     logger.warning("URL auto-summary stats flush error: {}", type(exc).__name__)
 
+        from packages.core import post_preview
+        tasks.append(asyncio.create_task(post_preview.serve(router)))
         tasks.append(asyncio.create_task(router.turns.maintain()))
         tasks.append(asyncio.create_task(router.hybrid.detect_llama()))
         tasks.append(asyncio.create_task(background()))
@@ -218,6 +220,8 @@ def main():
                           has_quoted_share_card=bool(event.reply is not None and extract_share_cards(event.reply.message)),
                           quoted_text=plain_quote_text(event.reply.message) if event.reply is not None else "")
             if group:
+                from packages.core.shared_posts import prepare_incoming
+                prepare_incoming(req, event.original_message)
                 try:
                     router.observe_group(req)
                 except Exception as exc:

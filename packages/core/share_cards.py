@@ -27,6 +27,8 @@ class ShareCard:
 def _text(value, limit):
     if not isinstance(value, str):
         return ""
+    from .memory_privacy import redact_private_links
+    value = redact_private_links(value)
     return " ".join("".join(c for c in value[:limit * 4]
                             if not unicodedata.category(c).startswith("C") or c.isspace()).split())[:limit]
 
@@ -40,13 +42,18 @@ def _card(url, title="", summary="", source=""):
     return ShareCard(public_url, title, summary, source) if public_url or title or summary else None
 
 
-def parse_share_card(segment) -> ShareCard | None:
+def parse_share_card(segment, *, capture=None) -> ShareCard | None:
+    def build(url,*metadata):
+        if capture is not None:
+            capture(url)
+        return _card(url,*metadata)
+
     kind = segment.get("type") if isinstance(segment, dict) else getattr(segment, "type", None)
     data = segment.get("data", {}) if isinstance(segment, dict) else getattr(segment, "data", {})
     if kind not in SHARE_CARD_TYPES or not isinstance(data, dict):
         return None
     if kind == "share":
-        return _card(data.get("url"), data.get("title"), data.get("content"))
+        return build(data.get("url"), data.get("title"), data.get("content"))
     raw = data.get("data")
     if kind == "json":
         if isinstance(raw, str):
@@ -63,12 +70,12 @@ def parse_share_card(segment) -> ShareCard | None:
         # sender metadata must never become page URLs or prompt material.
         news = meta.get("news")
         if isinstance(news, dict):
-            return _card(news.get("jumpUrl") or news.get("jumpurl") or news.get("url"),
+            return build(news.get("jumpUrl") or news.get("jumpurl") or news.get("url"),
                          news.get("title"), news.get("desc"), news.get("tag"))
         for key in ("detail_1", "detail"):
             detail = meta.get(key)
             if isinstance(detail, dict):
-                return _card(detail.get("qqdocurl") or detail.get("url"), detail.get("title"),
+                return build(detail.get("qqdocurl") or detail.get("url"), detail.get("title"),
                              detail.get("summary"), detail.get("desc"))
         return None
     if not isinstance(raw, str) or len(raw) > MAX_CARD_BYTES or re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", raw, re.I):
@@ -83,7 +90,7 @@ def parse_share_card(segment) -> ShareCard | None:
     title = root.find(".//title")
     summary = root.find(".//summary")
     source = root.find("source")
-    return _card(root.get("url") or (item.get("url") if item is not None else ""),
+    return build(root.get("url") or (item.get("url") if item is not None else ""),
                  "".join(title.itertext()) if title is not None else "",
                  "".join(summary.itertext()) if summary is not None else "",
                  source.get("name", "") if source is not None else "")

@@ -347,6 +347,7 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     def drop(entry):
         connections.close_session(digest(entry.csrf_token))
         getattr(app.state, "hub_drop", lambda _: None)(entry)
+        getattr(app.state, "xhs_drop", lambda _: None)(entry)
     sessions.on_drop = drop
     devices.install(app, trusted, sessions, authenticated, COOKIE_NAME)
     from .sports import install
@@ -373,6 +374,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     install_agent(app, settings, shared_db, authenticated)
     from .site_reader import install as install_sites
     install_sites(app, settings, shared_db, authenticated)
+    from .xhs import install as install_xhs
+    install_xhs(app, settings, shared_db, authenticated, clock)
     from .quality import install as install_quality
     install_quality(app,settings,shared_db,authenticated)
     from .owner_tools import install as install_owner_tools

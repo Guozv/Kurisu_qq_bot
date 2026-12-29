@@ -96,6 +96,8 @@ class Request:
     document_files: tuple[dict,...] = field(default=(),repr=False)
     retry_notice: bool = field(default=False, init=False, repr=False)
     explicit_at: bool = False
+    post_refs: tuple = field(default=(),repr=False)
+    post_valid: object = field(default=None,init=False,repr=False)
     agent_turn: bool = field(default=False, init=False, repr=False)
     goal_checked: bool = field(default=False, init=False, repr=False)
     management_checked: bool = field(default=False, init=False, repr=False)
@@ -226,7 +228,11 @@ class Router:
             groups=sorted(set(groups+[group]))
         else:
             groups=[g for g in groups if g!=group]
-            self.db.set_state("access","groups",groups)  # stop intake before clearing group data
+            from packages.core import xhs_reader
+            from packages.core.personal_delivery import put
+            with self.db.transaction() as c:
+                put(c, "access", "groups", groups)
+                xhs_reader.forget_group(c,self.settings,group)
             self.reply_tasks.advance(f"{self.settings.bot_qq}:group:{group}")
             self.turns.clear(ConversationScope(self.settings.bot_qq, "group", group))
             self.resets.remove_group(group)
@@ -380,6 +386,10 @@ class Router:
             return tiering(self.settings, self.db, req.kind, req.target_id)["seconds"]
         # Public research can follow an independent speaker check. Reserve time
         # for evidence verification and writing even when a second lookup is slow.
+        if not automatic and req.kind == "group":
+            from packages.core.shared_posts import wants
+            if wants(req, req.text.strip()):
+                return tiering(self.settings, self.db, req.kind, req.target_id)["seconds"]
         research = self._research_budget(req)
         budget = research + 25 if research else 0
         if not (req.attachments or req.reply_message_id is not None or req.forward_ids or COMPLEX.search(req.text)):
@@ -614,6 +624,8 @@ class Router:
         self.chat.interactions.observe(req)
 
     def _personal_current(self, req):
+        if req.post_valid is not None and not req.post_valid():
+            return False
         if grant := getattr(req, "_site_grant", None):
             from packages.core.site_reader import valid
             return valid(self.settings, self.db, grant)
@@ -624,6 +636,7 @@ class Router:
         req.personal = None
         req.retry_notice = False
         req.agent_turn = False
+        req.post_valid = None
         req.goal_checked = False
         req.management_checked = False
         req.management_receipt = ""
@@ -989,6 +1002,13 @@ class Router:
             profile_reply = await handle_profile_request(self,req)
             if profile_reply is not None:
                 return profile_reply
+            if req.kind == "group":
+                from packages.core import shared_posts
+                handled, result = await shared_posts.handle(
+                    self, req, scope, text, "gpt" if gpt_turn else "deepseek",
+                    defer_commit=defer_commit, forbidden=forbidden)
+                if handled:
+                    return result
             if req.share_cards and not gpt_turn and not literal_chat and not forbidden:
                 urls = tuple(dict.fromkeys(card.url for card in req.share_cards if card.url))
                 if len(urls) == 1:

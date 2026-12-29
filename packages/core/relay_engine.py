@@ -208,7 +208,9 @@ class RelayRuntime(RelayStore):
             if len(groups) == 4:
                 break
         if filtered and not trial:
-            fresh = filtered.keys() - previously_filtered
+            # Keep reviewed rows in the repeat count but never give them a new
+            # prefilter verdict while the vision service is being probed.
+            fresh = filtered.keys() - previously_filtered - used
             if fresh:
                 with self.db.transaction() as c:
                     for code in sorted({filtered[k] for k in fresh}):

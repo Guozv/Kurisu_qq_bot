@@ -307,3 +307,35 @@ async def test_probe_respects_provider_retry_time_without_falling_back(lab):
     lab.models.probe = original
     await lab.tick(1)
     assert len(lab.models.calls) == 1 and lab.models.calls[0][0] == "qwen"
+
+
+async def test_probe_failure_does_not_relabel_an_already_scored_image(lab):
+    lab.source()
+    rule = lab.live()
+    old = lab.add("", image=True)
+    lab.models.score = 70
+    verdict(lab, category="聊天截图")
+    await lab.tick(60)
+    before = lab.runtime.view()
+    assert [d["code"] for d in before["decisions"]] == ["below_threshold"]
+
+    await lab.runtime.capture.close()
+    lab.restart()
+    lab.models.available = False
+    lab.models.vision_ready = False
+    await lab.tick(10)
+    after = lab.runtime.view()
+    assert after["decisions"] == before["decisions"]
+    assert after["stats"]["prefiltered"] == 0
+    assert not lab.outbox()
+    # Previously persisted duplicates should not make a historical veto look like a new one.
+    with lab.db.transaction() as c:
+        assert c.execute("SELECT count(*) FROM relay_decisions").fetchone()[0] == 1
+        lab.runtime._record(c, "101", rule["id"], [old], None, "prefiltered", rule=rule, code="vision")
+    assert lab.runtime.view()["decisions"] == before["decisions"]
+    assert lab.runtime.view()["stats"]["prefiltered"] == 0
+    new = lab.add("", image=True)
+    with lab.db.transaction() as c:
+        lab.runtime._record(c, "101", rule["id"], [old, new], None, "prefiltered", rule=rule, code="vision")
+    assert lab.runtime.view()["decisions"][0]["count"] == 1
+    assert lab.runtime.view()["stats"]["prefiltered"] == 1

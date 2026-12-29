@@ -43,9 +43,33 @@ def record_details(c, scope, identifier, rule, code, model="", score=None):
     )
 
 
+# Earlier builds rechecked the recent window on a busy vision probe. Count only
+# items lacking an earlier final decision, without rewriting historical records.
+_BATCH_SIZE = """
+    CASE WHEN x.code='vision' THEN (
+        SELECT count(*) FROM json_each(d.batch) item
+         WHERE NOT EXISTS (
+            SELECT 1 FROM relay_decisions p, json_each(p.batch) reviewed
+             WHERE p.scope=d.scope AND p.rule=d.rule AND p.gid=d.gid
+               AND p.at BETWEEN d.at-86400 AND d.at
+               AND p.status IN ('queued','skipped','picked') AND reviewed.value=item.value
+         )
+    ) ELSE json_array_length(d.batch) END
+"""
+
+
+def prefiltered_count(c, scope, today):
+    return c.execute(
+        f"""SELECT coalesce(sum({_BATCH_SIZE}),0)
+              FROM relay_decisions d LEFT JOIN relay_decision_details x USING(scope,id)
+             WHERE d.scope=? AND d.rule!='' AND d.at>=? AND d.status='prefiltered'""",
+        (scope, today),
+    ).fetchone()[0]
+
+
 def recent(c, scope, cfg):
     rows = c.execute(
-        """SELECT d.id,d.gid,d.at,d.rule AS rule_id,d.status,json_array_length(d.batch) AS count,
+        f"""SELECT d.id,d.gid,d.at,d.rule AS rule_id,d.status,{_BATCH_SIZE} AS count,
                   x.lane,x.model,x.code,x.score,x.threshold
              FROM relay_decisions d LEFT JOIN relay_decision_details x USING(scope,id)
             WHERE d.scope=? AND d.rule!='' AND d.status!='trial'
@@ -54,7 +78,7 @@ def recent(c, scope, cfg):
     )
     decisions = []
     for row in rows:
-        if row["gid"] not in cfg["sources"]:
+        if not row["count"] or row["gid"] not in cfg["sources"]:
             continue
         rule = cfg["rules"].get(row["rule_id"], {})
         code = row["code"] if row["code"] in REASONS else "legacy"

@@ -9,7 +9,7 @@ from datetime import datetime
 
 from .profile_memory import ProfileError, number, packed, state, text
 from .relay_cache import RelayCache
-from .relay_decisions import recent
+from .relay_decisions import prefiltered_count, recent
 from .relay_pool import totals
 from .relay_delivery import active, anonymous, enqueue, fingerprint, material
 from .relay_state import (
@@ -192,11 +192,7 @@ class RelayStore:
                 "AND receipt IS NOT NULL",
                 (self.key, today),
             ).fetchone()[0]
-            filtered = c.execute(
-                "SELECT coalesce(sum(json_array_length(batch)),0) FROM relay_decisions "
-                "WHERE scope=? AND rule!='' AND at>=? AND status='prefiltered'",
-                (self.key, today),
-            ).fetchone()[0]
+            filtered = prefiltered_count(c, self.key, today)
             stats.update(today_scored=scored, today_sent=sent, today_skipped=skipped, prefiltered=filtered)
             deliveries = [
                 dict(r)

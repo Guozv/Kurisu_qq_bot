@@ -12,9 +12,10 @@ from urllib.parse import urlsplit
 from .agent_metrics import PREVIEW
 from .memory_privacy import _PRIVACY_URL_RE
 from .profile_memory import ProfileError, packed
-from .relay import RelayStore
+from .relay import RelayStore, _comparison
 from .relay_ai import RelayAI, RelayAIError
 from .relay_capture import RelayCapture
+from .relay_context import related
 from .relay_delivery import WEEK, active, available, enqueue, material
 from .relay_state import config, ident, in_hours, require, save, targets
 from .relay_topics import cluster, eligible, text_candidate
@@ -282,7 +283,12 @@ class RelayRuntime(RelayStore):
                     gid,
                     rule_id,
                     keys,
-                    dict(ids=[r["id"] for r in groups[0]], score=None, reason="本地规则命中，未调用模型"),
+                    dict(
+                        ids=[r["id"] for r in groups[0]],
+                        score=None,
+                        reason="本地规则命中，未调用模型",
+                        lane=rule.get("lane", "fun"),
+                    ),
                     "trial",
                 )
             return True
@@ -292,6 +298,7 @@ class RelayRuntime(RelayStore):
 
         if not guard():
             return False
+        lane = "blind" if blind else rule.get("lane", "fun")
         pair = []
         compare = {} if blind else None
         for chosen in ["qwen", "gpt"] if blind else [model]:
@@ -300,7 +307,13 @@ class RelayRuntime(RelayStore):
                 silent = PREVIEW.set(blind or trial)
                 try:
                     pick = await self.ai.pick(
-                        chosen, groups, rule["standard"] if rule else "", vision, guard, compare=compare
+                        chosen,
+                        groups,
+                        rule["standard"] if rule else "",
+                        vision,
+                        guard,
+                        compare=compare,
+                        lane=lane,
                     )
                 finally:
                     PREVIEW.reset(silent)
@@ -316,7 +329,37 @@ class RelayRuntime(RelayStore):
                     self._record(c, gid, rule_id, keys, None, "skipped")
                 return False
             require(len(pick["ids"]) <= 1 and set(pick["ids"]) <= set(keys), "模型返回的素材编号无效。")
-            pair.append(dict(pick, model=chosen))
+            pair.append(dict(pick, model=chosen, lane=lane))
+
+        # Neither model sees any surrounding conversation. Only look up a screenshot
+        # after selection, once per ID even if both blind candidates chose it.
+        by_id = {r["id"]: r for g in groups for r in g}
+        attached = {}
+        for pick in pair:
+            if not pick["ids"]:
+                continue
+            key = pick["ids"][0]
+            item = by_id[key]
+            art = pick.get("category") == "插画"
+            needs = pick.get("category") == "上下文截图" or (not blind and item.get("context_required"))
+            if (
+                (not blind and art != (lane == "art"))
+                or ((art or needs) and (item["kind"] != "image" or not vision))
+                or (art and needs)
+                or (not trial and not blind and (pick["score"] < rule["threshold"] or key not in anchors))
+            ):
+                pick.update(ids=[], score=0, category="跳过", reason="不推荐")
+                continue
+            if needs:
+                if key not in attached:
+                    context = await related(self.capture, item, guard, rule=rule)
+                    if not guard():
+                        return False
+                    attached[key] = await asyncio.to_thread(self.cache.attach_context, item, context)
+                if not attached[key]:
+                    pick.update(ids=[], score=0, category="跳过", reason="缺少可靠上下文")
+                else:
+                    pick.update(category="上下文截图", reason="需要上下文")
         with self.db.transaction() as c:
             current = config(c, self.s)
             if not guard():
@@ -452,11 +495,11 @@ class RelayRuntime(RelayStore):
             ):
                 c.execute(f"DELETE FROM {table} WHERE scope=? AND at<=?", (self.key, now - age))
             for row in c.execute(
-                "SELECT id,candidates FROM relay_trials WHERE scope=? AND vote=''", (self.key,)
+                "SELECT * FROM relay_trials WHERE scope=? AND vote=''", (self.key,)
             ).fetchall():
-                if any(
-                    not (item := self.cache.get(k)) or item["excluded"] for k in json.loads(row["candidates"])
-                ):
+                try:
+                    _comparison(c, self.s, self.cache, row)
+                except ProfileError:
                     c.execute("DELETE FROM relay_trials WHERE scope=? AND id=?", (self.key, row["id"]))
 
     async def run(self):

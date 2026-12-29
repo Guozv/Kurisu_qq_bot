@@ -128,3 +128,10 @@
 .relay-item { scroll-margin-top:140px }
 .relay .relay-filters select { max-width:100% }
 .relay .relay-option { min-width:0; grid-template-columns:minmax(0,1fr) }
+.relay-lanes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px; padding:4px; background:var(--input); border:1px solid var(--hairline); border-radius:13px }
+.relay-lanes button { border:1px solid transparent; background:none; color:var(--muted); font:inherit; font-weight:600; min-height:44px; padding:6px; border-radius:9px }
+.relay-lanes button[aria-selected=true] { border-color:#b56882; color:var(--accent); background:var(--accent-soft) }
+.relay-context { margin:0; padding:10px 14px; border-left:3px solid var(--accent); border-radius:0 8px 8px 0; background:var(--input) }
+.relay-context>.relay-note { color:var(--accent) }
+.relay-context .relay-part { margin-top:8px }
+.relay-content:has(.relay-context) { max-height:none; overflow:visible }

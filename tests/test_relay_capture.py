@@ -337,7 +337,8 @@ async def test_no_dialogue_market_mentions_or_mixed_candidates_live_or_historica
         [seg("text", text="大家好")], [seg("text", text="https://example.org/news")],
         [seg("share", url="https://example.org/news")], [seg("json", data='{"app":"another"}')],
         [seg("text", text="#help"), image], [image, seg("text", text="看这个")],
-        [seg("at", qq="800"), image], [seg("reply", id="5"), image],
+        [seg("at", qq="800"), image], [seg("reply", id="5"), seg("text",text="看这个"), image],
+        [seg("reply", id="bad"), image], [seg("reply", id="4"), seg("reply", id="5"), image],
         [seg("face", id=1)]*5, [seg("mface", emoji_id="a"*32)], [image, seg("face", id=3)],
         [seg("image", file="market.gif", emoji_id="a"*32)],
         [seg("image", file="market.gif", summary="[商城表情]")],
@@ -381,3 +382,18 @@ async def test_native_multimsg_resource_and_inline_nodes_only(app):
     assert total == 2 and all(i["kind"] == "forward" for i in items)
     assert all(i["nodes"][0]["text"] == "打包原文" for i in items)
     assert "不可信预览" not in str(items) and "opaque-AZ123" not in str(items)
+
+
+async def test_image_reply_keeps_only_the_picture_until_selected(app):
+    cap = app.relay.capture
+    body = [seg("reply", id="123", text="不得持久化的引用"), seg("image",file="x.png")]
+    assert _relay_only(app, event(mid=90, body=body))
+    gid, rev, queued = cap.queue.get_nowait()
+    assert "不得持久化" not in str(queued)
+    assert await cap.capture(gid,rev,queued) == "saved"
+    assert await cap.capture(100,2,msg(91,body=body),historical=True) == "saved"
+    rows, count = cap.cache.list()
+    assert count == 2
+    assert all(r["context_required"] and r["reply"] == "" and r["kind"]=="image" for r in rows)
+    assert "不得持久化" not in str(rows)
+    cap.napcat.call.assert_not_awaited()

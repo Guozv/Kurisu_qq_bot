@@ -80,7 +80,18 @@ def anonymous(rows):
             body = re.sub(r"@(全体成员|everyone|all)\b", "某群友", body, flags=re.I)
             require(len(body) <= 3500 and (body or node["images"]), "内容过长或没有可发送的部分。")
             nodes.append(dict(speaker=aliases[k], text=body, images=node["images"]))
-        result.append(dict(id=row["id"], gid=row["gid"], at=row["at"], kind=row["kind"], nodes=nodes))
+        entry = dict(id=row["id"], gid=row["gid"], at=row["at"], kind=row["kind"], nodes=nodes)
+        if row.get("context_required"):
+            ctx = row.get("context")
+            require(
+                row["kind"] == "image" and ctx and (ctx["before"] or ctx["after"]),
+                "截图缺少有效的关联讨论，不能单独发送。",
+                409,
+            )
+            entry["context"] = ctx
+            for node in nodes:
+                node["speaker"] = ctx["author"]
+        result.append(entry)
     require(0 < sum(len(r["nodes"]) for r in result) <= 50, "一次最多搬运 50 个聊天节点，请拆分选择。")
     return result
 
@@ -231,7 +242,10 @@ def prepare(s, db, cache, row):
     nodes = []
     size = 0
     for item in rows:
-        for node in item["nodes"]:
+        ctx = item.get("context", {})
+        before = [dict(n, images=[]) for n in ctx.get("before", [])]
+        after = [dict(n, images=[]) for n in ctx.get("after", [])]
+        for node in [*before, *item["nodes"], *after]:
             content = []
             if node["text"]:
                 content.append({"type": "text", "data": {"text": node["text"]}})

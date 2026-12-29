@@ -33,7 +33,7 @@ class SyntheticModels:
         self.vision_ready = self.available and self.vision
         return dict(available=self.available, vision=self.vision_ready, detail="模拟合成图探测")
 
-    async def pick(self, model, groups, standard, vision, allowed, *, compare=None):
+    async def pick(self, model, groups, standard, vision, allowed, *, compare=None, lane="fun"):
         assert allowed()
         assert all(len(group) == 1 and group[0]["kind"] in ("forward", "image") for group in groups)
         ids = tuple(tuple(row["id"] for row in group) for group in groups)
@@ -136,6 +136,10 @@ class Lab:
             nodes=nodes,
         )
         assert self.runtime.cache.save(item, pictures, lambda: True) == "saved"
+        if kind not in ("image", "forward"):
+            # Old unsupported fixtures must be addressable for rejection tests, even when hidden in the UI.
+            with self.runtime.cache._db() as c:
+                return c.execute("SELECT id FROM items WHERE gid='101' AND mid=?", (mid,)).fetchone()[0]
         return next(r["id"] for r in self.runtime.items(gid="101", limit=80)["items"] if r["mid"] == mid)
 
     def outbox(self):
@@ -446,6 +450,7 @@ async def test_legacy_chat_ignored_even_with_vision(lab):
         lab.add(f"不会送往模型的{kind}", kind=kind, image=kind in ("mixed", "sticker"))
     await lab.tick(60)
     assert not lab.models.calls and not lab.outbox()
+    assert lab.runtime.items() == {"items": [], "total": 0}
 
 
 @pytest.mark.parametrize("blind", [True, False])

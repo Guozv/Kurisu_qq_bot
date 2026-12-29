@@ -9,7 +9,12 @@ window.KurisuRelay = (() => {
   const href = key => '#groups/relay' + (key ? '/' + key : '');
   const kinds = {forward:'合并转发', image:'图片'};
   const supported = item => Object.hasOwn(kinds,item.kind);
-  const scope = '仅采集现成的合并转发聊天记录和纯图片消息（单图、多图、梗图、GIF）。跳过普通对话、QQ 商城表情和纯表情刷屏。';
+  const lanes = {fun:'搞笑精选',art:'瑟图 · 二次元插画'};
+  const scope = '只采集合并转发和纯图片消息（单图、多图、梗图、GIF）。跳过 QQ 商城表情和纯表情刷屏。普通群聊不单独入库，仅在选中需要上下文的截图后，临时提取关联讨论并匿名附上。';
+  const standard = '只选笑点完整、离开原群也能看懂的内容。优先选有反转的聊天记录或聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画和整活拼图。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。';
+  const standards = {fun:standard,art:'只选非露骨的二次元插画，排除真人照片、露骨内容、聊天截图和表情包。'};
+  const artScope = '瑟图只收非露骨二次元插画。请为每个来源群开启图片外发授权，使用支持视觉的模型，并单独选择目标群。';
+  const staging = '素材库暂存候选，入库不代表入选。反应表情、普通照片和壁纸也可能暂存，由模型在正式筛选时判断。';
   const modelScope = '文字盲测只使用已打包的聊天记录。图片筛选还需来源群授权图片外发，且模型支持视觉处理。';
   const models = {qwen:'Qwen', gpt:'GPT'};
   const box = (cls, ...children) => {
@@ -86,12 +91,21 @@ window.KurisuRelay = (() => {
     };
     return open;
   }
+  function contextBlock(body, title, rows) {
+    if (!rows?.length) return;
+    const quote = node('blockquote',undefined,'relay-context');
+    quote.append(note('匿名讨论 · '+title));
+    for (const row of rows) quote.append(box('relay-part',note(row.speaker),node('p',row.text)));
+    body.append(quote);
+  }
   function content(item,anonymous=false) {
     const body = box('relay-content');
+    if (item.context_required && !item.context) body.append(note('关联讨论已失效，这张截图不能单独发送。'));
+    contextBlock(body,'截图前',item.context?.before);
     const speakers = new Map();
     for (const part of item.nodes) {
       const row = box('relay-part');
-      if (anonymous) row.append(note(part.speaker));
+      if (anonymous && part.speaker) row.append(note(part.speaker));
       else if (item.kind === 'forward') {
         if (!speakers.has(part.speaker)) speakers.set(part.speaker,speakers.size+1);
         row.append(note('成员 ' + speakers.get(part.speaker)));
@@ -100,6 +114,7 @@ window.KurisuRelay = (() => {
       if (part.images.length) row.append(actions(...part.images.map(id => photo(item.gid,id))));
       body.append(row);
     }
+    contextBlock(body,'截图后',item.context?.after);
     return body;
   }
 
@@ -164,9 +179,9 @@ window.KurisuRelay = (() => {
     const storage = stats.bytes<1048576 ? Math.ceil(stats.bytes/1024)+' KB' : (stats.bytes/1048576).toFixed(1)+' MB';
     const steps = [
       ['sources','来源群',sources ? sources+' 个群已开启采集' : '确认群成员知情并授权后开启采集'],
-      ['library','素材库',stats.count + ' 条素材 · ' + storage],
+      ['library','素材库','已暂存 '+stats.count+' 件候选 · '+storage+' · 入库不代表入选'],
       ['blind','模型盲测',available(data)?'已选择 '+models[blind.model]:'盲选 Qwen 与 GPT 的精选结果后再选模型'],
-      ['rules','转发规则',rules?rules+' 条规则已启用':'保存规则并试运行，确认效果后手动启用']
+      ['rules','转发规则',rules?rules+' 条规则已启用':'试运行只看效果，手动启用后才会正式筛选']
     ];
     for (const [key,title,description] of steps) {
       const row = link('',href(key),'relay-step');
@@ -202,7 +217,7 @@ window.KurisuRelay = (() => {
   }
   function backfill(data,gid) {
     const d = modal('补拉历史消息');
-    d.body.append(node('strong',groupLabel(data,gid)),note(scope),note('补拉只入库，不触发自动转发。'));
+    d.body.append(node('strong',groupLabel(data,gid)),note(scope),note('补拉只暂存候选，可用于盲测和试运行，不触发自动转发。'));
     const count = select(d.body,'消息数量','count',[50,100,200,500].map(n => [String(n),'最近 '+n+' 条']));
     d.action('开始补拉',() => data.act('backfill',{gid,count:Number(count.value)},d),primary);
   }
@@ -248,21 +263,30 @@ window.KurisuRelay = (() => {
   }
 
   function canSend(data,items) {
-    return available(data) && items.length===1 && supported(items[0]) && !items[0].excluded && !items[0].incomplete &&
+    return available(data) && items.length===1 && (!items[0].context_required || !!items[0].context) && supported(items[0]) && !items[0].excluded && !items[0].incomplete &&
       data.sources.some(s => s.enabled && s.gid===items[0].gid);
   }
-  function preview(data,item) {
+  function preview(data,item,pick) {
     const d = modal('选择目标群');
+    const heading = pick ? lanes[pick.lane || 'fun']+' · '+(pick.category || kinds[item.kind]) : '素材库 · 未分类';
+    d.body.append(node('strong',heading));
     const dest = multi(d.body,'已加入且已授权的目标群（最多 10 个）',targets(data).filter(([id]) => id!==item.gid));
-    d.body.append(note(item.kind==='forward'?'仅发送这份打包好的聊天记录。':'仅发送本条消息中的图片。请检查图内昵称和水印。'));
+    d.body.append(note('这是手动发送，请自行核对内容和目标群。'),note(item.kind==='forward'?'仅发送这份打包好的聊天记录。':'已标记的上下文截图会附上匿名讨论。请检查图内昵称和水印。'));
     d.action('生成预览',async () => {
       const groups = dest();
       if (!groups.length || groups.length>10) throw new Error('请选择 1 至 10 个目标群。');
-      const result = await data.post('preview',{ids:[item.id],targets:groups});
+      const body = {ids:[item.id],targets:groups};
+      if (pick) body.pick_id = pick.id;
+      const result = await data.post('preview',body);
       if (!d.element.open) return;
       if (result.items.length!==1) throw new Error('一次只能发送一件素材，请重新选择。');
+      const context = result.items[0].context;
+      if ((pick?.category==='上下文截图' || item.context) &&
+          ![...(context?.before || []),...(context?.after || [])].some(row => row.text?.trim())) {
+        throw new Error('缺少关联讨论，这张截图不能单独发送。');
+      }
       d.element.querySelector('h2').textContent = '核对匿名内容';
-      d.body.replaceChildren(node('strong','发送至 '+result.targets.map(id => groupLabel(data,id)).join('、')),
+      d.body.replaceChildren(node('strong',heading+' → '+result.targets.map(id => groupLabel(data,id)).join('、')),
         note(result.message),content(result.items[0],true));
       d.footer.replaceChildren();
       d.action('确认发送',() => data.act('send',{token:result.token,confirmed:true},d),primary);
@@ -276,7 +300,7 @@ window.KurisuRelay = (() => {
     const kind = select(controls,'消息类型','kind',[['','全部类型'],...Object.entries(kinds)]);
     const query = field(controls,'关键词','query','','search');
     query.maxLength = 80;
-    query.placeholder = '内容、昵称或 QQ 号';
+    query.placeholder = '内容或昵称';
     const panel = box('relay-list');
     const tools = box('relay-tools');
     const nav = box('relay-head');
@@ -329,7 +353,9 @@ window.KurisuRelay = (() => {
           button('预览发送',() => preview(data,picked[0]),{primary:true,disabled:!canSend(data,picked)}));
       }
       update();
-      if (!items.length) empty(panel,'没有匹配的素材。可以更改筛选条件，或到来源群补拉历史。');
+      if (!items.length) empty(panel,gid.value || kind.value || query.value.trim()
+        ? '没有匹配的素材。请更改来源群、类型或关键词。'
+        : '暂无暂存素材。请先在来源群开启采集，等待新的合并转发或图片，也可手动补拉。');
       nav.replaceChildren(button('上一页',() => load(offset-40),{disabled:!offset}),
         note('第 '+(offset/40+1)+' 页 · 共 '+total+' 条'),button('下一页',() => load(offset+40),{disabled:offset+40>=total}));
       data.reload = () => load(offset);
@@ -338,7 +364,7 @@ window.KurisuRelay = (() => {
     controls.append(search);
     query.onkeydown = e => { if (e.key==='Enter' && !e.isComposing) search.click(); };
     filters.append(head('素材库',more('sources','管理来源群')),controls,
-      note(scope),note('一次只能预览发送一件素材。勾选首尾后点「连续选择」可批量排除、恢复或删除。'));
+      note(staging),note('一次只能预览发送一件素材。勾选首尾后点「连续选择」可批量排除、恢复或删除。'));
     if (!available(data)) filters.append(more('blind','完成盲测并选定模型后可发送'));
     await load(0);
     return box('relay-stack',filters,tools,panel,nav);
@@ -350,9 +376,13 @@ window.KurisuRelay = (() => {
     form.onsubmit = e => e.preventDefault();
     d.body.append(form);
     Object.assign(field(form,'规则名称','name',r.name),{required:true,maxLength:48});
+    const lane = select(form,'精选分类','lane',Object.entries(lanes),r.lane || 'fun');
+    form.append(note('同一来源群可分别建两条规则。切换分类会清空目标群并关闭自动转发。'));
     const src = data.sources.map(s => [s.gid,groupLabel(data,s.gid)+(s.enabled?'':'（暂停）')]);
     const from = multi(form,'来源群',src,r.sources);
-    const to = multi(form,'目标群',targets(data),r.targets);
+    const destinations = box('');
+    form.append(destinations);
+    let to = multi(destinations,'目标群',targets(data),r.targets);
     const pair = () => { const row = box('relay-fields'); form.append(row); return row; };
     function number(parent,label,key,value,min,max) {
       const input = field(parent,label,key,r[key] ?? value,'number');
@@ -366,11 +396,12 @@ window.KurisuRelay = (() => {
     const fallback = check(form,'Qwen 仅支持文字时，允许将纯图发给 GPT',r.gpt_images);
     model.onchange = () => { fallback.parentElement.hidden = model.value!=='qwen'; };
     model.onchange();
-    const text = field(form,'自然语言筛选标准','standard',r.standard ?? '有意思的现成聊天记录、抽象梗图、反转','textarea');
+    const text = field(form,'自然语言筛选标准','standard',r.standard ?? standards[lane.value],'textarea');
     text.maxLength = 600;
-    text.placeholder = '例如，保留有反转的聊天记录和有意思的梗图。';
-    const types = multi(form,'素材类型（不选则两类都收）',Object.entries(kinds),r.kinds);
-    form.append(note(modelScope));
+    text.rows = 5;
+    const typePanel = box(''), guidance = note('');
+    form.append(typePanel,guidance);
+    const types = multi(typePanel,'素材类型（不选则两类都收）',Object.entries(kinds),r.lane==='art'?[]:r.kinds);
     form.append(note('以下筛选项留空则不限，多项用逗号分隔。关键词命中任一项即可，屏蔽词优先。'));
     const people = pair(), words = pair();
     const lists = [
@@ -387,63 +418,119 @@ window.KurisuRelay = (() => {
     number(limits,'每个目标群每小时最多批次','hourly',6,1,6);
     const enabled = check(form,'保存后启用自动转发',r.enabled);
     const gate = () => {
-      enabled.disabled = !available(data) || model.value!==data.blind.model;
+      enabled.disabled = !available(data) || model.value!==data.blind.model || (r.id && lane.value!==(r.lane || 'fun'));
       if (enabled.disabled) enabled.checked = false;
     };
     model.addEventListener('change',gate);
-    gate();
+    const drafts = {...standards};
+    let current = lane.value;
+    const displayLane = () => {
+      text.placeholder = standards[lane.value];
+      typePanel.hidden = lane.value==='art';
+      guidance.textContent = lane.value==='art' ? artScope : modelScope;
+      gate();
+    };
+    lane.onchange = () => {
+      drafts[current] = text.value;
+      current = lane.value;
+      text.value = drafts[current];
+      destinations.replaceChildren();
+      to = multi(destinations,'目标群',targets(data));
+      enabled.checked = false;
+      d.error.textContent = '';
+      displayLane();
+    };
+    displayLane();
     form.append(note('只有完成 20 组盲测且使用选定模型的规则，才能启用自动转发。'));
     d.action('保存规则',() => {
       if (!form.reportValidity()) return;
       const rule = {...Object.fromEntries(new FormData(form)),id:r.id || '',rev:r.rev || 0,
-        enabled:enabled.checked,gpt_images:model.value==='qwen' && fallback.checked,sources:from(),targets:to(),kinds:types()};
+        enabled:enabled.checked,gpt_images:model.value==='qwen' && fallback.checked,sources:from(),targets:to(),kinds:lane.value==='art'?['image']:types()};
       if (!rule.sources.length || !rule.targets.length) throw new Error('请勾选来源群和目标群。');
+      if (rule.lane==='art' && !imagesAllowed(data,rule.sources)) throw new Error('请先为所选来源群授权模型筛选及图片外发。');
       if (rule.sources.some(id => rule.targets.includes(id))) throw new Error('来源群和目标群不能重叠。');
       for (const [,,key] of lists) rule[key] = rule[key].split(/[,，\n]/).map(v => v.trim()).filter(Boolean);
       for (const key of ['threshold','repeats','delay','hourly']) rule[key] = Number(rule[key]);
       return data.act('rule',{rule,confirmed:true},d);
     },primary);
   }
+  const imagesAllowed = (data,ids) => ids.every(id => data.sources.some(s => s.gid===id && s.models && s.images));
   function rules(data) {
     const panel = card('');
     panel.append(head('转发规则',button('新建规则',() => ruleEditor(data),primary)),
-      note(available(data)?'试运行将调用选定模型，结果进入 AI 精选，不会投递。':'尚未选定模型。试运行只做本地筛选，不评分、不投递。'));
+      note(available(data)?'试运行会调用选定模型，结果标记为试运行，不会投递。':'尚未选定模型。试运行只检查本地条件，不判断笑点、不评分、不投递。'));
     const names = ids => ids.map(id => groupName(data,id)).join('、');
     for (const r of data.rules) {
       const ref = {id:r.id,rev:r.rev};
-      const desc = box('',actions(node('h3',r.name),badge(r.enabled?'已开启':'已关闭',r.enabled)),
+      const desc = box('',actions(node('h3',r.name),badge(lanes[r.lane || 'fun']),badge(r.enabled?'已开启':'已关闭',r.enabled)),
         note(names(r.sources)+' → '+names(r.targets)),
         note(models[r.model]+' · '+r.threshold+' 分起 · 延迟 '+r.delay+' 秒 · 每小时最多 '+r.hourly+' 批'));
       const run = button('试运行',() => data.act('trial',ref));
       const toggle = button(r.enabled?'停用':'启用',() => confirmAction(r.enabled?'停用规则':'启用自动转发',
-        r.name+' · '+names(r.sources)+' → '+names(r.targets),r.enabled?'确认停用':'确认启用',
+        lanes[r.lane || 'fun']+' · '+r.name+' · '+names(r.sources)+' → '+names(r.targets),r.enabled?'确认停用':'确认启用',
         d => data.act('rule',{rule:{...r,enabled:!r.enabled},confirmed:true},d)),{
-          disabled:!r.enabled && (!available(data) || r.model!==data.blind.model)
+          disabled:!r.enabled && (!available(data) || r.model!==data.blind.model || (r.lane==='art' && !imagesAllowed(data,r.sources)))
         });
       panel.append(box('relay-row',desc,actions(run,button('编辑',() => ruleEditor(data,r)),toggle,
         button('删除',() => confirmAction('删除规则','删除「'+r.name+'」？','确认删除',
           d => data.act('remove',{...ref,confirmed:true},d),dangerous),dangerous))));
     }
-    if (!data.rules.length) empty(panel,'还没有规则。可先保存一条关闭的规则，再试运行检查效果。');
+    if (!data.rules.length) empty(panel,'还没有规则。同一来源可分别新建搞笑精选和瑟图规则，为两类内容各自勾选目标群。');
     return panel;
   }
 
   function picks(data) {
-    const list = box('relay-stack');
-    for (const pick of data.picks) {
-      if (pick.items.length!==1 || !supported(pick.items[0])) continue;
-      const item = card('');
-      item.classList.add('relay-stack');
-      const rule = data.rules.find(r => r.id===pick.rule);
-      item.append(head(rule?.name || pick.rule || 'AI 精选',status(pick.status)),
-        note(stamp(pick.at)+' · '+(pick.score==null?'未评分':pick.score+' 分')),node('p',pick.reason));
-      for (const selected of pick.items) item.append(content(selected));
-      item.append(actions(button('预览发送',() => preview(data,pick.items[0]),{disabled:!canSend(data,pick.items)}),
-        button('排除素材',() => data.act('exclude',{ids:pick.ids,excluded:true}))));
-      list.append(item);
+    const tabs = box('relay-lanes'), list = box('relay-stack');
+    tabs.role = 'tablist';
+    tabs.setAttribute('aria-label','精选分类');
+    list.role = 'tabpanel';
+    list.id = 'relay-picks';
+    const outcome = {queued:'正式精选 · 已排队',trial:'试运行 · 未投递',skipped:'已跳过 · 未投递'};
+    function choose(lane) {
+      for (const tab of tabs.children) {
+        const active = tab.dataset.lane===lane;
+        tab.setAttribute('aria-selected',String(active));
+        tab.tabIndex = active ? 0 : -1;
+      }
+      list.setAttribute('aria-labelledby','picks-'+lane);
+      list.replaceChildren();
+      for (const pick of data.picks) {
+        if ((pick.lane || 'fun')!==lane || pick.items.length!==1 || !supported(pick.items[0])) continue;
+        const material = pick.items[0];
+        if (lane==='art' && material.kind!=='image') continue;
+        const item = card('');
+        item.classList.add('relay-stack');
+        const rule = data.rules.find(r => r.id===pick.rule);
+        item.append(head(rule?.name || pick.rule || lanes[lane],badge(outcome[pick.status] || statuses[pick.status] || pick.status,pick.status==='queued')),
+          actions(badge(pick.category || kinds[material.kind]),note(stamp(pick.at)+' · '+(pick.score==null?'未评分':pick.score+' 分'))),
+          node('p',pick.reason),content(material));
+        item.append(actions(button('预览发送',() => preview(data,material,pick),{disabled:!pick.id || !canSend(data,pick.items)}),
+          button('排除素材',() => data.act('exclude',{ids:pick.ids,excluded:true}))));
+        list.append(item);
+      }
+      if (!list.childElementCount) empty(list,lane==='art'?artScope:'暂无搞笑精选。可用暂存素材试运行，或启用规则后等待新素材。');
     }
-    if (!list.childElementCount) empty(list,'暂无精选结果。可以在转发规则中发起试运行。');
-    return box('relay-stack',head('AI 精选',more('rules','管理规则')),list,jobs(data));
+    for (const [key,label] of Object.entries(lanes)) {
+      const tab = node('button',label);
+      tab.type = 'button';
+      tab.role = 'tab';
+      tab.dataset.lane = key;
+      tab.id = 'picks-'+key;
+      tab.setAttribute('aria-controls',list.id);
+      tab.onclick = () => choose(key);
+      tab.onkeydown = e => {
+        if (e.key!=='ArrowLeft' && e.key!=='ArrowRight') return;
+        e.preventDefault();
+        const next = tab.nextElementSibling || tab.previousElementSibling;
+        next.click();
+        next.focus();
+      };
+      tabs.append(tab);
+    }
+    choose('fun');
+    return box('relay-stack',head('AI 精选',more('rules','管理规则')),
+      note('两类内容分别设置目标群。试运行和已跳过的素材不会自动投递。'),
+      more('deliveries','查看实际投递结果'),tabs,list,jobs(data));
   }
   function compare(data,round) {
     const panel = card('');
@@ -451,6 +538,7 @@ window.KurisuRelay = (() => {
     const columns = box('relay-columns');
     for (const key of ['a','b']) {
       const panel = box('relay-option',node('h3','方案 '+key.toUpperCase()));
+      if (round[key].category && round[key].items.length) panel.append(badge(round[key].category==='插画'?'瑟图 · 插画':round[key].category));
       for (const item of round[key].items) panel.append(content(item));
       if (!round[key].items.length) panel.append(note('未选中素材'));
       columns.append(panel);
@@ -495,6 +583,7 @@ window.KurisuRelay = (() => {
         for (const [key,title] of Object.entries(models)) {
           const pick = example[key];
           const option = box('relay-option',node('h3',title));
+          if (pick.category) option.append(badge(pick.category));
           if (pick.reason) option.append(note(pick.reason));
           if (!pick.items.length) option.append(note('暂无可展示的素材'));
           for (const item of pick.items) option.append(content(item));
@@ -514,6 +603,7 @@ window.KurisuRelay = (() => {
       progress(blind),note(blind.report || (blind.results?'盲测已完成。':'比较同一组素材的两份匿名精选结果。完成 20 组投票后可选择正式模型。')),
       note(blind.results?'选择或更换模型会停用自动规则并取消待发消息。':
         '盲测会先探测 Qwen 能力，期间禁止所有投递。只有授权模型处理的来源群才会参与。'));
+    if (!blind.results) panel.append(note('请比较选材和分类。截图看上下文是否完整，插画看画面质量。两份都不合适时，选「都不好」。'),note(standard));
     panel.append(note(modelScope));
     const tools = actions(button('重新探测',() => data.act('probe',{})));
     if (!blind.results && !blind.current) tools.append(button(blind.ready || blind.running?'恢复对比':'开始对比',
@@ -524,7 +614,7 @@ window.KurisuRelay = (() => {
       tools.append(button('从暂存库取样',() => {
         const d = modal('使用已有素材盲测');
         const group = select(d.body,'选一个来源群','source',historySources.map(s => [s.gid,groupLabel(data,s.gid)]));
-        d.body.append(note('仅比较选定群的暂存和新增素材，包含手动补拉的内容。历史素材仍不会自动投递。'));
+        d.body.append(note('仅比较选定群的暂存和新增素材，包含手动补拉的内容。盲测样本不计入正式精选，历史素材不会自动投递。'));
         d.body.append(note(modelScope));
         d.action('确认取样',() => data.act('blind_start',{history_source:group.value,confirmed:true},d),primary);
       }));

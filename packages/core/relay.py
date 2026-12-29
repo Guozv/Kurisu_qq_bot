@@ -33,17 +33,32 @@ from .relay_state import (
 from .reply_blacklist import GroupReplyBlacklist
 
 
-def _snapshot(item):
-    return {key: item[key] for key in ("gid", "id", "kind", "at", "nodes")}
+def _snapshot(item, *, with_context=False):
+    result = {key: item[key] for key in ("gid", "id", "kind", "at", "nodes")}
+    if with_context:
+        result["context_required"] = True
+        if item.get("context"):
+            result["context"] = item["context"]
+    return result
 
 
 def _selection(rows, result):
-    return {"ids": result["ids"], "items": [_snapshot(i) for i in rows if i["id"] in result["ids"]]}
+    category = result.get("category", "")
+    items = [_snapshot(i, with_context=category == "上下文截图") for i in rows if i["id"] in result["ids"]]
+    return {"ids": result["ids"], "category": category, "items": items}
 
 
 def _comparison(c, s, cache, trial):
     rows = material(c, s, cache, json.loads(trial["candidates"]))
     a, b = json.loads(trial["first"]), json.loads(trial["second"])
+    if not trial["vote"]:
+        for pick in (a, b):
+            if pick.get("category") == "上下文截图":
+                require(
+                    any(r.get("context") and r["id"] in pick["ids"] for r in rows),
+                    "关联讨论已失效，系统会自动补充样本。",
+                    409,
+                )
     return dict(
         id=trial["id"], items=[_snapshot(i) for i in rows], a=_selection(rows, a), b=_selection(rows, b)
     )
@@ -121,7 +136,7 @@ class RelayStore:
                 except ProfileError:
                     continue
                 first = json.loads(row["first"])["model"]
-                if view["a"]["ids"] != view["b"]["ids"] or row["vote"] == "neither":
+                if view["a"] != view["b"] or row["vote"] == "neither":
                     winner = {"a": first, "b": json.loads(row["second"])["model"]}.get(
                         row["vote"], row["vote"]
                     )
@@ -189,9 +204,11 @@ class RelayStore:
                 except ProfileError:
                     continue
                 rule = cfg["rules"].get(row["rule"], {})
+                pick.setdefault("lane", rule.get("lane", "fun"))
                 picks.append(
                     dict(
                         **pick,
+                        id=row["id"],
                         items=rows,
                         at=row["at"],
                         rule=rule.get("name", "已移除规则"),
@@ -359,8 +376,17 @@ class RelayStore:
                 msg = "已更新暂存素材。"
             elif action == "preview":
                 require(cfg["blind"].get("model"), "请先完成盲测并选择模型。", 409)
-                rows = material(c, self.s, self.cache, ids(data.get("ids"),1))
+                rows = material(c, self.s, self.cache, ids(data.get("ids"), 1))
                 gid = rows[0]["gid"]
+                if "pick_id" in data:
+                    selected = c.execute(
+                        "SELECT pick FROM relay_decisions WHERE scope=? AND gid=? AND id=? AND pick!=''",
+                        (self.key, gid, text(data["pick_id"], 64)),
+                    ).fetchone()
+                    pick = json.loads(selected["pick"]) if selected else {}
+                    require(pick.get("ids") == data["ids"], "精选记录已变化，请刷新。", 409)
+                    if pick.get("category") == "上下文截图":
+                        require(rows[0].get("context"), "关联讨论已过期，请重新筛选。", 409)
                 dest = group_ids(data.get("targets"))
                 require(
                     active(c, self.s, cfg, gid) and set(dest) <= targets(c, self.s) and gid not in dest,

@@ -60,6 +60,17 @@ def console(env, width, answer=None, state=None, items=None):
                     query = parse_qs(url.query)
                     matched = [i for i in items if not query.get("kind") or i["kind"] == query["kind"][0]]
                     return r.fulfill(json={"items": matched, "total": len(matched)})
+                if action == "image/103/sketch":
+                    return r.fulfill(
+                        content_type="image/svg+xml",
+                        body="""<svg xmlns="http://www.w3.org/2000/svg" width="160" height="110">
+                      <rect width="160" height="110" fill="#433e73"/>
+                      <circle cx="105" cy="29" r="21" fill="#fce7d4"/>
+                      <path d="M0 74L54 33 94 67 121 45 160 78V110H0Z" fill="#9778bf"/>
+                      <path d="M0 72L36 58 74 86 115 60 160 83V110H0Z" fill="#653e89"/>
+                      <path d="M0 81L43 94 88 90 160 74V110H0Z" fill="#241b49"/>
+                    </svg>""",
+                    )
                 if action in ("image/103/p", "image/103/q"):
                     return r.fulfill(
                         content_type="image/svg+xml",
@@ -138,6 +149,12 @@ def test_relay_center(env, width):
     }
     items = [material(i) for i in range(3)]
     operations = set()
+    art_sample = dict(items[1], id="art1", nodes=[dict(images=["sketch"], speaker="群友 A", text="")])
+    context = {
+        "before": [{"speaker": "群友 A", "text": "刚才谁说还有三节课可以选？"}],
+        "after": [{"speaker": "群友 B", "text": "看完额度提醒，发现剩下的是三分钟。"}],
+    }
+    with_context = False
 
     def answer(action, body):
         op = UUID(body.pop("operation_id"))
@@ -150,9 +167,21 @@ def test_relay_center(env, width):
             assert body == {"gid": "103", "count": 500}
         elif action == "rule":
             rule = body["rule"]
-            state["rules"] = [{**rule, "id": "r1", "rev": rule["rev"] + 1}]
+            saved = {**rule, "id": rule["id"] or "r" + str(len(state["rules"]) + 1), "rev": rule["rev"] + 1}
+            state["rules"] = [r for r in state["rules"] if r["id"] != saved["id"]] + [saved]
         elif action == "trial":
-            state["picks"] = [dict(rule="r1", status="trial", ids=["0"], items=items[:1], at=1800000000)]
+            state["picks"] = [
+                dict(
+                    id="t1",
+                    lane="fun",
+                    category="合并转发",
+                    rule="r1",
+                    status="trial",
+                    ids=["0"],
+                    items=items[:1],
+                    at=1800000000,
+                )
+            ]
         elif action == "probe":
             state["probe"] = dict(available=True, vision=True, detail="已探测")
         elif action == "blind_start":
@@ -170,6 +199,18 @@ def test_relay_center(env, width):
         elif action == "select_model":
             state["blind"]["model"] = body["model"]
         elif action == "preview":
+            if "pick_id" in body:
+                if body["pick_id"] == "ctx":
+                    assert body == {"ids": ["1"], "targets": ["101"], "pick_id": "ctx"}
+                    sample = {
+                        **items[1],
+                        "context": context if with_context else None,
+                        "nodes": [dict(items[1]["nodes"][0], speaker="群友 B", images=["p"])],
+                    }
+                else:
+                    assert body == {"ids": ["art1"], "targets": ["102"], "pick_id": "art"}
+                    sample = art_sample
+                return dict(token="preview-only", items=[sample], targets=body["targets"], message="核对目标")
             assert body == {"ids": ["0"], "targets": ["101"]}
             anonymous = [
                 {
@@ -222,6 +263,7 @@ def test_relay_center(env, width):
         tab("素材库")
         app.get_by_label("第 1 条").check()
         pw.expect(app.get_by_role("button", name="预览发送")).to_be_disabled()
+        pw.expect(app).to_contain_text("素材库暂存候选，入库不代表入选")
         assert app.get_by_label("消息类型").locator("option").evaluate_all("rows=>rows.map(r=>r.value)") == [
             "",
             "forward",
@@ -240,7 +282,18 @@ def test_relay_center(env, width):
         d.get_by_label("选课互助").check()
         d.get_by_label("资料分享").check()
         d.get_by_label("技术交流").check()
-        pw.expect(d.get_by_label("自然语言筛选标准")).to_have_value("有意思的现成聊天记录、抽象梗图、反转")
+        standard = d.get_by_label("自然语言筛选标准").input_value()
+        for term in (
+            "笑点完整",
+            "聊天截图",
+            "抽象帖子配神评",
+            "搞笑新闻",
+            "长图",
+            "漫画",
+            "整活拼图",
+            "排除反应表情、普通照片和壁纸",
+        ):
+            assert term in standard
         pw.expect(d).not_to_contain_text("引用次数")
         d.get_by_label("合并转发", exact=True).check()
         d.get_by_label("包含关键词").fill("选课，课表")
@@ -250,16 +303,18 @@ def test_relay_center(env, width):
         pw.expect(app).to_contain_text("聊天反转")
         rule = state["rules"][0]
         assert not rule["enabled"] and rule["threshold"] == 75 and rule["delay"] == 60 and rule["hourly"] == 6
-        assert rule["kinds"] == ["forward"] and "replies" not in rule
+        assert rule["lane"] == "fun" and rule["kinds"] == ["forward"] and "replies" not in rule
         assert rule["targets"] == ["101", "102"] and rule["keywords"] == ["选课", "课表"]
         click("试运行")
         pw.expect(app).to_contain_text("聊天反转")
         tab("AI 精选")
         pw.expect(app).to_contain_text("未评分")
+        pw.expect(app).to_contain_text("试运行 · 未投递")
         tab("模型盲测")
         click("重新探测")
         pw.expect(app).to_contain_text("已探测")
         pw.expect(app).to_contain_text("文字盲测只使用已打包的聊天记录")
+        pw.expect(app).to_contain_text("排除反应表情、普通照片和壁纸")
         if width == 375:
             click("从暂存库取样")
             click("确认取样", d)
@@ -285,6 +340,95 @@ def test_relay_center(env, width):
         click("启用")
         click("确认启用", d)
         pw.expect(app).to_contain_text("已开启")
+        click("编辑")
+        pw.expect(d.get_by_label("保存后启用自动转发")).to_be_checked()
+        d.get_by_label("精选分类").select_option("art")
+        pw.expect(d.get_by_label("保存后启用自动转发")).not_to_be_checked()
+        pw.expect(d.get_by_label("保存后启用自动转发")).to_be_disabled()
+        pw.expect(d.get_by_label("资料分享")).not_to_be_checked()
+        pw.expect(d.get_by_label("技术交流")).not_to_be_checked()
+        assert "非露骨" in d.get_by_label("自然语言筛选标准").input_value()
+        click("保存规则", d)
+        pw.expect(d).to_contain_text("请勾选来源群和目标群")
+        d.get_by_label("技术交流").check()
+        click("保存规则", d)
+        pw.expect(d).to_contain_text("请先为所选来源群授权模型筛选及图片外发")
+        d.get_by_label("精选分类").select_option("fun")
+        pw.expect(d.get_by_label("技术交流")).not_to_be_checked()
+        pw.expect(d.get_by_label("自然语言筛选标准")).to_have_value(standard)
+        click("关闭", d)
+        state["sources"][0]["images"] = True
+        tab("来源群")
+        tab("转发规则")
+        click("新建规则")
+        d.get_by_label("规则名称").fill("画集")
+        d.get_by_label("精选分类").select_option("art")
+        d.get_by_label("选课互助").check()
+        d.get_by_label("技术交流").check()
+        fit("art-rule")
+        click("保存规则", d)
+        pw.expect(app).to_contain_text("画集")
+        first, second = state["rules"]
+        assert first["lane"] == "fun" and second["lane"] == "art"
+        assert first["sources"] == second["sources"] == ["103"]
+        assert first["targets"] == ["101", "102"] and second["targets"] == ["102"]
+        assert second["kinds"] == ["image"]
+        state["picks"] += [
+            dict(
+                id="ctx",
+                lane="fun",
+                category="上下文截图",
+                rule="r1",
+                status="queued",
+                ids=["1"],
+                items=[dict(items[1], context=context)],
+                at=1800000000,
+                score=89,
+            ),
+            dict(
+                id="art",
+                lane="art",
+                category="插画",
+                rule="r2",
+                status="trial",
+                ids=["art1"],
+                items=[art_sample],
+                at=1800000000,
+                score=91,
+            ),
+        ]
+        tab("AI 精选")
+        pw.expect(app).to_contain_text("正式精选 · 已排队")
+        pw.expect(app).to_contain_text("试运行 · 未投递")
+        pw.expect(app).not_to_contain_text("画集")
+        screenshot = app.locator(".workspace-card").filter(has_text="上下文截图")
+        pw.expect(screenshot.locator(".relay-context")).to_have_count(2)
+        click("预览发送", screenshot)
+        d.get_by_label("资料分享").check()
+        click("生成预览", d)
+        pw.expect(d).to_contain_text("缺少关联讨论")
+        pw.expect(d.get_by_role("button", name="确认发送")).to_have_count(0)
+        with_context = True
+        click("生成预览", d)
+        pw.expect(d).to_contain_text("匿名讨论 · 截图后")
+        assert d.locator(".relay-content").evaluate("e=>[...e.children].map(n=>n.tagName)") == [
+            "BLOCKQUOTE",
+            "DIV",
+            "BLOCKQUOTE",
+        ]
+        fit("context")
+        click("关闭", d)
+        app.get_by_role("tab", name="瑟图 · 二次元插画").click()
+        pw.expect(app).to_contain_text("画集")
+        pw.expect(app).not_to_contain_text("上下文截图")
+        fit("art")
+        click("预览发送")
+        d.get_by_label("技术交流").check()
+        click("生成预览", d)
+        pw.expect(d).to_contain_text("瑟图 · 二次元插画 · 插画 → 技术交流")
+        click("关闭", d)
+        app.get_by_role("tab", name="搞笑精选").click()
+        pw.expect(app).to_contain_text("上下文截图")
         tab("素材库")
         app.get_by_label("第 1 条").check()
         app.get_by_label("第 3 条").check()
@@ -295,6 +439,9 @@ def test_relay_center(env, width):
         app.get_by_label("第 1 条").check()
         fit("library")
         click("预览发送")
+        pw.expect(d).to_contain_text("素材库 · 未分类")
+        click("生成预览", d)
+        pw.expect(d).to_contain_text("请选择 1 至 10 个目标群")
         pw.expect(d).not_to_contain_text("已退出群")
         pw.expect(d).not_to_contain_text("选课互助")
         d.get_by_label("资料分享").check()

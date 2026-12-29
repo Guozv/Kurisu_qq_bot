@@ -108,6 +108,7 @@ def rule_config(raw, cfg, valid_targets, now):
         id=rule_id or ident(),
         rev=(old or {}).get("rev", 0) + 1,
         name=text(raw.get("name"), 48),
+        lane=raw.get("lane", "fun"),
         sources=sources,
         targets=dest,
         model=raw.get("model"),
@@ -116,7 +117,9 @@ def rule_config(raw, cfg, valid_targets, now):
         standard=text(raw.get("standard", ""), 600),
         gpt_images=bool_field(raw, "gpt_images"),
     )
-    require(rule["name"] and rule["model"] in ("qwen", "gpt"))
+    require(rule["name"] and rule["model"] in ("qwen", "gpt") and rule["lane"] in ("fun", "art"))
+    if old and rule["lane"] != old.get("lane", "fun"):
+        require(not enabled, "切换分类时请重新选择目标，保存后再启用。")
     for k in ("include", "exclude", "keywords", "blocked", "domains", "kinds"):
         values = raw.get(k, [])
         require(isinstance(values, list) and len(values) <= 40)
@@ -124,6 +127,9 @@ def rule_config(raw, cfg, valid_targets, now):
             dict.fromkeys(str(number(v)) if k in ("include", "exclude") else text(v, 80) for v in values)
         )
         require(all(rule[k]))
+    if rule["lane"] == "art":
+        require(all(cfg["sources"][g]["images"] for g in sources), "插画来源必须单独授权图片筛选。")
+        rule["kinds"] = ["image"]
     require(set(rule["kinds"]) <= KINDS and not set(rule["include"]).intersection(rule["exclude"]))
     require(
         all(re.fullmatch(r"[a-zA-Z0-9.-]+", d) for d in rule["domains"]), "请填写域名，不要包含网址路径。"
@@ -211,7 +217,7 @@ def blind_stats(c, s, now):
     times = {"qwen": [], "gpt": []}
     for row in rows:
         a, b = json.loads(row["first"]), json.loads(row["second"])
-        report["same"] += int(a["ids"] == b["ids"])
+        report["same"] += int(a["ids"] == b["ids"] and a.get("category") == b.get("category"))
         vote = row["vote"]
         if vote in ("a", "b"):
             report[(a if vote == "a" else b)["model"]]["wins"] += 1

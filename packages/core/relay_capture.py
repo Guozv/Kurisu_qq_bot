@@ -121,6 +121,11 @@ def _standalone(body):
     if not segments:
         return None
     parsed = [_segment(s) for s in segments]
+    if parsed[0][0] == "reply":
+        # Keep only images. Do not cache any quote payload or fetch a parent here.
+        if not _message_id(parsed[0][1].get("id")) or not 1 < len(parsed) <= MAX_IMAGES + 1:
+            return None
+        return segments[1:] if all(k == "image" and _image(d) for k,d in parsed[1:]) else None
     if len(parsed) <= MAX_IMAGES and all(kind == "image" and _image(data) for kind, data in parsed):
         return segments
     if len(parsed) <= MAX_NODES and all(kind == "node" and (data.get("content") or data.get("message"))
@@ -286,13 +291,15 @@ class RelayCapture:
         if event.self_id != self.settings.bot_qq or event.user_id == event.self_id:
             return
         gid = event.group_id
-        if getattr(event, "reply", None) or not _standalone(event.original_message):
+        segments = _standalone(event.original_message)
+        if not segments or (getattr(event, "reply", None) and _segment(segments[0])[0] != "image"):
             return
         revision = self._revision(gid)
         if revision is None:
             return
         row = dict(message_type="group", group_id=gid, self_id=event.self_id, message_id=event.message_id,
-                   time=event.time, user_id=event.user_id, message=event.original_message,
+                   time=event.time, user_id=event.user_id, message=segments,
+                   reply=bool(getattr(event, "reply", None) or len(segments) < len(event.original_message)),
                    sender=dict(user_id=event.sender.user_id or event.user_id, card=event.sender.card,
                                nickname=event.sender.nickname))
         try:
@@ -340,7 +347,7 @@ class RelayCapture:
         if revision is None or not self._same_group(row, gid):
             return "skipped"
         segments = _standalone(row.get("message"))
-        if not segments or row.get("reply"):
+        if not segments or (row.get("reply") and _segment(segments[0])[0] != "image"):
             return "skipped"
         uid, mid, at = _sender(row), _message_id(row.get("message_id")), _timestamp(row.get("time"))
         now = self.cache.clock()
@@ -369,6 +376,8 @@ class RelayCapture:
                         name="" if _sensitive(name, self.settings) else name,
                         reply="", kind=kind, nodes=material.nodes,
                         historical=historical, incomplete=False)
+            if kind == "image" and (row.get("reply") or len(segments) < len(_segments(row["message"]))):
+                item["context_required"] = True
             self.check_sender(gid, uid)
             for forwarded in material.speakers:
                 if forwarded > 0:

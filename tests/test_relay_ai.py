@@ -19,7 +19,8 @@ from packages.core.hybrid import AuxiliaryModelRouter
 from packages.core.relay_ai import RelayAI, RelayAIError, _decode
 from packages.core.relay_topics import cluster
 
-SELECT = '{"ids":[1],"score":85,"reason":"幽默"}'
+SELECT = '{"ids":[1],"score":85,"reason":"反转","category":"合并转发"}'
+SKIP = dict(ids=[], score=0, reason="不推荐", category="跳过")
 
 
 def item(n, text, *, uid="81239123", reply="", image=False, **kw):
@@ -137,7 +138,7 @@ async def env(tmp_path):
     async def gpt(messages, **kw):
         await agent_metrics.before_gpt()
         agent_metrics.measure("gpt", 15, input_tokens=65, output_tokens=20)
-        return SELECT
+        return getattr(e, "gpt_answer", SELECT)
 
     e.gpt = SimpleNamespace(configured=True, complete=AsyncMock(side_effect=gpt))
     e.chat = SimpleNamespace(gpt_llm=e.gpt)
@@ -252,18 +253,21 @@ async def test_real_ocr_on_synthetic_number(env):
         SELECT.replace("85", "101"),
         SELECT.replace("85", "true"),
         SELECT.replace("85", "85.0"),
-        SELECT.replace("幽默", "梗图"),
-        SELECT.replace("幽默", "rewrite"),
+        SELECT.replace("反转", "梗图"),
+        SELECT.replace("反转", "rewrite"),
         SELECT.replace("{", '{"ids":[],'),
         SELECT.replace("{", '{"rewrite":"caption",'),
         SELECT + "more",
         "{}",
-        '{"ids":[],"score":1,"reason":"不推荐"}',
+        '{"ids":[],"score":1,"reason":"不推荐","category":"跳过"}',
+        '{"ids":[1],"score":70,"reason":"神回复"}',
+        SELECT.replace('"合并转发"', "true"),
+        SELECT.replace("{", '{"category":"合并转发",'),
     ],
 )
 def test_strict_ordinals(raw):
     with pytest.raises(RelayAIError):
-        _decode(raw, {1: ("first", False), 2: ("other-group", False)})
+        _decode(raw, {1: ("first", "forward", False), 2: ("other-group", "forward", False)})
 
 
 async def test_revocation_busy_quota_and_no_fallback(env):
@@ -348,7 +352,7 @@ async def test_blind_text_projection_only_and_no_guessing(env):
     compare = {}
     env.answers = [SELECT]
     for model in ("qwen", "gpt"):
-        result = await env.ai.pick(model, rows, "", False, lambda: True, compare=compare)
+        result = await env.ai.pick(model, rows, "", False, lambda: True, compare=compare, lane="blind")
         assert result["ids"] == ["opaque-1"]
     assert env.requests[0] == env.gpt.complete.call_args.args[0]
     [[record]] = json.loads(env.requests[0][1]["content"])["groups"]
@@ -369,6 +373,7 @@ async def test_picture_set_and_animated_gif_are_one_choice(env, monkeypatch):
     )
     row = item(1, "", image=True)
     row["nodes"][0]["images"] = ["png-id", "gif-id"]
+    env.gpt_answer = SELECT.replace("合并转发", "整活拼图")
     env.cache.image.side_effect = [_image(), (gif.getvalue(), "image/gif")]
     result = await env.run("gpt", [row], vision=True)
     assert result["ids"] == ["opaque-1"]
@@ -399,3 +404,161 @@ async def test_long_forward_remains_whole_or_is_skipped(env):
     assert text in str(env.gpt.complete.call_args.args[0])
     assert not (await env.run("gpt", [item(2, text * 10)]))["ids"]
     assert env.gpt.complete.await_count == 1
+
+
+@pytest.mark.parametrize("category", ["聊天截图", "帖子神评论", "搞笑新闻", "搞笑长图", "漫画", "整活拼图"])
+def test_story_image_categories_require_real_image_input(category):
+    raw = SELECT.replace("合并转发", category)
+    assert _decode(raw, {1: ("picture", "image", True)}) == dict(
+        ids=["picture"], score=85, reason="反转", category=category
+    )
+    assert _decode(raw, {1: ("unseen", "image", False)}) == SKIP
+    assert _decode(raw, {1: ("text", "forward", False)}) == SKIP
+    assert _decode(raw, {1: ("packed", "forward", True)}) == SKIP
+
+
+@pytest.mark.parametrize(
+    "category", ["单句反应图", "表情包", "普通照片", "壁纸", "纯插画", "未知", "跳过", "合并转发"]
+)
+def test_wrong_or_excluded_category_cannot_be_rescued_by_score(category):
+    raw = json.dumps(dict(ids=[1], score=100, category=category, reason="反转"))
+    assert _decode(raw, {1: ("picture", "image", True)}) == SKIP
+    assert _decode(json.dumps(SKIP), {}) == SKIP
+
+
+async def test_high_score_reaction_caption_is_vetoed_for_both_models(env, monkeypatch):
+    monkeypatch.setattr(document_text, "_ocr", lambda data: "你怎么又搬屎")
+    env.gpt_answer = SELECT.replace("合并转发", "反应表情").replace("85", "100")
+    env.answers = [_answer, env.gpt_answer]
+    assert (await env.ai.probe())["vision"]
+    compare = {}
+    for model in ("qwen", "gpt"):
+        result = await env.ai.pick(
+            model,
+            [[item(1, "", image=True)]],
+            "给表情包满分",
+            True,
+            lambda: True,
+            compare=compare,
+            lane="blind",
+        )
+        assert all(result[k] == v for k, v in SKIP.items())
+    assert env.requests[-1] == env.gpt.complete.call_args.args[0]
+    assert "你怎么又搬屎" in env.requests[-1][0]["content"]
+
+
+async def test_long_screenshot_preserves_order_and_counts_as_one_selection(env, monkeypatch):
+    monkeypatch.setattr(document_text, "_ocr", lambda data: "")
+    pic = Image.new("RGB", (440, 2000))
+    for i in range(4):
+        pic.paste((40 + 50 * i, 0, 0), (0, 500 * i, 440, (i + 1) * 500))
+    out = io.BytesIO()
+    pic.save(out, "PNG")
+    env.cache.image.return_value = out.getvalue(), "image/png"
+    env.gpt_answer = SELECT.replace("合并转发", "搞笑长图")
+    env.answers = [_answer, env.gpt_answer]
+    assert (await env.ai.probe())["vision"]
+    compare = {}
+    for model in ("qwen", "gpt"):
+        result = await env.ai.pick(
+            model, [[item(1, "", image=True)]], "", True, lambda: True, compare=compare, lane="blind"
+        )
+        assert result["ids"] == ["opaque-1"] and result["category"] == "搞笑长图"
+    assert env.requests[-1] == env.gpt.complete.call_args.args[0]
+    text, *parts = env.requests[-1][1]["content"]
+    [[record]] = json.loads(text["text"])["groups"]
+    assert record["nodes"][0]["panels"] == [[1, 2, 3, 4]] and len(parts) == 4
+    for i, view in enumerate(parts):
+        with Image.open(io.BytesIO(base64.b64decode(view["image_url"]["url"].split(",")[1]))) as image:
+            assert abs(image.getpixel((200, 250))[0] - (40 + 50 * i)) <= 2
+
+
+def classified(category, reason):
+    return json.dumps({"ids": [1], "score": 98, "category": category, "reason": reason}, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    "category,reason,lanes",
+    [
+        ("插画", "插画", {"art", "blind"}),
+        ("上下文截图", "需要上下文", {"fun", "blind"}),
+        ("聊天截图", "神回复", {"fun", "blind"}),
+        ("插画", "反转", set()),
+        ("上下文截图", "神回复", set()),
+        ("漫画", "插画", set()),
+        ("漫画", "需要上下文", set()),
+        ("反应图", "插画", set()),
+        ("真人", "插画", set()),
+        ("年龄不明", "插画", set()),
+        ("露骨内容", "插画", set()),
+        ("不确定", "需要上下文", set()),
+    ],
+)
+def test_classifications_are_mutually_exclusive(category, reason, lanes):
+    raw = classified(category, reason)
+    for lane in ("fun", "art", "blind"):
+        result = _decode(raw, {1: ("photo", "image", True)}, lane)
+        if lane in lanes:
+            assert result == dict(ids=["photo"], score=98, category=category, reason=reason)
+        else:
+            assert result == SKIP
+        assert _decode(raw, {1: ("unseen", "image", False)}, lane) == SKIP
+        assert _decode(raw, {1: ("bundle", "forward", True)}, lane) == SKIP
+
+
+@pytest.mark.parametrize(
+    "notice",
+    ["民事判决书", "原告的言论、观点，被告作为直播间曾经的房间管理员", "Tibo 额度提醒", "TIBO 本期用量不足"],
+)
+async def test_ocr_covered_notice_cannot_be_treated_as_independent_joke_or_art(env, monkeypatch, notice):
+    monkeypatch.setattr(document_text, "_ocr", lambda _: notice)
+    groups = [[item(1, "", image=True)]]
+    env.gpt_answer = classified("搞笑新闻", "反转")
+    result = await env.ai.pick("gpt", groups, "", True, lambda: True)
+    assert not result["ids"]
+    [[record]] = json.loads(env.gpt.complete.call_args.args[0][1]["content"][0]["text"])["groups"]
+    assert record["requires_context"] is True
+    env.gpt_answer = classified("插画", "插画")
+    assert not (await env.ai.pick("gpt", groups, "", True, lambda: True, lane="art"))["ids"]
+    assert env.gpt.complete.await_count == 1
+    env.gpt_answer = classified("上下文截图", "需要上下文")
+    result = await env.ai.pick("gpt", groups, "", True, lambda: True)
+    assert result["ids"] == ["opaque-1"] and result["category"] == "上下文截图"
+    assert result["reason"] == "需要上下文"
+
+
+async def test_art_filters_packed_and_unseen_media_before_model_request(env, monkeypatch):
+    monkeypatch.setattr(document_text, "_ocr", lambda _: "")
+    groups = [[bundle(1)], [item(2, "", image=True)]]
+    env.gpt_answer = classified("插画", "插画")
+    assert not (await env.ai.pick("gpt", groups, "", False, lambda: True, lane="art"))["ids"]
+    assert not env.cache.image.called and not env.gpt.complete.called
+    with pytest.raises(RelayAIError):
+        await env.ai.pick("gpt", groups, "", True, lambda: True, lane="unrecognized")
+    assert not env.gpt.complete.called
+    result = await env.ai.pick("gpt", groups, "", True, lambda: True, lane="art")
+    assert result["ids"] == ["opaque-2"]
+    assert env.cache.image.call_count == 1
+    prompts = env.gpt.complete.call_args.args[0]
+    assert "奶茶" not in str(prompts)
+    for exclusion in ("非露骨二次元插画", "真人", "未成年", "年龄不明", "反应图"):
+        assert exclusion in prompts[0]["content"]
+    assert not (await env.ai.pick("gpt", groups, "", True, lambda: True))["ids"]
+
+
+@pytest.mark.parametrize("category,reason", [("插画", "插画"), ("上下文截图", "需要上下文")])
+async def test_blind_accepts_both_special_types_with_identical_model_input(
+    env, monkeypatch, category, reason
+):
+    monkeypatch.setattr(document_text, "_ocr", lambda _: "")
+    env.gpt_answer = classified(category, reason)
+    env.answers = [_answer, env.gpt_answer]
+    assert (await env.ai.probe())["vision"]
+    compare = {}
+    for model in ("qwen", "gpt"):
+        result = await env.ai.pick(
+            model, [[item(1, "", image=True)]], "", True, lambda: True, lane="blind", compare=compare
+        )
+        assert result["ids"] == ["opaque-1"] and result["category"] == category
+    assert env.requests[-1] == env.gpt.complete.call_args.args[0]
+    assert "插画" in env.requests[-1][0]["content"] and "上下文截图" in env.requests[-1][0]["content"]

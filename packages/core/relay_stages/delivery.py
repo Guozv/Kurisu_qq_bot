@@ -1,0 +1,566 @@
+"""Check credentials, enqueue eligible targets, pace catch-up and reconcile receipts."""
+
+from __future__ import annotations
+
+import json
+from contextlib import closing
+
+from ..profile_memory import ProfileError
+from ..relay_delivery import active, enqueue, material
+from ..relay_state import config, in_hours, targets
+from ..relay_v2 import (
+    STOPPED_CANDIDATE_STATUSES,
+    category_matches_lane,
+    effective_outbound_model,
+    outbound_threshold_for,
+    primary_score_for,
+)
+
+DELIVERY_ACTIVE_STATUSES = ("pending_delivery", "waiting_delivery_quota")
+
+
+def _aggregate_outbox_status(per_target: dict[str, str]) -> str:
+    """Derive a truthful aggregate status across multiple target groups (P1-4)."""
+    if not per_target:
+        return "in_outbox"
+    vals = set(per_target.values())
+    if "pending_delivery" in vals:
+        return "pending_delivery"
+    if "waiting_delivery_quota" in vals:
+        return "waiting_delivery_quota"
+    if "delivery_uncertain" in vals:
+        return "delivery_uncertain"
+    if "sending" in vals:
+        return "sending"
+    if "in_outbox" in vals:
+        return "in_outbox"
+    if "sent" in vals:
+        if vals & {"delivery_failed", "cancelled"}:
+            return "partial_sent"
+        return "sent"
+    if "delivery_failed" in vals:
+        return "delivery_failed"
+    if vals == {"duplicate"}:
+        return "duplicate"
+    if "cancelled" in vals:
+        return "cancelled"
+    return "in_outbox"
+
+
+def sync_delivery_statuses(db, cache, owner_key: str) -> int:
+    """Synchronize authoritative Outbox / relay_deliveries receipts back into V2 tables.
+
+    P1-2: Honors `retry_after_at` so stale `failed`/`cancelled` rows from an earlier
+          attempt never overwrite a fresh retry, while ALWAYS honoring `sent` and
+          `uncertain` so we never double-send.
+    P2-1: Skips unchanged rows to avoid unnecessary SQLite writes.
+    """
+    with closing(db.connect()) as c:
+        rows = c.execute(
+            """SELECT d.id, d.target, d.ids, d.rule, d.receipt, d.at, o.status, o.last_error
+               FROM relay_deliveries d
+               JOIN outbox o ON o.dedupe_key='relay:'||d.id
+               WHERE d.scope=? AND d.rule!=''
+               ORDER BY d.at DESC, o.id DESC LIMIT 300""",
+            (owner_key,),
+        ).fetchall()
+    if not rows:
+        return 0
+    # Latest record per (item_id, rule, target), plus any historical sent/uncertain lock.
+    records: dict[tuple[str, str, str], list[tuple[float, str, str]]] = {}
+    for row in rows:
+        try:
+            item_ids = json.loads(row["ids"] or "[]")
+        except (TypeError, ValueError):
+            continue
+        ost = row["status"]
+        if ost == "sent" and row["receipt"]:
+            mapped = "sent"
+        elif ost == "sending":
+            mapped = "sending"
+        elif ost == "pending":
+            mapped = "in_outbox"
+        elif ost == "uncertain":
+            mapped = "delivery_uncertain"
+        elif ost == "cancelled":
+            mapped = "cancelled"
+        else:
+            mapped = "delivery_failed"
+        err = str(row["last_error"] or "")[:100]
+        at = float(row["at"] or 0.0)
+        for iid in item_ids:
+            records.setdefault((iid, row["rule"], str(row["target"])), []).append((at, mapped, err))
+
+    pairs = {(iid, rule_id) for iid, rule_id, _ in records}
+    updated = 0
+    with cache._db(write=True) as conn:
+        for iid, rule_id in pairs:
+            cand = conn.execute(
+                "SELECT status, target_statuses, skip_reason, retry_after_at FROM relay_candidates "
+                "WHERE owner=? AND item_id=? AND rule_id=?",
+                (cache.owner, iid, rule_id),
+            ).fetchone()
+            if not cand:
+                continue
+            retry_after = float(cand["retry_after_at"] or 0.0)
+            try:
+                existing_ts = json.loads(cand["target_statuses"] or "{}")
+                if not isinstance(existing_ts, dict):
+                    existing_ts = {}
+            except (TypeError, ValueError):
+                existing_ts = {}
+            merged_ts = dict(existing_ts)
+            err = ""
+            for (r_iid, r_rule, target), entries in records.items():
+                if r_iid != iid or r_rule != rule_id:
+                    continue
+                # Always respect any authoritative sent / uncertain row regardless of retry_after.
+                locked = next((m for _, m, _ in entries if m in ("sent", "delivery_uncertain")), None)
+                if locked:
+                    merged_ts[target] = locked
+                    continue
+                # Otherwise only apply attempts at or after retry_after_at (if a retry is active!).
+                latest_at, latest_status, latest_err = entries[0]
+                if retry_after > 0 and latest_at < retry_after and existing_ts.get(target) in ("pending_delivery", "waiting_delivery_quota"):
+                    continue
+                merged_ts[target] = latest_status
+                if latest_err:
+                    err = latest_err
+            agg = _aggregate_outbox_status(merged_ts)
+            ts_json = json.dumps(merged_ts, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            # P0: Manual/consent stop states (cancelled, excluded, revoked) MUST NOT be
+            # overwritten by receipt sync! Preserve authoritative sent/uncertain receipts
+            # in target_statuses ONLY, while keeping the candidate locked as stopped.
+            if cand["status"] in STOPPED_CANDIDATE_STATUSES:
+                if cand["target_statuses"] != ts_json:
+                    conn.execute(
+                        "UPDATE relay_candidates SET target_statuses=? WHERE owner=? AND item_id=? AND rule_id=?",
+                        (ts_json, cache.owner, iid, rule_id),
+                    )
+                    updated += 1
+                continue
+            if cand["status"] == agg and cand["target_statuses"] == ts_json and (not err or cand["skip_reason"] == err):
+                continue
+            conn.execute(
+                """UPDATE relay_candidates
+                   SET status=?, target_statuses=?, skip_reason=CASE WHEN ?!='' THEN ? ELSE skip_reason END
+                   WHERE owner=? AND item_id=? AND rule_id=?""",
+                (agg, ts_json, err, err, cache.owner, iid, rule_id),
+            )
+            conn.execute(
+                """UPDATE relay_evaluation_jobs
+                   SET status=?, skip_reason=CASE WHEN ?!='' THEN ? ELSE skip_reason END
+                   WHERE owner=? AND item_id=? AND rule_id=? AND stage IN ('delivery','outbound')
+                     AND status NOT IN ('cancelled','excluded','revoked')
+                     AND (status!=? OR (? != '' AND skip_reason!=?))""",
+                (agg, err, err, cache.owner, iid, rule_id, agg, err, err),
+            )
+            updated += 1
+    return updated
+
+
+class DeliveryStage:
+    def _verify_delivery_credential(self, cand: dict, item: dict, rule: dict, v2: dict) -> str:
+        """P0-1: Verify an authoritative outbound approval before allowing Outbox enqueue.
+
+        Returns empty string if authorized to send, otherwise clear skip reason.
+        """
+        out_model = effective_outbound_model(rule, v2)
+        lane = rule.get("lane", "fun")
+        needs_ctx = bool(item.get("context_required"))
+        if out_model == "manual":
+            if not int(cand.get("manual_approved") or 0):
+                return "尚未获得人工批准发送"
+            return ""
+        if out_model == "local":
+            intake = self.cache.latest_assessment(item["id"], "intake")
+            if not intake or intake.get("status") != "completed":
+                return "缺少有效的初评结果"
+            score = primary_score_for(intake, lane)
+            threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
+            if not category_matches_lane(intake.get("category", ""), lane, context_required=needs_ctx):
+                return "初评分类与规则不匹配"
+            if score is None or score < threshold:
+                return f"初评 {score} 分低于门槛 {threshold} 分"
+            return ""
+        # gpt / qwen outbound mode: require a completed outbound assessment (or exact same-model reuse)
+        outbound = self.cache.latest_assessment(item["id"], "outbound", rule_id=rule["id"])
+        if outbound and outbound.get("status") == "completed" and outbound.get("model") == out_model:
+            if not outbound.get("recommend"):
+                return "出库模型未推荐转发"
+            score = outbound.get("score")
+            threshold = outbound_threshold_for(outbound.get("category", ""), lane, v2, rule)
+            if not category_matches_lane(outbound.get("category", ""), lane, context_required=needs_ctx):
+                return "复评分类与规则不匹配"
+            if type(score) is not int or score < threshold:
+                return f"复评 {score} 分低于门槛 {threshold} 分"
+            return ""
+        # Allow explicit same-model reuse ONLY when intake was scored by the exact same model & prompt!
+        intake = self.cache.latest_assessment(item["id"], "intake")
+        if intake and intake.get("status") == "completed" and intake.get("model") == out_model and intake.get("prompt_version") == v2["prompt_version"]:
+            score = primary_score_for(intake, lane)
+            threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
+            if category_matches_lane(intake.get("category", ""), lane, context_required=needs_ctx) and score is not None and score >= threshold:
+                return ""
+        return f"缺少有效的 {out_model.upper()} 出库复评结果"
+
+    def _next_target_slot(self, c, target_list: list[str], now: float) -> float:
+        """Estimate earliest time a rolling 3600s target quota frees up."""
+        earliest = 0.0
+        for t in target_list:
+            row = c.execute(
+                "SELECT min(coalesce(d.attempted,d.at)) FROM relay_deliveries d "
+                "JOIN outbox o ON o.dedupe_key='relay:'||d.id "
+                "WHERE d.scope=? AND d.target=? AND o.status IN ('pending','sending','sent','uncertain') "
+                "AND coalesce(d.attempted,d.at)>?",
+                (self.key, str(t), now - 3600),
+            ).fetchone()
+            if row and row[0]:
+                candidate_at = float(row[0]) + 3600.0 + 1.0
+                earliest = min(earliest or candidate_at, candidate_at)
+        return max(now + 60.0, earliest)
+
+    async def step_delivery(self) -> bool:
+        """Priority-queue dispatch with strict credential check & per-target states (P0-1, P0-2, P1-5)."""
+        sync_delivery_statuses(self.rt.db, self.cache, self.key)
+        now = self.rt.clock()
+        with closing(self.rt.db.connect()) as c:
+            cfg = config(c, self.rt.s)
+        v2 = self._v2(cfg)
+        with self.cache._db() as conn:
+            # P0-1: ONLY lease delivery-stage candidates, NEVER waiting_outbound_quota / waiting_intake_quota!
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM relay_candidates WHERE owner=? "
+                    "AND status IN ('pending_delivery','waiting_delivery_quota') "
+                    "AND (next_attempt_at<=? OR next_attempt_at=0) "
+                    "ORDER BY manual_boost DESC, priority_score DESC, enqueued_at ASC LIMIT 20",
+                    (self.cache.owner, now),
+                ).fetchall()
+            ]
+        if not rows:
+            return False
+        for cand in rows:
+            rule = cfg["rules"].get(cand["rule_id"])
+            if not rule or not rule["enabled"]:
+                continue
+            if not in_hours(rule, now):
+                continue
+            # P0: Final hard check for cancelled, excluded, or revoked associated jobs!
+            if cand["status"] in STOPPED_CANDIDATE_STATUSES:
+                continue
+            with self.cache._db() as conn:
+                stopped_job = conn.execute(
+                    "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
+                    "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
+                    "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                    (self.cache.owner, cand["item_id"], cand["rule_id"]),
+                ).fetchone()
+            if stopped_job:
+                self.cache.upsert_candidate(
+                    cand["item_id"], cand["gid"], cand["rule_id"],
+                    status=stopped_job["status"], skip_reason="任务已停止",
+                )
+                continue
+            item = self.cache.get(cand["item_id"])
+            if not item:
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="expired", skip_reason="素材已过期")
+                continue
+            if item.get("excluded"):
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="excluded", skip_reason="人工排除")
+                continue
+            if item.get("archived"):
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="excluded", skip_reason="表情包已归档（仅用于模型测试）")
+                continue
+            # P0-2: Final hard guard against historical or pre-cutover/pre-rule material!
+            if item.get("historical") or self._is_too_old_for_auto(item, v2, rule, now):
+                reason = "规则或 V2 启用前采集，停止自动投递" if float(item.get("at", 0)) < self._auto_boundary(v2, rule) else "超过自动投递时限，停止自动投递"
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="review_only", skip_reason=reason)
+                dj = self.cache.enqueue_job(item["id"], cand["gid"], "delivery", rule_id=rule["id"])
+                if dj:
+                    self.cache.update_job(dj, status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
+                continue
+            # P0-1: Mandatory outbound credential check! NEVER send without valid approval.
+            cred_err = self._verify_delivery_credential(cand, item, rule, v2)
+            if cred_err:
+                out_model = effective_outbound_model(rule, v2)
+                wait_st = "waiting_manual" if out_model == "manual" else "waiting_outbound_quota"
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status=wait_st, skip_reason=cred_err)
+                continue
+            if now - float(item["at"]) < rule.get("delay", 60):
+                continue
+            # P1-5: Determine exact remaining targets (skip targets already in_outbox / sent / duplicate / uncertain).
+            try:
+                per_target = json.loads(cand.get("target_statuses") or "{}")
+                if not isinstance(per_target, dict):
+                    per_target = {}
+            except (TypeError, ValueError):
+                per_target = {}
+            # P0-1: Explicit allow-list! Only dispatch targets never tried, explicitly
+            # marked pending_delivery, or waiting for rolling hourly quota recovery.
+            # Never re-send delivery_failed, cancelled, in_outbox, sent, duplicate, or uncertain.
+            remaining_targets = [
+                str(t) for t in rule["targets"]
+                if per_target.get(str(t)) in (None, "", "pending_delivery", "waiting_delivery_quota")
+            ]
+            if not remaining_targets:
+                agg = _aggregate_outbox_status(per_target)
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status=agg, target_statuses=per_target)
+                continue
+            expected_cand_ver = int(cand.get("candidate_version") or 1)
+            expected_cancel_gen = int(cand.get("cancel_generation") or 0)
+            expected_rule_rev = int(rule.get("rev", 0) or 0)
+            dispatched = []
+            outcomes: dict[str, str] = {}
+            retry_at = 0.0
+            with self.rt.db.transaction() as c:
+                # P0 race fix: AFTER acquiring BEGIN IMMEDIATE on bot.sqlite3
+                # (same global lock order as RelayStore.action: bot.sqlite3 -> relay_cache),
+                # re-read authoritative candidate, jobs, rule version & consent before enqueue()!
+                fresh = config(c, self.rt.s)
+                fresh_rule = fresh["rules"].get(cand["rule_id"])
+                if not fresh_rule or not fresh_rule["enabled"] or int(fresh_rule.get("rev", 0) or 0) != expected_rule_rev:
+                    continue
+                if not active(c, self.rt.s, fresh, cand["gid"]):
+                    self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="revoked", skip_reason="来源授权已撤销")
+                    continue
+                with self.cache._db() as rc:
+                    fresh_cand = rc.execute(
+                        "SELECT status, target_statuses, candidate_version, cancel_generation "
+                        "FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
+                        (self.cache.owner, cand["item_id"], cand["rule_id"]),
+                    ).fetchone()
+                    fresh_stopped = rc.execute(
+                        "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
+                        "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
+                        "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                        (self.cache.owner, cand["item_id"], cand["rule_id"]),
+                    ).fetchone()
+                if (
+                    not fresh_cand
+                    or fresh_cand["status"] in STOPPED_CANDIDATE_STATUSES
+                    or fresh_stopped is not None
+                    or int(fresh_cand["candidate_version"] or 1) != expected_cand_ver
+                    or int(fresh_cand["cancel_generation"] or 0) != expected_cancel_gen
+                ):
+                    continue
+                try:
+                    fresh_ts = json.loads(fresh_cand["target_statuses"] or "{}")
+                    if not isinstance(fresh_ts, dict):
+                        fresh_ts = {}
+                except (TypeError, ValueError):
+                    fresh_ts = {}
+                per_target = fresh_ts
+                remaining_targets = [
+                    str(t) for t in fresh_rule["targets"]
+                    if per_target.get(str(t)) in (None, "", "pending_delivery", "waiting_delivery_quota")
+                ]
+                if not remaining_targets:
+                    continue
+                if not set(remaining_targets) <= targets(c, self.rt.s):
+                    self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="revoked", skip_reason="目标群未授权")
+                    continue
+                try:
+                    selected = material(c, self.rt.s, self.cache, [item["id"]], automatic=True)
+                except ProfileError as exc:
+                    self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="revoked", skip_reason=str(exc)[:100])
+                    continue
+                skips = set()
+                gate_cfg = fresh
+                if v2.get("enabled") and not fresh["blind"].get("model"):
+                    gate_cfg = {**fresh, "blind": {**fresh["blind"], "model": effective_outbound_model(fresh_rule, v2)}}
+                dispatched = enqueue(
+                    c, self.rt.s, self.rt.db, gate_cfg, selected, remaining_targets, now,
+                    rule=fresh_rule, skipped=skips, outcomes=outcomes,
+                )
+                quota_targets = [t for t, o in outcomes.items() if o == "hourly_limit"]
+                retry_at = self._next_target_slot(c, quota_targets, now) if quota_targets else 0.0
+            for t, outcome in outcomes.items():
+                if outcome == "queued":
+                    per_target[t] = "in_outbox"
+                elif outcome == "hourly_limit":
+                    per_target[t] = "waiting_delivery_quota"
+                elif outcome == "duplicate":
+                    per_target[t] = "duplicate"
+            agg = _aggregate_outbox_status(per_target)
+            reason = (
+                "部分目标群达到每小时发送上限，等待恢复" if retry_at
+                else ("目标群近七天已有相同或相似内容" if agg == "duplicate" else ("已进入 Outbox，等待发送回执" if dispatched else ""))
+            )
+            ts_json = json.dumps(per_target, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            # Guard post-enqueue writeback: NEVER overwrite a stop state or newer cancel_generation!
+            with self.cache._db(write=True) as wc:
+                wc.execute(
+                    """UPDATE relay_candidates
+                       SET status=?, target_statuses=?, skip_reason=?, next_attempt_at=?,
+                           candidate_version=candidate_version+1, updated_at=?
+                       WHERE owner=? AND item_id=? AND rule_id=?
+                         AND status NOT IN ('cancelled','excluded','revoked')
+                         AND cancel_generation=?""",
+                    (agg, ts_json, reason[:120], retry_at, now, self.cache.owner, item["id"], cand["rule_id"], expected_cancel_gen),
+                )
+                wc.execute(
+                    """UPDATE relay_evaluation_jobs
+                       SET status=?, next_attempt_at=?, lease_owner='', lease_until=0,
+                           skip_reason=?, updated_at=?
+                       WHERE owner=? AND item_id=? AND rule_id=? AND stage IN ('outbound','delivery')
+                         AND status NOT IN ('cancelled','excluded','revoked')
+                         AND cancel_generation=?""",
+                    (agg, retry_at, reason[:120], now, self.cache.owner, item["id"], cand["rule_id"], expected_cancel_gen),
+                )
+            if dispatched:
+                return True
+        return False
+
+    async def step_catchup(self) -> bool:
+        """Dispatch at most one catch-up item per target group while keeping >= 60s spacing
+        and respecting the rule's rolling hourly quota. Zero SQLite writes when idle.
+        """
+        jobs_map = self.rt.db.get_state("relay_catchup_v2", self.key, {})
+        if not isinstance(jobs_map, dict) or not any(isinstance(j, dict) and j.get("active") for j in jobs_map.values()):
+            return False
+        now = self.rt.clock()
+        did_any = False
+        changed = False
+        with self.rt.db.transaction() as c:
+            raw = c.execute(
+                "SELECT value FROM state WHERE namespace='relay_catchup_v2' AND key=?",
+                (self.key,),
+            ).fetchone()
+            jobs_map = json.loads(raw[0]) if raw and raw[0] else {}
+            if not isinstance(jobs_map, dict):
+                return False
+            cfg = config(c, self.rt.s)
+            for tgt, job in list(jobs_map.items()):
+                if not isinstance(job, dict) or not job.get("active"):
+                    continue
+                q = list(job.get("queue") or [])
+                if not q:
+                    job["active"] = False
+                    job["last_message"] = f"补发完成：已入队 {job.get('sent_count', 0)} 条，跳过 {job.get('skipped_count', 0)} 条。"
+                    changed = True
+                    continue
+                if now < float(job.get("next_dispatch_at") or 0.0):
+                    continue
+                rule = cfg["rules"].get(job.get("rule_id", ""))
+                if not rule or not rule["enabled"]:
+                    job["active"] = False
+                    job["queue"] = []
+                    job["last_message"] = "规则已停用或删除，补发已停止。"
+                    changed = True
+                    continue
+                if not cfg["blind"].get("model"):
+                    job["active"] = False
+                    job["queue"] = []
+                    job["last_message"] = "未选定正式模型，补发已停止。"
+                    changed = True
+                    continue
+                if not in_hours(rule, now):
+                    job["next_dispatch_at"] = now + 60.0
+                    job["last_message"] = "当前不在规则发送时段，等待进入时段后继续。"
+                    changed = True
+                    continue
+                if str(tgt) not in targets(c, self.rt.s) or str(tgt) not in rule.get("targets", []):
+                    job["active"] = False
+                    job["queue"] = []
+                    job["last_message"] = "目标群已移除或未授权，补发已停止。"
+                    changed = True
+                    continue
+                interval = max(60.0, float(job.get("interval_seconds", 60) or 60))
+                # Enforce >= 60s spacing against the actual latest delivery to this target too!
+                last_row = c.execute(
+                    "SELECT max(coalesce(d.attempted, d.at)) FROM relay_deliveries d "
+                    "JOIN outbox o ON o.dedupe_key='relay:'||d.id "
+                    "WHERE d.scope=? AND d.target=? AND o.status IN ('pending','sending','sent','uncertain')",
+                    (self.key, str(tgt)),
+                ).fetchone()
+                if last_row and last_row[0] and (now - float(last_row[0])) < interval:
+                    job["next_dispatch_at"] = float(last_row[0]) + interval
+                    changed = True
+                    continue
+                hourly = int(rule.get("hourly", job.get("hourly", 6)) or 6)
+                job["hourly"] = hourly
+                # Pop until one item successfully enqueues, hourly cap is hit, or queue empties.
+                while q:
+                    iid = q.pop(0)
+                    item = self.cache.get(iid)
+                    if not item or item.get("excluded") or item.get("archived"):
+                        job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                        changed = True
+                        continue
+                    with self.cache._db() as rc:
+                        stopped = rc.execute(
+                            "SELECT 1 FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=? "
+                            "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                            (self.cache.owner, iid, rule["id"]),
+                        ).fetchone() or rc.execute(
+                            "SELECT 1 FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
+                            "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
+                            "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                            (self.cache.owner, iid, rule["id"]),
+                        ).fetchone()
+                    if stopped:
+                        job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                        changed = True
+                        continue
+                    try:
+                        selected = material(c, self.rt.s, self.cache, [iid], automatic=False)
+                    except ProfileError:
+                        job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                        changed = True
+                        continue
+                    outcomes: dict[str, str] = {}
+                    try:
+                        dispatched = enqueue(
+                            c, self.rt.s, self.rt.db, cfg, selected, [str(tgt)], now,
+                            rule=None, outcomes=outcomes, hourly_limit=hourly,
+                        )
+                    except ProfileError as exc:
+                        err_msg = str(exc)
+                        if "每小时" in err_msg:
+                            # Put item back and wait until rolling 1-hour slot opens!
+                            q.insert(0, iid)
+                            job["next_dispatch_at"] = self._next_target_slot(c, [str(tgt)], now)
+                            job["last_message"] = f"已达每小时上限（{hourly} 批/小时），等待额度恢复。"
+                            changed = True
+                            break
+                        job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                        changed = True
+                        continue
+                    if dispatched:
+                        job["sent_count"] = int(job.get("sent_count", 0)) + 1
+                        job["last_dispatch_at"] = now
+                        job["next_dispatch_at"] = now + interval
+                        job["last_message"] = f"已入队 {job['sent_count']} / {job.get('queued_total', job['sent_count'])} 条（间隔 60 秒）。"
+                        changed = True
+                        did_any = True
+                        break
+                    job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                    changed = True
+                job["queue"] = q
+                if not q and job.get("active"):
+                    job["active"] = False
+                    job["last_message"] = f"补发完成：已入队 {job.get('sent_count', 0)} 条，跳过 {job.get('skipped_count', 0)} 条。"
+                    changed = True
+            if changed:
+                c.execute(
+                    "INSERT INTO state(namespace,key,value) VALUES('relay_catchup_v2',?,?) "
+                    "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (self.key, json.dumps(jobs_map, ensure_ascii=False, sort_keys=True)),
+                )
+        return did_any
+
+    def _next_catchup_wait(self, idle_poll: float) -> float:
+        jobs_map = self.rt.db.get_state("relay_catchup_v2", self.key, {})
+        if not isinstance(jobs_map, dict):
+            return idle_poll
+        now = self.rt.clock()
+        waits = [
+            max(0.2, float(j.get("next_dispatch_at") or 0.0) - now)
+            for j in jobs_map.values()
+            if isinstance(j, dict) and j.get("active")
+        ]
+        if not waits:
+            return idle_poll
+        return min(idle_poll, min(waits))

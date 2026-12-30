@@ -1,0 +1,392 @@
+"""Lease outbound batches and independently evaluate or reuse approved assessments."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing
+
+from ..relay_ai import RelayAIError
+from ..relay_delivery import available
+from ..relay_state import config
+from ..relay_v2 import (
+    build_cache_key,
+    can_reuse_intake_as_outbound,
+    context_fingerprint,
+    effective_outbound_model,
+    standard_version,
+)
+from .materials import _has_image
+from .scoring import _OFFLINE_CODES, _SPLITTABLE_CODES, _classify_error
+
+OUTBOUND_ACTIVE_STATUSES = ("pending_outbound", "waiting_outbound_quota", "waiting_quota", "waiting_vision")
+
+
+class OutboundStage:
+    async def step_outbound(self) -> bool:
+        """Stage-2: independent outbound evaluation with strict image consent, quota, priority & caching."""
+        with closing(self.rt.db.connect()) as c:
+            cfg = config(c, self.rt.s)
+        v2 = self._v2(cfg)
+        if v2.get("paused") or v2.get("outbound_paused"):
+            return False
+        sources = self._active_outbound_sources(cfg)
+        if not sources:
+            self._outbound_state = "idle"
+            return False
+        jobs = await asyncio.to_thread(
+            self.cache.lease_jobs,
+            "outbound",
+            OUTBOUND_ACTIVE_STATUSES,
+            limit=v2["outbound_batch_size"],
+            lease_owner="outbound",
+            last_gid=self._outbound_last_gid,
+            exclude_history=bool(v2.get("history_paused")),
+            allowed_gids=sources,
+        )
+        if not jobs:
+            self._outbound_state = "idle"
+            return False
+        gid, rule_id = jobs[0]["gid"], jobs[0]["rule_id"]
+        self._outbound_last_gid = gid
+        is_manual_job = str(rule_id).startswith("manual:")
+        same = jobs
+        rule = (
+            {
+                "id": rule_id,
+                "rev": 0,
+                "lane": "fun",
+                "standard": "",
+                "enabled": True,
+                "image_ocr": True,
+                "preferences_enabled": True,
+                "outbound_model": jobs[0]["model"] or "gpt",
+                "threshold": 75,
+                "targets": [],
+                "sources": [gid],
+            }
+            if is_manual_job
+            else cfg["rules"].get(rule_id)
+        )
+        src = cfg["sources"].get(gid)
+        if not rule or not rule["enabled"] or not src or not src["enabled"] or not src["models"]:
+            for j in same:
+                self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更")
+            return True
+        if not is_manual_job and any(j.get("rule_rev") and j["rule_rev"] != rule["rev"] for j in same):
+            for j in same:
+                if j.get("rule_rev") and j["rule_rev"] != rule["rev"]:
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="规则版本已变更")
+            same = [j for j in same if not (j.get("rule_rev") and j["rule_rev"] != rule["rev"])]
+            if not same:
+                return True
+
+        out_model = (jobs[0]["model"] if (is_manual_job and jobs[0]["model"] in ("qwen", "gpt")) else effective_outbound_model(rule, v2))
+        if out_model == "manual":
+            for j in same:
+                self.cache.update_job(j["id"], status="waiting_manual", lease_owner="", lease_until=0)
+                self.cache.upsert_candidate(j["item_id"], gid, rule_id, status="waiting_manual")
+            return True
+
+        if self._maybe_probe_vision(out_model, src):
+            await self.rt._probe()
+
+        now = self.rt.clock()
+        lane = rule.get("lane", "fun")
+        standard = rule.get("standard", "")
+        ocr = rule.get("image_ocr", True) is not False
+        preview_limit = int(v2.get("outbound_preview_limit", 5))
+        has_img_consent = bool(src.get("images"))
+        vision = has_img_consent and (out_model == "gpt" or self.rt.ai.vision_ready)
+        pref_ver = int(v2.get("preference_version", 0)) if (v2.get("use_preferences", True) and rule.get("preferences_enabled", True)) else 0
+        rev = src["rev"]
+
+        items_to_eval = []
+        cache_keys = {}
+        seen_ids = set()
+        for j in same:
+            if j["item_id"] in seen_ids:
+                self.cache.update_job(j["id"], status="duplicate", lease_owner="", lease_until=0, skip_reason="同批去重")
+                continue
+            seen_ids.add(j["item_id"])
+            item = self.cache.get(j["item_id"])
+            if not item:
+                self.cache.update_job(j["id"], status="expired", lease_owner="", lease_until=0)
+                continue
+            if item.get("excluded"):
+                self.cache.update_job(j["id"], status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
+                if not is_manual_job:
+                    self.cache.upsert_candidate(item["id"], gid, rule_id, status="excluded", skip_reason="人工排除")
+                continue
+            with closing(self.rt.db.connect()) as c:
+                if not available(c, self.rt.s, gid, item["uid"]):
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="发言人被屏蔽")
+                    continue
+            # P0-1: NEVER send images to GPT OR Qwen without explicit source image consent!
+            if _has_image(item) and out_model != "local":
+                if not has_img_consent:
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="来源未授权图片外发")
+                    if not is_manual_job:
+                        self.cache.upsert_candidate(item["id"], gid, rule_id, status="revoked", skip_reason="来源未授权图片外发")
+                    continue
+                if not vision:
+                    next_try = max(now + 30, getattr(self.rt, "next_probe", 0))
+                    self.cache.update_job(j["id"], status="waiting_vision", next_attempt_at=next_try, lease_owner="", lease_until=0, skip_reason="等待 Qwen 视觉探测恢复")
+                    continue
+            if not is_manual_job and (item.get("historical") or self._is_too_old_for_auto(item, v2, rule, now)):
+                reason = (
+                    "历史补拉仅供审阅" if item.get("historical")
+                    else ("规则或 V2 启用前采集，仅供审阅" if float(item.get("at", 0)) < self._auto_boundary(v2, rule) else "超过自动投递时限，仅供审阅")
+                )
+                self.cache.update_job(j["id"], status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
+                self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
+                continue
+            intake = self.cache.latest_assessment(item["id"], "intake")
+            ctx_fp = context_fingerprint(item.get("context"))
+            ckey = build_cache_key(
+                content_fp=item.get("fingerprint", ""),
+                model=out_model,
+                stage="outbound",
+                prompt_version=v2["prompt_version"],
+                rule_standard_ver=standard_version(lane, standard),
+                preview_limit=preview_limit,
+                image_ocr=ocr,
+                context_fp=ctx_fp,
+                preference_version=pref_ver,
+                auth_scope=self._auth_scope(gid),
+            )
+            if not is_manual_job and (
+                out_model == "local"
+                or (
+                    intake
+                    and can_reuse_intake_as_outbound(
+                        intake,
+                        outbound_model=out_model,
+                        prompt_version=v2["prompt_version"],
+                        input_cache_key=ckey,
+                        intake_cache_key=intake.get("cache_key", ""),
+                        context_fp=ctx_fp,
+                    )
+                )
+            ):
+                self._apply_local_outbound(j, item, intake, rule, v2, reuse_reason="本地规则判定" if out_model == "local" else "同模型同输入复用初评")
+                continue
+            cached = None if is_manual_job else self.cache.lookup_assessment_cache(ckey, gid=gid)
+            if cached:
+                self.quota.record_cache_hit(model=out_model, stage="outbound", gid=gid)
+                self._apply_outbound_verdict(j, item, cached, cached["id"], rule, v2)
+                continue
+            cache_keys[item["id"]] = ckey
+            items_to_eval.append((j, item, intake))
+
+        if not items_to_eval:
+            return True
+
+        if out_model == "gpt":
+            async with self.quota.gpt_semaphore:
+                decision = self.quota.reserve(model="gpt", stage="outbound", gid=gid, v2=v2)
+                if not decision.allowed:
+                    for j, item, _ in items_to_eval:
+                        self.cache.update_job(
+                            j["id"], status="waiting_outbound_quota", next_attempt_at=decision.recover_at,
+                            lease_owner="", lease_until=0, skip_reason=decision.reason,
+                        )
+                        if not is_manual_job:
+                            self.cache.upsert_candidate(
+                                item["id"], gid, rule_id, status="waiting_outbound_quota",
+                                skip_reason="GPT 复评额度达到上限，等待恢复",
+                                next_attempt_at=decision.recover_at,
+                            )
+                    return True
+                return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
+
+        if out_model == "qwen":
+            self._outbound_waiting_qwen += 1
+            try:
+                async with self.qwen_semaphore:
+                    self.quota.reserve(model=out_model, stage="outbound", gid=gid, v2=v2)
+                    return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
+            finally:
+                self._outbound_waiting_qwen = max(0, self._outbound_waiting_qwen - 1)
+        self.quota.reserve(model=out_model, stage="outbound", gid=gid, v2=v2)
+        return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
+
+    async def _exec_outbound_batch(self, gid, rev, model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys):
+        rows = [item for _, item, _ in items_to_eval]
+        batch_has_images = any(_has_image(r) for r in rows)
+        reserved_at = self.rt.clock()
+        lane = rule.get("lane", "fun")
+        standard = rule.get("standard", "")
+        pref_text = (
+            self.prefs.retrieve_examples(gid=gid)
+            if (v2.get("use_preferences", True) and rule.get("preferences_enabled", True))
+            else ""
+        )
+        hints = None
+        if not v2.get("independent_review", True):
+            hints = {
+                item["id"]: {
+                    "category": intake["category"],
+                    "humor_score": intake["humor_score"],
+                    "art_score": intake["art_score"],
+                    "reason": intake["reason"],
+                }
+                for _, item, intake in items_to_eval
+                if intake and intake.get("status") == "completed"
+            }
+        expected_outbound_ver = int(v2.get("outbound_config_version", v2.get("config_version", 1)))
+        rule_id = rule["id"]
+        expected_rule_rev = int(rule.get("rev", 0) or 0)
+        is_manual_job = str(rule_id).startswith("manual:")
+        req_timeout = int(v2.get("qwen_timeout", 90) if model == "qwen" else v2.get("gpt_timeout", 90))
+        self._outbound_state = "working"
+
+        def auth_ok():
+            with closing(self.rt.db.connect()) as c:
+                current = config(c, self.rt.s)
+            cur_rule = current["rules"].get(rule_id)
+            rule_ok = is_manual_job or bool(
+                cur_rule and cur_rule["enabled"] and (not expected_rule_rev or cur_rule["rev"] == expected_rule_rev)
+            )
+            return rule_ok and self._check_source_auth(gid, rev, model=model, require_images=batch_has_images)
+
+        def outbound_ver_ok():
+            with closing(self.rt.db.connect()) as c:
+                current = config(c, self.rt.s)
+            cur_v2 = self._v2(current)
+            return (
+                not cur_v2.get("paused")
+                and int(cur_v2.get("outbound_config_version", cur_v2.get("config_version", 1))) == expected_outbound_ver
+            )
+
+        # P1-1: Pausing intake (or stage-local outbound_paused after a batch started)
+        # MUST NOT revoke or kill this batch! Global pause or an outbound config version
+        # change discards stale output and keeps the job resumable as pending_outbound.
+        def allowed():
+            return outbound_ver_ok() and auth_ok()
+
+        try:
+            try:
+                results, rejected, meta = await self.rt.ai.evaluate_outbound(
+                    model,
+                    rows,
+                    allowed,
+                    lane=lane,
+                    standard=standard,
+                    vision=vision,
+                    image_ocr=ocr,
+                    preview_limit=preview_limit,
+                    preferences=pref_text,
+                    reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
+                    timeout=req_timeout,
+                    prompt_version=v2["prompt_version"],
+                    intake_hints=hints,
+                )
+            except RelayAIError as exc:
+                msg = str(exc)
+                err_code = _classify_error(exc)
+                invalid = err_code == "invalid_json" or "格式无效" in msg
+                self._outbound_last_error = msg[:120]
+                self.quota.complete(
+                    model=model, stage="outbound", gid=gid, failed=(not exc.deferred and err_code != "busy"),
+                    error=msg, reserved_at=reserved_at,
+                )
+                if err_code in _OFFLINE_CODES and model == "qwen":
+                    until = self._record_qwen_offline(msg)
+                    for j, _, _ in items_to_eval:
+                        self.cache.update_job_if_active(
+                            j["id"], j.get("cancel_generation", 0),
+                            next_attempt_at=until, lease_owner="", lease_until=0,
+                            last_error_code=err_code, error=msg[:180],
+                        )
+                    return True
+                if err_code in _SPLITTABLE_CODES and self._split_truncated_batch(items_to_eval, stage="outbound", v2=v2, error_code=err_code):
+                    return True
+                if v2.get("auto_fallback") and not invalid and not exc.deferred:
+                    alt = "qwen" if model == "gpt" else "gpt"
+                    for j, _item, _ in items_to_eval:
+                        self.cache.update_job_if_active(
+                            j["id"], j.get("cancel_generation", 0),
+                            model=alt, lease_owner="", lease_until=0, last_error_code=err_code, error=f"降级自 {model}: {msg}",
+                        )
+                    return True
+                for j, item, _ in items_to_eval:
+                    if err_code == "truncated":
+                        self.cache.update_job_if_active(
+                            j["id"], j.get("cancel_generation", 0),
+                            truncation_count=int(j.get("truncation_count", 0) or 0) + 1,
+                        )
+                        msg_eff = "单件输出仍被截断" if len(items_to_eval) == 1 else msg
+                    else:
+                        msg_eff = msg
+                    self._handle_model_failure(
+                        j, item, model, v2, msg_eff,
+                        deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid, error_code=err_code,
+                    )
+                return True
+        finally:
+            if self._outbound_state == "working":
+                self._outbound_state = "idle"
+
+        self._outbound_last_error = ""
+        self.quota.complete(
+            model=model, stage="outbound", gid=gid,
+            ms=meta.get("ms", 0.0),
+            input_tokens=meta.get("input_tokens"),
+            output_tokens=meta.get("output_tokens"),
+            reserved_at=reserved_at,
+        )
+        if not auth_ok():
+            for j, _, _ in items_to_eval:
+                self.cache.update_job_if_active(
+                    j["id"], j.get("cancel_generation", 0),
+                    status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更，结果作废",
+                )
+            return True
+        if not outbound_ver_ok():
+            for j, _, _ in items_to_eval:
+                self.cache.update_job_if_active(
+                    j["id"], j.get("cancel_generation", 0),
+                    status="pending_outbound", lease_owner="", lease_until=0, skip_reason="出库配置已变更或全局暂停，等待恢复",
+                )
+            return True
+
+        for j, item, _ in items_to_eval:
+            iid = item["id"]
+            expected_gen = int(j.get("cancel_generation", 0) or 0)
+            # P0-2: Guard against in-flight cancellation!
+            if not self.cache.job_not_cancelled(j["id"], expected_gen):
+                continue
+            fresh_item = self.cache.get(iid)
+            if not fresh_item or fresh_item.get("excluded"):
+                self.cache.update_job_if_active(j["id"], expected_gen, status="excluded" if fresh_item else "expired", lease_owner="", lease_until=0, skip_reason="提交前复检已排除")
+                continue
+            with closing(self.rt.db.connect()) as c:
+                if not available(c, self.rt.s, gid, fresh_item["uid"]):
+                    self.cache.update_job_if_active(j["id"], expected_gen, status="revoked", lease_owner="", lease_until=0, skip_reason="提交前复检发言人被屏蔽")
+                    continue
+            if iid in results:
+                res = results[iid]
+                aid = self.cache.save_assessment(
+                    iid, gid, res, allowed=allowed, cache_key=cache_keys[iid],
+                    rule_id=rule_id, config_version=expected_outbound_ver,
+                    context_fp=context_fingerprint(item.get("context")),
+                    views=res.get("views", 0),
+                    input_tokens=meta.get("input_tokens"),
+                    output_tokens=meta.get("output_tokens"),
+                    ms=meta.get("ms"),
+                )
+                if aid:
+                    if is_manual_job:
+                        self.cache.update_job_if_active(j["id"], expected_gen, status="outbound_done", lease_owner="", lease_until=0, skip_reason="人工复评完成（不自动发送）")
+                    else:
+                        self._apply_outbound_verdict(j, item, res, aid, rule, v2)
+                else:
+                    self.cache.update_job_if_active(j["id"], expected_gen, status="revoked", lease_owner="", lease_until=0, skip_reason="授权或素材变化")
+            elif iid in rejected:
+                self.cache.update_job_if_active(
+                    j["id"], expected_gen, status="category_mismatch", lease_owner="", lease_until=0,
+                    skip_reason=f"本地安全检查未通过：{rejected[iid]}",
+                )
+            else:
+                self.cache.update_job_if_active(j["id"], expected_gen, lease_owner="", lease_until=0)
+        return True

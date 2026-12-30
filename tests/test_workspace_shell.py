@@ -49,6 +49,8 @@ async def test_home_and_search_owner_scope(env):
 def test_operator_shell(env, width):
     pw = pytest.importorskip("playwright.sync_api")
     seed(env)
+    with env.db.transaction() as conn:
+        conn.execute("INSERT OR IGNORE INTO cs_subscriptions VALUES(101,'team',17,?)", (time.time(),))
     errors = []
     with TestClient(env.app, base_url=ORIGIN) as c, pw.sync_playwright() as p:
         if not Path(p.chromium.executable_path).is_file():
@@ -77,6 +79,10 @@ def test_operator_shell(env, width):
             assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
 
         page.locator(".home-metrics").wait_for()
+        initial = page.evaluate("[...document.scripts].map(s=>new URL(s.src).pathname)")
+        assert len(initial) <= 6 and "/static/sections.js" in initial
+        assert "/static/workspace-agent.js" not in initial
+        assert "/static/workspace-groups.js" not in initial
         fit("首页", page.get_by_role("link", name="群聊设置"))
         page.keyboard.press("Control+k")
         search = page.locator(".jump-dialog input")
@@ -87,15 +93,26 @@ def test_operator_shell(env, width):
         switch = page.get_by_role("switch", name="允许本群主动接话")
         switch.wait_for()
         fit("群管理", switch)
+        assert page.locator('script[src^="/static/workspace-groups.js"]').count() == 1
+        assert page.locator('script[src^="/static/quiz.js"]').count() == 0
         assert page.url.endswith("#group/102/settings")
         page.get_by_role("button", name="切换群", exact=True).click()
         search.fill("101")
         search.press("Enter")
         pw.expect(page.locator("#workspace-heading h1")).to_have_text("测试群 101")
+        assert page.locator('script[src^="/static/workspace-groups.js"]').count() == 1
         page.locator('[data-workspace-nav="groups"]').click()
         page.get_by_role("searchbox", name="搜索群名或群号").fill("102")
         pw.expect(page.locator(".group-card:visible")).to_have_count(1)
         pw.expect(page.locator(".group-card:visible")).to_contain_text("测试群 102")
+        # No previous visit to a global tab should be needed for the schedule button.
+        assert not page.evaluate("!!window.KurisuGlobalWorkspace")
+        page.evaluate("location.hash='#group/101/subscriptions'")
+        view = page.get_by_role("button", name="查看本群赛程")
+        pw.expect(view).to_be_enabled()
+        page.evaluate("KurisuGlobalWorkspace.queryResult = args => {window.previewArgs = args}")
+        view.click()
+        assert page.evaluate("window.previewArgs") == {"group": "101", "kind": "hltv_schedule"}
         page.evaluate("location.hash='#overview'")
         page.locator("#console-overview").wait_for()
         fit("系统设置", page.locator("#connection-status"))

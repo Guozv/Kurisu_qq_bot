@@ -214,13 +214,9 @@ def test_quality_browser(env, agent, width):
         page.locator("#password").fill(PASSWORD)
         page.locator("#login-form button").click()
         page.locator(".group-card").first.wait_for()
-        if page.evaluate("!!window.KurisuQuality"):
-            page.evaluate("location.hash='#global/quality'")
-        else:
-            page.evaluate(Path("services/admin_web/static/workspace-quality.js").read_text())
-            page.evaluate(
-                "async()=>{const root=document.getElementById('workspace-content');await KurisuQuality.render(root,{}, {}, KurisuUI.state.generation);}"
-            )
+        # Enter via production navigation so the trends dependency loads with the page.
+        assert not page.evaluate("!!window.KurisuQuality")
+        page.evaluate("location.hash='#global/quality'")
         page.get_by_text("本周质量概览", exact=True).wait_for()
         page.get_by_text("个人助手 · 1 次", exact=True).wait_for()
         page.get_by_text("普通档 · 1 次", exact=True).wait_for()

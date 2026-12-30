@@ -809,3 +809,34 @@ def test_relay_library_reviews(env, width):
         pw.expect(app).to_contain_text("Qwen 已评分 1 / 1 条")
         pw.expect(lines.first).to_contain_text("3 分")
         pw.expect(lines).to_have_count(1)
+
+
+def test_relay_views_load_on_demand(env):
+    """A direct queue link works without first rendering overview or fetching every view."""
+    pw = pytest.importorskip("playwright.sync_api")
+    with console(env, 1360) as (page, app, _dialog, tab, *_):
+        scripts = []
+
+        def collect_script(request):
+            path = urlsplit(request.url).path
+            if path.startswith("/static/relay/"):
+                scripts.append(Path(path).name)
+
+        page.on("request", collect_script)
+        page.evaluate("location.hash = '#groups/relay/queue'")
+        pw.expect(app).to_contain_text("持久化处理队列")
+        assert "queue.js" in scripts
+        assert not {"blind.js", "library.js", "models.js", "overview.js"}.intersection(scripts)
+
+        for label, heading in (
+            ("模型与额度", "启用 V2 双阶段智能筛选流水线"),
+            ("审美偏好", "审美偏好与反馈统计"),
+            ("模型对照", "模型对照（Qwen vs GPT）"),
+            ("待审核", "待审核队列"),
+            ("处理队列", "持久化处理队列"),
+        ):
+            tab(label)
+            pw.expect(app).to_contain_text(heading)
+        assert scripts.count("queue.js") == scripts.count("models.js") == 1
+        assert "library.js" in scripts
+        assert "blind.js" not in scripts

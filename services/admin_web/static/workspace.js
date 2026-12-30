@@ -70,6 +70,8 @@ window.KurisuUI=(()=>{
     el('workspace-heading').replaceChildren();
     shell.navigation(route);
     try{
+      await window.KurisuSections.load(route);
+      if(!live(token))return;
       if(route.kind==='home'){
         await shell.home(token);
       }else if(route.kind==='relay'){
@@ -92,7 +94,7 @@ window.KurisuUI=(()=>{
         }
       }else{
         const title=globalTabs.find(t=>t[0]===route.tab)[1];
-        const page=route.tab==='agent'?(Object.hasOwn(window.KurisuAgent.links,route.page)?window.KurisuAgent.links[route.page]:window.KurisuAgent.links.home):title;
+        const page=route.tab==='agent'?(Object.hasOwn(window.KurisuSections.links,route.page)?window.KurisuSections.links[route.page]:window.KurisuSections.links.home):title;
         heading(page,'');
         if(['tasks','stickers','tools','daily','blacklist','activity','vision'].includes(route.tab)&&!state.directory){
           const groups=await api('groups');

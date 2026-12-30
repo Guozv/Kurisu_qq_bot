@@ -71,7 +71,7 @@ window.KurisuShell=(()=>{
       if(area==='agent'){
         tabs.setAttribute('aria-label','个人助手栏目');
         const here=route.tab==='agent'?(route.page||'home'):'';
-        for(const [key,label] of Object.entries(window.KurisuAgent.links)){
+        for(const [key,label] of Object.entries(window.KurisuSections.links)){
           if(key!=='sites')add(tabs,label,'#global/agent/'+key,here===key);
         }
       }
@@ -208,7 +208,7 @@ window.KurisuShell=(()=>{
       add('群管理','#groups','群聊',aliases.groups);
       add('搬屎中心','#groups/relay','群管理','跨群转发 消息采集 素材库 AI 精选 盲测 投递记录');
       for(const [key,name] of U.globalTabs)add(name,'#global/'+key,'功能',aliases[key]);
-      for(const [key,name] of Object.entries(window.KurisuAgent.links))add(name,'#global/agent/'+key,'个人助手',aliases[key]);
+      for(const [key,name] of Object.entries(window.KurisuSections.links))add(name,'#global/agent/'+key,'个人助手',aliases[key]);
       add('小红书','#global/connections/xhs','账号','XHS 小红书笔记 扫码');
       add('校园跑个人管理','/sports/','账号');
     }

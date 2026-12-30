@@ -1,0 +1,183 @@
+import {
+  actions, allCats, available, badge, box, field, groupLabel, kinds, lanes, modal, models,
+  multi, node, note, primary, queueLabels, select, stamp, supported, targets
+} from './shared.js';
+
+function photo(gid, id) {
+  const img = node('img');
+  img.alt = '素材图片';
+  img.loading = 'lazy';
+  img.src = '/api/workspace/relay/image/' + encodeURIComponent(gid) + '/' + encodeURIComponent(id);
+  img.onerror = () => img.replaceWith(note('图片已失效'));
+  const open = node('button', undefined, 'relay-photo');
+  open.type = 'button';
+  open.setAttribute('aria-label','放大图片');
+  open.append(img);
+  open.onclick = () => {
+    const d = modal('查看图片');
+    d.body.append(img.cloneNode());
+  };
+  return open;
+}
+function contextBlock(body, title, rows) {
+  if (!rows?.length) return;
+  const quote = node('blockquote',undefined,'relay-context');
+  quote.append(note('匿名讨论 · '+title));
+  for (const row of rows) quote.append(box('relay-part',note(row.speaker),node('p',row.text)));
+  body.append(quote);
+}
+function content(item,anonymous=false) {
+  const body = box('relay-content');
+  if (item.context_required && !item.context) body.append(note('关联讨论已失效，这张截图不能单独发送。'));
+  contextBlock(body,'截图前',item.context?.before);
+  const speakers = new Map();
+  for (const part of item.nodes) {
+    const row = box('relay-part');
+    if (anonymous && part.speaker) row.append(note(part.speaker));
+    else if (item.kind === 'forward') {
+      if (!speakers.has(part.speaker)) speakers.set(part.speaker,speakers.size+1);
+      row.append(note('成员 ' + speakers.get(part.speaker)));
+    }
+    if (part.text) row.append(node('p',part.text));
+    if (part.images.length) row.append(actions(...part.images.map(id => photo(item.gid,id))));
+    body.append(row);
+  }
+  contextBlock(body,'截图后',item.context?.after);
+  return body;
+}
+
+function canSend(data,items) {
+  return available(data) && items.length===1 && (!items[0].context_required || !!items[0].context) && supported(items[0]) && !items[0].excluded && !items[0].archived && !items[0].incomplete &&
+    data.sources.some(s => s.enabled && s.gid===items[0].gid);
+}
+function preview(data,item,pick) {
+  const d = modal('选择目标群');
+  const heading = pick ? lanes[pick.lane || 'fun']+' · '+(pick.category || kinds[item.kind]) : '素材库 · 未分类';
+  d.body.append(node('strong',heading));
+  const dest = multi(d.body,'已加入且已授权的目标群（最多 10 个）',targets(data).filter(([id]) => id!==item.gid));
+  d.body.append(note('这是手动发送，请自行核对内容和目标群。'),note(item.kind==='forward'?'仅发送这份打包好的聊天记录。':'已标记的上下文截图会附上匿名讨论。请检查图内昵称和水印。'));
+  d.action('生成预览',async () => {
+    const groups = dest();
+    if (!groups.length || groups.length>10) throw new Error('请选择 1 至 10 个目标群。');
+    const body = {ids:[item.id],targets:groups};
+    if (pick) body.pick_id = pick.id;
+    const result = await data.post('preview',body);
+    if (!d.element.open) return;
+    if (result.items.length!==1) throw new Error('一次只能发送一件素材，请重新选择。');
+    const context = result.items[0].context;
+    if ((pick?.category==='上下文截图' || item.context) &&
+        ![...(context?.before || []),...(context?.after || [])].some(row => row.text?.trim())) {
+      throw new Error('缺少关联讨论，这张截图不能单独发送。');
+    }
+    d.element.querySelector('h2').textContent = '核对匿名内容';
+    d.body.replaceChildren(node('strong',heading+' → '+result.targets.map(id => groupLabel(data,id)).join('、')),
+      note(result.message),content(result.items[0],true));
+    d.footer.replaceChildren();
+    d.action('确认发送',() => data.act('send',{token:result.token,confirmed:true},d),primary);
+  },primary);
+}
+function reviewLine(review) {
+  const scored = review?.status==='scored' && Number.isFinite(review.score);
+  const status = review?.status==='excluded' ? '已跳过评分' :
+    review?.status==='unavailable' ? '评分不可用' : '未评分';
+  const line = box('relay-review',scored ? node('strong',review.score+' 分') : badge(status));
+  if (review) {
+    if (review.category) line.append(node('span',review.category));
+    if (review.reason) line.append(note(review.reason));
+    if (Number.isInteger(review.views)) line.append(note('预览 '+review.views+' 张'));
+    if (review.at) line.title = '本轮审阅时间（北京时间） '+stamp(review.at);
+  }
+  return line;
+}
+function scoreBar(label, score, reason='', modelLabel='') {
+  const wrap = box('relay-score-row');
+  const valid = Number.isInteger(score);
+  const bar = node('div', undefined, 'relay-bar');
+  const fill = node('div', undefined, 'relay-bar-fill');
+  fill.style.width = valid ? Math.max(0, Math.min(100, score))+'%' : '0%';
+  bar.append(fill);
+  wrap.append(
+    node('span', (modelLabel ? modelLabel+' ' : '')+label, 'relay-note'),
+    node('strong', valid ? score+' 分' : '未评分'),
+    bar,
+    reason ? note(reason) : node('span','')
+  );
+  return wrap;
+}
+function itemDetailModal(data, item) {
+  const d = modal('素材评分详情');
+  const meta = box('relay-stack');
+  if (item.intake) {
+    meta.append(node('strong','入库初评 · '+(models[item.intake.model]||item.intake.model)+(item.intake.legacy?'（旧版）':'')),
+      note([item.intake.category,item.intake.primary_category,'置信度 '+(item.intake.confidence??'—'),'提示词 '+item.intake.prompt_version].filter(Boolean).join(' · ')),
+      note('描述：'+(item.intake.description||'—')),
+      note('搞笑 '+item.intake.humor_score+' / 插画 '+item.intake.art_score+' / 质量 '+item.intake.quality_score),
+      note('理由：'+(item.intake.reason||item.intake.error||'—')));
+    if (item.intake.tags?.length) meta.append(actions(...item.intake.tags.map(t => badge(t))));
+  }
+  if (item.outbound) {
+    meta.append(node('strong','出库复评 · '+(models[item.outbound.model]||item.outbound.model)),
+      note([item.outbound.category,item.outbound.score+' 分',item.outbound.recommend?'推荐转发':'不推荐','置信度 '+(item.outbound.confidence??'—')].join(' · ')),
+      note('理由：'+(item.outbound.reason||item.outbound.error||'—')));
+  }
+  if (item.queue) {
+    meta.append(note('队列状态：'+(queueLabels[item.queue.status]||item.queue.status)+(item.queue.skip_reason?' · '+item.queue.skip_reason:'')+(item.queue.error?' · '+item.queue.error:'')));
+  }
+  d.body.append(meta, content(item));
+}
+function feedbackScoreDialog(data, item) {
+  const d = modal('人工评分');
+  const score = field(d.body,'人工评分（0-100 整数）','manual_score',item.manual_score ?? '80','number');
+  score.min = 0; score.max = 100;
+  const reason = field(d.body,'备注（可选，最多 100 字）','note','');
+  reason.maxLength = 100;
+  d.action('保存人工评分',() => {
+    const val = Number(score.value);
+    if (!Number.isInteger(val) || val<0 || val>100) throw new Error('请输入 0 至 100 的整数。');
+    return data.act('feedback',{item_id:item.id,signal:'manual_score',manual_score:val,note:reason.value.trim()},d);
+  },primary);
+}
+function rescoreDialog(data, item) {
+  const d = modal('重新评分');
+  const v2 = data.v2 || {};
+  const curOut = v2.default_outbound_model === 'qwen' ? 'qwen' : 'gpt';
+  const mode = select(d.body,'选择重评方式','mode',[
+    ['qwen_intake','Qwen 重新评分（不消耗 GPT 额度）'],
+    ['gpt_intake','GPT 重新评分（预估 1 次 GPT 请求）'],
+    ['outbound','使用当前出库模型复评（'+(models[curOut]||curOut)+'，预估 1 次请求）'],
+    ['compare','Qwen 与 GPT 对照评分（预估 Qwen 1 次 + GPT 1 次）']
+  ],'qwen_intake');
+  const estNote = note('');
+  const updateEst = () => {
+    const m = mode.value;
+    estNote.textContent = m === 'qwen_intake' ? '预计请求：Qwen 1 次 · GPT 0 次。仅更新评分，不会自动发送。'
+      : m === 'gpt_intake' ? '预计请求：GPT 1 次（计入独立额度）。仅更新评分，不会自动发送。'
+      : m === 'outbound' ? '预计请求：'+(models[curOut]||curOut)+' 1 次。仅更新评分，不会自动发送。'
+      : '预计请求：Qwen 1 次 + GPT 1 次（GPT 计入独立额度）。仅更新评分，不会自动发送。';
+  };
+  mode.onchange = updateEst;
+  updateEst();
+  d.body.append(estNote);
+  d.action('确认入队',() => {
+    const m = mode.value;
+    const payload = m === 'qwen_intake' ? {ids:[item.id],stage:'intake',model:'qwen',confirmed:true}
+      : m === 'gpt_intake' ? {ids:[item.id],stage:'intake',model:'gpt',confirmed:true}
+      : m === 'outbound' ? {ids:[item.id],stage:'outbound',model:curOut,confirmed:true}
+      : {ids:[item.id],stage:'compare',model:'gpt',confirmed:true};
+    return data.act('rescore',payload,d);
+  },primary);
+}
+
+function fixCategoryDialog(data, item) {
+  const d = modal('修正素材分类');
+  const opts = allCats(data).map(c => [c,c]);
+  const cat = select(d.body,'正确分类','category',opts.length?opts:[['抽象梗图','抽象梗图']],item.intake?.category || '');
+  const reason = field(d.body,'备注（可选）','note','');
+  reason.maxLength = 100;
+  d.action('保存分类修正',() => data.act('feedback',{item_id:item.id,signal:'wrong_category',corrected_category:cat.value,note:reason.value.trim()},d),primary);
+}
+
+export {
+  canSend, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
+  rescoreDialog, reviewLine, scoreBar
+};

@@ -129,13 +129,15 @@ window.KurisuProfiles = (() => {
   }
   function learningLabel(){const entry=groups.find(g=>g.group_id===group),available=entry?.profiles_enabled&&entry?.learning_enabled;el('profiles-learning').textContent=!entry?.enabled?'请先开启该群画像':!available?'画像或学习总开关已关闭':entry.learning?'暂停群自动学习':'开启群自动学习';el('profiles-learning').disabled=!entry?.enabled||!available;}
   function clear(){generation++;clearTimeout(searchTimer);groups=[];group='';selected=null;dirty=false;for(const id of ['profiles-group','profiles-members','profiles-detail'])el(id)?.replaceChildren();if(el('profiles-message'))el('profiles-message').textContent='';}
-  document.addEventListener('DOMContentLoaded',()=>{
+  function bind(){
     el('profiles-group').onchange=()=>{if(!cleanSwitch()){el('profiles-group').value=group;return;}dirty=false;group=el('profiles-group').value;selected=null;offset=0;el('profiles-detail').replaceChildren(node('p','选择成员查看画像。','empty-state'));learningLabel();members();};
     el('profiles-search').oninput=()=>{clearTimeout(searchTimer);offset=0;searchTimer=setTimeout(members,250);};
     el('profiles-refresh').onclick=async()=>{if(cleanSwitch()){const uid=selected?.user_id;dirty=false;await activate();if(uid)await detail(uid);}};
     el('profiles-learning').onclick=async()=>{const item=groups.find(g=>g.group_id===group);if(!item)return;try{await mutate('set_group_learning',{enabled:!item.learning},'0',item.revision);await activate();}catch(e){error(e.message);}};
     el('profiles-add').onclick=()=>{if(group&&cleanSwitch())location.hash='#group/'+group+'/members';};
-  });
+  }
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',bind,{once:true});
+  else bind();
   window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
   async function openMember(gid,uid,member={}){
     clear();group=String(gid);selected=null;await detail(String(uid));

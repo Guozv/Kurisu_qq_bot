@@ -111,9 +111,14 @@ async def _check(settings, conn, client, deadline):
     age = None
     if type(stamp) in (int, float) and math.isfinite(stamp) and now - stamp >= -5:
         age = round(max(0, now - stamp), 2)
+    if asyncio.get_running_loop().time() >= deadline:
+        raise TimeoutError
     try:
-        login = await client.call("get_login_info", {})
-        status = await client.call("get_status", {})
+        # Both local OneBot calls share the original deadline. A hung local
+        # endpoint is distinct from an incomplete forced QQ network lookup.
+        async with asyncio.timeout_at(deadline):
+            login = await client.call("get_login_info", {})
+            status = await client.call("get_status", {})
         if not isinstance(login, dict) or not isinstance(status, dict):
             return _result("onebot_unreachable", "invalid_onebot_response", age)
         account = login.get("user_id")
@@ -121,7 +126,7 @@ async def _check(settings, conn, client, deadline):
             return _result("wrong_account", "unexpected_qq_account", age)
         if status.get("online") is not True:
             return _result("onebot_unreachable", "qq_offline", age)
-    except TimeoutError:
+    except (TimeoutError, httpx.TimeoutException):
         return _result("onebot_unreachable", "onebot_timeout", age)
     except httpx.HTTPError:
         return _result("onebot_unreachable", "onebot_connection_failed", age)
@@ -144,7 +149,8 @@ async def _check(settings, conn, client, deadline):
     if (incoming.get("bot_id") == settings.bot_qq and _fresh(incoming.get("at"), now, NETWORK_SUCCESS_TTL)
             and incoming["at"] >= connection_at):
         return _result("online", "qq_online", age)
-    network = await _network_check(settings, conn, client, connection_at, deadline)
+    async with asyncio.timeout_at(deadline):
+        network = await _network_check(settings, conn, client, connection_at, deadline)
     if network == "timeout":
         return _result("network_unresponsive", "qq_network_timeout", age)
     if network != "ok":
@@ -160,15 +166,14 @@ async def probe(settings, db=None):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + PROBE_TIMEOUT_SECONDS
     try:
-        async with asyncio.timeout_at(deadline):
-            # Avoid Database initialization, migrations, directory creation and
-            # the normal 30s busy timeout, including for the in-process /readyz.
-            path = Path(db.path if db is not None else settings.database_path)
-            uri = path.resolve().as_uri() + "?mode=rw"
-            timeout = min(SQLITE_TIMEOUT_SECONDS, PROBE_TIMEOUT_SECONDS)
-            with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as conn:
-                client = NapCatClient(settings)
-                return await _check(settings, conn, client, deadline)
+        # Avoid Database initialization, migrations, directory creation and
+        # the normal 30s busy timeout, including for the in-process /readyz.
+        path = Path(db.path if db is not None else settings.database_path)
+        uri = path.resolve().as_uri() + "?mode=rw"
+        timeout = min(SQLITE_TIMEOUT_SECONDS, PROBE_TIMEOUT_SECONDS)
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as conn:
+            client = NapCatClient(settings)
+            return await _check(settings, conn, client, deadline)
     except TimeoutError:
         return _result("network_unverified", "onebot_timeout")
     except sqlite3.Error as exc:

@@ -267,3 +267,29 @@ async def test_busy_cache_completion_does_not_turn_into_a_network_failure(tmp_pa
         result = await qq_probe.probe(settings, db)
     assert (result["status"], result["reason"]) == ("network_unverified", "diagnostics_busy")
     assert len(calls) == 1 and "outcome" not in db.get_state("diagnostics", "qq_network_probe")
+
+
+@pytest.mark.parametrize("blocked", ["get_login_info", "get_status"])
+async def test_hung_local_onebot_call_remains_unreachable(tmp_path, monkeypatch, blocked):
+    settings, db, calls = setup(tmp_path, monkeypatch)
+    original = qq_probe.NapCatClient.call
+
+    async def call(self, action, params):
+        if action == blocked:
+            await asyncio.Event().wait()
+        return await original(self, action, params)
+
+    monkeypatch.setattr(qq_probe.NapCatClient, "call", call)
+    monkeypatch.setattr(qq_probe, "PROBE_TIMEOUT_SECONDS", .1)
+    result = await asyncio.wait_for(qq_probe.probe(settings, db), timeout=1)
+    assert (result["status"], result["reason"]) == ("onebot_unreachable", "onebot_timeout")
+    assert result["heartbeat_age_seconds"] is not None
+    assert not calls and db.get_state("diagnostics", "qq_network_probe") is None
+
+
+async def test_no_local_call_budget_is_not_an_endpoint_failure(tmp_path, monkeypatch):
+    settings, db, _ = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(qq_probe, "PROBE_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(qq_probe.NapCatClient, "call", lambda *_: pytest.fail("unexpected OneBot call"))
+    result = await qq_probe.probe(settings, db)
+    assert result["status"] == "network_unverified" and not result["ready"]

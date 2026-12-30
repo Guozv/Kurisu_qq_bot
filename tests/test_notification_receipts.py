@@ -20,7 +20,7 @@ def failure(code, **extra):
     return {"status": "failed", "retcode": 1400, "message": code, **extra}
 
 
-def transport(tmp_path, backend, reply):
+def transport(tmp_path, backend, reply, *, status=200):
     settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900, allowed_groups="100",
                         qq_protocol_backend=backend, napcat_http_url="https://onebot.invalid")
     calls = []
@@ -28,8 +28,8 @@ def transport(tmp_path, backend, reply):
     def respond(request):
         calls.append(request.url.path)
         if isinstance(reply, bytes):
-            return httpx.Response(200, content=reply)
-        return httpx.Response(200, json=reply)
+            return httpx.Response(status, content=reply)
+        return httpx.Response(status, json=reply)
 
     client = NapCatClient(settings, httpx.MockTransport(respond))
     client.ready = AsyncMock(return_value=True)
@@ -126,3 +126,32 @@ async def test_dispatcher_checks_injected_client_receipts_before_committing(tmp_
     with db.transaction() as conn:
         assert conn.execute("SELECT status FROM outbox").fetchone()[0] == "uncertain"
     assert not calls
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 413])
+@pytest.mark.parametrize("reply", [
+    success(message_id=8001), success(file_id="/upload"),
+    failure("NERONET_ACTION_DISABLED", data={"message_id": 8001}),
+    failure("NERONET_SEND_UNCONFIRMED"), failure("rich media transfer failed"),
+    b'{"status":"failed","retcode":1400,"message":"NERONET_ACTION_DISABLED","data":{"message_id":1},"data":{}}',
+    b'{"status":"ok","data":{"message_id":8',
+])
+async def test_http_error_never_overrides_a_possible_media_delivery(tmp_path, status, reply):
+    _, client, calls = transport(tmp_path, "neronet", reply, status=status)
+    async with client:
+        with pytest.raises(SendUncertain):
+            await client.send_forward("private", 900, "fixture", ["test"], require_receipt=True)
+        with pytest.raises(SendUncertain):
+            await client._media_call("upload_group_file", {}, receipt_field="file_id", timeout=1)
+    assert calls == ["/send_private_forward_msg", "/upload_group_file"]
+
+
+@pytest.mark.parametrize("status,reply", [
+    (413, b""), (403, b"<html>Forbidden</html>"), (401, {"detail": "Unauthorized"}),
+    (400, failure("NERONET_ACTION_DISABLED")),
+])
+async def test_definite_http_refusals_remain_rejected(tmp_path, status, reply):
+    _, client, _ = transport(tmp_path, "neronet", reply, status=status)
+    async with client:
+        with pytest.raises(SendRejected):
+            await client._media_call("send_group_msg", {}, timeout=1)

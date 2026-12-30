@@ -152,6 +152,29 @@ def _delivery_ack(action, data, *, media, bili_source, neronet):
     raise SendUncertain("OneBot delivery outcome not confirmed")
 
 
+def _check_http_rejection(response, action, bili_source):
+    """An HTTP refusal cannot override a conflicting OneBot delivery result."""
+    body = response.content.strip()
+    if not body:
+        return
+    try:
+        data = json.loads(body, object_pairs_hook=_ack_object)
+    except (ValueError, RecursionError):
+        # A proxy may serve a plain-text or HTML rejection before OneBot.
+        if (body.startswith((b"{", b"[")) or "json" in response.headers.get("content-type", "").lower()
+                or b"message_id" in body or b"file_id" in body
+                or b"NERONET_" in body or b"rich media transfer failed" in body.lower()):
+            raise SendUncertain("Malformed OneBot acknowledgement on HTTP failure") from None
+        return
+    if isinstance(data, dict) and not data.keys() & {"data", "message_id", "file_id", "status", "retcode"}:
+        if not _error_code(data):
+            return  # A proxy error object without OneBot fields.
+    # Definite OneBot refusals still raise SendRejected. Success in a failed
+    # HTTP response cannot be considered either delivered or safe to resend.
+    _delivery_ack(action, data, media=True, bili_source=bili_source, neronet=False)
+    raise SendUncertain("Conflicting HTTP and OneBot delivery results")
+
+
 class NapCatClient:
     def __init__(self, settings, transport=None):
         self.settings = settings
@@ -654,6 +677,7 @@ class NapCatClient:
             raise SendRejected("Media connection was not established") from None
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code in {401, 403, 413} or (not bili_source and exc.response.status_code == 400):
+                _check_http_rejection(exc.response, action, bili_source)
                 raise SendRejected("Media request was rejected before execution") from None
             raise SendUncertain("Media HTTP result was not confirmed") from None
         except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, RecursionError):

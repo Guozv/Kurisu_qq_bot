@@ -177,6 +177,24 @@ def report(e, **fields):
         )
 
 
+async def test_http_conflict_does_not_send_a_fallback_or_repeat_after_restart(env):
+    assert report(env, link="查看详情")
+    await drain(env.dispatcher)
+    calls = []
+
+    def rejected_with_id(request):
+        calls.append(request.url.path)
+        return httpx.Response(403, json={"status": "ok", "retcode": 0, "data": {"message_id": 8001}})
+
+    async with NapCatClient(env.s, httpx.MockTransport(rejected_with_id)) as client:
+        env.qq.send_forward = client.send_forward
+        await drain(env.dispatcher)
+        await drain(Dispatcher(env.s, env.db, env.qq))
+    assert [r["status"] for r in rows(env)] == ["sent", "uncertain"]
+    assert env.qq.send.await_count == 1 and calls == ["/send_private_forward_msg"]
+    assert [r["part"] for r in query(env, "SELECT part FROM personal_receipts")] == ["brief"]
+
+
 async def test_pair_receipts_restart_and_no_retarget(env):
     assert report(env)
     assert not report(env)

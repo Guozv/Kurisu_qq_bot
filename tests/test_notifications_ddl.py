@@ -26,6 +26,7 @@ class FakeClient:
         self.sent.append((kind, target_id, body))
         if self.exception is not None:
             raise self.exception
+        return {"message_id": len(self.sent)}
 
 
 @pytest.fixture

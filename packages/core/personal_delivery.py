@@ -9,7 +9,7 @@ import re
 import time
 from contextlib import closing
 
-from packages.core.napcat import SendRejected, SendUncertain
+from packages.core.napcat import SendRejected, require_receipt
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS personal_packages(
@@ -383,7 +383,4 @@ async def transmit(settings, db, client, row):
     else:
         text = brief if part == "brief" else "详细内容未能通过 QQ 合并转发，请登录管理页查看全文。\n" + link
         receipt = await client.send("private", pkg["owner"], text)
-    mid = receipt.get("message_id") if isinstance(receipt, dict) else None
-    if not re.fullmatch(r"-?[1-9][0-9]*", str(mid)):
-        raise SendUncertain("Missing personal notification receipt")
-    return str(mid)
+    return str(require_receipt(receipt))

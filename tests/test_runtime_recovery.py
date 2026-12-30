@@ -22,6 +22,7 @@ async def test_failed_receipt_does_not_freeze_or_replay(tmp_path, media):
     db = Database(settings.database_path)
     client = AsyncMock()
     client.ready.return_value = True
+    client.send.return_value = {"message_id": 124}
     dispatcher = Dispatcher(settings, db, client)
     original = db.transaction
     faults = 0
@@ -40,17 +41,14 @@ async def test_failed_receipt_does_not_freeze_or_replay(tmp_path, media):
     async def sent(*args, **kwargs):
         nonlocal faults
         faults = 2
+        return {"message_id": 123}
 
     if media:
         db.enqueue("quiz:1", "group", 101, "synthetic", message_format="image")
         from unittest.mock import patch
         from packages.core import quiz_cards
 
-        async def receipt(*args, **kwargs):
-            await sent()
-            return {"message_id": 123}
-
-        client._media_call.side_effect = receipt
+        client._media_call.side_effect = sent
         with patch.object(dispatcher, "permitted", return_value=True), patch.object(quiz_cards, "prepare", return_value=[]):
             assert await dispatcher.tick() == "media_uploading"
             await asyncio.wait([dispatcher.media_task])

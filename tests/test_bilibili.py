@@ -390,9 +390,11 @@ async def test_media_upload_does_not_block_text_or_start_second_upload(setup):
             self.uploads += 1
             started.set()
             await release.wait()
+            return {"message_id": self.uploads}
 
         async def send(self, kind, target, text):
             self.texts.append(text)
+            return {"message_id": len(self.texts)}
 
     client = Client()
     dispatcher = Dispatcher(settings.model_copy(update={"notification_interval": 0}), db, client)

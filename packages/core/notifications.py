@@ -1,14 +1,13 @@
 import asyncio
 import json
 import logging
-import re
 import time
 from contextlib import closing
 
 from packages.core import ai_daily_delivery, personal_delivery
 from packages.core.bilibili import BILI_STAGING, BiliError, BiliJobs
 from packages.core.cs_screenshots import original_cs_package
-from packages.core.napcat import SendRejected, SendUncertain, TempSessionUnavailable
+from packages.core.napcat import SendRejected, SendUncertain, TempSessionUnavailable, require_receipt
 from packages.core.pixiv import ERRORS as PIXIV_ERRORS
 from packages.core.pixiv import PixivClient, PixivError, PixivJobs, status_payload
 from packages.core.reply_blacklist import GroupReplyBlacklist
@@ -305,9 +304,6 @@ class Dispatcher:
             if feature == "relay":
                 action, params = prepared
                 receipt = await self.client._media_call(action, params, timeout=60)
-                message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
-                if not re.fullmatch(r"-?[1-9][0-9]{0,19}", str(message_id)):
-                    raise SendUncertain("Missing relay receipt")
             elif feature == "personal":
                 message_id = await personal_delivery.transmit(self.settings, self.db, self.client, row)
                 if message_id is None:
@@ -318,19 +314,16 @@ class Dispatcher:
                 # Use the same strict acknowledgement path for text and image announcements.
                 receipt = await self.client._media_call(
                     "send_group_msg", {"group_id": row["target_id"], "message": prepared}, timeout=60)
-                message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
-                if not re.fullmatch(r"-?[1-9][0-9]{0,19}", str(message_id)):
-                    raise SendUncertain("Missing quiz announcement receipt")
             elif poster:
                 import base64
                 raw,poster_text = prepared
                 segments = [{'type':'image','data':{'file':'base64://'+base64.b64encode(raw).decode()}}]
                 if poster_text:
                     segments.append({'type':'text','data':{'text':'\n'+poster_text}})
-                await self.client._media_call('send_group_msg',{'group_id':row['target_id'],'message':segments},timeout=60)
+                receipt = await self.client._media_call('send_group_msg',{'group_id':row['target_id'],'message':segments},timeout=60)
             elif gemini_image:
                 import base64
-                await self.client._media_call('send_private_msg', {'user_id':self.settings.owner_qq,'message':[{'type':'image','data':{'file':'base64://'+base64.b64encode(prepared).decode()}}]}, timeout=60)
+                receipt = await self.client._media_call('send_private_msg', {'user_id':self.settings.owner_qq,'message':[{'type':'image','data':{'file':'base64://'+base64.b64encode(prepared).decode()}}]}, timeout=60)
             elif feature == ai_daily_delivery.FEATURE:
                 if row["message_format"] == "forward":
                     payload = json.loads(row["body"])
@@ -339,9 +332,6 @@ class Dispatcher:
                         name="Kurisu · AI 日报", require_receipt=True)
                 else:
                     receipt = await self.client.send("private", row["target_id"], row["body"])
-                message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
-                if not re.fullmatch(r"-?[1-9][0-9]*", str(message_id)):
-                    raise SendUncertain("Missing AI daily receipt")
             elif feature == "bili" and row["message_format"] in {"video", "file"}:
                 jobs = BiliJobs(self.settings, self.db)
                 url, name, caption, size, checksum = jobs.prepare_media(row)
@@ -350,20 +340,23 @@ class Dispatcher:
                     options = dict(expected_size=size, expected_sha256=checksum,
                                    check_staging=lambda: self._check_bili_destination(jobs, row),
                                    before_send=lambda: self._check_bili_destination(jobs, row, final=True))
-                await self.client.send_media(row["target_kind"], row["target_id"], url, name,
-                                             as_file=row["message_format"] == "file", **options)
+                receipt = await self.client.send_media(
+                    row["target_kind"], row["target_id"], url, name,
+                    as_file=row["message_format"] == "file", **options)
             elif cs_delivery:
-                await self.client.send_cs_result(row["target_id"], *prepared)
+                receipt = await self.client.send_cs_result(row["target_id"], *prepared)
             elif pixiv_delivery:
                 delivery_options = {}
                 if getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet":
                     delivery_options["before_send"] = lambda: self._check_pixiv_destination(row)
                 if row["message_format"] == "file":
-                    await self.client.send_media(row["target_kind"], row["target_id"], prepared["file"]["url"], prepared["file"]["name"],
-                                                 as_file=True, provider="pixiv", **delivery_options)
+                    receipt = await self.client.send_media(
+                        row["target_kind"], row["target_id"], prepared["file"]["url"], prepared["file"]["name"],
+                        as_file=True, provider="pixiv", **delivery_options)
                 else:
-                    await self.client.send_images(row["target_kind"], row["target_id"], prepared["images"], prepared["caption"],
-                                                  forward=row["message_format"] == "image_forward", **delivery_options)
+                    receipt = await self.client.send_images(
+                        row["target_kind"], row["target_id"], prepared["images"], prepared["caption"],
+                        forward=row["message_format"] == "image_forward", **delivery_options)
                 if row["message_format"] in {"image", "file"}:
                     caption = prepared["caption"]
             elif row["message_format"] in {"video", "file"}:
@@ -376,21 +369,26 @@ class Dispatcher:
                 if feature == "steam":
                     if row["target_kind"] != "group":
                         raise ValueError("Forward payload requires an authorized Steam group")
-                    await self.client.send_group_forward(row["target_id"], title, nodes)
+                    receipt = await self.client.send_group_forward(row["target_id"], title, nodes)
                 elif feature == "pixiv":
                     if isinstance(nodes, list) and len(nodes) == 1 and isinstance(nodes[0], str):
                         nodes = [_notice_text(row["dedupe_key"], nodes[0])]
-                    await self.client.send_forward(row["target_kind"], row["target_id"], title, nodes)
+                    receipt = await self.client.send_forward(row["target_kind"], row["target_id"], title, nodes)
                 else:
                     raise ValueError("Forward payload requires an authorized notification")
             elif feature == "steam" and row["target_kind"] == "group":
-                await self.client.send_group_forward(row["target_id"], "Steam 国区播报", [row["body"]])
+                receipt = await self.client.send_group_forward(row["target_id"], "Steam 国区播报", [row["body"]])
             else:
                 options = {}
                 if (feature == "hustrun" and row["target_kind"] == "private" and row["message_format"] == "text"
                         and getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet"):
                     options["temporary_groups"] = lambda: self._hust_temporary_groups(row)
-                await self.client.send(row["target_kind"], row["target_id"], _notice_text(row["dedupe_key"], row["body"]), **options)
+                receipt = await self.client.send(
+                    row["target_kind"], row["target_id"], _notice_text(row["dedupe_key"], row["body"]), **options)
+            if feature != "personal":
+                # Personal delivery validates each part itself and returns an
+                # opaque digest for files. Other sends return OneBot data.
+                message_id = require_receipt(receipt, "file_id" if row["message_format"] == "file" else "message_id")
         except asyncio.CancelledError:
             with self.db.transaction() as conn:
                 self._recover_sending(conn, row["id"])

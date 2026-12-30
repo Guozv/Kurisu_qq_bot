@@ -569,3 +569,15 @@ async def test_manual_recovery_checks_native_confirmation_even_if_business_probe
     db.set_state('qq_supervisor','manual_recovery',{'at':NOW,'status':'running','id':'explicit'})
     assert not await probe.restart('napcat',manual_id='explicit')
     assert not any('restart' in args for args,_ in docker.calls)
+
+
+@pytest.mark.parametrize("backend", ["napcat", "neronet"])
+@pytest.mark.parametrize("reason", ["diagnostics_busy", "diagnostics_unavailable"])
+async def test_local_diagnostic_failure_never_implies_a_qq_restart(tmp_path, monkeypatch, backend, reason):
+    probe, docker, db, _, _ = make_probe(tmp_path, http_code=503)
+    probe.settings.qq_protocol_backend = backend
+    docker.onebot = {"ready": False, "status": "network_unverified", "reason": reason}
+    monkeypatch.setattr(db, "get_state", lambda *_: pytest.fail("do not wait again for the same database"))
+    sample = await probe.sample()
+    assert (sample.kind, sample.reason) == ("unknown", reason)
+    assert not any("restart" in command for command, _ in docker.calls)

@@ -112,16 +112,19 @@ class DeliveryClient:
                 raise SendUncertain("synthetic acknowledgement loss")
         finally:
             self.active = False
+        return {"message_id": len(self.calls)}
 
     async def send_forward(self, kind, target_id, title, nodes):
         assert not self.active
         self.calls.append("forward")
+        return {"message_id": len(self.calls)}
 
     async def send_group_forward(self, target_id, title, nodes):
-        await self.send_forward("group", target_id, title, nodes)
+        return await self.send_forward("group", target_id, title, nodes)
 
     async def send(self, kind, target_id, text):
         self.calls.append("text")
+        return {"message_id": len(self.calls)}
 
 
 async def prepare_delivery(identifier):

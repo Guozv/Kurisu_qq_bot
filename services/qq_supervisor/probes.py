@@ -28,6 +28,15 @@ ONEBOT_PROBE_REASONS = {
 }
 
 
+def _probe_fault(onebot):
+    # A local probe failure gives no evidence that QQ needs restarting. Do
+    # not block on the same database again to fetch heartbeat details.
+    if onebot and onebot.get("status") == "network_unverified" and onebot.get("reason") in (
+        "diagnostics_busy", "diagnostics_unavailable", "probe_configuration_error", "onebot_timeout",
+    ):
+        return Probe("unknown", onebot["reason"], details={"onebot_available": True, "onebot_status": onebot["status"]})
+
+
 def can_manually_recover(status, login_phase):
     return status == "core_unhealthy" and login_phase not in SCAN_IN_PROGRESS
 
@@ -303,6 +312,8 @@ class HostProbe:
         onebot = await self._onebot()
         status = onebot.get("status") if onebot else None
         reason = onebot.get("reason") if onebot else None
+        if fault := _probe_fault(onebot):
+            return fault
         heartbeat = self.db.get_state("diagnostics", "last_transport_event", {})
         stamp = _timestamp(heartbeat.get("at")) if isinstance(heartbeat, dict) else None
         delta = self.clock() - stamp if stamp is not None else None
@@ -343,6 +354,8 @@ class HostProbe:
         containers = results[0] if isinstance(results[0], dict) else None
         webui, webui_error = results[1] if isinstance(results[1], tuple) else (None, "webui_unreachable")
         onebot = results[2] if isinstance(results[2], dict) else None
+        if fault := _probe_fault(onebot):
+            return fault
         heartbeat = self.db.get_state("diagnostics", "last_transport_event", {})
         last_transport = _timestamp(heartbeat.get("at")) if isinstance(heartbeat, dict) else None
         age = max(0, self.clock() - last_transport) if last_transport is not None else None

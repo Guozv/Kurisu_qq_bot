@@ -34,17 +34,17 @@ def _inline(content):
     return "base64://" + base64.b64encode(content).decode("ascii")
 
 
-def rejected_forward(data):
-    """Only definite failures *before* sending are safe to replace with plain text."""
-    if (not isinstance(data, dict) or data.get("status") != "failed"
-            or data.get("retcode") not in (1400, 1404)):
-        return False
-    codes = {v.partition(":")[0] for k in ("message", "wording")
-             if isinstance(v := data.get(k), str) and v.startswith("NERONET_")}
-    return len(codes) == 1 and codes.pop() in {
-        "NERONET_ACTION_DISABLED", "NERONET_ACTION_FORBIDDEN",
-        "NERONET_ACTION_UNSUPPORTED", "NERONET_MEDIA_TOO_LARGE",
-    }
+_MESSAGE_ACTIONS = {"send_private_msg", "send_group_msg", "send_private_forward_msg", "send_group_forward_msg"}
+_FILE_ACTIONS = {"upload_private_file", "upload_group_file"}
+_FORWARD_REJECTIONS = {
+    "NERONET_ACTION_DISABLED", "NERONET_ACTION_FORBIDDEN",
+    "NERONET_ACTION_UNSUPPORTED", "NERONET_MEDIA_TOO_LARGE",
+}
+_ROUTE_REJECTIONS = {"NERONET_SEND_REJECTED", "NERONET_TARGET_UNKNOWN", "NERONET_USER_NOT_FOUND"}
+_BILI_SOURCE_REJECTIONS = {
+    "NERONET_DOWNLOAD_REFUSED": "source_refused", "NERONET_LOCAL_FILE_REFUSED": "source_refused",
+    "NERONET_MEDIA_TOO_LARGE": "too_large", "NERONET_MEDIA_SOURCE_INVALID": "invalid_media",
+}
 
 
 class SendRejected(RuntimeError):
@@ -63,6 +63,93 @@ class SendUncertain(RuntimeError):
     def __init__(self, *args, reason="acknowledgement_missing"):
         super().__init__(*args)
         self.reason = reason
+
+
+def require_receipt(data, field="message_id"):
+    """Validate the action-specific ID before confirming a delivery."""
+    value = data.get(field) if isinstance(data, dict) else None
+    if field == "message_id":
+        if type(value) in (str, int) and re.fullmatch(r"-?[1-9][0-9]{0,19}", str(value)):
+            return value
+    elif field == "file_id":
+        # File IDs can be opaque tokens. Zero and -1 are upload failure sentinels.
+        if type(value) is int and value > 0:
+            return value
+        if (isinstance(value, str) and value and value.isprintable() and not any(c.isspace() for c in value)
+                and not re.fullmatch(r"0+|-[0-9]+", value)):
+            return value
+    raise SendUncertain("Invalid OneBot delivery receipt")
+
+
+def _error_code(data):
+    """Do not let an explicit refusal mask a contradictory transport error."""
+    details = [data[k] for k in ("message", "wording") if data.get(k) is not None]
+    if any(not isinstance(value, str) for value in details):
+        raise SendUncertain("Invalid OneBot error details")
+    if any("rich media transfer failed" in value.lower() for value in details):
+        raise SendUncertain("Media transfer not confirmed", reason="qq_media_transfer_failed")
+    codes = {value.strip().partition(":")[0] for value in details if value.strip().startswith("NERONET_")}
+    if len(codes) > 1 or any("NERONET_" in v.strip().removeprefix("NERONET_") for v in details):
+        raise SendUncertain("Contradictory OneBot error codes")
+    return next(iter(codes), None)
+
+
+def _failed_without_receipt(data):
+    return (isinstance(data, dict) and data.get("status") == "failed"
+            and type(data.get("retcode")) is int and data["retcode"] > 0
+            and data.get("data") in (None, {}) and "message_id" not in data and "file_id" not in data)
+
+
+def rejected_forward(data):
+    """Only definite failures before sending are safe to replace with plain text."""
+    if not _failed_without_receipt(data) or data["retcode"] not in (1400, 1404):
+        return False
+    try:
+        return _error_code(data) in _FORWARD_REJECTIONS
+    except SendUncertain:
+        return False
+
+
+def _ack_object(pairs):
+    # The default JSON decoder silently keeps the last contradictory key.
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise SendUncertain("Duplicate OneBot acknowledgement field")
+    return data
+
+
+def _delivery_ack(action, data, *, media, bili_source, neronet):
+    if not isinstance(data, dict) or type(data.get("retcode")) is not int:
+        raise SendUncertain("Invalid OneBot send acknowledgement")
+    code = _error_code(data)
+    if data.get("status") == "ok" and data["retcode"] == 0 and not code:
+        receipt = data.get("data")
+        field = "file_id" if action in _FILE_ACTIONS else "message_id"
+        identifier = require_receipt(receipt, field)
+        if field in data and (type(data[field]) is not type(identifier) or data[field] != identifier):
+            raise SendUncertain("Conflicting OneBot delivery receipts")
+        return receipt
+    if not _failed_without_receipt(data):
+        raise SendUncertain("Contradictory OneBot send acknowledgement")
+
+    if bili_source and code in _BILI_SOURCE_REJECTIONS:
+        raise BiliError(_BILI_SOURCE_REJECTIONS[code])
+    if action == "send_private_msg" and neronet and not media:
+        if code in _ROUTE_REJECTIONS:
+            raise PrivateRouteRejected("Private destination rejected")
+        if code in {"NERONET_ACTION_FORBIDDEN", "NERONET_ACTION_DISABLED"}:
+            raise SendRejected("Private action not permitted")
+        if code == "NERONET_TEMP_SESSION_UNKNOWN":
+            raise TempSessionUnavailable("No active group temporary session")
+    if code in _FORWARD_REJECTIONS and data["retcode"] in (1400, 1404):
+        raise SendRejected("OneBot action rejected before execution")
+    if code in _ROUTE_REJECTIONS or code == "NERONET_ACCOUNT_OR_NETWORK_UNAVAILABLE":
+        raise SendRejected("OneBot send rejected")
+    if not media and not neronet and not code and data["retcode"] == 100:
+        # Compatible OneBot v11 uses 100 for invalid parameters. A generic
+        # failed media response can also be a post-send transfer failure.
+        raise SendRejected("OneBot send rejected")
+    raise SendUncertain("OneBot delivery outcome not confirmed")
 
 
 class NapCatClient:
@@ -101,10 +188,11 @@ class NapCatClient:
         url = self.settings.napcat_http_url.rstrip("/") + "/" + action
         headers = {"Authorization": "Bearer " + self.settings.onebot_access_token.get_secret_value()}
         client = self._get_http_client()
+        delivery = action in _MESSAGE_ACTIONS or action in _FILE_ACTIONS
         if max_response_bytes is None:
             response = await client.post(url, headers=headers, json=params, timeout=timeout)
             response.raise_for_status()
-            data = response.json()
+            body = response.content
         else:
             headers["Accept-Encoding"] = "identity"
             async with client.stream("POST", url, headers=headers, json=params, timeout=timeout) as response:
@@ -120,54 +208,16 @@ class NapCatClient:
                     if len(body) + len(chunk) > max_response_bytes:
                         raise SendRejected("OneBot response was too large")
                     body.extend(chunk)
-                data = json.loads(body)
-        private_text = (action == "send_private_msg" and not media
-                        and getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet")
-        if private_text:
-            if not isinstance(data, dict) or type(data.get("retcode")) is not int:
-                raise SendUncertain("Invalid private send acknowledgement")
-            if data.get("status") == "failed" and data["retcode"] != 0:
-                codes = {v.partition(":")[0] for k in ("message", "wording")
-                         if isinstance(v := data.get(k), str)}
-                if len({c for c in codes if c.startswith("NERONET_")}) > 1:
-                    raise SendUncertain("Contradictory private send acknowledgement")
-                if codes & {"NERONET_SEND_TRANSPORT_FAILED", "NERONET_SEND_NO_RESPONSE", "NERONET_SEND_UNCONFIRMED",
-                            "NERONET_SEND_FAILED"}:
-                    raise SendUncertain("Private send outcome not confirmed")
-                if codes & {"NERONET_ACTION_FORBIDDEN", "NERONET_ACTION_DISABLED"}:
-                    raise SendRejected("Private action not permitted")
-                if codes & {"NERONET_SEND_REJECTED", "NERONET_TARGET_UNKNOWN", "NERONET_USER_NOT_FOUND"}:
-                    raise PrivateRouteRejected("Private destination rejected")
-                if "NERONET_TEMP_SESSION_UNKNOWN" in codes:
-                    raise TempSessionUnavailable("No active group temporary session")
-                if data["retcode"] in (1400, 1404) or "NERONET_ACCOUNT_OR_NETWORK_UNAVAILABLE" in codes:
-                    raise SendRejected("Private action rejected before execution")
-                # A failed envelope can also report missing wire acknowledgements or post-send faults.
-                raise SendUncertain("Private send outcome not confirmed")
-            receipt = data.get("data")
-            message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
-            if (data.get("status") != "ok" or data["retcode"] != 0
-                    or not re.fullmatch(r"-?[1-9]\d*", str(message_id))):
-                raise SendUncertain("Missing private message receipt")
-        if (not isinstance(data, dict) or data.get("status") != "ok" or data.get("retcode") != 0
-                or (media and type(data.get("retcode")) is not int)):
-            if media:
-                details = " ".join(value for key in ("message", "wording")
-                                   if isinstance(data, dict) and isinstance(value := data.get(key), str))
-                if action == "send_private_forward_msg" and rejected_forward(data):
-                    raise SendRejected("Private forward rejected before execution")
-                if (bili_source and isinstance(data, dict) and data.get("status") == "failed"
-                        and type(data.get("retcode")) is int and data["retcode"] != 0):
-                    reasons = {"NERONET_DOWNLOAD_REFUSED": "source_refused", "NERONET_LOCAL_FILE_REFUSED": "source_refused",
-                               "NERONET_MEDIA_TOO_LARGE": "too_large", "NERONET_MEDIA_SOURCE_INVALID": "invalid_media"}
-                    for field in ("message", "wording"):
-                        value = data.get(field)
-                        code = value.partition(":")[0] if isinstance(value, str) else ""
-                        if code in reasons:
-                            raise BiliError(reasons[code])
-                reason = ("qq_media_transfer_failed" if "rich media transfer failed" in details.lower()
-                          else "acknowledgement_missing")
-                raise SendUncertain("Media action result was not confirmed", reason=reason)
+        if delivery:
+            try:
+                data = json.loads(body, object_pairs_hook=_ack_object)
+            except (ValueError, RecursionError):
+                raise SendUncertain("Invalid OneBot acknowledgement JSON") from None
+            return _delivery_ack(action, data, media=media, bili_source=bili_source,
+                                 neronet=getattr(self.settings, "qq_protocol_backend", "napcat") == "neronet")
+        data = json.loads(body)
+        if (not isinstance(data, dict) or data.get("status") != "ok"
+                or type(data.get("retcode")) is not int or data["retcode"] != 0):
             raise SendRejected("OneBot rejected action")
         return data.get("data")
 
@@ -224,7 +274,7 @@ class NapCatClient:
                 return await self.call("send_private_msg", {**params, "group_id": group})
         except SendRejected:
             raise
-        except (httpx.HTTPError, ValueError, KeyError, TypeError, TimeoutError):
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, TimeoutError, RecursionError):
             # No acknowledgement: sending may already have succeeded.
             raise SendUncertain("Missing send acknowledgement") from None
 
@@ -252,7 +302,7 @@ class NapCatClient:
             return await self.call(action, {target: target_id, "messages": messages})
         except SendRejected:
             raise
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, TimeoutError, RecursionError):
             raise SendUncertain("Missing forward acknowledgement") from None
 
     async def send_mail_forward(self, owner, title, nodes, images):
@@ -318,9 +368,7 @@ class NapCatClient:
         if _json_bytes(params) > _NERONET_JSON_BUDGET:
             raise SendRejected("Private file exceeds upload budget")
         reply = await self._media_call("upload_private_file", params, timeout=90, receipt_field="file_id")
-        receipt = str(reply["file_id"]).strip()
-        if not receipt or receipt in ("0", "-1"):
-            raise SendUncertain("Invalid file receipt")
+        receipt = str(reply["file_id"])
         return hashlib.sha256(receipt.encode()).hexdigest()
 
     async def send_media(self, kind, target_id, url, name, *, as_file=False, provider="bili", before_send=None,
@@ -598,17 +646,15 @@ class NapCatClient:
         try:
             async with asyncio.timeout(timeout):
                 data = await self.call(action, parameters, timeout=timeout, media=True, bili_source=bili_source)
-            receipt = data.get(receipt_field) if isinstance(data, dict) else None
-            if not isinstance(receipt, (int, str)) or isinstance(receipt, bool) or receipt == "":
-                raise SendUncertain("Media receipt was missing")
+            require_receipt(data, receipt_field)
             return data
         except (SendRejected, SendUncertain, BiliError):
             raise
         except (httpx.ConnectError, httpx.ConnectTimeout):
             raise SendRejected("Media connection was not established") from None
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in {401, 403, 413} or (not bili_source and 400 <= exc.response.status_code < 500):
+            if exc.response.status_code in {401, 403, 413} or (not bili_source and exc.response.status_code == 400):
                 raise SendRejected("Media request was rejected before execution") from None
             raise SendUncertain("Media HTTP result was not confirmed") from None
-        except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError):
+        except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, RecursionError):
             raise SendUncertain("Missing media acknowledgement") from None

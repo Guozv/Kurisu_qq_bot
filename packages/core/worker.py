@@ -19,7 +19,9 @@ def http_failure_details(error):
     details = {}
     if type(status) is int and 400 <= status <= 599:
         details["http_status"] = status
-    if endpoint in {"/stats/most-popular/v1", "/games/prices/v3", "/games/storelow/v2", "/games/info/v2", "/games/lookup/v1"}:
+    if isinstance(endpoint, str) and endpoint in {
+        "/stats/most-popular/v1", "/games/prices/v3", "/games/storelow/v2", "/games/info/v2", "/games/lookup/v1",
+    }:
         details["endpoint"] = endpoint
     return details
 
@@ -67,6 +69,7 @@ async def run_worker(name, tick, interval, settings, db, *, stop=None, timeout=N
         stop = asyncio.Event()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, stop.set)
+    log = logging.getLogger(name)
     failures = 0
     while not stop.is_set():
         try:
@@ -76,18 +79,28 @@ async def run_worker(name, tick, interval, settings, db, *, stop=None, timeout=N
             if timeout is not None and loop.time() - started > timeout:
                 # A synchronous SQLite call cannot be interrupted safely in flight.
                 raise TimeoutError
-            status = result if isinstance(result, str) else "ok"
-            failures = 0
-            db.set_state("health", name, {"at": time.time(), "status": status})
         except Exception as exc:
             failures += 1
             code = type(exc).__name__
             details = http_failure_details(exc)
-            logging.getLogger(name).error("Tick failed (%s), consecutive=%s, details=%s", code, failures, details)
-            db.set_state("health", name, {"at": time.time(), "status": "error", "error": code, **details})
-            if failures == 3 and settings.owner_qq:
+            log.error("Tick failed (%s), consecutive=%s, details=%s", code, failures, details)
+            health = {"status": "error", "error": code, **details}
+        else:
+            failures = 0
+            health = {"status": result if isinstance(result, str) else "ok"}
+
+        # These writes are independent of each other and of the completed tick.
+        # Never restart the role or change business backoff on a reporting fault.
+        try:
+            db.set_state("health", name, {"at": time.time(), **health})
+        except Exception as exc:
+            log.warning("Heartbeat write failed (%s)", type(exc).__name__)
+        if failures == 3 and settings.owner_qq:
+            try:
                 db.enqueue(f"health:{name}:{int(time.time() // 86400)}", "private", settings.owner_qq,
-                           failure_notice(name, code, details))
+                           failure_notice(name, health["error"], health))
+            except Exception as exc:
+                log.warning("Health alert enqueue failed (%s)", type(exc).__name__)
         try:
             if failures:
                 delay = min(interval * 2 ** min(failures, 4), max(interval, 900))

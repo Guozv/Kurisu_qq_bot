@@ -148,3 +148,122 @@ def test_only_actual_incoming_messages_update_business_evidence(tmp_path, monkey
     assert "PRIVATE" not in json.dumps(evidence)
     observe_event(db, settings, heartbeat)
     assert db.get_state("diagnostics", "last_message_event") == evidence
+
+
+@pytest.mark.parametrize("behavior,expected", [
+    (None, "online"), (TimeoutError(), "network_unresponsive"), (SendRejected(), "network_unverified"),
+])
+async def test_cached_results_read_under_writer_lock_without_new_lease(tmp_path, monkeypatch, behavior, expected):
+    settings, db, calls = setup(tmp_path, monkeypatch, behavior)
+    assert (await qq_probe.probe(settings, db))["status"] == expected
+    with db.transaction() as writer:
+        before = writer.execute("SELECT value FROM state WHERE key='qq_network_probe'").fetchone()[0]
+        assert (await qq_probe.probe(settings, db))["status"] == expected
+        after = writer.execute("SELECT value FROM state WHERE key='qq_network_probe'").fetchone()[0]
+    assert before == after and len(calls) == 1
+
+
+async def test_probe_cache_miss_on_busy_db_is_bounded_and_never_claims_network_failure(tmp_path, monkeypatch):
+    settings, db, calls = setup(tmp_path, monkeypatch)
+    with db.transaction():
+        start = time.monotonic()
+        result = await qq_probe.probe(settings, db)
+        assert time.monotonic() - start < 1
+    assert result["status"] == "network_unverified" and result["reason"] == "diagnostics_busy"
+    assert not calls and db.get_state("diagnostics", "qq_network_probe") is None
+    assert (await qq_probe.probe(settings, db))["ready"] and len(calls) == 1
+
+
+async def test_no_schema_initialization_or_parent_creation_in_probe(tmp_path, monkeypatch):
+    import sqlite3
+
+    settings = Settings(_env_file=None, data_dir=tmp_path / "absent", bot_qq=800, onebot_access_token="fixture")
+    result = await qq_probe.probe(settings)
+    assert not settings.data_dir.exists()
+    assert (result["status"], result["reason"]) == ("network_unverified", "diagnostics_unavailable")
+    settings.data_dir.mkdir()
+    settings.database_path.touch()
+    before = settings.database_path.read_bytes()
+    monkeypatch.setattr(qq_probe.NapCatClient, "call", lambda *_: pytest.fail("unexpected OneBot request"))
+    result = await qq_probe.probe(settings)
+    assert result["reason"] == "diagnostics_unavailable"
+    assert settings.database_path.read_bytes() == before
+    with sqlite3.connect(settings.database_path) as conn:
+        assert conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0
+
+
+async def test_probe_rereads_after_acquiring_lease_lock(tmp_path, monkeypatch):
+    settings, db, calls = setup(tmp_path, monkeypatch)
+    cached = qq_probe._cached_network
+    observations = []
+
+    def concurrent_claim(conn, identity):
+        observations.append(conn.in_transaction)
+        value = cached(conn, identity)
+        if len(observations) == 1:
+            db.set_state("diagnostics", "qq_network_probe", {**identity, "lease": "other", "lease_started_at": time.time()})
+        return value
+
+    monkeypatch.setattr(qq_probe, "_cached_network", concurrent_claim)
+    assert (await qq_probe.probe(settings, db))["reason"] == "qq_network_check_pending"
+    assert observations == [False, True] and not calls
+    assert db.get_state("diagnostics", "qq_network_probe")["lease"] == "other"
+
+
+async def test_lost_lease_must_not_overwrite_or_trust_superseded_network_result(tmp_path, monkeypatch):
+    async def superseded():
+        db.set_state("diagnostics", "qq_network_probe", {"lease": "other"})
+        return {"user_id": 900}
+
+    settings, db, calls = setup(tmp_path, monkeypatch, superseded)
+    assert (await qq_probe.probe(settings, db))["reason"] == "qq_network_check_pending"
+    assert len(calls) == 1 and db.get_state("diagnostics", "qq_network_probe") == {"lease": "other"}
+
+
+async def test_global_deadline_covers_login_status_and_network_and_does_not_cache_false_timeout(tmp_path, monkeypatch):
+    settings, db, calls = setup(tmp_path, monkeypatch)
+    client = qq_probe.NapCatClient
+    original = client.call
+    closed = []
+
+    async def slow(self, action, params):
+        calls.append(action)
+        await asyncio.sleep(.15 if action == "get_stranger_info" else .06)
+        return await original(self, action, params)
+
+    async def close(self):
+        closed.append(self)
+
+    monkeypatch.setattr(client, "call", slow)
+    monkeypatch.setattr(client, "close", close, raising=False)
+    monkeypatch.setattr(qq_probe, "PROBE_TIMEOUT_SECONDS", .2)
+    result = await asyncio.wait_for(qq_probe.probe(settings, db), timeout=.5)
+    assert calls == ["get_login_info", "get_status", "get_stranger_info"]
+    assert len(closed) == 1 and result["status"] == "network_unverified"
+    assert "outcome" not in db.get_state("diagnostics", "qq_network_probe")
+
+
+def test_cli_reports_missing_database_once_without_creating_it(tmp_path, monkeypatch, capsys):
+    settings = Settings(_env_file=None, data_dir=tmp_path / "absent", bot_qq=800, onebot_access_token="fixture")
+    monkeypatch.setattr(qq_probe, "Settings", lambda: settings)
+    qq_probe.main()
+    output = capsys.readouterr()
+    assert output.err == "" and not settings.data_dir.exists()
+    assert json.loads(output.out) == {
+        "status": "network_unverified", "reason": "diagnostics_unavailable",
+        "ready": False, "heartbeat_age_seconds": None,
+    }
+
+
+async def test_busy_cache_completion_does_not_turn_into_a_network_failure(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    async def lookup():
+        writer.execute("BEGIN IMMEDIATE")
+        return {"user_id": 900}
+
+    settings, db, calls = setup(tmp_path, monkeypatch, lookup)
+    with closing(db.connect()) as writer:
+        result = await qq_probe.probe(settings, db)
+    assert (result["status"], result["reason"]) == ("network_unverified", "diagnostics_busy")
+    assert len(calls) == 1 and "outcome" not in db.get_state("diagnostics", "qq_network_probe")

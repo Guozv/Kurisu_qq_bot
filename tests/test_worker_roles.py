@@ -126,3 +126,47 @@ async def test_backup_crosses_midnight_and_restores_committed_state(tmp_path, mo
         with sqlite3.connect(path) as conn:
             assert conn.execute("PRAGMA quick_check").fetchone() == ("ok",)
             assert conn.execute("SELECT value FROM state WHERE namespace='fixture'").fetchone() == (str(index),)
+
+
+async def test_failed_reporting_never_restarts_ticks_or_changes_business_backoff(monkeypatch, caplog):
+    from packages.core.worker import run_worker
+
+    stop = asyncio.Event()
+    ticks, health, notices, delays = [], [], [], []
+
+    async def tick():
+        ticks.append(len(ticks) + 1)
+        if len(ticks) in (1, 2, 3, 5):
+            raise ValueError("private tick contents")
+        if len(ticks) == 6:
+            stop.set()
+        return "idle"
+
+    def heartbeat(namespace, name, value):
+        health.append((namespace, name, value["status"], value.get("error")))
+        if len(ticks) <= 4:
+            raise sqlite3.OperationalError("private database contents")
+
+    def alert(*args):
+        notices.append((len(ticks), args))
+        raise RuntimeError("private alert contents")
+
+    async def capture_delay(wait, timeout):
+        wait.close()
+        delays.append(timeout)
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", capture_delay)
+    db = SimpleNamespace(set_state=heartbeat, enqueue=alert)
+    await run_worker("fixture", tick, 10, SimpleNamespace(owner_qq=99), db, stop=stop)
+
+    assert ticks == [1, 2, 3, 4, 5, 6]
+    assert health == [("health", "fixture", "error", "ValueError") if i in (1, 2, 3, 5)
+                      else ("health", "fixture", "idle", None) for i in ticks]
+    assert len(notices) == 1 and notices[0][0] == 3
+    assert notices[0][1][1:3] == ("private", 99)
+    assert delays[:3] == [20, 40, 80] and delays[4] == 20
+    assert all(0 < delays[i] <= 10 for i in (3, 5))
+    assert "private" not in caplog.text
+    assert caplog.text.count("Heartbeat write failed") == 4
+    assert caplog.text.count("Health alert enqueue failed") == 1

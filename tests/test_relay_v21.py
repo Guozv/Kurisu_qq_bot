@@ -1540,3 +1540,90 @@ async def test_reaction_stickers_auto_archived_hidden_from_library_and_kept_for_
     assert len(lab.outbox()) == 1
 
 
+# ---------- 21. Catch-up send for unsent threshold-passing library items ----------
+
+async def test_catchup_preview_60s_interval_hourly_cap_and_cancel(lab):
+    lab.add_source("101")
+    lab.enable_v2()
+    rule = lab.add_rule(targets=["202"], outbound_model="local", hourly=2, delay=60)
+    lab.now += 10
+
+    def seed_scored(text, score, *, category="聊天截图", historical=False, archived=False, excluded=False):
+        iid = lab.add_item(text, kind="forward", historical=historical, age=0, enqueue=False)
+        lab.rt.cache.save_assessment(
+            iid, "101",
+            {
+                "stage": "intake", "model": "qwen", "prompt_version": PROMPT_VERSION,
+                "category": category, "primary_category": "表情" if category == "反应表情" else "聊天记录",
+                "description": text, "humor_score": score, "art_score": 5, "quality_score": 85,
+                "score": score, "context_required": False, "context_reason": "", "tags": ["梗"],
+                "reason": "ok", "confidence": 0.9, "status": "completed",
+            },
+        )
+        if archived:
+            lab.rt.cache.archive_reaction_item(iid)
+        if excluded:
+            lab.rt.cache.exclude(iid, True)
+        return iid
+
+    id_top = seed_scored("高分历史1", 92, historical=True)
+    id_mid = seed_scored("高分实时2", 85, historical=False)
+    id_3rd = seed_scored("高分第三3", 78, historical=True)
+    seed_scored("低分跳过", 60)
+    seed_scored("表情包跳过", 15, category="反应表情", archived=True)
+    seed_scored("人工排除跳过", 95, excluded=True)
+
+    prev = lab.rt.catchup_preview(rule["id"], "202")
+    assert prev["count"] == 3
+    assert prev["sample_ids"] == [id_top, id_mid, id_3rd]
+    assert prev["interval_seconds"] == 60
+    assert prev["hourly"] == 2
+    assert prev["skipped"]["below_threshold"] == 1
+    assert prev["skipped"]["excluded_or_stopped"] == 1
+
+    # Start catch-up (explicitly confirmed).
+    res = lab.act("catchup_start", rule_id=rule["id"], rule_rev=rule["rev"], target="202")
+    assert res["queued"] == 3
+
+    # First item dispatches immediately.
+    assert await lab.rt.v2.step_catchup() is True
+    assert len(lab.outbox()) == 1
+
+    # At +30s: MUST wait (60s spacing enforced!).
+    lab.now += 30
+    assert await lab.rt.v2.step_catchup() is False
+    assert len(lab.outbox()) == 1
+
+    # At +60s: second item dispatches!
+    lab.now += 31
+    assert await lab.rt.v2.step_catchup() is True
+    assert len(lab.outbox()) == 2
+
+    # At +120s: third item hits hourly=2 cap and waits!
+    lab.now += 61
+    assert await lab.rt.v2.step_catchup() is False
+    assert len(lab.outbox()) == 2
+    st = lab.rt.db.get_state("relay_catchup_v2", lab.rt.key)["202"]
+    assert st["active"] is True and len(st["queue"]) == 1
+    assert "每小时上限" in st["last_message"]
+
+    # After rolling 1h window opens: third item dispatches & job completes!
+    lab.now += 3600
+    assert await lab.rt.v2.step_catchup() is True
+    assert len(lab.outbox()) == 3
+    st = lab.rt.db.get_state("relay_catchup_v2", lab.rt.key)["202"]
+    assert st["active"] is False and st["sent_count"] == 3
+
+    # Calling preview again now shows 0 unsent eligible items (all 3 already sent/pending).
+    assert lab.rt.catchup_preview(rule["id"], "202")["count"] == 0
+
+    # Cancel cleans remaining queue without touching already-queued outbox rows.
+    id_4th = seed_scored("新增高分4", 88, historical=True)
+    lab.act("catchup_start", rule_id=rule["id"], rule_rev=rule["rev"], target="202")
+    lab.act("catchup_cancel", target="202")
+    st2 = lab.rt.db.get_state("relay_catchup_v2", lab.rt.key)["202"]
+    assert st2["active"] is False and st2["queue"] == []
+    assert id_4th
+    assert len(lab.outbox()) == 3
+
+

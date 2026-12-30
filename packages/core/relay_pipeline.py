@@ -2494,8 +2494,160 @@ class RelayPipelineV2:
                 wait_s = min(idle_poll, 0.5)
             await self._wait_event(self.outbound_event, wait_s)
 
+    async def step_catchup(self) -> bool:
+        """Dispatch at most one catch-up item per target group while keeping >= 60s spacing
+        and respecting the rule's rolling hourly quota. Zero SQLite writes when idle.
+        """
+        jobs_map = self.rt.db.get_state("relay_catchup_v2", self.key, {})
+        if not isinstance(jobs_map, dict) or not any(isinstance(j, dict) and j.get("active") for j in jobs_map.values()):
+            return False
+        now = self.rt.clock()
+        did_any = False
+        changed = False
+        with self.rt.db.transaction() as c:
+            raw = c.execute(
+                "SELECT value FROM state WHERE namespace='relay_catchup_v2' AND key=?",
+                (self.key,),
+            ).fetchone()
+            jobs_map = json.loads(raw[0]) if raw and raw[0] else {}
+            if not isinstance(jobs_map, dict):
+                return False
+            cfg = config(c, self.rt.s)
+            for tgt, job in list(jobs_map.items()):
+                if not isinstance(job, dict) or not job.get("active"):
+                    continue
+                q = list(job.get("queue") or [])
+                if not q:
+                    job["active"] = False
+                    job["last_message"] = f"补发完成：已入队 {job.get('sent_count', 0)} 条，跳过 {job.get('skipped_count', 0)} 条。"
+                    changed = True
+                    continue
+                if now < float(job.get("next_dispatch_at") or 0.0):
+                    continue
+                rule = cfg["rules"].get(job.get("rule_id", ""))
+                if not rule or not rule["enabled"]:
+                    job["active"] = False
+                    job["queue"] = []
+                    job["last_message"] = "规则已停用或删除，补发已停止。"
+                    changed = True
+                    continue
+                if not cfg["blind"].get("model"):
+                    job["active"] = False
+                    job["queue"] = []
+                    job["last_message"] = "未选定正式模型，补发已停止。"
+                    changed = True
+                    continue
+                if not in_hours(rule, now):
+                    job["next_dispatch_at"] = now + 60.0
+                    job["last_message"] = "当前不在规则发送时段，等待进入时段后继续。"
+                    changed = True
+                    continue
+                if str(tgt) not in targets(c, self.rt.s) or str(tgt) not in rule.get("targets", []):
+                    job["active"] = False
+                    job["queue"] = []
+                    job["last_message"] = "目标群已移除或未授权，补发已停止。"
+                    changed = True
+                    continue
+                interval = max(60.0, float(job.get("interval_seconds", 60) or 60))
+                # Enforce >= 60s spacing against the actual latest delivery to this target too!
+                last_row = c.execute(
+                    "SELECT max(coalesce(d.attempted, d.at)) FROM relay_deliveries d "
+                    "JOIN outbox o ON o.dedupe_key='relay:'||d.id "
+                    "WHERE d.scope=? AND d.target=? AND o.status IN ('pending','sending','sent','uncertain')",
+                    (self.key, str(tgt)),
+                ).fetchone()
+                if last_row and last_row[0] and (now - float(last_row[0])) < interval:
+                    job["next_dispatch_at"] = float(last_row[0]) + interval
+                    changed = True
+                    continue
+                hourly = int(rule.get("hourly", job.get("hourly", 6)) or 6)
+                job["hourly"] = hourly
+                # Pop until one item successfully enqueues, hourly cap is hit, or queue empties.
+                while q:
+                    iid = q.pop(0)
+                    item = self.cache.get(iid)
+                    if not item or item.get("excluded") or item.get("archived"):
+                        job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                        changed = True
+                        continue
+                    with self.cache._db() as rc:
+                        stopped = rc.execute(
+                            "SELECT 1 FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=? "
+                            "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                            (self.cache.owner, iid, rule["id"]),
+                        ).fetchone() or rc.execute(
+                            "SELECT 1 FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
+                            "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
+                            "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                            (self.cache.owner, iid, rule["id"]),
+                        ).fetchone()
+                    if stopped:
+                        job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                        changed = True
+                        continue
+                    try:
+                        selected = material(c, self.rt.s, self.cache, [iid], automatic=False)
+                    except ProfileError:
+                        job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                        changed = True
+                        continue
+                    outcomes: dict[str, str] = {}
+                    try:
+                        dispatched = enqueue(
+                            c, self.rt.s, self.rt.db, cfg, selected, [str(tgt)], now,
+                            rule=None, outcomes=outcomes, hourly_limit=hourly,
+                        )
+                    except ProfileError as exc:
+                        err_msg = str(exc)
+                        if "每小时" in err_msg:
+                            # Put item back and wait until rolling 1-hour slot opens!
+                            q.insert(0, iid)
+                            job["next_dispatch_at"] = self._next_target_slot(c, [str(tgt)], now)
+                            job["last_message"] = f"已达每小时上限（{hourly} 批/小时），等待额度恢复。"
+                            changed = True
+                            break
+                        job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                        changed = True
+                        continue
+                    if dispatched:
+                        job["sent_count"] = int(job.get("sent_count", 0)) + 1
+                        job["last_dispatch_at"] = now
+                        job["next_dispatch_at"] = now + interval
+                        job["last_message"] = f"已入队 {job['sent_count']} / {job.get('queued_total', job['sent_count'])} 条（间隔 60 秒）。"
+                        changed = True
+                        did_any = True
+                        break
+                    job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                    changed = True
+                job["queue"] = q
+                if not q and job.get("active"):
+                    job["active"] = False
+                    job["last_message"] = f"补发完成：已入队 {job.get('sent_count', 0)} 条，跳过 {job.get('skipped_count', 0)} 条。"
+                    changed = True
+            if changed:
+                c.execute(
+                    "INSERT INTO state(namespace,key,value) VALUES('relay_catchup_v2',?,?) "
+                    "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (self.key, json.dumps(jobs_map, ensure_ascii=False, sort_keys=True)),
+                )
+        return did_any
+
+    def _next_catchup_wait(self, idle_poll: float) -> float:
+        jobs_map = self.rt.db.get_state("relay_catchup_v2", self.key, {})
+        if not isinstance(jobs_map, dict):
+            return idle_poll
+        now = self.rt.clock()
+        waits = [
+            max(0.2, float(j.get("next_dispatch_at") or 0.0) - now)
+            for j in jobs_map.values()
+            if isinstance(j, dict) and j.get("active")
+        ]
+        if not waits:
+            return idle_poll
+        return min(idle_poll, min(waits))
+
     async def delivery_worker(self) -> None:
-        """Queue C: independent delivery dispatch & receipt sync worker."""
+        """Queue C: independent delivery dispatch, catch-up pacing & receipt sync worker."""
         while not self.stopping:
             self.delivery_event.clear()
             with closing(self.rt.db.connect()) as c:
@@ -2507,6 +2659,8 @@ class RelayPipelineV2:
                 continue
             try:
                 did = await self.step_delivery()
+                did_cu = await self.step_catchup()
+                did = did or did_cu
             except Exception as exc:
                 logger.warning("Relay V2.1 delivery worker error (%s)", type(exc).__name__)
                 await self._wait_event(self.delivery_event, 2.0)
@@ -2514,7 +2668,8 @@ class RelayPipelineV2:
             if did:
                 await asyncio.sleep(0)
                 continue
-            await self._wait_event(self.delivery_event, idle_poll)
+            wait_s = await asyncio.to_thread(self._next_catchup_wait, idle_poll)
+            await self._wait_event(self.delivery_event, wait_s)
 
     async def tick(self) -> bool:
         """Synchronous single-step compatibility entrypoint (used by unit tests & fallback).
@@ -2522,6 +2677,8 @@ class RelayPipelineV2:
         Priority order (Part E 7.3): delivery -> outbound -> context -> intake.
         """
         if await self.step_delivery():
+            return True
+        if await self.step_catchup():
             return True
         if await self.step_outbound():
             return True

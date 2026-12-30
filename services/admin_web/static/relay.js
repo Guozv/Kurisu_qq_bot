@@ -442,6 +442,92 @@ window.KurisuRelay = (() => {
       return data.act('rescore',payload,d);
     },primary);
   }
+  function catchupDialog(data) {
+    const enabledRules = (data.rules || []).filter(r => r.enabled && (r.targets || []).length);
+    if (!enabledRules.length) {
+      U.notice('请先启用至少一条包含目标群的转发规则。', true);
+      return;
+    }
+    const d = modal('补发未发素材');
+    const form = box('relay-stack');
+    d.body.append(form);
+    form.append(note('只补发素材库中尚未发往目标群、且达到规则门槛的合格素材（自动排除已归档表情包、人工排除、缺上下文及近 7 天重复内容）。'));
+    const ruleSel = select(form, '转发规则', 'rule_id', enabledRules.map(r => [r.id, r.name+'（'+(lanes[r.lane]||'搞笑')+' ≥ '+r.threshold+'）']), enabledRules[0].id);
+    const targetWrap = box('');
+    form.append(targetWrap);
+    let targetSel = select(targetWrap, '目标群', 'target', (enabledRules[0].targets || []).map(t => [String(t), groupLabel(data, t)]));
+    const previewBox = card('');
+    form.append(previewBox);
+    let curPreview = null;
+    const confirmBtn = d.action('确认开始补发', async () => {
+      if (!curPreview || !curPreview.count) return;
+      await data.act('catchup_start', {
+        rule_id: curPreview.rule_id,
+        rule_rev: curPreview.rule_rev,
+        target: curPreview.target,
+        confirmed: true,
+      }, d);
+    }, primary);
+    confirmBtn.disabled = true;
+
+    async function refreshPreview() {
+      previewBox.replaceChildren(note('正在统计达标未发素材…'));
+      confirmBtn.disabled = true;
+      curPreview = null;
+      try {
+        const res = await api('relay/catchup-preview?' + new URLSearchParams({rule_id: ruleSel.value, target: targetSel.value}));
+        if (!live(data.token)) return;
+        curPreview = res;
+        const sk = res.skipped || {};
+        const skippedLine = [
+          sk.already_sent ? '已发 '+sk.already_sent : '',
+          sk.duplicate ? '重复 '+sk.duplicate : '',
+          sk.below_threshold ? '未达标 '+sk.below_threshold : '',
+          sk.category_mismatch ? '分类不符 '+sk.category_mismatch : '',
+          sk.missing_context ? '缺上下文 '+sk.missing_context : '',
+          sk.excluded_or_stopped ? '排除/停发 '+sk.excluded_or_stopped : '',
+          sk.unscored ? '未评分 '+sk.unscored : '',
+        ].filter(Boolean).join(' · ') || '无';
+        previewBox.replaceChildren(
+          node('strong', '可补发 '+res.count+' 条达标未发素材'),
+          note('目标群：'+groupLabel(data, res.target)+' · 门槛：'+(lanes[res.lane]||'搞笑')+' ≥ '+res.threshold+' 分'),
+          note('节奏：每条间隔 60 秒，遵守每小时上限 '+res.hourly+' 批/小时，预计耗时约 '+res.estimated_minutes+' 分钟。'),
+          note('已跳过：'+skippedLine),
+        );
+        confirmBtn.disabled = !res.count;
+      } catch (e) {
+        previewBox.replaceChildren(note('统计失败：'+e.message));
+      }
+    }
+    ruleSel.onchange = () => {
+      const r = enabledRules.find(x => x.id === ruleSel.value) || enabledRules[0];
+      targetWrap.replaceChildren();
+      targetSel = select(targetWrap, '目标群', 'target', (r.targets || []).map(t => [String(t), groupLabel(data, t)]));
+      targetSel.onchange = refreshPreview;
+      refreshPreview();
+    };
+    targetSel.onchange = refreshPreview;
+    refreshPreview();
+  }
+
+  function catchupBanners(data) {
+    const active = Object.values(data.catchup || {}).filter(j => j && j.active);
+    if (!active.length) return [];
+    return active.map(j => {
+      const boxEl = card('');
+      const headRow = actions(
+        badge('补发中', true),
+        node('strong', (j.rule_name || '规则') + ' → ' + groupName(data, j.target)),
+        note('已入队 ' + (j.sent_count || 0) + ' / ' + (j.queued_total || 0) + ' 条（跳过 ' + (j.skipped_count || 0) + ' 条）'),
+        button('停止补发', () => confirmAction('停止补发', '确认停止往群 ' + groupName(data, j.target) + ' 的补发队列？已入队的消息不受影响。', '停止补发',
+          d => data.act('catchup_cancel', {target: String(j.target), confirmed: true}, d), dangerous), {danger: true})
+      );
+      boxEl.append(headRow);
+      if (j.last_message) boxEl.append(note(j.last_message));
+      return boxEl;
+    });
+  }
+
   function fixCategoryDialog(data, item) {
     const d = modal('修正素材分类');
     const opts = allCats(data).map(c => [c,c]);
@@ -572,6 +658,8 @@ window.KurisuRelay = (() => {
     }
     const search = button('筛选',() => load(0),primary);
     controls.append(search,button('重新加载',() => data.reload()));
+    const catchupBtn = button('补发未发素材',() => catchupDialog(data));
+    controls.append(catchupBtn);
     sort.onchange = () => load(0).catch(e => { if (live(data.token)) U.notice(e.message,true); });
     query.onkeydown = e => { if (e.key==='Enter' && !e.isComposing) search.click(); };
     const v2On = !!data.v2?.enabled;
@@ -587,7 +675,7 @@ window.KurisuRelay = (() => {
     filters.append(head('素材库',more('sources','管理来源群')),controls,actions(summary,note(dynReviewScope)),help);
     if (!available(data)) filters.append(more('blind','完成盲测并选定模型后可发送'));
     await load(0);
-    return box('relay-stack',filters,tools,panel,nav);
+    return box('relay-stack',...catchupBanners(data),filters,tools,panel,nav);
   }
 
   function ruleEditor(data,r={}) {

@@ -125,6 +125,10 @@ def install(app, settings, db, authenticated):
     def relay_queue(gid: str = "", status: str = "", tier: str = "", limit: int = 60):
         return call(relay.queue_view, gid, status, tier, limit)
 
+    @app.get("/api/workspace/relay/catchup-preview", dependencies=[Depends(authenticated)])
+    def relay_catchup_preview(rule_id: str, target: str = ""):
+        return call(relay.catchup_preview, rule_id, target)
+
     @app.get("/api/workspace/relay/image/{gid}/{key}", dependencies=[Depends(authenticated)])
     def relay_image(gid: str, key: str):
         raw, mime = call(relay.image, gid, key)

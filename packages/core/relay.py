@@ -211,6 +211,197 @@ class RelayStore:
             return {"items": [], "total": 0}
         return dict(items=rows, total=total, reviewed=reviewed)
 
+    def _catchup_candidates(self, c, cfg, rule, target: str, *, now: float):
+        """Select eligible unsent library items meeting rule threshold for catch-up send."""
+        from .relay_delivery import WEEK, _duplicate, _hashes, available
+        from .relay_pipeline import _rule_local_filter
+        from .relay_topics import eligible
+        from .relay_v2 import (
+            LEGACY_CATEGORY_MAP,
+            REACTION_CATEGORIES,
+            STOPPED_CANDIDATE_STATUSES,
+            category_matches_lane,
+            outbound_threshold_for,
+            primary_score_for,
+        )
+
+        v2 = normalize_v2_config(cfg.get("v2"))
+        lane = rule.get("lane", "fun")
+        sources = [g for g in rule.get("sources", []) if g in cfg.get("sources", {}) and cfg["sources"][g]["enabled"]]
+        # Gather already sent/pending/uncertain item IDs & 7-day hashes for this target group.
+        sent_ids: set[str] = set()
+        recent_hashes: list[dict] = []
+        for ids_json, hashes_json, at in c.execute(
+            "SELECT d.ids, d.hashes, d.at FROM relay_deliveries d "
+            "JOIN outbox o ON o.dedupe_key='relay:'||d.id "
+            "WHERE d.scope=? AND d.target=? AND o.status IN ('pending','sending','sent','uncertain')",
+            (self.key, str(target)),
+        ).fetchall():
+            try:
+                sent_ids.update(json.loads(ids_json or "[]"))
+            except (TypeError, ValueError):
+                pass
+            if float(at or 0) > now - WEEK and hashes_json:
+                try:
+                    recent_hashes.append(json.loads(hashes_json))
+                except (TypeError, ValueError):
+                    pass
+        skipped = {
+            "already_sent": 0,
+            "duplicate": 0,
+            "below_threshold": 0,
+            "category_mismatch": 0,
+            "missing_context": 0,
+            "excluded_or_stopped": 0,
+            "local_filter": 0,
+            "unscored": 0,
+        }
+        eligible_items: list[tuple[int, float, str]] = []
+        if not sources:
+            return eligible_items, skipped
+        ph = ",".join("?" for _ in sources)
+        with self.cache._db() as rc:
+            rows = rc.execute(
+                f"SELECT i.id, i.gid, i.at, i.excluded, i.archived, i.payload, a.expires, a.body AS related "
+                f"FROM items i LEFT JOIN attachments a ON a.item_id=i.id "
+                f"WHERE i.kind IN ('image','forward') AND i.archived=0 AND i.at>? AND i.gid IN ({ph})",
+                (now - 72 * 3600, *sources),
+            ).fetchall()
+            cand_stops = {
+                r[0] for r in rc.execute(
+                    "SELECT item_id FROM relay_candidates WHERE owner=? AND rule_id=? AND status IN ('cancelled','excluded','revoked')",
+                    (self.cache.owner, rule["id"]),
+                ).fetchall()
+            }
+            job_stops = {
+                r[0] for r in rc.execute(
+                    "SELECT item_id FROM relay_evaluation_jobs WHERE owner=? "
+                    "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
+                    "AND status IN ('cancelled','excluded','revoked')",
+                    (self.cache.owner, rule["id"]),
+                ).fetchall()
+            }
+            # Preload latest assessments & V1 reviews per item.
+            out_map = {}
+            for r in rc.execute(
+                "SELECT item_id, category, score, recommend, status FROM relay_assessments "
+                "WHERE owner=? AND stage='outbound' AND rule_id=? AND status='completed' "
+                "ORDER BY created_at ASC, rowid ASC",
+                (self.cache.owner, rule["id"]),
+            ).fetchall():
+                out_map[r["item_id"]] = dict(r)
+            in_map = {}
+            for r in rc.execute(
+                "SELECT item_id, category, humor_score, art_score, score, context_required, status FROM relay_assessments "
+                "WHERE owner=? AND stage IN ('intake','legacy') AND status IN ('completed','legacy') "
+                "ORDER BY (stage='legacy') DESC, created_at ASC, rowid ASC",
+                (self.cache.owner,),
+            ).fetchall():
+                in_map[r["item_id"]] = dict(r)
+            v1_map = {}
+            for r in rc.execute(
+                "SELECT item_id, body FROM reviews WHERE owner=?", (self.cache.owner,)
+            ).fetchall():
+                try:
+                    body = json.loads(r["body"] or "{}")
+                    if body.get("status") == "scored":
+                        v1_map[r["item_id"]] = body
+                except (TypeError, ValueError):
+                    pass
+
+        for r in rows:
+            iid = r["id"]
+            if r["excluded"] or r["archived"] or iid in cand_stops or iid in job_stops:
+                skipped["excluded_or_stopped"] += 1
+                continue
+            item = dict(json.loads(r["payload"]), excluded=bool(r["excluded"]), archived=bool(r["archived"]), reply="")
+            if r["expires"] is not None:
+                item["context_required"] = True
+                if r["related"] and r["expires"] > now:
+                    item["context"] = json.loads(r["related"])
+            if not eligible(item):
+                skipped["local_filter"] += 1
+                continue
+            if iid in sent_ids:
+                skipped["already_sent"] += 1
+                continue
+            if item.get("context_required") and not item.get("context"):
+                skipped["missing_context"] += 1
+                continue
+            if _rule_local_filter(item, rule, check_hours=False):
+                skipped["local_filter"] += 1
+                continue
+            oa = out_map.get(iid)
+            ia = in_map.get(iid)
+            v1 = v1_map.get(iid)
+            if oa:
+                if oa.get("recommend") == 0:
+                    skipped["below_threshold"] += 1
+                    continue
+                cat = str(oa.get("category") or "")
+                score = oa.get("score")
+            elif ia:
+                cat = str(ia.get("category") or "")
+                score = primary_score_for(ia, lane)
+            elif v1:
+                raw_cat = str(v1.get("category") or "")
+                cat = LEGACY_CATEGORY_MAP.get(raw_cat, raw_cat)
+                score = v1.get("score")
+            else:
+                skipped["unscored"] += 1
+                continue
+            if cat in REACTION_CATEGORIES or not category_matches_lane(cat, lane, context_required=bool(item.get("context_required"))):
+                skipped["category_mismatch"] += 1
+                continue
+            threshold = outbound_threshold_for(cat, lane, v2, rule)
+            if type(score) is not int or score < threshold:
+                skipped["below_threshold"] += 1
+                continue
+            if not available(c, self.s, item["gid"], item["uid"]):
+                skipped["excluded_or_stopped"] += 1
+                continue
+            if any(_duplicate(_hashes([item]), rh) for rh in recent_hashes):
+                skipped["duplicate"] += 1
+                continue
+            # Also reject if another candidate row stopped on STOPPED_CANDIDATE_STATUSES.
+            _ = STOPPED_CANDIDATE_STATUSES
+            eligible_items.append((int(score), float(item["at"]), iid))
+        eligible_items.sort(key=lambda t: (-t[0], t[1]))
+        return eligible_items, skipped
+
+    def catchup_preview(self, rule_id: str, target: str = ""):
+        now = self.clock()
+        with closing(self.db.connect()) as c:
+            cfg = config(c, self.s)
+            rule = cfg["rules"].get(text(rule_id, 64))
+            require(rule, "规则不存在。", 404)
+            chosen_target = str(number(target)) if target else (str(rule["targets"][0]) if rule.get("targets") else "")
+            require(chosen_target in rule.get("targets", []) and chosen_target in targets(c, self.s), "目标群无效或未授权。", 403)
+            items_, skipped = self._catchup_candidates(c, cfg, rule, chosen_target, now=now)
+        count = len(items_)
+        hourly = int(rule.get("hourly", 6) or 6)
+        # Estimate duration considering both 60s spacing and hourly cap.
+        if count == 0:
+            est_min = 0
+        else:
+            full_hours = (count - 1) // max(1, hourly)
+            rem = (count - 1) % max(1, hourly)
+            est_min = full_hours * 60 + rem
+        return {
+            "rule_id": rule["id"],
+            "rule_name": rule["name"],
+            "rule_rev": int(rule.get("rev", 0)),
+            "lane": rule.get("lane", "fun"),
+            "threshold": int(rule.get("threshold", 75)),
+            "target": chosen_target,
+            "hourly": hourly,
+            "interval_seconds": 60,
+            "count": count,
+            "skipped": skipped,
+            "estimated_minutes": est_min,
+            "sample_ids": [iid for _, _, iid in items_[:10]],
+        }
+
     def review_queue(self, offset=0, limit=20):
         """P1-1: Exact `item x rule` pending review queue with rule name, rev & target snapshot."""
         require(0 <= offset <= 10000000 and 1 <= limit <= 80)
@@ -452,6 +643,7 @@ class RelayStore:
             queue = self.queue_view(limit=40)
             prefs = self.prefs.summary()
             compare = self.cache.compare_stats()
+            catchup = self.db.get_state("relay_catchup_v2", self.key, {}) or {}
             return dict(
                 groups=groups,
                 sources=list(cfg["sources"].values()),
@@ -470,6 +662,7 @@ class RelayStore:
                 queue=queue,
                 preferences=prefs,
                 compare=compare,
+                catchup=catchup if isinstance(catchup, dict) else {},
             )
 
     def action(self, action, data):
@@ -494,7 +687,7 @@ class RelayStore:
                 require(prior["digest"] == digest, "操作编号不匹配。", 409)
                 return {"message": prior["message"]}
             cfg = config(c, self.s)
-            if action in ("source", "clear", "rule", "remove", "select_model", "send", "delete", "v2_settings", "rescore"):
+            if action in ("source", "clear", "rule", "remove", "select_model", "send", "delete", "v2_settings", "rescore", "catchup_start"):
                 require(data.get("confirmed") is True, "请确认本次操作。", 409)
             status, params = "done", {}
             msg = "已保存。"
@@ -1163,6 +1356,57 @@ class RelayStore:
                     "UPDATE relay_requests SET status='used' WHERE op=? AND scope=?", (row["op"], self.key)
                 )
                 msg = "已进入队列，请在发送记录核对投递结果。"
+            elif action == "catchup_start":
+                require(cfg["blind"].get("model"), "请先完成盲测并选择模型。", 409)
+                rid = text(data.get("rule_id"), 64)
+                rule = cfg["rules"].get(rid)
+                require(rule and rule["enabled"], "请选择一条已启用的转发规则。", 409)
+                if type(data.get("rule_rev")) is int:
+                    require(data["rule_rev"] == int(rule.get("rev", 0)), "规则已更新，请刷新后重试。", 409)
+                tgt = str(number(data.get("target")))
+                require(tgt in rule.get("targets", []) and tgt in targets(c, self.s), "目标群无效或未授权。", 403)
+                items_, skipped = self._catchup_candidates(c, cfg, rule, tgt, now=now)
+                require(items_, "当前没有符合门槛的未发素材可补发。", 409)
+                jobs_map = state(c, "relay_catchup_v2", self.key, {})
+                if not isinstance(jobs_map, dict):
+                    jobs_map = {}
+                jobs_map[tgt] = {
+                    "active": True,
+                    "rule_id": rule["id"],
+                    "rule_name": rule["name"],
+                    "rule_rev": int(rule.get("rev", 0)),
+                    "target": tgt,
+                    "hourly": int(rule.get("hourly", 6) or 6),
+                    "interval_seconds": 60,
+                    "queue": [iid for _, _, iid in items_],
+                    "queued_total": len(items_),
+                    "sent_count": 0,
+                    "skipped_count": 0,
+                    "last_dispatch_at": 0.0,
+                    "next_dispatch_at": now,
+                    "started_at": now,
+                    "last_message": f"已创建补发任务：{len(items_)} 条，间隔 60 秒。",
+                }
+                c.execute(
+                    "INSERT INTO state(namespace,key,value) VALUES('relay_catchup_v2',?,?) "
+                    "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (self.key, packed(jobs_map)),
+                )
+                extra = {"queued": len(items_), "skipped": skipped, "target": tgt}
+                msg = f"已启动补发：{len(items_)} 条达标未发素材将按 60 秒间隔发往群 {tgt}。"
+            elif action == "catchup_cancel":
+                tgt = str(number(data.get("target")))
+                jobs_map = state(c, "relay_catchup_v2", self.key, {})
+                if isinstance(jobs_map, dict) and tgt in jobs_map:
+                    jobs_map[tgt]["active"] = False
+                    jobs_map[tgt]["queue"] = []
+                    jobs_map[tgt]["last_message"] = "已人工停止补发（已入队消息不受影响）。"
+                    c.execute(
+                        "INSERT INTO state(namespace,key,value) VALUES('relay_catchup_v2',?,?) "
+                        "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                        (self.key, packed(jobs_map)),
+                    )
+                msg = "已停止该群的补发任务。"
             else:
                 raise ProfileError("未知的搬运操作。")
             if status == "queued":

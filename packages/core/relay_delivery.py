@@ -126,7 +126,7 @@ def _quota(c, s, target, limit, now, *, omit=""):
     return count < limit
 
 
-def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, outcomes=None):
+def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, outcomes=None, hourly_limit=None):
     require(len(rows) == 1 and eligible(rows[0]), "一次只能发送一份原生合并转发或一条纯图片消息。")
     source = rows[0]["gid"]
     require(active(c, s, cfg, source), "请先启用采集。", 409)
@@ -148,7 +148,8 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, 
     snapshot = fingerprint(rows)
     queued = []
     for target in destinations:
-        if not _quota(c, s, target, rule["hourly"] if rule else 6, now):
+        cap = int(hourly_limit) if hourly_limit is not None else (rule["hourly"] if rule else 6)
+        if not _quota(c, s, target, cap, now):
             if not rule:
                 raise ProfileError("目标群已达每小时发送上限。", 409)
             if skipped is not None:

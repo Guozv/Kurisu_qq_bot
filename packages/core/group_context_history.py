@@ -17,6 +17,7 @@ from packages.core.compaction_source import Source
 from packages.core.group_context import normalize_group_reply, suspect_summary
 from packages.core.group_memory_store import CATEGORY_SET, GroupMemoryStore
 from packages.core.hybrid import LocalCall, auxiliary
+from packages.core.llm import capture_usage
 from packages.core.memory_privacy import redact_private_links, redact_privacy, safe_display_name
 from packages.core.qq_commands import split_command
 
@@ -131,6 +132,7 @@ class GroupContextArchive:
         speaker_names: dict[str, str],
         require_segment_summary: bool = True,
         retry_reason: str = "",
+        before_fallback=None,
     ) -> tuple[str, str, list, bool]:
         stage = "quiet" if payload.get("quiet_memory") else ("segment" if require_segment_summary else "merge")
         if "repair_topic" in payload:
@@ -151,16 +153,24 @@ class GroupContextArchive:
             )
 
         async def original():
-            raw = await self.llm.complete(
-                [
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-                ],
-                model=getattr(self.settings, "llm_summary_model", None) or None,
-                max_tokens=1200,
-                temperature=0.2,
-                thinking="disabled",
-            )
+            begin = time.monotonic()
+            outcome = "failed"
+            with capture_usage() as usage:
+                try:
+                    raw = await self.llm.complete(
+                        [
+                            {"role": "system", "content": prompt},
+                            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                        ],
+                        model=getattr(self.settings, "llm_summary_model", None) or None,
+                        max_tokens=1200,
+                        temperature=0.2,
+                        thinking="disabled",
+                    )
+                    outcome = "success"
+                finally:
+                    chat_runtime.event(self.db, self.bot, gid, "memory_call", outcome, now=self.clock(),
+                                       ms=(time.monotonic()-begin)*1000, usage=usage[0] if usage else None)
             return parse(raw, payload["messages"])
 
         def prepare(privacy):
@@ -192,12 +202,10 @@ class GroupContextArchive:
                     raise ValueError("invalid memory count")
                 if not require_segment_summary and ignorable and not payload.get("quiet_memory"):
                     raise ValueError("invalid synthesis")
-                for item in entries:
-                    if isinstance(item, compaction_protocol.Rejected):
-                        continue
+                def check_item(item):
                     seqs = item.get("evidence_seqs")
                     if not isinstance(seqs, list) or not seqs or not all(
-                        type(seq) is int and seq in speaker_aliases and messages[seq-1]["text"] for seq in seqs
+                        type(seq) is int and seq in human_seqs and messages[seq-1]["text"] for seq in seqs
                     ):
                         raise ValueError("invalid source")
                     for field in ("participants", "subjects"):
@@ -205,14 +213,25 @@ class GroupContextArchive:
                         if not isinstance(who, list) or any(alias not in speaker_aliases.values() for alias in who):
                             raise ValueError("unknown participant")
                         item[field] = [speaker_names[a] for a in who if a in speaker_names]
-                    if item.get("category") not in CATEGORY_SET:
+                    if not isinstance(item.get("category"), str) or item["category"] not in CATEGORY_SET:
                         raise ValueError("invalid category")
                     if (not isinstance(item.get("keywords", []), list)
                             or not all(isinstance(k, str) for k in item.get("keywords", []))):
                         raise ValueError("invalid keywords")
+
+                for slot, item in enumerate(entries):
+                    if isinstance(item, compaction_protocol.Rejected):
+                        continue
+                    try:
+                        check_item(item)
+                    except (ValueError, TypeError):
+                        # Keep the existing fallback for malformed single legacy replies.
+                        if len(entries) == 1:
+                            raise
+                        entries[slot] = compaction_protocol.rejected(item, known_ids, "invalid_ltm_entry", slot)
                 return segment, rolling, entries, ignorable
 
-            return LocalCall(prompt, projected, 1200, decode, .2)
+            return LocalCall(prompt, projected, 1200, decode, .2, before_fallback=before_fallback)
 
         async with asyncio.timeout(30):
             return await auxiliary(getattr(self, "hybrid", None), gid, "memory", original, prepare, allowed)
@@ -573,7 +592,7 @@ class GroupContextArchive:
                 return
             conn.execute("INSERT OR IGNORE INTO group_context_archives(bot,gid) VALUES(?,?)", (self.bot, gid))
             archive = self._archive_row(conn, gid)
-            if float(archive["lease_until"]) > now:
+            if float(archive["lease_until"]) > now or not memory_candidates.enabled(conn, self.bot, gid):
                 return
             lifetime = min(BUFFER_TTL_SECONDS, self.short_ttl_seconds)
             compaction_queue.expire(conn, self.bot, now - lifetime, now, gid)
@@ -616,6 +635,8 @@ class GroupContextArchive:
             # A later overflow still needs the short summary for previously extracted messages.
             # Keep those separate so that no evidence is learned twice, even after a restart.
             batch = [r for r in batch if r["extracted"] == batch[0]["extracted"]]
+            # Approximate when the oldest selected row left the live window, not its original age.
+            eligible_at = rows[rows.index(batch[0])+window]["at"] if not quiet else None
             group_epoch = int(archive["epoch"])
             archive_version = int(archive["version"])
             ltm_epoch = self.memory_store.get_epoch(gid, conn=conn)
@@ -684,6 +705,7 @@ class GroupContextArchive:
                     (self.bot, gid),
                 ).fetchone()
                 return (self._archive_enabled(conn) and gid in self._allowed_groups(conn)
+                        and memory_candidates.enabled(conn, self.bot, gid)
                         and (not quiet or chat_runtime.controls(self.db, self.bot, gid)["quiet_memory"])
                         and row and row["lease"] == lease and row["epoch"] == group_epoch
                         and row["version"] == archive_version
@@ -720,9 +742,9 @@ class GroupContextArchive:
                     "recent_segments": [],
                     "messages": transcript,
                 }
-                # In the last model-timeout window a second pass might outlive every source.
+                # In the last model-timeout window a second pass might outlive an older source.
                 # Extract now for that case, as for previously extracted quiet material.
-                stable_history = any(seg.get("start_at", seg["end_at"]) + lifetime > now + 60
+                stable_history = all(seg.get("start_at", seg["end_at"]) + lifetime > now + 60
                                      for seg in surviving_old)
                 may_reuse = stable_history and not any(seg.get("quiet_extracted") for seg in surviving_old)
                 seg_payload["segment_only"] = may_reuse
@@ -741,7 +763,7 @@ class GroupContextArchive:
                 else:
                     # Re-check permissions, LTM switch, lease, epoch, version, and TTL before Call 2.
                     with closing(self.db.connect()) as conn:
-                        enabled_now = self._archive_enabled(conn)
+                        enabled_now = self._archive_enabled(conn) and memory_candidates.enabled(conn, self.bot, gid)
                         extract_ltm = extract_ltm and self._ltm_enabled(conn)
                         allowed_now = gid in self._allowed_groups(conn)
                         current = conn.execute(
@@ -815,6 +837,8 @@ class GroupContextArchive:
                     "UPDATE group_context_archives SET lease_until=0, lease='', error=? WHERE bot=? AND gid=? AND lease=? AND epoch=? AND version=?",
                     (error, self.bot, gid, lease, group_epoch, archive_version),
                 ).rowcount and self._archive_enabled(conn) and gid in self._allowed_groups(conn):
+                    if not quiet:
+                        memory_candidates.count(conn, self.bot, gid, self.clock(), "short_failure")
                     if is_retry:
                         chat_runtime.record(conn, self.bot, gid, "compression_retry", "failed", now=self.clock())
                     compaction_queue.defer(conn, self.bot, gid, batch, self.clock(), lifetime, error,
@@ -847,7 +871,7 @@ class GroupContextArchive:
             return written
 
         with self.db.transaction() as conn:
-            if not self._archive_enabled(conn):
+            if not self._archive_enabled(conn) or not memory_candidates.enabled(conn, self.bot, gid):
                 conn.execute(
                     "UPDATE group_context_archives SET lease='', lease_until=0 WHERE bot=? AND gid=? AND lease=?",
                     (self.bot, gid, lease),
@@ -943,6 +967,9 @@ class GroupContextArchive:
             chat_runtime.record(conn, self.bot, gid, "compression", "done" if segment_summary else "ignored",
                                 n=len(batch), now=commit_now, ms=(time.monotonic() - started) * 1000)
             persist(conn, commit_now)
+            memory_candidates.count(conn, self.bot, gid, commit_now, "short_success")
+            chat_runtime.record(conn, self.bot, gid, "memory_wait", "done", now=commit_now,
+                                ms=max(0, commit_now-eligible_at)*1000)
             used = {row["message_id"] for row in usable}
             conn.executemany("DELETE FROM group_context_buffer WHERE bot=? AND gid=? AND message_id=?",
                              [(self.bot, gid, r["message_id"]) for r in batch if r["message_id"] not in used])

@@ -34,7 +34,8 @@ async def test_with_history_only_synthesis_extracts_and_summary_is_isolated(env)
     add(env, 200, 10, "昨天开会")
     env.llm.complete.side_effect = [
         '{"kind":"segment","segment_summary":"周末安排"}',
-        json.dumps(dict(kind="merge", rolling_summary="周末讨论", long_term_memories=[item("讨论", 1)]))]
+        json.dumps(dict(kind="merge", rolling_summary="周末讨论", long_term_memories=[item("讨论", 1)])),
+    ]
     await env.archive.tick()
     calls = env.llm.complete.await_args_list
     assert len(calls) == 3

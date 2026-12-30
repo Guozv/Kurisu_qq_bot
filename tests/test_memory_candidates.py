@@ -1,4 +1,5 @@
 """Isolated, synthetic evidence and retry tests. Never contact a provider."""
+
 import json
 
 import pytest
@@ -49,6 +50,7 @@ async def test_partial_acceptance_is_atomic_and_retry_replays_only_failed_candid
 @pytest.mark.parametrize("reset", ["member", "group", "short", "long", "revoke"])
 async def test_pending_erasure_survives_inflight_result(env, reset):
     from apps.qqbot.router import Router
+
     await partial(env)
     env.now[0] += 121
 
@@ -75,8 +77,10 @@ async def test_pending_erasure_survives_inflight_result(env, reset):
 
 async def test_sql_failure_rolls_back_summary_candidates_and_successful_siblings(env):
     with env.db.transaction() as conn:
-        conn.execute("CREATE TRIGGER fail_claim BEFORE INSERT ON group_memory_candidates "
-                     "BEGIN SELECT RAISE(ABORT,'synthetic'); END;")
+        conn.execute(
+            "CREATE TRIGGER fail_claim BEFORE INSERT ON group_memory_candidates "
+            "BEGIN SELECT RAISE(ABORT,'synthetic'); END;"
+        )
     await partial(env)
     assert not topics(env) and not env.archive.get_summary(101)
     assert env.archive.status(101)["buffered_count"] == 43
@@ -91,6 +95,7 @@ async def test_daily_snapshot_keeps_accepted_memory_but_no_retry_text(env, tmp_p
     from contextlib import closing
     import sqlite3
     from packages.core.maintenance import backup
+
     await partial(env)
     backup(env.db, tmp_path, "snapshot")
     with closing(sqlite3.connect(tmp_path / "bot-snapshot.sqlite3")) as conn:
@@ -98,3 +103,18 @@ async def test_daily_snapshot_keeps_accepted_memory_but_no_retry_text(env, tmp_p
         for table in ("group_context_buffer", "group_memory_candidates", "group_memory_processing"):
             assert conn.execute("SELECT COUNT(*) FROM " + table).fetchone() == (0,)
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize("action", ["delete", "confirm", "invalidate"])
+async def test_manual_review_dismisses_stale_repairs_of_same_topic(env, action):
+    await partial(env)
+    env.store.upsert_memories(
+        101, [{"topic": "周六聚餐", "summary": "已核对", "category": "event", "speakers": [201]}]
+    )
+    (mid,) = db_values(env, "SELECT id FROM group_long_term_memories WHERE topic='周六聚餐'")[0]
+    if action == "delete":
+        assert env.store.delete_item(101, mid)
+    else:
+        assert env.store.manage_item(101, mid, action)
+    assert not db_values(env, "SELECT * FROM group_memory_candidates")
+    assert env.archive.status(101)["buffered_count"] == 40

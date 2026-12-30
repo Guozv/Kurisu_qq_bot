@@ -1,4 +1,5 @@
 """Recreate the same message numbering and local attribution for extraction and repair."""
+
 import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -62,9 +63,12 @@ class Source:
             seq_to_uid[seq_idx] = uid
             transcript.append(
                 {
-                    "seq": seq_idx, "id": f"M{seq_idx}",
+                    "seq": seq_idx,
+                    "id": f"M{seq_idx}",
                     "time": datetime.fromtimestamp(float(r["at"]), tz=zone).strftime("%m-%d %H:%M"),
-                    "speaker": "机器人" if r["role"] == "assistant" else speaker_label_by_uid.get(uid, "群友"),
+                    "speaker": "机器人"
+                    if r["role"] == "assistant"
+                    else speaker_label_by_uid.get(uid, "群友"),
                     "text": _body(r["text"], known_ids),
                 }
             )
@@ -87,7 +91,13 @@ class Source:
         ltm_source_speakers: list[int] = list(batch_speakers)
         for seg in synthesis_old:
             for uid in seg.get("speakers") or []:
-                if isinstance(uid, int) and not isinstance(uid, bool) and uid != self.bot and uid > 0 and uid not in ltm_source_speakers:
+                if (
+                    isinstance(uid, int)
+                    and not isinstance(uid, bool)
+                    and uid != self.bot
+                    and uid > 0
+                    and uid not in ltm_source_speakers
+                ):
                     ltm_source_speakers.append(uid)
 
         ltm_entries = []
@@ -101,8 +111,12 @@ class Source:
                 if quiet and cat not in {"fact", "event", "decision"}:
                     continue
                 relations = group_memory_policy.extracted_fields(
-                    item, transcript=transcript, seq_to_uid=seq_to_uid, labels=label_to_uid,
-                    bot=self.bot, end_at=end_at,
+                    item,
+                    transcript=transcript,
+                    seq_to_uid=seq_to_uid,
+                    labels=label_to_uid,
+                    bot=self.bot,
+                    end_at=end_at,
                 )
                 seqs = relations.pop("evidence_seqs")
                 if not seqs and (quiet or item.get("evidence_seqs")):
@@ -111,7 +125,9 @@ class Source:
                     continue
                 topic_clean = redact_privacy(item.get("topic", ""), known_ids=known_ids, limit=60)
                 summary_clean = redact_privacy(item.get("summary", ""), known_ids=known_ids, limit=360)
-                keywords_clean = redact_list(item.get("keywords", []), known_ids=known_ids, limit=12, item_len=32)
+                keywords_clean = redact_list(
+                    item.get("keywords", []), known_ids=known_ids, limit=12, item_len=32
+                )
 
                 # Reset linkage ALWAYS uses the complete untruncated human speaker set of the
                 # current source batch plus the historical segments actually sent to the model
@@ -129,7 +145,11 @@ class Source:
                         if not cleaned or cleaned == "机器人":
                             continue
                         hits = label_to_uid.get(cleaned.casefold())
-                        if hits and cleaned.casefold() not in anon_set and cleaned.casefold() not in seen_disp:
+                        if (
+                            hits
+                            and cleaned.casefold() not in anon_set
+                            and cleaned.casefold() not in seen_disp
+                        ):
                             seen_disp.add(cleaned.casefold())
                             display_names.append(cleaned)
                 ltm_entries.append(
@@ -141,7 +161,7 @@ class Source:
                         "speakers": list(ltm_source_speakers),
                         "speaker_names": display_names[:12],
                         **relations,
-                        "evidence_ids": [usable[seq-1]["message_id"] for seq in seqs],
+                        "evidence_ids": [usable[seq - 1]["message_id"] for seq in seqs],
                         "source_segments": [s["last_id"] for s in synthesis_old if s.get("last_id")],
                         "start_at": start_at,
                         "end_at": end_at,

@@ -558,6 +558,8 @@ class GroupMemoryStore:
                 allowed = json.loads(access[0]) if access else getattr(self.settings, "group_ids", [])
                 if gid not in (allowed or []):
                     return False
+            if action in ("invalidate", "confirm"):
+                memory_candidates.purge(conn, self.bot, gid, topic=row["topic"])
             if action in ("pin", "unpin"):
                 self._change(conn, row, {"pinned": int(action == "pin")})
             elif action == "invalidate":
@@ -766,6 +768,7 @@ class GroupMemoryStore:
                 (self.bot, gid, item_id),
             )
             if cur.rowcount > 0:
+                memory_candidates.purge(conn, self.bot, gid, topic=row["topic"])
                 self._refresh_conflict(conn, row)
                 self._bump_revision(gid, conn)
                 return True

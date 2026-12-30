@@ -5,7 +5,7 @@ import json
 import time
 from contextlib import closing
 
-FLAGS = ("progress", "topics", "freshness", "recall", "relations", "feedback", "quiet_memory")
+FLAGS = ("progress", "topics", "freshness", "recall", "relations", "feedback", "quiet_memory", "memory_processing")
 DEFAULTS = dict.fromkeys(FLAGS, True)
 DEFAULTS.update({"private_delay": 15, "group_delay": 30, "judge_seconds": 6, "sticker_seconds": 10,
                  "url_seconds": 15, "judge_input": 3000, "sticker_input": 2500, "url_input": 12000,

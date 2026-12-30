@@ -296,3 +296,44 @@ async def test_background_maintenance_expires_chat_edges_and_audit_without_model
         assert c.execute("SELECT count(*) FROM group_memory_traces").fetchone()[0] == 0
         assert c.execute("SELECT count(*) FROM group_memory_reviews").fetchone()[0] == 0
     env.llm.complete.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "publisher,kind,expected", [(201, "preference", "active"), (203, "preference", "active"),
+                                 (None, "preference", "deleted"), (None, "fact", "active")],
+)
+def test_feedback_does_not_redirect_a_game_correction_to_a_different_record(env, publisher, kind, expected):
+    app = router(env)
+    app.chat.profiles.import_bundle({"groups": {"101": {"enabled": True, "members": {"201": {"nickname": "甲甲"}}}}})
+    memory = app.chat.profiles.memory
+    with env.db.transaction() as conn:
+        doc = memory._doc(conn, 101, 201)
+        fact = "我喜欢玩原神" if kind == "preference" else "我做过原神的游戏评测"
+        doc["facts"].append(memory._fact(dict(topic="游戏", text=fact, kind=kind), source="auto"))
+        memory._version(conn, 101, 201, doc, "auto", "learn")
+    trace = memory_trace.Trace(800, 101)
+    token = memory_trace.bind(SimpleNamespace(trace=trace))
+    try:
+        context = app.chat.profiles.render_context(
+            101, SimpleNamespace(members={201: "甲甲"}, bot=800), "我还玩什么游戏", active_uids=[201],
+        )
+        assert 201 in trace.profiles and "原神" in context
+    finally:
+        memory_trace.reset(token)
+    if publisher:
+        env.store.upsert_memories(101, [dict(topic="CS2", summary="我喜欢打CS2", category="fact",
+            subjects=[publisher], publisher=publisher, speakers=[publisher], evidence_speakers=[publisher])])
+    hits = tuple((item["id"], item["version"]) for item in env.store.list_items(101)["items"])
+    draft = SimpleNamespace(scope=ConversationScope(800, "group", 101), sender=201, memory_trace=trace, memory_hits=hits)
+    with env.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO chat_deliveries(id,scope,sender,incoming,created_at,state,body_total,receipts) "
+            "VALUES('d1','800:group:101',201,'8',?,'sent',1,'[5555]')",
+            (env.now[0] - 5,),
+        )
+        memory_trace.save(conn, draft, SimpleNamespace(id="d1", state="sent"), env.store)
+    feedback(app, "我不玩这个游戏了")
+    if publisher:
+        current = env.store.history(101, hits[0][0])[0]["summary"]
+        assert ("不再" in current) == (publisher == 201)
+    assert memory.detail(101, 201)["document"]["facts"][0]["status"] == expected

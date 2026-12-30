@@ -127,7 +127,8 @@ def _withdraw_preference(conn, profiles, gid, actor, versions):
     matches = [
         f
         for f in profiles._visible(doc)
-        if f["source"] == "auto" and not f.get("pinned") and _GAME.search(f["topic"] + f["text"])
+        if f["source"] == "auto" and f["kind"] == "preference" and not f.get("pinned")
+        and _GAME.search(f["topic"] + f["text"])
     ]
     if len(matches) != 1:
         return False
@@ -181,7 +182,8 @@ def receive(chat, req):
             return "这条回复参考了多条记忆。你想纠正哪一件事？请补充具体主题。"
         if not matches:
             if (
-                kind == "stopped"
+                not refs
+                and kind == "stopped"
                 and actor == snapshot["recipient"]
                 and _withdraw_preference(
                     conn, interactions.profiles, gid, actor, json.loads(snapshot["profiles"])
@@ -212,11 +214,11 @@ def receive(chat, req):
         if not can_apply:
             return "收到纠错建议，已交给主人审核，当前记忆保持原样。"
         apply(conn, store, row, kind, owner=actor == chat.settings.owner_qq)
-        if kind == "stopped":
-            _withdraw_preference(conn, interactions.profiles, gid, actor, json.loads(snapshot["profiles"]))
+        # A profile included in the same reply may concern a different game.
+        # Correct only the particular group fact identified by the trace.
         return {
             "cancel": "已将这项活动更新为已取消。",
-            "stopped": "已更新你本人的游戏偏好。",
+            "stopped": "已更新这条群记忆中的游戏偏好。",
             "speaker": "已撤下错误归属，未把它记到其他人名下。",
             "joke": "已撤下这条事实记录，后续不会再当真。",
         }.get(kind, "已将这条记忆标为失效，历史版本仍保留。")

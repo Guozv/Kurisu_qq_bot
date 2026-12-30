@@ -245,3 +245,27 @@ async def test_resume_cannot_reuse_an_unrelated_read_from_the_current_turn(live)
     assert (await t.call(t.catalog["read_file"], json.dumps({"id": b["id"]}), 1))["ok"]
     assert not (await work.resume(t, dict(id=row["id"], version=1)))["ok"]
     assert not t.work and "work_files" not in t.refs
+
+
+async def test_comparison_quote_also_bound_to_an_approval_is_ambiguous(live):
+    from packages.core import task_inventory
+    from test_agent_plan_tools import goal, reminder
+    from test_agent_actions import call as invoke
+
+    fake(
+        live,
+        reply(call("discover_tools", 1, names=["compare_tasks"])),
+        reply(call("compare_tasks", 2, plans=[reminder()])),
+        {"content": "晨读尚未安排。"},
+    )
+    await live.route(q("核对晨读", 85), AsyncMock(return_value={"message_id": 8865}))
+    item = live.goals.create(goal()["goal"], "test-goal")
+    with live.db.transaction() as c:
+        c.execute(
+            "INSERT INTO agent_goal_replies VALUES(?,?,?,?,?,?)",
+            (*live.store.scope, "8865", item["id"], item["version"], live.goals.clock() + 3600),
+        )
+    req = q("把缺的补上", 86)
+    req.reply_message_id = 8865
+    result = await invoke(live, req, "reconcile_tasks", topics=["previous"], add_missing=True)
+    assert not result["ok"] and len(task_inventory.items(live)) == 1

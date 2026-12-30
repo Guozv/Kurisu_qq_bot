@@ -65,14 +65,18 @@ def _existing(turn, rows, kind, spec, original, project):
             current = json.loads(job["spec"])
         else:
             with closing(turn.app.db.connect()) as c:
-                current = turn.app.goals.get(c, row["id"], row["version"])["spec"]
+                job = turn.app.goals.get(c, row["id"], row["version"])
+                current = job["spec"]
         # An omitted start or end never implicitly renews an existing subscription.
         if _name(current).strip().casefold() != _name(spec).strip().casefold():
             continue
+        if job["version"] != row["version"] or row["state"] not in {job["state"], "unavailable"}:
+            raise ValueError("任务已变化，请重新核对。")
         skip = {"starts", "ends"} - original.keys() if kind == "goal" else set()
         equal = all(current.get(k) == value for k, value in spec.items() if k not in skip)
         dest = same if equal and row["state"] != "unavailable" else conflicts
-        dest.append(row)
+        # Retain the actual dates for a repeated approval, never fresh defaults.
+        dest.append(dict(row, current_spec=current))
     return ("existing", same) if same else ("conflict", conflicts) if conflicts else ("missing", [])
 
 
@@ -156,6 +160,12 @@ def previous(turn):
         ).fetchall()
         if not deliveries or draft["delivery"] != deliveries[0]["id"]:
             return None
+        if quote and c.execute(
+            """SELECT 1 FROM personal_receipts WHERE mid=? UNION ALL
+               SELECT 1 FROM agent_goal_replies WHERE bot=? AND owner=? AND mid=? LIMIT 1""",
+            (quote, *app.store.scope, quote),
+        ).fetchone():
+            raise ValueError("引用回执不唯一，请重新核对。")
         if (
             deliveries[0]["state"] != "sent"
             or (quote and len(deliveries) != 1)
@@ -178,8 +188,16 @@ async def prepare(turn, args):
     for i, (kind, params, spec, status, matches) in enumerate(results, 1):
         if matches:
             label = "已有" if status == "existing" else "同名规则不同或不可用，未新增"
-            lines.append(f"{i}. {label} · " + "\n".join(map(task_inventory.describe, matches)))
-            pending |= any(m["state"] == "awaiting" for m in matches)
+            details = [task_inventory.describe(m) for m in matches]
+            if status == "existing" and len(matches) == 1 and matches[0]["state"] == "awaiting":
+                match = matches[0]
+                verb = "确认目标" if kind == "goal" else "确认任务"
+                details += [
+                    _describe(kind, match["current_spec"]),
+                    f"发送「{verb} {match['id']} {match['version']}」后启动。",
+                ]
+                pending = True
+            lines.append(f"{i}. {label} · " + "\n".join(details))
             continue
         mid = f"{turn.mid}:plan:{i}"
         if not turn.allowed():

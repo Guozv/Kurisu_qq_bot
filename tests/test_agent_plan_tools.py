@@ -4,7 +4,7 @@ from test_admin_management import env as env
 from test_agent_engine import agent as agent, q
 from test_agent_actions import app as app, call, approve
 
-from packages.core import agent_actions, task_inventory
+from packages.core import agent_actions, patrol_schedule, task_inventory
 
 
 def reminder(name="晨读", hour="07:00"):
@@ -98,3 +98,32 @@ async def test_revise_goal_preserves_identity_and_waits(app):
     assert "确认目标" in answer and "120" in answer
     (new,) = task_inventory.items(app)
     assert new["id"] == row["id"] and new["version"] == 2 and new["state"] == "awaiting"
+
+
+async def test_repeated_reconciliation_recovers_versioned_approval_without_duplication(app):
+    plans = [reminder(), goal()]
+    await call(app, q("补上任务", 11), "reconcile_tasks", plans=plans, add_missing=True)
+    inventory = task_inventory.items(app)
+
+    end = next(row["ends"] for row in inventory if row["kind"] == "goal")
+    now = app.goals.clock()
+    app.goals.clock = lambda: now + 3600
+    result = await call(app, q("再核对一下，缺的补上", 12), "reconcile_tasks", plans=plans, add_missing=True)
+    assert result["pending"] and patrol_schedule.stamp(end) in result["receipt"]
+    for row in inventory:
+        verb = "确认目标" if row["kind"] == "goal" else "确认任务"
+        assert f"{verb} {row['id']} {row['version']}" in result["receipt"]
+    assert len(task_inventory.items(app)) == 2 and not app.goals.claim() and not app.store.claim()
+
+
+async def test_expired_approval_is_a_conflict_without_blocking_other_plans(app):
+    plans = [reminder()]
+    await call(app, q("加上晨读", 31), "reconcile_tasks", plans=plans, add_missing=True)
+    now = app.store.clock()
+    app.store.clock = lambda: now + 86401
+    result = await call(
+        app, q("再补上这两项", 32), "reconcile_tasks", plans=plans + [reminder("跑步")], add_missing=True
+    )
+    assert result["ok"] and "不可用" in result["receipt"]
+    assert result["receipt"].count("确认任务") == 1
+    assert len(task_inventory.items(app)) == 2

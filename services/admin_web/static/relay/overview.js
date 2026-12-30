@@ -12,8 +12,8 @@ function overview(data) {
   const metrics = box('relay-metrics');
   for (const [label,value,key] of [
     ['今日采集',stats.today_collected,'library'],
-    ['初评完成',funnel.intake_completed ?? stats.today_scored,'library'],
-    ['初筛通过率',(funnel.intake_pass_rate ?? 0)+'%','queue'],
+    ['实时初评完成',funnel.intake_completed ?? stats.today_scored,'library'],
+    ['初筛通过率',funnel.intake_completed?funnel.intake_pass_rate+'%':'—','queue'],
     ['复评完成',funnel.outbound_completed ?? 0,'compare'],
     ['等待复评',funnel.pending_outbound ?? 0,'queue'],
     ['今日发送',stats.today_sent,'deliveries'],
@@ -40,10 +40,18 @@ function overview(data) {
     ['等待复评',funnel.pending_outbound || 0],['待人工审核',funnel.pending_manual || 0],
     ['初评未达标',jc.intake_below || 0],['分类不匹配',jc.category_mismatch || 0],
     ['缺少上下文',jc.missing_context || 0],['复评未达标',jc.outbound_below || 0],
-    ['等待额度',jc.waiting_quota || 0],['仅供审阅',funnel.review_only || 0]
+    ['等待额度',(jc.waiting_quota||0)+(jc.waiting_intake_quota||0)+(jc.waiting_outbound_quota||0)+(jc.waiting_delivery_quota||0)],['仅供审阅',funnel.review_only || 0]
   ];
   const grid = box('relay-funnel');
   for (const [label,cnt] of stages) grid.append(box('relay-funnel-cell',node('span',label,'relay-note'),node('strong',String(cnt))));
+  if (v2.enabled) {
+    const total = funnel.intake_completed || 0;
+    funnelCard.append(note('今日实时初评 '+total+' 条，其中 '+(funnel.intake_passed || 0)+' 条进入复评或人工审核。每条素材只计一次。'));
+    const labels = {live:'实时', history:'历史', manual:'人工重评', repair:'旧分补齐'};
+    const parts = (funnel.origins||[]).filter(s=>s.stage==='intake').map(
+      s=>(labels[s.origin]||s.origin)+' '+s.items+(s.cached?'（复用 '+s.cached+'）':''));
+    if (parts.length) funnelCard.append(note('初评来源 · '+parts.join(' · ')));
+  }
   funnelCard.append(grid);
   if (funnel.skip_reasons?.length) {
     const reasons = box('relay-actions');

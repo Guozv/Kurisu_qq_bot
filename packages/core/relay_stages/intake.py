@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 
+from ..relay_ratings import batch_origin, origin
 from ..relay_ai import RelayAIError
 from ..relay_delivery import available
 from ..relay_state import config
@@ -109,6 +110,8 @@ class IntakeStage:
 
         items_to_eval = []
         cache_keys = {}
+        version = int(v2.get("intake_config_version", v2.get("config_version", 1)))
+        identity = getattr(self.rt.ai, "evaluation_identity", str)(model)
         seen_item_ids = set()
         now = self.rt.clock()
         for j in jobs:
@@ -150,12 +153,22 @@ class IntakeStage:
                 image_ocr=ocr,
                 context_fp=context_fingerprint(item.get("context")),
                 preference_version=pref_ver,
-                auth_scope=self._auth_scope(gid),
+                auth_scope=f"{self._auth_scope(gid)}:{rev}:{version}",
+                model_version=repr((identity, True, v2.get("gpt_reasoning_effort"))),
             )
             cached = None if is_manual else self.cache.lookup_assessment_cache(ckey, gid=gid)
             if cached:
-                self.quota.record_cache_hit(model=model, stage="intake", gid=gid)
-                self._route_after_intake(item, cached, cached["id"], cfg, v2, ckey)
+                if not self._is_job_valid(j, gid, rev, rule_id=j["rule_id"], rule_rev=j.get("rule_rev", 0),
+                                          model=model, require_images=_has_image(item)):
+                    self.cache.update_job_if_active(j["id"], j["cancel_generation"], status="revoked",
+                                                    lease_owner="", lease_until=0, skip_reason="来源或规则已变更")
+                    continue
+                cached = self.cache.reuse_assessment(j, ckey, version)
+                if not cached:
+                    self.cache.update_job_if_active(j["id"], j["cancel_generation"], lease_owner="", lease_until=0)
+                    continue
+                self.quota.record_cache_hit(model=model, stage="intake", gid=gid, origin=origin(j, item))
+                self._route_after_intake(item, cached, cached["id"], cfg, v2, ckey, intake_job=j)
                 self._last_progress_at = self.rt.clock()
                 continue
             cache_keys[item["id"]] = ckey
@@ -166,7 +179,7 @@ class IntakeStage:
 
         if model == "gpt":
             async with self.quota.gpt_semaphore:
-                decision = self.quota.reserve(model="gpt", stage="intake", gid=gid, v2=v2)
+                decision = self.quota.reserve(origin=batch_origin(items_to_eval), model="gpt", stage="intake", gid=gid, v2=v2)
                 if not decision.allowed:
                     for j, _ in items_to_eval:
                         self.cache.update_job(
@@ -180,7 +193,7 @@ class IntakeStage:
         if self._outbound_waiting_qwen > 0:
             await asyncio.sleep(0)
         async with self.qwen_semaphore:
-            self.quota.reserve(model=model, stage="intake", gid=gid, v2=v2)
+            self.quota.reserve(origin=batch_origin(items_to_eval), model=model, stage="intake", gid=gid, v2=v2)
             return await self._exec_intake_batch(gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys)
 
     async def _exec_intake_batch(self, gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys):
@@ -233,6 +246,7 @@ class IntakeStage:
                 err_code = _classify_error(exc)
                 invalid = err_code == "invalid_json" or "格式无效" in msg
                 self.quota.complete(
+                    origin=batch_origin(items_to_eval),
                     model=model, stage="intake", gid=gid, failed=(not exc.deferred and err_code != "busy"),
                     error=msg, reserved_at=reserved_at,
                 )
@@ -272,6 +286,7 @@ class IntakeStage:
                 self._intake_state = "idle"
 
         self.quota.complete(
+            origin=batch_origin(items_to_eval), preview_images=meta.get("views", 0),
             model=model, stage="intake", gid=gid,
             ms=meta.get("ms", 0.0),
             input_tokens=meta.get("input_tokens"),
@@ -322,7 +337,7 @@ class IntakeStage:
                     iid, gid, res, allowed=allowed, cache_key=ckey,
                     rule_id=j.get("rule_id", ""),
                     config_version=expected_intake_ver, context_fp=ctx_fp,
-                    views=res.get("views", 0),
+                    views=res.get("views", 0), origin=origin(j, item), preference_used=bool(pref_text),
                     input_tokens=meta.get("input_tokens"),
                     output_tokens=meta.get("output_tokens"),
                     ms=meta.get("ms"),

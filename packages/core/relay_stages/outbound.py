@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 
+from ..relay_ratings import batch_origin, origin
 from ..relay_ai import RelayAIError
 from ..relay_delivery import available
 from ..relay_state import config
@@ -102,6 +103,8 @@ class OutboundStage:
 
         items_to_eval = []
         cache_keys = {}
+        version = int(v2.get("outbound_config_version", v2.get("config_version", 1)))
+        identity = getattr(self.rt.ai, "evaluation_identity", str)(out_model)
         seen_ids = set()
         for j in same:
             if j["item_id"] in seen_ids:
@@ -152,7 +155,8 @@ class OutboundStage:
                 image_ocr=ocr,
                 context_fp=ctx_fp,
                 preference_version=pref_ver,
-                auth_scope=self._auth_scope(gid),
+                auth_scope=f"{self._auth_scope(gid)}:{rev}:{version}",
+                model_version=repr((identity, v2.get("independent_review", True), v2.get("gpt_reasoning_effort"))),
             )
             if not is_manual_job and (
                 out_model == "local"
@@ -172,7 +176,16 @@ class OutboundStage:
                 continue
             cached = None if is_manual_job else self.cache.lookup_assessment_cache(ckey, gid=gid)
             if cached:
-                self.quota.record_cache_hit(model=out_model, stage="outbound", gid=gid)
+                if not self._is_job_valid(j, gid, rev, rule_id=j["rule_id"], rule_rev=j.get("rule_rev", 0),
+                                          model=out_model, require_images=_has_image(item)):
+                    self.cache.update_job_if_active(j["id"], j["cancel_generation"], status="revoked",
+                                                    lease_owner="", lease_until=0, skip_reason="来源或规则已变更")
+                    continue
+                cached = self.cache.reuse_assessment(j, ckey, version)
+                if not cached:
+                    self.cache.update_job_if_active(j["id"], j["cancel_generation"], lease_owner="", lease_until=0)
+                    continue
+                self.quota.record_cache_hit(model=out_model, stage="outbound", gid=gid, origin=origin(j, item))
                 self._apply_outbound_verdict(j, item, cached, cached["id"], rule, v2)
                 continue
             cache_keys[item["id"]] = ckey
@@ -183,7 +196,7 @@ class OutboundStage:
 
         if out_model == "gpt":
             async with self.quota.gpt_semaphore:
-                decision = self.quota.reserve(model="gpt", stage="outbound", gid=gid, v2=v2)
+                decision = self.quota.reserve(origin=batch_origin(items_to_eval), model="gpt", stage="outbound", gid=gid, v2=v2)
                 if not decision.allowed:
                     for j, item, _ in items_to_eval:
                         self.cache.update_job(
@@ -203,11 +216,11 @@ class OutboundStage:
             self._outbound_waiting_qwen += 1
             try:
                 async with self.qwen_semaphore:
-                    self.quota.reserve(model=out_model, stage="outbound", gid=gid, v2=v2)
+                    self.quota.reserve(origin=batch_origin(items_to_eval), model=out_model, stage="outbound", gid=gid, v2=v2)
                     return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
             finally:
                 self._outbound_waiting_qwen = max(0, self._outbound_waiting_qwen - 1)
-        self.quota.reserve(model=out_model, stage="outbound", gid=gid, v2=v2)
+        self.quota.reserve(origin=batch_origin(items_to_eval), model=out_model, stage="outbound", gid=gid, v2=v2)
         return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
 
     async def _exec_outbound_batch(self, gid, rev, model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys):
@@ -217,7 +230,12 @@ class OutboundStage:
         lane = rule.get("lane", "fun")
         standard = rule.get("standard", "")
         pref_text = (
-            self.prefs.retrieve_examples(gid=gid)
+            self.prefs.retrieve_examples(
+                gid=gid, lane=lane,
+                categories=[a["category"] for _, _, a in items_to_eval if a and a.get("category")],
+                tags=[tag for _, _, a in items_to_eval if a for tag in a.get("tags", [])],
+                descriptions=[a.get("description", "") for _, _, a in items_to_eval if a],
+            )
             if (v2.get("use_preferences", True) and rule.get("preferences_enabled", True))
             else ""
         )
@@ -287,6 +305,7 @@ class OutboundStage:
                 invalid = err_code == "invalid_json" or "格式无效" in msg
                 self._outbound_last_error = msg[:120]
                 self.quota.complete(
+                    origin=batch_origin(items_to_eval),
                     model=model, stage="outbound", gid=gid, failed=(not exc.deferred and err_code != "busy"),
                     error=msg, reserved_at=reserved_at,
                 )
@@ -329,6 +348,7 @@ class OutboundStage:
 
         self._outbound_last_error = ""
         self.quota.complete(
+            origin=batch_origin(items_to_eval), preview_images=meta.get("views", 0),
             model=model, stage="outbound", gid=gid,
             ms=meta.get("ms", 0.0),
             input_tokens=meta.get("input_tokens"),
@@ -370,7 +390,7 @@ class OutboundStage:
                     iid, gid, res, allowed=allowed, cache_key=cache_keys[iid],
                     rule_id=rule_id, config_version=expected_outbound_ver,
                     context_fp=context_fingerprint(item.get("context")),
-                    views=res.get("views", 0),
+                    views=res.get("views", 0), origin=origin(j, item), preference_used=bool(pref_text),
                     input_tokens=meta.get("input_tokens"),
                     output_tokens=meta.get("output_tokens"),
                     ms=meta.get("ms"),

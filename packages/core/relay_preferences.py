@@ -13,7 +13,8 @@ import json
 import secrets
 import time
 
-from .relay_v2 import CATEGORY_TO_PRIMARY, FEEDBACK_SIGNALS
+from .relay_ratings import hydrate_feedback
+from .relay_v2 import ART_PRIMARIES, CATEGORY_TO_PRIMARY, FEEDBACK_SIGNALS
 
 POSITIVE_SIGNALS = frozenset(("like", "top_tier"))
 NEGATIVE_SIGNALS = frozenset(("dislike", "not_funny"))
@@ -106,6 +107,8 @@ class RelayPreferences:
                     now,
                 ),
             )
+            # The model may have finished between the initial UI read and this write.
+            hydrate_feedback(conn, owner, item_id)
             if signal == "exclude":
                 conn.execute("UPDATE items SET excluded=1 WHERE id=?", (item_id,))
         return {"id": fid, "signal": signal, "manual_score": manual_score, "corrected_category": corrected_category}
@@ -123,36 +126,56 @@ class RelayPreferences:
         self,
         *,
         category: str = "",
+        categories: list[str] | None = None,
         tags: list[str] | None = None,
+        descriptions: list[str] | None = None,
+        lane: str = "",
         gid: str = "",
     ) -> str:
         """Return bounded preference context: at most 2 positive + 2 negative examples, <= 1000 chars."""
         owner = self.cache.owner
-        target_primary = CATEGORY_TO_PRIMARY.get(category, "")
+        targets = {c for c in [category, *(categories or [])] if c}
+        primaries = {CATEGORY_TO_PRIMARY.get(c, "") for c in targets}
         tag_set = {str(t).strip().casefold() for t in (tags or []) if str(t).strip()}
+
+        def bigrams(value):
+            text = "".join(value.casefold().split())
+            return set(zip(text, text[1:]))
+
+        words = bigrams(" ".join(descriptions or []))
+
+        def selected(cat):
+            if not lane:
+                return True
+            primary = CATEGORY_TO_PRIMARY.get(cat)
+            return bool(primary) and (primary in ART_PRIMARIES) == (lane == "art")
+
         with self.cache._db() as conn:
-            # Scope to this owner and avoid leaking samples from other groups when gid is set.
             rows = conn.execute(
-                """SELECT category,corrected_category,signal,manual_score,note,tags,sample_summary,gid
-                   FROM relay_feedback
-                   WHERE owner=? AND active=1 AND (gid=? OR sample_summary='')
-                     AND signal IN ('like','top_tier','dislike','not_funny','wrong_category')
-                   ORDER BY updated_at DESC LIMIT 80""",
-                (owner, str(gid or "")),
+                """SELECT f.category,coalesce(nullif(c.corrected_category,''),f.corrected_category) AS corrected_category,
+                          f.signal,f.manual_score,f.note,f.tags,f.sample_summary
+                     FROM relay_feedback f JOIN items i ON i.id=f.item_id AND i.gid=f.gid
+                     LEFT JOIN relay_feedback c ON c.owner=f.owner AND c.item_id=f.item_id AND c.gid=f.gid
+                       AND c.active=1 AND c.signal='wrong_category'
+                    WHERE f.owner=? AND f.active=1 AND f.gid=? AND i.excluded=0 AND i.at>?
+                      AND f.signal IN ('like','top_tier','dislike','not_funny')
+                      AND (f.sample_summary!='' OR f.note!='')
+                    ORDER BY f.updated_at DESC,f.rowid DESC LIMIT 200""",
+                (owner, str(gid or ""), self.clock() - 72 * 3600),
             ).fetchall()
 
         def rank(row):
-            r_cat = row["corrected_category"] or row["category"]
-            r_primary = CATEGORY_TO_PRIMARY.get(r_cat, "")
-            same_cat = 2 if (category and r_cat == category) else (1 if (target_primary and r_primary == target_primary) else 0)
+            cat = row["corrected_category"] or row["category"]
+            related = 2 if cat in targets else int(CATEGORY_TO_PRIMARY.get(cat) in primaries)
             r_tags = {t.casefold() for t in json.loads(row["tags"] or "[]")}
-            overlap = len(tag_set & r_tags)
-            strong = 1 if row["signal"] == "top_tier" else 0
-            has_text = 1 if (row["sample_summary"] or row["note"]) else 0
-            return (has_text, same_cat, overlap, strong)
+            sample = bigrams(row["sample_summary"])
+            similarity = len(sample & words) / max(1, len(words | sample))
+            return (related, len(tag_set & r_tags), similarity, row["signal"] == "top_tier")
 
         positives, negatives = [], []
         for row in rows:
+            if not selected(row["corrected_category"] or row["category"]):
+                continue
             if row["signal"] in POSITIVE_SIGNALS:
                 positives.append(row)
             elif row["signal"] in NEGATIVE_SIGNALS:
@@ -163,7 +186,7 @@ class RelayPreferences:
         lines = []
         stats = self.summary(gid=gid).get("by_category", [])
         if stats:
-            top = stats[:4]
+            top = [r for r in stats if selected(r["category"])][:4]
             stat_text = "；".join(
                 f"{s['category']}:喜欢{s['positive']}/不喜欢{s['negative']}"
                 for s in top
@@ -181,14 +204,15 @@ class RelayPreferences:
                 return None
             return f"- {label}[{cat}] {desc}"
 
-        for row in positives[:2]:
-            line = format_example(row, "喜欢")
-            if line:
-                lines.append(line)
-        for row in negatives[:2]:
-            line = format_example(row, "不喜欢")
-            if line:
-                lines.append(line)
+        for examples, label in ((positives, "喜欢"), (negatives, "不喜欢")):
+            unique = set()
+            for row in examples:
+                line = format_example(row, label)
+                if line and line not in unique:
+                    unique.add(line)
+                    lines.append(line)
+                    if len(unique) == 2:
+                        break
 
         text = "\n".join(lines).strip()
         if len(text) > MAX_PREF_CHARS:
@@ -213,8 +237,9 @@ class RelayPreferences:
         intake_diffs, outbound_diffs = [], []
         corrections: dict[str, int] = {}
         totals = {"positive": 0, "negative": 0, "top_tier": 0, "manual_scored": 0, "wrong_category": 0, "needs_context": 0, "excluded": 0}
+        corrected = {r["item_id"]: r["corrected_category"] for r in rows if r["item_id"] and r["corrected_category"]}
         for r in rows:
-            cat = r["corrected_category"] or r["category"] or "未分类"
+            cat = corrected.get(r["item_id"]) or r["corrected_category"] or r["category"] or "未分类"
             bucket = by_cat.setdefault(
                 cat,
                 {"category": cat, "positive": 0, "negative": 0, "manual_count": 0, "manual_sum": 0},
@@ -260,6 +285,8 @@ class RelayPreferences:
         cat_rows.sort(key=lambda x: -(x["positive"] + x["negative"]))
         return {
             "total": len(rows),
+            "with_category": sum(bool(r["corrected_category"] or r["category"]) for r in rows),
+            "with_intake_score": sum(r["intake_score"] is not None for r in rows),
             "totals": totals,
             "by_category": cat_rows,
             "intake_mae": round(sum(intake_diffs) / len(intake_diffs), 1) if intake_diffs else None,

@@ -67,15 +67,15 @@ def sync_delivery_statuses(db, cache, owner_key: str) -> int:
     if not rows:
         return 0
     # Latest record per (item_id, rule, target), plus any historical sent/uncertain lock.
-    records: dict[tuple[str, str, str], list[tuple[float, str, str]]] = {}
+    records: dict[tuple[str, str], dict[str, list[tuple[float, str, str]]]] = {}
     for row in rows:
         try:
             item_ids = json.loads(row["ids"] or "[]")
         except (TypeError, ValueError):
             continue
         ost = row["status"]
-        if ost == "sent" and row["receipt"]:
-            mapped = "sent"
+        if ost == "sent":
+            mapped = "sent" if row["receipt"] else "delivery_uncertain"
         elif ost == "sending":
             mapped = "sending"
         elif ost == "pending":
@@ -86,15 +86,14 @@ def sync_delivery_statuses(db, cache, owner_key: str) -> int:
             mapped = "cancelled"
         else:
             mapped = "delivery_failed"
-        err = str(row["last_error"] or "")[:100]
+        err = str(row["last_error"] or "")[:100] if mapped == "delivery_failed" else ""
         at = float(row["at"] or 0.0)
         for iid in item_ids:
-            records.setdefault((iid, row["rule"], str(row["target"])), []).append((at, mapped, err))
+            records.setdefault((iid, row["rule"]), {}).setdefault(str(row["target"]), []).append((at, mapped, err))
 
-    pairs = {(iid, rule_id) for iid, rule_id, _ in records}
     updated = 0
     with cache._db(write=True) as conn:
-        for iid, rule_id in pairs:
+        for (iid, rule_id), targets in records.items():
             cand = conn.execute(
                 "SELECT status, target_statuses, skip_reason, retry_after_at FROM relay_candidates "
                 "WHERE owner=? AND item_id=? AND rule_id=?",
@@ -111,9 +110,7 @@ def sync_delivery_statuses(db, cache, owner_key: str) -> int:
                 existing_ts = {}
             merged_ts = dict(existing_ts)
             err = ""
-            for (r_iid, r_rule, target), entries in records.items():
-                if r_iid != iid or r_rule != rule_id:
-                    continue
+            for target, entries in targets.items():
                 # Always respect any authoritative sent / uncertain row regardless of retry_after.
                 locked = next((m for _, m, _ in entries if m in ("sent", "delivery_uncertain")), None)
                 if locked:
@@ -121,7 +118,9 @@ def sync_delivery_statuses(db, cache, owner_key: str) -> int:
                     continue
                 # Otherwise only apply attempts at or after retry_after_at (if a retry is active!).
                 latest_at, latest_status, latest_err = entries[0]
-                if retry_after > 0 and latest_at < retry_after and existing_ts.get(target) in ("pending_delivery", "waiting_delivery_quota"):
+                if (retry_after > 0 and latest_at <= retry_after
+                        and latest_status in ("delivery_failed", "cancelled")
+                        and existing_ts.get(target) in ("pending_delivery", "waiting_delivery_quota")):
                     continue
                 merged_ts[target] = latest_status
                 if latest_err:
@@ -131,7 +130,7 @@ def sync_delivery_statuses(db, cache, owner_key: str) -> int:
             # P0: Manual/consent stop states (cancelled, excluded, revoked) MUST NOT be
             # overwritten by receipt sync! Preserve authoritative sent/uncertain receipts
             # in target_statuses ONLY, while keeping the candidate locked as stopped.
-            if cand["status"] in STOPPED_CANDIDATE_STATUSES:
+            if cand["status"] in (*STOPPED_CANDIDATE_STATUSES, "review_only"):
                 if cand["target_statuses"] != ts_json:
                     conn.execute(
                         "UPDATE relay_candidates SET target_statuses=? WHERE owner=? AND item_id=? AND rule_id=?",
@@ -139,23 +138,28 @@ def sync_delivery_statuses(db, cache, owner_key: str) -> int:
                     )
                     updated += 1
                 continue
-            if cand["status"] == agg and cand["target_statuses"] == ts_json and (not err or cand["skip_reason"] == err):
-                continue
-            conn.execute(
-                """UPDATE relay_candidates
-                   SET status=?, target_statuses=?, skip_reason=CASE WHEN ?!='' THEN ? ELSE skip_reason END
-                   WHERE owner=? AND item_id=? AND rule_id=?""",
-                (agg, ts_json, err, err, cache.owner, iid, rule_id),
-            )
-            conn.execute(
+            reason = {
+                "sent": "", "in_outbox": "已进入发送队列，等待回执", "sending": "正在发送",
+                "delivery_uncertain": "未确认送达，不自动重发",
+                "partial_sent": "部分目标已送达，请核对其他目标",
+                "delivery_failed": err or "发送失败", "cancelled": "发送已取消",
+            }.get(agg, err or cand["skip_reason"])
+            changed = (cand["status"], cand["target_statuses"], cand["skip_reason"]) != (agg, ts_json, reason)
+            if changed:
+                conn.execute(
+                    """UPDATE relay_candidates SET status=?, target_statuses=?, skip_reason=?
+                       WHERE owner=? AND item_id=? AND rule_id=?""",
+                    (agg, ts_json, reason, cache.owner, iid, rule_id),
+                )
+            delta = conn.execute(
                 """UPDATE relay_evaluation_jobs
-                   SET status=?, skip_reason=CASE WHEN ?!='' THEN ? ELSE skip_reason END
+                   SET status=?, skip_reason=?, error=CASE WHEN ?='sent' THEN '' ELSE error END
                    WHERE owner=? AND item_id=? AND rule_id=? AND stage IN ('delivery','outbound')
-                     AND status NOT IN ('cancelled','excluded','revoked')
-                     AND (status!=? OR (? != '' AND skip_reason!=?))""",
-                (agg, err, err, cache.owner, iid, rule_id, agg, err, err),
-            )
-            updated += 1
+                     AND status NOT IN ('cancelled','excluded','revoked','review_only')
+                     AND (status!=? OR skip_reason!=? OR (?='sent' AND error!=''))""",
+                (agg, reason, agg, cache.owner, iid, rule_id, agg, reason, agg),
+            ).rowcount
+            updated += int(bool(changed or delta))
     return updated
 
 

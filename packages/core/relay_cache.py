@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from . import relay_ratings
 from .relay_v2 import (
     CANCELLABLE_CANDIDATE_STATUSES,
     CANCELLABLE_JOB_STATUSES,
@@ -209,6 +210,10 @@ CREATE TABLE IF NOT EXISTS relay_model_usage (
  UNIQUE(owner,day,hour_bucket,stage,model,gid)
 );
 CREATE INDEX IF NOT EXISTS rmu_owner_day ON relay_model_usage(owner,day,model);
+CREATE TABLE IF NOT EXISTS relay_usage_origins(
+ owner TEXT, day TEXT, model TEXT, origin TEXT, requests INTEGER, failures INTEGER, hits INTEGER,
+ input_tokens INTEGER, output_tokens INTEGER, PRIMARY KEY(owner,day,model,origin)
+) WITHOUT ROWID;
 """
 
 _SELECT = """SELECT i.payload,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related FROM items i
@@ -301,8 +306,11 @@ class RelayCache:
                         init_conn.execute("PRAGMA secure_delete=ON")
                         init_conn.execute("PRAGMA temp_store=MEMORY")
                         init_conn.executescript(_SCHEMA)
+                        init_conn.execute("BEGIN IMMEDIATE")
                         self._migrate_v2_columns(init_conn)
                         self._migrate_legacy_reviews(init_conn)
+                        relay_ratings.migrate(init_conn, self.owner, self.clock() - TTL)
+                        init_conn.commit()
                         self._ready = True
                     finally:
                         init_conn.close()
@@ -440,7 +448,7 @@ class RelayCache:
         now = self.clock()
         conn.execute(
             """UPDATE relay_feedback SET item_id=NULL, sample_summary='', note='', tags='[]'
-               WHERE item_id IS NOT NULL AND item_id IN (SELECT id FROM items WHERE at<=? AND archived=0)""",
+               WHERE item_id IS NOT NULL AND item_id IN (SELECT id FROM items WHERE at<=?)""",
             (now - TTL,),
         )
         # Keep archived reaction stickers past 72h TTL exclusively for model testing (bounded by MAX_BYTES).
@@ -558,12 +566,23 @@ class RelayCache:
         # Keep SQL clean with correlated subqueries for latest intake, outbound, manual feedback & job.
         intake_id_sql = (
             "(SELECT a.id FROM relay_assessments a WHERE a.item_id=i.id AND a.owner=? "
-            "AND a.stage IN ('intake','legacy') ORDER BY (a.stage='intake') DESC, a.created_at DESC, a.rowid DESC LIMIT 1)"
+            "AND a.stage IN ('intake','legacy') ORDER BY (a.status IN ('completed','legacy') AND a.score IS NOT NULL) DESC, "
+            "(a.stage='intake') DESC, a.created_at DESC, a.rowid DESC LIMIT 1)"
         )
         outbound_id_sql = (
             "(SELECT a.id FROM relay_assessments a WHERE a.item_id=i.id AND a.owner=? "
-            "AND a.stage='outbound' ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1)"
+            "AND a.stage='outbound' ORDER BY (a.status='completed' AND a.score IS NOT NULL) DESC, "
+            "a.created_at DESC, a.rowid DESC LIMIT 1)"
         )
+        def last_error(rating, stage):
+            return (
+                "(SELECT CASE WHEN la.status IN ('failed','unavailable','invalid_output') "
+                "THEN coalesce(nullif(la.error,''),la.status) ELSE '' END FROM relay_assessments la "
+                f"WHERE la.owner={rating}.owner AND la.item_id=i.id AND la.stage='{stage}' "
+                "ORDER BY la.created_at DESC,la.rowid DESC LIMIT 1)"
+            )
+        intake_error = last_error("ia", "intake")
+        outbound_error = last_error("oa", "outbound")
         manual_score_sql = (
             "(SELECT f.manual_score FROM relay_feedback f WHERE f.item_id=i.id AND f.owner=? "
             "AND f.active=1 AND f.manual_score IS NOT NULL ORDER BY f.updated_at DESC, f.rowid DESC LIMIT 1)"
@@ -638,7 +657,7 @@ class RelayCache:
             where += " AND i.excluded=1"
         if failed_only:
             where += (
-                " AND (ia.status IN ('failed','unavailable','invalid_output') "
+                f" AND ({intake_error}!='' OR {outbound_error}!='' OR ia.status IN ('failed','unavailable','invalid_output') "
                 "OR oa.status IN ('failed','unavailable','invalid_output') "
                 "OR lj.status IN ('model_unavailable','waiting_vision','delivery_failed','delivery_uncertain','missing_context') "
                 "OR json_extract(r.body,'$.status')='unavailable')"
@@ -654,7 +673,7 @@ class RelayCache:
                 args.extend(sent_ids)
 
         score = "json_extract(r.body,'$.score')"
-        v2_score = "coalesce(json_extract(r.body,'$.score'), ia.score)"
+        v2_score = intake_score_expr
         div_expr = "CASE WHEN ia.score IS NOT NULL AND oa.score IS NOT NULL THEN abs(ia.score-oa.score) ELSE NULL END"
         order_map = {
             "recent": "",
@@ -676,6 +695,9 @@ class RelayCache:
             ).fetchone()
             rows = conn.execute(
                 "SELECT i.payload,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related,r.body AS review,"
+                f"{intake_error} AS ia_last_error, {outbound_error} AS oa_last_error,"
+                "ia.cached_from AS ia_cache,ia.origin AS ia_origin,ia.preference_used AS ia_pref,"
+                "oa.cached_from AS oa_cache,oa.origin AS oa_origin,oa.preference_used AS oa_pref,"
                 "ia.id AS ia_id,ia.stage AS ia_stage,ia.model AS ia_model,ia.model_version AS ia_mv,"
                 "ia.prompt_version AS ia_pv,ia.category AS ia_cat,ia.primary_category AS ia_pcat,"
                 "ia.description AS ia_desc,ia.humor_score AS ia_humor,ia.art_score AS ia_art,"
@@ -724,6 +746,10 @@ class RelayCache:
                 if row["ia_id"]:
                     item["intake"] = {
                         "id": row["ia_id"],
+                        "last_error": row["ia_last_error"] or "",
+                        "cached_from": row["ia_cache"],
+                        "origin": row["ia_origin"],
+                        "preference_used": bool(row["ia_pref"]),
                         "stage": row["ia_stage"],
                         "model": row["ia_model"],
                         "model_version": row["ia_mv"],
@@ -749,6 +775,10 @@ class RelayCache:
                 if row["oa_id"]:
                     item["outbound"] = {
                         "id": row["oa_id"],
+                        "last_error": row["oa_last_error"] or "",
+                        "cached_from": row["oa_cache"],
+                        "origin": row["oa_origin"],
+                        "preference_used": bool(row["oa_pref"]),
                         "stage": "outbound",
                         "model": row["oa_model"],
                         "model_version": row["oa_mv"],
@@ -786,7 +816,7 @@ class RelayCache:
 
     # ----- Relay V2 persistence methods -----
 
-    def save_assessment(self, item_id, gid, assessment, *, allowed=None, cache_key="", rule_id="", config_version=1, context_fp="", views=0, input_tokens=None, output_tokens=None, ms=None, allow_excluded=False):
+    def save_assessment(self, item_id, gid, assessment, *, allowed=None, cache_key="", rule_id="", config_version=1, context_fp="", views=0, input_tokens=None, output_tokens=None, ms=None, allow_excluded=False, origin=None, preference_used=False):
         """Persist a single V2 intake/outbound/compare/failure assessment."""
         if not self.owner:
             return None
@@ -801,20 +831,22 @@ class RelayCache:
             if allowed and not allowed():
                 return None
             row = conn.execute(
-                "SELECT id,gid,excluded,at FROM items WHERE id=? AND gid=? AND at>?",
+                "SELECT id,gid,excluded,at,payload FROM items WHERE id=? AND gid=? AND at>?",
                 (item_id, str(gid), self.clock() - TTL),
             ).fetchone()
             if not row:
                 return None
             if row["excluded"] and status == "completed" and not allow_excluded:
                 return None
+            if origin is None:
+                origin = relay_ratings.origin({"rule_id": rule_id}, json.loads(row["payload"]))
             conn.execute(
                 """INSERT INTO relay_assessments(
                     id,item_id,owner,gid,stage,rule_id,model,model_version,prompt_version,cache_key,
                     category,primary_category,description,humor_score,art_score,quality_score,score,
                     recommend,context_required,context_reason,context_fp,tags,reason,confidence,
-                    status,error,views,input_tokens,output_tokens,ms,config_version,legacy,created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
+                    status,error,views,input_tokens,output_tokens,ms,config_version,legacy,created_at,origin,preference_used
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)""",
                 (
                     aid, item_id, self.owner, str(gid), stage, str(rule_id or ""),
                     str(assessment.get("model") or ""), str(assessment.get("model_version") or ""),
@@ -829,13 +861,23 @@ class RelayCache:
                     assessment.get("confidence"), status,
                     str(assessment.get("error") or "")[:200],
                     int(views or 0), input_tokens, output_tokens, ms,
-                    int(config_version or 1), now,
+                    int(config_version or 1), now, origin, int(bool(preference_used)),
                 ),
             )
+            if status == "completed":
+                relay_ratings.hydrate_feedback(conn, self.owner, item_id)
             if allowed and not allowed():
                 conn.rollback()
                 return None
             return aid
+
+    def reuse_assessment(self, job, cache_key, config_version):
+        if not self.owner or not cache_key:
+            return None
+        with self._db(write=True) as conn:
+            now = self.clock()
+            row = relay_ratings.reuse(conn, job, cache_key, self.owner, now, now - TTL, config_version)
+            return self._assessment_dict(row) if row else None
 
     def lookup_assessment_cache(self, cache_key, *, gid=None):
         """Return a completed cached assessment matching cache_key within this owner & gid scope."""
@@ -843,7 +885,7 @@ class RelayCache:
             return None
         sql = (
             "SELECT a.* FROM relay_assessments a JOIN items i ON i.id=a.item_id "
-            "WHERE a.owner=? AND a.cache_key=? AND a.status='completed' AND i.at>?"
+            "WHERE a.owner=? AND a.cache_key=? AND a.status='completed' AND a.score IS NOT NULL AND a.cached_from='' AND i.excluded=0 AND i.at>?"
         )
         args = [self.owner, cache_key, self.clock() - TTL]
         if gid is not None:
@@ -854,11 +896,16 @@ class RelayCache:
             row = conn.execute(sql, args).fetchone()
             return self._assessment_dict(row) if row else None
 
-    def latest_assessment(self, item_id, stage="intake", *, rule_id=None):
+    def latest_assessment(self, item_id, stage="intake", *, rule_id=None, valid_only=False):
         if not self.owner:
             return None
         sql = "SELECT * FROM relay_assessments WHERE owner=? AND item_id=? AND stage=?"
         args = [self.owner, item_id, stage]
+        if valid_only:
+            sql += " AND status='completed' AND score IS NOT NULL"
+        else:
+            # Automated decisions must not see reconstructed library-only scores.
+            sql += " AND origin!='repair'"
         if rule_id is not None:
             sql += " AND rule_id=?"
             args.append(str(rule_id))
@@ -879,6 +926,9 @@ class RelayCache:
             "model_version": row["model_version"],
             "prompt_version": row["prompt_version"],
             "cache_key": row["cache_key"],
+            "cached_from": row["cached_from"],
+            "origin": row["origin"],
+            "preference_used": bool(row["preference_used"]),
             "category": row["category"],
             "primary_category": row["primary_category"],
             "description": row["description"],
@@ -1648,11 +1698,11 @@ class RelayCache:
                 (since, now - TTL),
             ).fetchone()[0]
             intake_n = conn.execute(
-                "SELECT count(*) FROM relay_assessments WHERE owner=? AND stage='intake' AND status='completed' AND created_at>=?",
+                "SELECT count(DISTINCT item_id) FROM relay_assessments WHERE owner=? AND stage='intake' AND origin='live' AND status='completed' AND created_at>=?",
                 (self.owner, since),
             ).fetchone()[0]
             outbound_n = conn.execute(
-                "SELECT count(*) FROM relay_assessments WHERE owner=? AND stage='outbound' AND status='completed' AND created_at>=?",
+                "SELECT count(DISTINCT item_id) FROM relay_assessments WHERE owner=? AND stage='outbound' AND origin='live' AND status='completed' AND created_at>=?",
                 (self.owner, since),
             ).fetchone()[0]
             lat_rows = [
@@ -1874,21 +1924,29 @@ class RelayCache:
                 {"reason": r[0], "count": r[1]}
                 for r in conn.execute(
                     "SELECT skip_reason, count(*) FROM relay_evaluation_jobs "
-                    "WHERE owner=? AND created_at>=? AND skip_reason!='' "
+                    "WHERE owner=? AND created_at>=? AND skip_reason!='' AND status NOT IN ('in_outbox','sending','sent') "
                     "GROUP BY skip_reason ORDER BY count(*) DESC LIMIT 12",
                     (self.owner, since),
                 ).fetchall()
             ]
             intake_completed = conn.execute(
-                "SELECT count(*) FROM relay_assessments WHERE owner=? AND stage='intake' AND status='completed' AND created_at>=?",
+                "SELECT count(DISTINCT item_id) FROM relay_assessments WHERE owner=? AND stage='intake' "
+                "AND status='completed' AND origin='live' AND created_at>=?",
                 (self.owner, since),
             ).fetchone()[0]
             outbound_completed = conn.execute(
-                "SELECT count(*) FROM relay_assessments WHERE owner=? AND stage='outbound' AND status='completed' AND created_at>=?",
+                "SELECT count(DISTINCT item_id) FROM relay_assessments WHERE owner=? AND stage='outbound' "
+                "AND status='completed' AND origin='live' AND created_at>=?",
                 (self.owner, since),
             ).fetchone()[0]
             passed_intake = conn.execute(
-                "SELECT count(DISTINCT item_id) FROM relay_candidates WHERE owner=? AND enqueued_at>=?",
+                """SELECT count(DISTINCT a.item_id) FROM relay_assessments a
+                   WHERE a.owner=? AND a.stage='intake' AND a.origin='live' AND a.status='completed'
+                     AND a.created_at>=? AND EXISTS (
+                         SELECT 1 FROM relay_evaluation_jobs j
+                          WHERE j.owner=a.owner AND j.item_id=a.item_id AND j.stage='outbound'
+                            AND j.rule_id NOT LIKE 'manual:%' AND j.created_at>=a.created_at
+                     )""",
                 (self.owner, since),
             ).fetchone()[0]
             pending_outbound = conn.execute(
@@ -1896,7 +1954,13 @@ class RelayCache:
                 (self.owner,),
             ).fetchone()[0]
             pass_rate = round(100.0 * passed_intake / intake_completed, 1) if intake_completed else 0.0
+            origins = [dict(row) for row in conn.execute(
+                """SELECT origin,stage,count(DISTINCT item_id) AS items,
+                          count(DISTINCT CASE WHEN cached_from!='' THEN item_id END) AS cached
+                     FROM relay_assessments WHERE owner=? AND status='completed' AND created_at>=?
+                    GROUP BY origin,stage ORDER BY origin,stage""", (self.owner, since))]
             return {
+                "origins": origins,
                 "intake_completed": intake_completed,
                 "intake_passed": passed_intake,
                 "intake_pass_rate": pass_rate,
@@ -1912,7 +1976,16 @@ class RelayCache:
         """Aggregate Qwen vs GPT agreement, score gap distribution & owner alignment."""
         with self._db() as conn:
             pairs = conn.execute(
-                """SELECT ia.item_id, ia.gid, ia.score AS qwen_score, oa.score AS gpt_score,
+                """WITH ranked AS (
+                     SELECT a.*,row_number() OVER (
+                       PARTITION BY a.item_id,a.model ORDER BY a.created_at DESC,a.rowid DESC
+                     ) AS position
+                     FROM relay_assessments a
+                     WHERE a.owner=? AND a.status='completed' AND a.score IS NOT NULL AND a.origin!='repair'
+                       AND ((a.stage IN ('intake','compare') AND a.model='qwen')
+                         OR (a.stage IN ('outbound','compare') AND a.model='gpt'))
+                   )
+                   SELECT ia.item_id, ia.gid, ia.score AS qwen_score, oa.score AS gpt_score,
                           ia.category AS qwen_cat, oa.category AS gpt_cat,
                           ia.reason AS qwen_reason, oa.reason AS gpt_reason,
                           (SELECT f.manual_score FROM relay_feedback f
@@ -1921,13 +1994,8 @@ class RelayCache:
                           (SELECT f.signal FROM relay_feedback f
                             WHERE f.owner=ia.owner AND f.item_id=ia.item_id AND f.active=1 AND f.signal IN ('like','dislike','top_tier','not_funny')
                             ORDER BY f.updated_at DESC LIMIT 1) AS signal
-                   FROM relay_assessments ia
-                   JOIN relay_assessments oa
-                     ON oa.owner=ia.owner AND oa.item_id=ia.item_id
-                    AND oa.stage='outbound' AND oa.model='gpt' AND oa.status='completed'
-                   WHERE ia.owner=? AND ia.stage IN ('intake','compare') AND ia.model='qwen'
-                     AND ia.status='completed' AND ia.score IS NOT NULL AND oa.score IS NOT NULL
-                   GROUP BY ia.item_id
+                   FROM ranked ia JOIN ranked oa ON oa.item_id=ia.item_id AND oa.gid=ia.gid
+                   WHERE ia.model='qwen' AND oa.model='gpt' AND ia.position=1 AND oa.position=1
                    ORDER BY oa.created_at DESC LIMIT 500""",
                 (self.owner,),
             ).fetchall()

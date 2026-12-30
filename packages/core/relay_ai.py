@@ -503,6 +503,12 @@ class RelayAI:
             return aux.local.url, aux.local.model, master.get("revision")
         return None
 
+    def evaluation_identity(self, model):
+        if model == "qwen":
+            # The cache key is hashed. No endpoint is returned to the operator.
+            return repr(self._qwen())
+        return str(getattr(self.app.chat.gpt_llm, "model", "") or "configured-model")
+
     @property
     def vision_ready(self):
         return self._vision is not None and self._vision == self._qwen()

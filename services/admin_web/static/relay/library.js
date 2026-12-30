@@ -2,7 +2,7 @@ import {
   actions, allCats, api, autoReview, available, badge, box, button, card, check, confirmAction,
   dangerous, empty, field, groupLabel, groupName, head, intakeModels, kinds, lanes, live,
   modal, models, more, node, note, outboundModels, primary, queueLabels, reviewPolicy,
-  reviewScope, select, signalLabels, staging, stamp, supported, U
+  reviewScope, select, signalLabels, staging, stamp, status, supported, U
 } from './shared.js';
 import {
   canSend, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
@@ -171,6 +171,20 @@ async function library(data) {
       }
       if (oa) scores.append(scoreBar('复评',oa.score,oa.reason||oa.error,models[oa.model]||oa.model));
       scores.append(scoreBar('人工',item.manual_score ?? null,item.feedback?.map(f=>signalLabels[f.signal]||f.signal).join('、')||''));
+      for (const [label,a] of [['初评',ia],['复评',oa]]) {
+        if (!a) continue;
+        const tags = [];
+        if (a.origin==='repair') tags.push('历史补分，仅供审阅');
+        else if (a.cached_from) tags.push('缓存复用');
+        else if (a.origin==='manual') tags.push('人工发起');
+        if (a.preference_used) tags.push('已参考偏好');
+        if (tags.length) scores.append(note(label+' · '+tags.join(' · ')));
+        if (a.last_error && Number.isInteger(a.score)) scores.append(note(label+'最近一次失败，保留上次有效分 · '+a.last_error));
+      }
+      if (item.queue?.skip_reason && item.queue.status!=='sent') scores.append(note(item.queue.skip_reason));
+      for (const dst of item.deliveries||[]) {
+        scores.append(box('relay-row',note(groupName(data,dst.target)),status(dst.status)));
+      }
       const quick = actions(
         button('喜欢',() => data.act('feedback',{item_id:item.id,signal:'like'})),
         button('不喜欢',() => data.act('feedback',{item_id:item.id,signal:'dislike'})),

@@ -178,7 +178,7 @@ class RelayStore:
             with closing(self.db.connect()) as c:
                 rows_sent = c.execute(
                     "SELECT d.ids FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id "
-                    "WHERE d.scope=? AND o.status='sent'",
+                    "WHERE d.scope=? AND o.status='sent' AND coalesce(d.receipt,'')!=''",
                     (self.key,),
                 ).fetchall()
                 sent_ids = [iid for r in rows_sent for iid in json.loads(r[0] or "[]")]
@@ -209,6 +209,23 @@ class RelayStore:
         )
         if not total:
             return {"items": [], "total": 0}
+        if rows:
+            by_id = {row["id"]: row for row in rows}
+            seen = set()
+            marks = ",".join("?" for _ in rows)
+            with closing(self.db.connect()) as c:
+                for iid, target, status, receipt in c.execute(
+                    f"""SELECT i.value,d.target,o.status,d.receipt FROM relay_deliveries d
+                        JOIN outbox o ON o.dedupe_key='relay:'||d.id, json_each(d.ids) i
+                        WHERE d.scope=? AND i.value IN ({marks})
+                        ORDER BY d.at DESC,o.id DESC""", (self.key, *by_id),
+                ):
+                    if (iid,target) in seen:
+                        continue
+                    seen.add((iid,target))
+                    if status == "sent" and not receipt:
+                        status = "uncertain"
+                    by_id[iid].setdefault("deliveries", []).append(dict(target=target, status=status))
         return dict(items=rows, total=total, reviewed=reviewed)
 
     def _catchup_candidates(self, c, cfg, rule, target: str, *, now: float):
@@ -589,7 +606,7 @@ class RelayStore:
             ).fetchone()
             sent = c.execute(
                 "SELECT count(*) FROM relay_deliveries WHERE scope=? AND attempted>=? "
-                "AND receipt IS NOT NULL",
+                "AND coalesce(receipt,'')!=''",
                 (self.key, today),
             ).fetchone()[0]
             filtered = prefiltered_count(c, self.key, today)
@@ -597,7 +614,9 @@ class RelayStore:
             deliveries = [
                 dict(r)
                 for r in c.execute(
-                    "SELECT d.id,d.gid,d.target,d.at,json_array_length(d.ids) AS count,o.status,o.last_error AS error "
+                    "SELECT d.id,d.gid,d.target,d.at,json_array_length(d.ids) AS count,"
+                    "CASE WHEN o.status='sent' AND coalesce(d.receipt,'')='' THEN 'uncertain' ELSE o.status END AS status,"
+                    "CASE WHEN o.status='sent' THEN '' ELSE o.last_error END AS error "
                     "FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id "
                     "WHERE d.scope=? ORDER BY d.at DESC LIMIT 100",
                     (self.key,),
@@ -945,8 +964,8 @@ class RelayStore:
                 manual_score = data.get("manual_score")
                 if manual_score is not None:
                     require(type(manual_score) is int and 0 <= manual_score <= 100, "人工评分应为 0 至 100 整数。")
-                intake = self.cache.latest_assessment(item_id, "intake")
-                outbound = self.cache.latest_assessment(item_id, "outbound")
+                intake = self.cache.latest_assessment(item_id, "intake", valid_only=True)
+                outbound = self.cache.latest_assessment(item_id, "outbound", valid_only=True)
                 fb = self.prefs.record(
                     item_id=item_id,
                     gid=item["gid"],

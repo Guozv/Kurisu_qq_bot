@@ -26,6 +26,16 @@ class QuotaDecision:
     hourly_limit: int = 6
 
 
+def _usage(conn, owner, day, model, origin, *, requests=0, failures=0, hits=0, inputs=0, outputs=0):
+    conn.execute(
+        """INSERT INTO relay_usage_origins VALUES (?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(owner,day,model,origin) DO UPDATE SET
+             requests=requests+excluded.requests, failures=failures+excluded.failures, hits=hits+excluded.hits,
+             input_tokens=input_tokens+excluded.input_tokens, output_tokens=output_tokens+excluded.output_tokens""",
+        (owner, day, model, origin, requests, int(failures), hits, inputs or 0, outputs or 0),
+    )
+
+
 class RelayQuota:
     """Atomic per-owner quota ledger & concurrency gate for Relay V2."""
 
@@ -54,6 +64,7 @@ class RelayQuota:
         gid: str = "",
         v2: dict,
         preview_images: int = 0,
+        origin: str = "live",
     ) -> QuotaDecision:
         """Atomically reserve one model request slot before calling the provider."""
         now = self.clock()
@@ -112,6 +123,7 @@ class RelayQuota:
                     updated_at=excluded.updated_at""",
                 (owner, day, hour, stage, model, str(gid or ""), int(preview_images or 0), now),
             )
+            _usage(conn, owner, day, model, origin, requests=1)
             return QuotaDecision(
                 allowed=True,
                 daily_used=daily_used + 1,
@@ -132,6 +144,8 @@ class RelayQuota:
         failed: bool = False,
         error: str = "",
         reserved_at: float | None = None,
+        origin: str = "live",
+        preview_images: int = 0,
     ) -> None:
         now = reserved_at if reserved_at is not None else self.clock()
         day, hour = bj_day_and_hour(now)
@@ -141,9 +155,10 @@ class RelayQuota:
                 """INSERT INTO relay_model_usage(
                     owner,day,hour_bucket,stage,model,gid,requests,failures,cache_hits,
                     input_tokens,output_tokens,preview_images,total_ms,last_error,updated_at
-                ) VALUES (?,?,?,?,?,?,0,?,0,?,?,0,?,?,?)
+                ) VALUES (?,?,?,?,?,?,0,?,0,?,?,?,?,?,?)
                 ON CONFLICT(owner,day,hour_bucket,stage,model,gid) DO UPDATE SET
                     failures=failures+excluded.failures,
+                    preview_images=preview_images+excluded.preview_images,
                     input_tokens=input_tokens+excluded.input_tokens,
                     output_tokens=output_tokens+excluded.output_tokens,
                     total_ms=total_ms+excluded.total_ms,
@@ -159,13 +174,16 @@ class RelayQuota:
                     int(bool(failed)),
                     int(input_tokens or 0),
                     int(output_tokens or 0),
+                    int(preview_images or 0),
                     float(ms or 0.0),
                     str(error or "")[:120],
                     self.clock(),
                 ),
             )
 
-    def record_cache_hit(self, *, model: str, stage: str, gid: str = "") -> None:
+            _usage(conn, owner, day, model, origin, failures=failed, inputs=input_tokens, outputs=output_tokens)
+
+    def record_cache_hit(self, *, model: str, stage: str, gid: str = "", origin: str = "live") -> None:
         now = self.clock()
         day, hour = bj_day_and_hour(now)
         owner = self.cache.owner
@@ -180,6 +198,8 @@ class RelayQuota:
                     updated_at=excluded.updated_at""",
                 (owner, day, hour, stage, model, str(gid or ""), now),
             )
+
+            _usage(conn, owner, day, model, origin, hits=1)
 
     def summary(self, v2: dict) -> dict:
         """Return today's Beijing-day usage telemetry (Part E 7.2)."""
@@ -201,6 +221,10 @@ class RelayQuota:
                    FROM relay_model_usage WHERE owner=? AND day=? GROUP BY model""",
                 (owner, day),
             ).fetchall()
+            by_origin = [dict(r) for r in conn.execute(
+                "SELECT model,origin,requests,failures,hits,input_tokens,output_tokens FROM relay_usage_origins "
+                "WHERE owner=? AND day=? ORDER BY model,origin", (owner, day)
+            )]
             by_model = {}
             for r in rows:
                 reqs = r["requests"]
@@ -268,6 +292,7 @@ class RelayQuota:
             },
             "qwen": qwen,
             "pending_outbound": pending_outbound,
+            "by_origin": by_origin,
             "total_cache_hits": sum(m["cache_hits"] for m in by_model.values()),
             "total_requests": sum(m["requests"] for m in by_model.values()),
             "total_failures": sum(m["failures"] for m in by_model.values()),

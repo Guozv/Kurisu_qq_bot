@@ -1,5 +1,5 @@
 import {
-  actions, badge, box, button, card, check, confirmAction, field, groupLabel, head, intakeModels,
+  actions, badge, box, button, card, check, confirmAction, field, groupLabel, head, intakeModels, models,
   node, note, outboundModels, primary, select, signalLabels, stamp
 } from './shared.js';
 
@@ -94,6 +94,15 @@ function modelsPanel(data) {
     ['等待复评积压',quota.pending_outbound||0]
   ]) rows.append(box('relay-funnel-cell',node('span',label,'relay-note'),node('strong',String(val))));
   usageCard.append(rows);
+  const origins = {live:'实时', history:'历史', manual:'人工重评', mixed:'混合批次'};
+  if (quota.by_origin?.length) {
+    usageCard.append(node('strong','今日模型调用来源'));
+    for (const r of quota.by_origin) {
+      usageCard.append(note([(models[r.model]||r.model), origins[r.origin]||r.origin, r.requests+' 次请求',
+        r.failures+' 次失败', r.hits+' 条缓存命中', (r.input_tokens||0)+' / '+(r.output_tokens||0)+' tokens'].join(' · ')));
+    }
+    usageCard.append(note('来源明细从升级后开始统计。缓存复用不计入模型请求。'));
+  }
   if (gptQ.recover_at) usageCard.append(note('达到额度上限，预计恢复时间（北京时间）：'+stamp(gptQ.recover_at)));
   usageCard.append(note('账号真实剩余额度不可由本地获取，不展示虚构百分比。'));
   panel.classList.add('relay-stack');
@@ -116,6 +125,7 @@ function preferencesPanel(data) {
     ['出库平均误差',prefs.outbound_mae==null?'—':prefs.outbound_mae]
   ]) grid.append(box('relay-funnel-cell',node('span',label,'relay-note'),node('strong',String(val))));
   panel.append(grid);
+  if (prefs.total) panel.append(note('最近 '+prefs.total+' 条反馈中，'+(prefs.with_category||0)+' 条有分类，'+(prefs.with_intake_score||0)+' 条已关联初评分数。'));
   if (prefs.by_category?.length) {
     const catCard = card('分类偏好比例');
     for (const c of prefs.by_category) {

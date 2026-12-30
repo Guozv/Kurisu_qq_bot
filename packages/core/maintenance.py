@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from packages.core import vision_diagnostics
+from packages.core import memory_candidates, vision_diagnostics
 from packages.core.config import Settings
 from packages.core.worker import serve
 
@@ -29,7 +29,8 @@ def backup(db, directory, day):
                     "DELETE FROM state WHERE namespace IN ('private_file_focus','private_action_previews')"
                 ).rowcount
             for table in ("mail_reads", "owner_artifacts", "workflow_inputs", "patrol_requests", "patrol_pending_events",
-                          "vision_diagnostics", "group_summary_pending", "group_compaction_stages"):
+                          "vision_diagnostics", "group_summary_pending", "group_compaction_stages",
+                          "group_memory_candidates", "group_memory_processing", "group_context_buffer"):
                 if table in tables:
                     removed += target.execute(f"DELETE FROM {table}").rowcount
             if "private_documents" in tables:
@@ -54,6 +55,8 @@ def task(settings, db):
         day = local.date().isoformat()
         with db.transaction() as c:
             vision_diagnostics.purge(c, local.timestamp())
+            if c.execute("SELECT 1 FROM sqlite_master WHERE name='group_context_buffer'").fetchone():
+                memory_candidates.expire(c, settings.bot_qq, local.timestamp())
             # Also enforce the queue lifetime when the QQ summary worker is disabled.
             c.execute("DELETE FROM group_summary_pending WHERE queued_at<=?", (local.timestamp()-86400,))
             c.execute(

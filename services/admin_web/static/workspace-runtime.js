@@ -22,6 +22,7 @@ window.KurisuRuntime = (() => {
     invalid_ltm_entry:'长期记忆格式错误', suspect_ltm_entry:'可疑记忆内容', empty_ltm_fields:'长期记忆字段为空',
     suspect_compaction_summary:'可疑摘要', contradictory_ignorable_payload:'忽略标记冲突',
     missing_human_evidence:'缺少群友发言证据', invalid_evidence_index:'证据编号越界或类型错误',
+    ambiguous_quote:'摘录无法唯一定位', unmatched_quote:'原文与摘录不符',
     nonhuman_evidence:'引用机器人或空白发言',
     empty_compaction_summary:'摘要为空',
   };
@@ -66,7 +67,63 @@ window.KurisuRuntime = (() => {
     }
   }
 
-  function report(result) {
+  function memoryPanel(result, retry, save) {
+    const data = result.memory, main = result.stats.memory_call, local = result.stats.qwen_memory;
+    const current = U.card('群记忆诊断','短期摘要和长期候选分别处理。单条候选失败不会撤销已保存的摘要。');
+    const active = result.settings.values.memory_processing;
+    if (result.group_id === '0' || result.scope === 'group') {
+      const label = result.group_id === '0' ? '默认处理群记忆' : '处理本群记忆';
+      const setting = U.toggle(label,active,value=>save({memory_processing:value}),
+        '暂停后继续收集消息，已保存的记忆仍可用。到期照常清理，恢复不会延长保留时间。');
+      if (result.settings.overrides.includes('memory_processing')) {
+        setting.append(U.button(result.group_id==='0'?'恢复默认':'跟随全局',()=>save({memory_processing:null})));
+      }
+      current.append(setting);
+    }
+    current.append(metrics([
+      ['待修复候选',data.pending],['两小时内到期',data.urgent],
+      ['最长等待',data.oldest_seconds==null?'—':Math.floor(data.oldest_seconds/60)+' 分钟'],
+      ['窗口外等待 P95（估算）',result.stats.memory_wait.latency.p95==null?'—':
+        Math.round(result.stats.memory_wait.latency.p95/1000)+' 秒'],
+    ]));
+    if (data.pending && result.scope !== 'group') {
+      current.append(U.node('p','切到单个群的运行分析可查看和提前重试。','muted'));
+    }
+    if (data.jobs.length) {
+      const box = U.node('details');
+      box.append(U.node('summary','待修复明细 · 优先显示最早过期的 '+data.jobs.length+' 条'),
+        U.node('p','只显示原因和处理时间。手动与自动共用 '+data.max_attempts+' 次机会。','muted'));
+      for (const job of data.jobs) {
+        const row = U.row(reasons[job.reason]||'证据待核对',
+          '已尝试 '+job.attempts+' 次 · '+U.stamp(job.expires)+' 到期');
+        const ready = job.due <= result.end;
+        if (!job.ticket) row.main.append(U.node('small','最后一次重试已领取','muted'));
+        else if (ready) row.main.append(U.node('small','已排队','muted'));
+        else {
+          row.main.append(U.node('small','下次计划 '+U.stamp(job.due),'muted'));
+          row.actions.append(U.button('提前重试',()=>retry(job.ticket),{disabled:!active}));
+        }
+        box.append(row.element);
+      }
+      current.append(box);
+    }
+    current.append(U.node('h3','近 '+result.days+' 个北京时间自然日'),metrics([
+      ['短期批次成功率',percent(data.short_rate)],['长期首次入库 / 候选',data.accepted+' / '+data.proposed],
+      ['首次入库率',percent(data.first_rate)],['本地纠正引用',data.realigned],
+      ['模型重试次数',data.repair_attempts],['已恢复候选',data.recovered],
+      ['已结束候选的恢复率',percent(data.recovery_rate)],['耗尽 / 到期',data.exhausted+' / '+data.expired],
+      ['缺少有效主题',data.unrepairable],['跳过纯占位消息',data.placeholder_messages],
+    ]));
+    const issues = Object.entries(data.reasons).map(([reason,n])=>(reasons[reason]||'其他')+' '+n);
+    if (issues.length) current.append(U.node('p','候选校验失败次数 · '+issues.join(' / '),'muted'));
+    current.append(U.node('h3','近 '+result.days*24+' 小时模型用量'),metrics([
+      ['原模型调用',main.events],['输入 / 输出 Token',usage(main)],
+      ['Qwen 尝试',local.attempts],['Qwen 输入 / 输出 Token',usage(local)],
+    ]),U.node('p','用量仅统计接口上报的样本。窗口外等待按已处理批次中最早滑出窗口的消息估算。','muted'));
+    return current;
+  }
+
+  function report(result, retry, save) {
     const {stats,delivery,backlog,auto,index,feedback} = result;
     const output = U.node('section');
     const current = U.card('当前积压','每群最近 '+backlog.window+' 条保留在近期窗口。待压缩仅统计窗口外消息。重试另含低频群提取任务。');
@@ -126,7 +183,9 @@ window.KurisuRuntime = (() => {
       ['不应接话',feedback.restrained],['图片误选',feedback.not_sticker],
       ['旧显卡信息',feedback.gpu],['称呼纠正',feedback.no_name],
     ]));
-    output.append(current,chat,routed,activity,memory,opinions);
+    output.append(current);
+    if (result.memory) output.append(memoryPanel(result, retry, save));
+    output.append(chat,routed,activity,memory,opinions);
     return output;
   }
 
@@ -263,7 +322,8 @@ window.KurisuRuntime = (() => {
     async function save(changes) {
       const response = await U.api(path,{changes});
       if (!U.live(token)) return;
-      showSettings(response);
+      if ('memory_processing' in changes) await load();
+      else showSettings(response);
       U.notice(gid?'本群设置已更新。':'全局默认设置已更新。');
     }
     async function load() {
@@ -275,7 +335,12 @@ window.KurisuRuntime = (() => {
       if (gid) range.append(U.segments('统计范围',[['group','本群'],['all','全部授权群']],scope,
         next=>{scope=next;return load();}));
       message.textContent = '最近 '+days+' 天 · '+result.groups+' 个群 · 北京时间 '+U.stamp(result.start)+' 至 '+U.stamp(result.end)+'。首包时间和用量仅统计服务实际上报的样本。';
-      analysis.replaceChildren(report(result));
+      analysis.replaceChildren(report(result,async ticket=>{
+        await U.api(path+'/memory-retry',{ticket});
+        if (!U.live(token)) return;
+        U.notice('已提前排队，等待后台处理。');
+        await load();
+      },save));
       showSettings(result.settings);
     }
     await load();

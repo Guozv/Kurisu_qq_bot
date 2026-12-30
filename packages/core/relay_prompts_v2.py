@@ -19,6 +19,7 @@ from .relay_v2 import (
     ALL_CATEGORIES,
     CATEGORY_TREE,
     PROMPT_VERSION,
+    REACTION_GUIDE,
     validate_intake_assessment,
     validate_outbound_assessment,
 )
@@ -27,7 +28,17 @@ _TAXONOMY_TEXT = json.dumps(
     {k: list(v) for k, v in CATEGORY_TREE.items()}, ensure_ascii=False, separators=(",", ":")
 )
 
+_ALBUM_GUIDE = (
+    REACTION_GUIDE
+    + "表情包分类只选反应表情、单纯情绪表达或反应动图，幽默分、审美分和复评分一律0到19，复评不推荐。"
+    "forward 只是打包方式。多张同造型、不同姿势或景别的图优先视为写真集，标题署名不算对话。"
+    "写真、Cosplay 归艺术创作，绘画归二次元插画。按造型、光影和构图评审美，缺少笑点不扣分。"
+)
+
+
 _INTAKE_PROMPT = (
+    _ALBUM_GUIDE
+    + "写真标记角色写真，以性感造型或姿态为卖点的写真或插画在 tags 加入涩图。审美分写入 art_score。"
     "你是中文群聊素材入库评分员。请逐件独立理解每条素材并输出完整评价。"
     "严禁四选一、严禁只评最高分、严禁因同批有更好素材而压低其他素材评分、严禁为凑数强行选优。"
     "每条素材必须返回独立的对象。按图号对应每项，panels 为长图切片，animation_frames 为动图顺序。"
@@ -45,6 +56,8 @@ _INTAKE_PROMPT = (
 )
 
 _OUTBOUND_PROMPT = (
+    _ALBUM_GUIDE
+    + "按规则指定的类别复评，写真不推荐给搞笑类。"
     "你是中文群聊素材独立出库复评员。请独立判断每件素材是否值得匿名转发给另一个群的朋友。"
     "严禁四选一、严禁因同批存在更好素材而降低其他素材评分、严禁为凑数推荐。"
     "不要虚构或补写上下文；如果附带 context 字段，它是已核验的同群匿名讨论，可结合理解。"

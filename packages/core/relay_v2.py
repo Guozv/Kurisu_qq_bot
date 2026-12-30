@@ -8,7 +8,15 @@ import math
 from datetime import datetime, timedelta, timezone
 
 BJ = timezone(timedelta(hours=8))
-PROMPT_VERSION = "relay-v2.0"
+PROMPT_VERSION = "relay-v2.1"
+REACTION_CAP = 19
+REACTION_CATEGORIES = frozenset({"反应表情", "单纯情绪表达", "反应动图"})
+REACTION_GUIDE = (
+    "先判断整件素材是否主要用作聊天表情包。人物或动物特写、Q版贴纸、熊猫头、表情加短句、"
+    "复读刷屏、循环动作GIF，以及打包成套的反应图，只要主要用于代替一句回应或表达情绪，都算表情包。"
+    "例如笑哭、点头、无语、收到、卖萌、嘲讽。不要因可爱、画工精致、配字夸张或多图而当作高分梗图或写真。"
+    "有独立情节、铺垫和笑点的漫画、聊天记录按完整内容判断，不因夹有表情而降分。"
+)
 
 # Fixed two-level taxonomy (Part B 4.3).
 CATEGORY_TREE: dict[str, tuple[str, ...]] = {
@@ -258,7 +266,8 @@ def normalize_v2_config(raw: dict | None) -> dict:
     ):
         if raw["retry_backoff"]:
             base["retry_backoff"] = list(raw["retry_backoff"][:6])
-    if isinstance(raw.get("prompt_version"), str) and 1 <= len(raw["prompt_version"]) <= 32:
+    if (isinstance(raw.get("prompt_version"), str) and 1 <= len(raw["prompt_version"]) <= 32
+            and raw["prompt_version"] != "relay-v2.0"):
         base["prompt_version"] = raw["prompt_version"]
     return base
 
@@ -399,6 +408,10 @@ def validate_intake_assessment(
     if not isinstance(tags, list) or len(tags) > 5:
         raise ValueError("tags must be a list of at most 5 strings")
     clean_tags = [_strict_str(t, 24, "tag") for t in tags]
+    if model != "manual" and category in REACTION_CATEGORIES:
+        humor_score = min(REACTION_CAP, humor_score)
+        art_score = min(REACTION_CAP, art_score)
+        context_required, context_reason = False, ""
     reason = _strict_str(raw.get("reason"), 100, "reason")
     confidence = _strict_confidence(raw.get("confidence"))
     return {
@@ -443,6 +456,8 @@ def validate_outbound_assessment(
         raise ValueError("recommend must be boolean")
     reason = _strict_str(raw.get("reason"), 100, "reason")
     confidence = _strict_confidence(raw.get("confidence"))
+    if model != "manual" and category in REACTION_CATEGORIES:
+        score, recommend = min(REACTION_CAP, score), False
     return {
         "stage": "outbound",
         "model": model,

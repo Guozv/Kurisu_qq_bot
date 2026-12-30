@@ -20,6 +20,7 @@ from packages.core.hybrid import LocalCall, Privacy, Revoked, UnsafePayload
 from packages.core.private_hybrid import clean
 from packages.core.relay_frames import sample_frames
 from packages.core.relay_topics import eligible, text_candidate
+from packages.core.relay_v2 import PROMPT_VERSION, REACTION_GUIDE
 
 _IMAGE_CATEGORIES = ("聊天截图", "帖子神评论", "搞笑新闻", "搞笑长图", "漫画", "整活拼图", "抽象梗图")
 _REASONS = ("完整故事", "反转", "铺垫与笑点", "神回复", "谐音双关", "视觉错位", "荒诞对比", "冷幽默")
@@ -67,6 +68,8 @@ _ART = (
     "插画类必须标为 category=插画、reason=插画。"
 )
 _COMMON = (
+    REACTION_GUIDE
+    + "表情包跳过，理由选纯反应。"
     "先判断是否合格再评分。类别互斥，有歧义、画面不清或无法确认安全时一律跳过。"
     "一律排除只表达情绪或态度的反应图（如人物配单句“你怎么又搬屎”）、单纯表情包、纯表情刷屏、"
     "普通照片、壁纸、真人私照、露骨内容、未成年或年龄不明人物的性化描绘、个人隐私、凭据、针对个人的羞辱和歧视攻击。"
@@ -671,7 +674,7 @@ class RelayAI:
         preferences="",
         reasoning_effort="medium",
         timeout=90,
-        prompt_version="relay-v2.0",
+        prompt_version=PROMPT_VERSION,
     ):
         """Stage-1 intake: returns full independent assessment dict for every item."""
         from .relay_prompts_v2 import build_intake_request
@@ -756,7 +759,7 @@ class RelayAI:
         preferences="",
         reasoning_effort="medium",
         timeout=90,
-        prompt_version="relay-v2.0",
+        prompt_version=PROMPT_VERSION,
         intake_hints=None,
     ):
         """Stage-2 outbound: independent evaluation without anchoring by default."""

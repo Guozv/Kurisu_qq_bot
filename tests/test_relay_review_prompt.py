@@ -135,3 +135,46 @@ async def test_real_review_method_uses_only_qwen_and_rechecks_after_request(env,
         await env.ai.review(rows, lambda: env.active, image_ocr=False)
     env.gpt.complete.assert_not_awaited()
     document_text._ocr.assert_not_called()
+
+
+def test_forward_album_review_is_not_constrained_to_dialogue(env):
+    from packages.core.relay_prompts_v2 import build_intake_request
+    from packages.core.relay_v2 import PROMPT_VERSION, normalize_v2_config
+
+    album = item(70, "", nodes=[
+        dict(speaker="f:alice", text="", images=["secret-image"]) for _ in range(3)
+    ])
+    rows = [album, item(71, "今天下雨")]
+    call, _, schema, keys, rejected = review_request(env, env.cache, rows, image_ocr=False)
+    assert not rejected
+    fields = schema["json_schema"]["schema"]["properties"]
+    assert "涩图" in fields["1"]["properties"]["tag"]["enum"]
+    assert "涩图" not in fields["2"]["properties"]["tag"]["enum"]
+    assert "角色写真" in fields["1"]["properties"]["tag"]["enum"]
+    assert "角色写真" not in fields["2"]["properties"]["tag"]["enum"]
+    rated = call.decode(json.dumps({"1": dict(score=82, tag="角色写真"), "2": dict(score=22, tag="平淡对话")}))
+    assert rated[keys["1"]]["category"] == "艺术创作"
+    assert rated[keys["2"]]["category"] == "合并转发"
+    _, messages, *_ = build_intake_request(env, env.cache, rows, model="qwen", image_ocr=False)
+    assert "角色写真" in messages[0]["content"] and "涩图" in messages[0]["content"]
+    assert normalize_v2_config({"prompt_version": "relay-v2.0"})["prompt_version"] == PROMPT_VERSION
+
+
+@pytest.mark.parametrize("tag", ["单纯反应", "仅表达态度", "循环表情"])
+def test_reaction_scores_capped_even_when_model_rates_them_high(tag):
+    from packages.core.relay_v2 import (
+        REACTION_CATEGORIES, validate_intake_assessment, validate_outbound_assessment,
+    )
+
+    result = _decode(json.dumps({"1": dict(score=95, tag=tag)}), {"1": "x"}, {"1": [tag]}, {"1": 1})
+    assert result["x"]["score"] == 19
+    for category in REACTION_CATEGORIES:
+        common = dict(category=category, reason="反应图", confidence=0.95)
+        intake = validate_intake_assessment(
+            dict(**common, description="表情", humor_score=96, art_score=90, quality_score=95,
+                 context_required=True, context_reason="缺少前文", tags=[]), model="qwen"
+        )
+        assert intake["score"] == intake["humor_score"] == intake["art_score"] == 19
+        assert not intake["context_required"]
+        out = validate_outbound_assessment(dict(**common, score=99, recommend=True), model="gpt")
+        assert out["score"] == 19 and not out["recommend"]

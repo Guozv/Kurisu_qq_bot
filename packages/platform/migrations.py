@@ -31,10 +31,25 @@ def _compaction(c):
         PRIMARY KEY(bot,gid,chunk)) WITHOUT ROWID""")
 
 
+def _group_summaries(c):
+    # A reset or replacement of the conversation invalidates all outstanding work.
+    c.execute("""CREATE TABLE IF NOT EXISTS group_summary_pending (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope TEXT NOT NULL REFERENCES conversations(scope) ON DELETE CASCADE,
+        bot INTEGER NOT NULL, gid INTEGER NOT NULL, sender INTEGER NOT NULL,
+        source_at REAL NOT NULL, queued_at REAL NOT NULL, retry_at REAL NOT NULL DEFAULT 0,
+        question TEXT NOT NULL, answer TEXT NOT NULL,
+        CHECK(scope = bot || ':group:' || gid AND sender > 0 AND bot > 0 AND gid > 0))""")
+    c.execute("""CREATE INDEX IF NOT EXISTS group_summary_member
+        ON group_summary_pending(bot,gid,sender,id)""")
+    c.execute("CREATE INDEX IF NOT EXISTS group_summary_scope ON group_summary_pending(scope,sender)")
+
+
 MIGRATIONS = (
     (1, "owner_operations", _owner_operations),
     (2, "usage_daily", _usage),
     (3, "group_compaction_stages", _compaction),
+    (4, "group_summaries", _group_summaries),
 )
 
 

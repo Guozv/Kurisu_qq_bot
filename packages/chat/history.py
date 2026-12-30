@@ -157,6 +157,9 @@ async def commit(self, draft):
             draft.images = ()
             user_message.pop("image_sources", None)
             user_message.pop("image_ids", None)
+    keep = HISTORY_MESSAGES if self._owner_agent(scope, user_id) else self.settings.chat_keep_turns * 2
+    runner = getattr(self, "group_summaries", None) if scope.kind == "group" else None
+    queued = False
     with self.db.transaction() as conn:
         row = conn.execute("SELECT * FROM conversations WHERE scope=?", (scope.key,)).fetchone()
         summary = row["summary"] if row else ""
@@ -177,7 +180,10 @@ async def commit(self, draft):
         # Do not start an extra model request after the turn budget has closed.
         if draft.metrics.get("autonomous") and self._owner_agent(scope, user_id):
             history = history[-HISTORY_MESSAGES:]
-        # Save first. A slow or interrupted summary can be retried on a later turn.
+        if runner is not None and len(history) > keep:
+            # Move only the anonymized overflow and shrink the window atomically.
+            queued = runner.enqueue(conn, scope, row, history, keep, names, updated)
+            history = history[-keep:]
         conn.execute(
             "INSERT INTO conversations VALUES(?,?,?,?) ON CONFLICT(scope) DO UPDATE SET "
             "summary=excluded.summary,messages=excluded.messages,updated_at=excluded.updated_at",
@@ -185,6 +191,8 @@ async def commit(self, draft):
         )
         if scope.kind == "private" and user_id == self.settings.owner_qq:
             _save_reminders(conn, scope, user_message, assistant_message)
+    if queued:
+        runner.wake.set()
     self.recent_inputs.remember(scope, user_id, user_message.get("message_id"), draft.inputs)
     if (
         scope.kind == "group"
@@ -200,9 +208,6 @@ async def commit(self, draft):
             )
         except Exception:
             logger.warning("Group archive bot reply capture failed")
-    keep = self.settings.chat_keep_turns * 2
-    if self._owner_agent(scope, user_id):
-        keep = HISTORY_MESSAGES
     if len(history) > keep:
         older = history_projection(history[:-keep])
         summary_llm = self.llm if getattr(self.llm, "configured", True) else (self.gpt_llm or self.llm)

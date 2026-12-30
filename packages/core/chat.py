@@ -124,6 +124,7 @@ class ChatService:
         self.backends = ChatBackendStore(settings, db)
         self.profiles = profiles if profiles is not None else GroupProfileStore(settings, db)
         self.group_turns = None
+        self.group_summaries = None
         self.interactions = InteractionStore(settings, db)
         self.group_memory = group_memory if group_memory is not None else GroupMemoryStore(settings, db)
         self.group_archive = (
@@ -160,6 +161,7 @@ class ChatService:
                 reset = {"at": time.time(), "message_id": str(message_id) if message_id is not None else None}
                 conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",
                              ("group_member_reset", f"{scope.key}:{sender}", json.dumps(reset)))
+                conn.execute("DELETE FROM group_summary_pending WHERE scope=? AND sender=?", (scope.key, sender))
                 self.interactions.reset(scope.target_id, sender, conn=conn)
                 conn.execute("DELETE FROM chat_deliveries WHERE scope=? AND sender=?", (scope.key, sender))
                 if clear_profiles:

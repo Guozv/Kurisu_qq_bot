@@ -40,6 +40,7 @@ from packages.core.url_auto_summary import (
 from packages.core.outbound_media import StickerHint, sticker_quote_ok
 from packages.core.stickers import StickerService
 from packages.core.group_history import GroupHistoryClient
+from packages.core.group_context import revoke_group_summaries
 from packages.core.profile_learning import ProfileLearner
 from packages.core.bilibili import BiliJobs
 from packages.core.pixiv import PixivJobs
@@ -171,6 +172,7 @@ class Router:
         self.quiz = QuizStore(settings, db)
         self.plugins = load_plugins()
         self.request_locks = {}
+        self._auto_checks: dict[str, asyncio.Task | None] = {}
         self.reply_tasks = ReplyTasks(self)
         # Standalone routers can be embedded without the QQ agent runtime.
         # Once started, losing the coordinator must never reopen browser chat.
@@ -233,7 +235,16 @@ class Router:
         features = {"chat", "gmail", "ddl", "steam", "refine", "websearch", "group_profile_learning", "url_auto_summary"} | {p.name for p in self.plugins}
         if name not in features or type(enabled) is not bool:
             raise ValueError("功能设置无效。")
-        self.db.set_state("features",name,enabled)
+        if name == "chat" and not enabled:
+            from packages.core.personal_delivery import put
+            with self.db.transaction() as c:
+                put(c, "features", name, False)
+                revoke_group_summaries(c, self.settings.bot_qq, 0)
+        else:
+            self.db.set_state("features",name,enabled)
+        if name in {"chat", "autoreply"} and not enabled:
+            for key in tuple(self._auto_checks):
+                self._supersede_check(key)
         if name in {"group_profiles","group_profile_learning"}:
             self.chat.profiles.memory.invalidate_pending()
         if name == "websearch" and hasattr(self.chat.search,"invalidate"):
@@ -251,6 +262,7 @@ class Router:
             from packages.core.personal_delivery import put
             with self.db.transaction() as c:
                 put(c, "access", "groups", groups)
+                revoke_group_summaries(c, self.settings.bot_qq, group)
                 vision_diagnostics.forget(c, ConversationScope(self.settings.bot_qq, "group", group))
                 xhs_reader.forget_group(c,self.settings,group)
                 self.quiz.revoke(c, group)
@@ -415,44 +427,86 @@ class Router:
         return timeout_seconds(req, self.settings, self._research_budget(req),
                                complex_question=COMPLEX.search(req.text))
 
-    async def _handle_auto_reply(self, req: Request, scope: ConversationScope, lock: asyncio.Lock, *, send=None):
-        async with lock:
-            if not self._auto_reply_eligible(req) or not self.autoreply.can_check(req.target_id):
-                return None
-            if send and self.chat.deliveries.seen(scope, req):
-                return None
-            self.autoreply.mark_checked(req.target_id)
-            self.turns.start(scope, req)
-            group_context = (
-                await self.group_history.fetch(scope, message_id=req.message_id, message_time=req.message_time)
-                if self.group_history.configured
-                else None
+    def _supersede_check(self, key):
+        # Leave the slot occupied until cleanup. A provider may suppress cancellation
+        # or have finished before the handler gets a chance to resume.
+        if check := self._auto_checks.get(key):
+            self._auto_checks[key] = None
+            check.cancel()
+
+    async def _judge_auto_reply(self, req, scope):
+        def current():
+            return (self._auto_checks.get(scope.key) is not None and self.turns.valid(req)
+                    and self._auto_reply_eligible(req))
+
+        group_context = (
+            await self.group_history.fetch(scope, message_id=req.message_id, message_time=req.message_time)
+            if self.group_history.configured
+            else None
+        )
+        if not current():
+            return None
+        prefetched_media = (None, "", ())
+        judge_images = ()
+        if any(ref.kind == "image" for ref in req.attachments):
+            pre_prepared, pre_ctx, pre_refs = await self._prepare_auto_reply_media(
+                req, scope, include_shared=False
             )
-            if not self._auto_reply_eligible(req):
+            if not current() or (not req.text.strip() and (pre_prepared is None or not pre_prepared.images)):
                 return None
-            level = self.autoreply.config(req.target_id)["level"]
-            if self.chat.interactions.restrained(req.target_id):
-                level = "low"
-            prefetched_media = None
-            judge_images = ()
-            if any(ref.kind == "image" for ref in req.attachments):
-                pre_prepared, pre_ctx, pre_refs = await self._prepare_auto_reply_media(
-                    req, scope, include_shared=False
-                )
-                if not req.text.strip() and (pre_prepared is None or not pre_prepared.images):
+            if pre_prepared and pre_prepared.images:
+                if not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
                     return None
-                if pre_prepared and pre_prepared.images:
-                    prefetched_media = (pre_prepared, pre_ctx, pre_refs)
-                    judge_images = pre_prepared.images
-            options = {}
-            if self.settings.hybrid_enabled and not judge_images:
-                options = {"hybrid": self.hybrid, "allowed": lambda: self._auto_reply_eligible(req)}
-            with span("judge"):
-                passed = await should_auto_reply(
-                    self.chat, scope, req, group_context=group_context, level=level, images=judge_images, **options
-                )
-            chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", "judge_pass" if passed else "judge_skip")
-            if not passed or not self.turns.valid(req):
+                prefetched_media = (pre_prepared, pre_ctx, pre_refs)
+                judge_images = pre_prepared.images
+        level = self.autoreply.config(req.target_id)["level"]
+        if self.chat.interactions.restrained(req.target_id):
+            level = "low"
+        options = {}
+        if self.settings.hybrid_enabled and not judge_images:
+            options = {"hybrid": self.hybrid, "allowed": current}
+        with span("judge"):
+            passed = await should_auto_reply(
+                self.chat, scope, req, group_context=group_context, level=level, images=judge_images, **options
+            )
+        if not current():
+            return None
+        chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", "judge_pass" if passed else "judge_skip")
+        if not passed:
+            return None
+        # Quoted images are for the answer only. Resolve them after the judge but
+        # before entering the execution lock, rechecking their source at use.
+        if req.reply_message_id is not None or req.forward_ids:
+            prefetched_media = await self._prepare_auto_reply_media(req, scope, prefetched=prefetched_media)
+        return group_context, prefetched_media
+
+    async def _handle_auto_reply(self, req: Request, scope: ConversationScope, lock: asyncio.Lock, *, send=None):
+        if (scope.key in self._auto_checks or lock.locked() or not self._auto_reply_eligible(req)
+                or not self.autoreply.can_check(req.target_id) or (send and self.chat.deliveries.seen(scope, req))):
+            return None
+        self.autoreply.mark_checked(req.target_id)
+        self.turns.start(scope, req)
+        check = self._auto_checks[scope.key] = asyncio.create_task(self._judge_auto_reply(req, scope))
+        try:
+            result = await check
+            # Providers may swallow the cancellation forwarded by the parent task.
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            if not result or self._auto_checks[scope.key] is None or lock.locked():
+                return None
+            # Keep the check revocable until the lock has actually been handed over.
+            await lock.acquire()
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling() or self._auto_checks[scope.key] is not None:
+                raise
+            return None
+        finally:
+            current = self._auto_checks.pop(scope.key)
+        try:
+            group_context, prefetched_media = result
+            if (current is None or not self.turns.valid(req) or not self._auto_reply_eligible(req)
+                    or not self.autoreply.can_check(req.target_id, in_flight=True)
+                    or (send and self.chat.deliveries.seen(scope, req))):
                 return None
             self.reply_tasks.advance(scope.key)
             started = time.monotonic()
@@ -509,6 +563,8 @@ class Router:
                 self.autoreply.mark_replied(req.target_id)
                 chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", "sent")
             return report
+        finally:
+            lock.release()
 
     async def _handle_url_auto_summary(self, req: Request, scope: ConversationScope, *, send=None):
         gid = int(req.target_id)
@@ -631,7 +687,10 @@ class Router:
                 # feedback() verified the quoted receipt belongs to this bot and this group.
                 req.addressed = True
                 return
-        self.turns.observe(req)
+        # A queued direct question has its own turn. It must not cancel an
+        # automatic answer already being written via the topic freshness check.
+        if not req.addressed:
+            self.turns.observe(req)
         self.chat.interactions.observe(req)
 
     def _personal_current(self, req):
@@ -650,6 +709,7 @@ class Router:
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         if send and self.chat.deliveries.seen(scope, req):
             return None
+        self._supersede_check(scope.key)
         plugin = next(p for p in self.plugins if p.name == "quiz")
         if self.db.get_state("features", plugin.name, True):
             with usage.measure(self.db, "plugin", plugin.name):
@@ -679,9 +739,12 @@ class Router:
         if req.feedback:
             if not direct:
                 return None
+            scope = ConversationScope(req.bot_id, req.kind, req.target_id)
+            if send and self.chat.deliveries.seen(scope, req):
+                return None
+            self._supersede_check(scope.key)
             if not send:
                 return req.feedback
-            scope = ConversationScope(req.bot_id, req.kind, req.target_id)
             return await send_reply(self.chat.deliveries, scope, req, req.feedback, send, lambda: self._permitted(req))
         url_group_active = (not direct) and self._url_auto_permitted(req)
         url_eligible = (not direct) and self._url_auto_eligible(req)
@@ -704,8 +767,6 @@ class Router:
             if not is_auto:
                 return None
             lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
-            if lock.locked() or not self.autoreply.can_check(req.target_id):
-                return None
             return await self._handle_auto_reply(req, scope, lock, send=send)
         text = req.text.lstrip()
         if retired_search_command(text):
@@ -731,6 +792,7 @@ class Router:
             observe("queue", time.monotonic() - started)
             if not self._permitted(req) or (send and self.chat.deliveries.seen(scope, req)):
                 return None
+            self._supersede_check(scope.key)
             # A redelivery after a failed send must not repeat committed writes.
             if req.message_id is not None and str(req.message_id) and (receipt := self._ddl_receipt(req, scope)):
                 req.sticker_context = {}
@@ -1038,9 +1100,13 @@ class Router:
         if auto_reply:
             if not self.db.get_state("features", "chat", self.settings.chat_enabled):
                 return None
-            prepared, attachment_context, _ = await self._prepare_auto_reply_media(
-                req, scope, prefetched=prefetched_media, include_shared=True
-            )
+            prepared, attachment_context, _ = prefetched_media or (None, "", ())
+            if (prepared or attachment_context) and (
+                not self.settings.vision_enabled
+                or not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
+                or not self._quote_allowed(scope, attachment_context)
+            ):
+                return None
             if (not text or any(ref.kind == "image" for ref in req.attachments)) and not (prepared and prepared.images):
                 return None
         elif req.attachments or req.reply_message_id is not None or req.forward_ids:

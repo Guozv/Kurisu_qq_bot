@@ -1,5 +1,6 @@
 """Conversation history projection and inputs shared by both backends."""
 
+from contextlib import closing
 from dataclasses import dataclass
 import time
 import json
@@ -62,7 +63,7 @@ class ModelContext:
 def load_history(
     chat, scope, user_id, message_id, effective, group_context, reply_message_id, attachment_context, images
 ):
-    with chat.db.transaction() as conn:
+    with closing(chat.db.connect()) as conn:
         row = conn.execute("SELECT * FROM conversations WHERE scope=?", (scope.key,)).fetchone()
     summary = row["summary"] if row else ""
     history = json.loads(row["messages"]) if row else []

@@ -1,6 +1,8 @@
 """Persistent, bot-scoped group reply restrictions."""
 import time
 
+from packages.core.group_context import revoke_group_summaries
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS group_reply_blacklist (
  bot_id INTEGER NOT NULL, group_id INTEGER NOT NULL CHECK(group_id>=0),
@@ -34,6 +36,7 @@ class GroupReplyBlacklist:
         with self.db.transaction() as conn:
             cursor = conn.execute("INSERT OR IGNORE INTO group_reply_blacklist VALUES(?,?,?,?)",
                                   (self.bot_id, group_id, user_id, time.time()))
+            revoke_group_summaries(conn, self.bot_id, group_id, user_id)
             return cursor.rowcount > 0
 
     def remove(self, user_id, group_id=None):

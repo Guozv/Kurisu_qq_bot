@@ -210,7 +210,7 @@ class AutoReplyStore:
     def enabled_groups(self, allowed_groups) -> list[int]:
         return [int(gid) for gid in allowed_groups if self.enabled(int(gid))]
 
-    def can_check(self, group_id: int) -> bool:
+    def can_check(self, group_id: int, *, in_flight: bool = False) -> bool:
         gid = int(group_id)
         cfg = self.config(gid)
         if not cfg["enabled"]:
@@ -219,6 +219,9 @@ class AutoReplyStore:
         last_rep = self._last_reply.get(gid)
         if last_rep is not None and (now - last_rep) < cfg["cooldown"]:
             return False
+        if in_flight:
+            # The active judge already consumed its own check interval.
+            return True
         last_chk = self._last_check.get(gid)
         if last_chk is not None and (now - last_chk) < cfg["check_interval"]:
             return False

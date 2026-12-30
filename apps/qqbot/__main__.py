@@ -20,6 +20,7 @@ from apps.qqbot.transport import send_reply
 from apps.qqbot.background import permanent, run_plugin_task
 from functools import partial
 from packages.core.chat import ConversationScope
+from packages.chat.group_summaries import GroupSummaryRunner
 from packages.core.config import Settings
 from packages.core.db import Database
 from packages.core.napcat import NapCatClient
@@ -65,6 +66,7 @@ def main():
         personal.start(router,tasks)
         router.hybrid.flush()
         router.chat.deliveries.recover()
+        router.chat.group_summaries = GroupSummaryRunner(router.chat)
         router.stickers.auto.recover()
         db.set_state("diagnostics", "onebot_connection", {"connected": False, "at": time.time()})
         async def background():
@@ -122,6 +124,7 @@ def main():
             ("relay", router.relay.run),
             ("heartbeat", heartbeat),
             ("group-archive", compact_group_context),
+            ("group-summaries", router.chat.group_summaries.run),
             ("model-stats", flush_model_stats),
         ):
             tasks.append(permanent(db, name, factory))

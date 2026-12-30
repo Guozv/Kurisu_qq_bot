@@ -37,6 +37,13 @@ CREATE TABLE IF NOT EXISTS relay_deliveries (
  fingerprint TEXT, hashes TEXT, receipt TEXT, attempted REAL, PRIMARY KEY(scope,id)
 );
 CREATE INDEX IF NOT EXISTS relay_deliveries_time ON relay_deliveries(scope,target,at);
+CREATE TABLE IF NOT EXISTS relay_delivery_policy (
+ scope TEXT NOT NULL, id TEXT NOT NULL, mode TEXT NOT NULL,
+ deadline REAL NOT NULL DEFAULT 0, batch_id TEXT NOT NULL DEFAULT '',
+ cancelled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,id),
+ FOREIGN KEY(scope,id) REFERENCES relay_deliveries(scope,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS relay_policy_batch ON relay_delivery_policy(scope,batch_id);
 """
 
 

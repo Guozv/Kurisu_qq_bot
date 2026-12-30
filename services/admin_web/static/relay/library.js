@@ -78,16 +78,16 @@ function catchupDialog(data) {
 }
 
 function catchupBanners(data) {
-  const active = Object.values(data.catchup || {}).filter(j => j && j.active);
+  const active = Object.values(data.catchup || {}).filter(j => j && (j.active || j.cancellable));
   if (!active.length) return [];
   return active.map(j => {
     const boxEl = card('');
     const headRow = actions(
-      badge('补发中', true),
+      badge(j.active ? '补发中' : '补发待发送', true),
       node('strong', (j.rule_name || '规则') + ' → ' + groupName(data, j.target)),
       note('已入队 ' + (j.sent_count || 0) + ' / ' + (j.queued_total || 0) + ' 条（跳过 ' + (j.skipped_count || 0) + ' 条）'),
-      button('停止补发', () => confirmAction('停止补发', '确认停止往群 ' + groupName(data, j.target) + ' 的补发队列？已入队的消息不受影响。', '停止补发',
-        d => data.act('catchup_cancel', {target: String(j.target), confirmed: true}, d), dangerous), {danger: true})
+      button('停止补发', () => confirmAction('停止补发', '确认停止往群 ' + groupName(data, j.target) + ' 的补发队列？本批待发送消息会一并取消，已交给 QQ 的消息可能无法撤回。', '停止补发',
+        d => data.act('catchup_cancel', {target: String(j.target), batch_id: j.batch_id, confirmed: true}, d), dangerous), {danger: true})
     );
     boxEl.append(headRow);
     if (j.last_message) boxEl.append(note(j.last_message));

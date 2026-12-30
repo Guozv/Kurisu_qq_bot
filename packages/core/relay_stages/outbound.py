@@ -18,7 +18,7 @@ from ..relay_v2 import (
 from .materials import _has_image
 from .scoring import _OFFLINE_CODES, _SPLITTABLE_CODES, _classify_error
 
-OUTBOUND_ACTIVE_STATUSES = ("pending_outbound", "waiting_outbound_quota", "waiting_quota", "waiting_vision")
+OUTBOUND_ACTIVE_STATUSES = ("pending_outbound", "waiting_outbound_quota", "waiting_quota", "waiting_vision", "model_unavailable")
 
 
 class OutboundStage:
@@ -27,7 +27,7 @@ class OutboundStage:
         with closing(self.rt.db.connect()) as c:
             cfg = config(c, self.rt.s)
         v2 = self._v2(cfg)
-        if v2.get("paused") or v2.get("outbound_paused"):
+        if not v2.get("enabled") or v2.get("paused") or v2.get("outbound_paused"):
             return False
         sources = self._active_outbound_sources(cfg)
         if not sources:
@@ -39,9 +39,11 @@ class OutboundStage:
             OUTBOUND_ACTIVE_STATUSES,
             limit=v2["outbound_batch_size"],
             lease_owner="outbound",
+            lease_seconds=max(180, int(max(v2["qwen_timeout"], v2["gpt_timeout"])) + 90),
             last_gid=self._outbound_last_gid,
             exclude_history=bool(v2.get("history_paused")),
             allowed_gids=sources,
+            skip_qwen=self._qwen_offline_until > self.rt.clock(),
         )
         if not jobs:
             self._outbound_state = "idle"
@@ -68,22 +70,35 @@ class OutboundStage:
             else cfg["rules"].get(rule_id)
         )
         src = cfg["sources"].get(gid)
-        if not rule or not rule["enabled"] or not src or not src["enabled"] or not src["models"]:
+        if not rule or not rule["enabled"] or gid not in rule["sources"] or not src or not src["enabled"] or not src["models"]:
             for j in same:
-                self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更")
+                self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更")
             return True
         if not is_manual_job and any(j.get("rule_rev") and j["rule_rev"] != rule["rev"] for j in same):
             for j in same:
                 if j.get("rule_rev") and j["rule_rev"] != rule["rev"]:
-                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="规则版本已变更")
+                    self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="规则版本已变更")
             same = [j for j in same if not (j.get("rule_rev") and j["rule_rev"] != rule["rev"])]
             if not same:
                 return True
 
         out_model = (jobs[0]["model"] if (is_manual_job and jobs[0]["model"] in ("qwen", "gpt")) else effective_outbound_model(rule, v2))
+        if out_model != "qwen":
+            for j in same:
+                if j["qwen_retry"]:
+                    self.cache.update_leased_job(
+                        j, status="review_only", lease_owner="", lease_until=0, review_only=1,
+                        skip_reason="模型设置已变更，停止原 Qwen 重试",
+                    )
+            same = [j for j in same if not j["qwen_retry"]]
+            if not same:
+                return True
+        elif self._qwen_offline_until > self.rt.clock():
+            self._defer_offline(same, self._qwen_offline_until)
+            return True
         if out_model == "manual":
             for j in same:
-                self.cache.update_job(j["id"], status="waiting_manual", lease_owner="", lease_until=0)
+                self.cache.update_leased_job(j, status="waiting_manual", lease_owner="", lease_until=0)
                 self.cache.upsert_candidate(j["item_id"], gid, rule_id, status="waiting_manual")
             return True
 
@@ -104,40 +119,44 @@ class OutboundStage:
         cache_keys = {}
         seen_ids = set()
         for j in same:
+            if out_model != j["model"]:
+                if not self.cache.update_leased_job(j, model=out_model):
+                    continue
+                j["model"] = out_model
             if j["item_id"] in seen_ids:
-                self.cache.update_job(j["id"], status="duplicate", lease_owner="", lease_until=0, skip_reason="同批去重")
+                self.cache.update_leased_job(j, status="duplicate", lease_owner="", lease_until=0, skip_reason="同批去重")
                 continue
             seen_ids.add(j["item_id"])
             item = self.cache.get(j["item_id"])
             if not item:
-                self.cache.update_job(j["id"], status="expired", lease_owner="", lease_until=0)
+                self.cache.update_leased_job(j, status="expired", lease_owner="", lease_until=0)
                 continue
             if item.get("excluded"):
-                self.cache.update_job(j["id"], status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
+                self.cache.update_leased_job(j, status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
                 if not is_manual_job:
                     self.cache.upsert_candidate(item["id"], gid, rule_id, status="excluded", skip_reason="人工排除")
                 continue
             with closing(self.rt.db.connect()) as c:
                 if not available(c, self.rt.s, gid, item["uid"]):
-                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="发言人被屏蔽")
+                    self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="发言人被屏蔽")
                     continue
             # P0-1: NEVER send images to GPT OR Qwen without explicit source image consent!
             if _has_image(item) and out_model != "local":
                 if not has_img_consent:
-                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="来源未授权图片外发")
+                    self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="来源未授权图片外发")
                     if not is_manual_job:
                         self.cache.upsert_candidate(item["id"], gid, rule_id, status="revoked", skip_reason="来源未授权图片外发")
                     continue
                 if not vision:
                     next_try = max(now + 30, getattr(self.rt, "next_probe", 0))
-                    self.cache.update_job(j["id"], status="waiting_vision", next_attempt_at=next_try, lease_owner="", lease_until=0, skip_reason="等待 Qwen 视觉探测恢复")
+                    self.cache.update_leased_job(j, status="waiting_vision", next_attempt_at=next_try, lease_owner="", lease_until=0, skip_reason="等待 Qwen 视觉探测恢复")
                     continue
             if not is_manual_job and (item.get("historical") or self._is_too_old_for_auto(item, v2, rule, now)):
                 reason = (
                     "历史补拉仅供审阅" if item.get("historical")
                     else ("规则或 V2 启用前采集，仅供审阅" if float(item.get("at", 0)) < self._auto_boundary(v2, rule) else "超过自动投递时限，仅供审阅")
                 )
-                self.cache.update_job(j["id"], status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
+                self.cache.update_leased_job(j, status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
                 self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
                 continue
             intake = self.cache.latest_assessment(item["id"], "intake")
@@ -186,8 +205,7 @@ class OutboundStage:
                 decision = self.quota.reserve(model="gpt", stage="outbound", gid=gid, v2=v2)
                 if not decision.allowed:
                     for j, item, _ in items_to_eval:
-                        self.cache.update_job(
-                            j["id"], status="waiting_outbound_quota", next_attempt_at=decision.recover_at,
+                        self.cache.update_leased_job(j, status="waiting_outbound_quota", next_attempt_at=decision.recover_at,
                             lease_owner="", lease_until=0, skip_reason=decision.reason,
                         )
                         if not is_manual_job:
@@ -254,7 +272,7 @@ class OutboundStage:
                 current = config(c, self.rt.s)
             cur_v2 = self._v2(current)
             return (
-                not cur_v2.get("paused")
+                cur_v2.get("enabled") and not cur_v2.get("paused")
                 and int(cur_v2.get("outbound_config_version", cur_v2.get("config_version", 1))) == expected_outbound_ver
             )
 
@@ -265,11 +283,17 @@ class OutboundStage:
             return outbound_ver_ok() and auth_ok()
 
         try:
+            def request_allowed():
+                return allowed() and self._batch_active(items_to_eval)
+
+            if not self._batch_ready(items_to_eval, "outbound", model, request_allowed):
+                self.quota.complete(model=model, stage="outbound", gid=gid, reserved_at=reserved_at)
+                return True
             try:
                 results, rejected, meta = await self.rt.ai.evaluate_outbound(
                     model,
                     rows,
-                    allowed,
+                    request_allowed,
                     lane=lane,
                     standard=standard,
                     vision=vision,
@@ -292,22 +316,9 @@ class OutboundStage:
                 )
                 if err_code in _OFFLINE_CODES and model == "qwen":
                     until = self._record_qwen_offline(msg)
-                    for j, _, _ in items_to_eval:
-                        self.cache.update_job_if_active(
-                            j["id"], j.get("cancel_generation", 0),
-                            next_attempt_at=until, lease_owner="", lease_until=0,
-                            last_error_code=err_code, error=msg[:180],
-                        )
+                    self._defer_offline([pair[0] for pair in items_to_eval], until, err_code, msg)
                     return True
                 if err_code in _SPLITTABLE_CODES and self._split_truncated_batch(items_to_eval, stage="outbound", v2=v2, error_code=err_code):
-                    return True
-                if v2.get("auto_fallback") and not invalid and not exc.deferred:
-                    alt = "qwen" if model == "gpt" else "gpt"
-                    for j, _item, _ in items_to_eval:
-                        self.cache.update_job_if_active(
-                            j["id"], j.get("cancel_generation", 0),
-                            model=alt, lease_owner="", lease_until=0, last_error_code=err_code, error=f"降级自 {model}: {msg}",
-                        )
                     return True
                 for j, item, _ in items_to_eval:
                     if err_code == "truncated":
@@ -328,6 +339,8 @@ class OutboundStage:
                 self._outbound_state = "idle"
 
         self._outbound_last_error = ""
+        if model == "qwen":
+            self._record_qwen_success(v2, stage="outbound")
         self.quota.complete(
             model=model, stage="outbound", gid=gid,
             ms=meta.get("ms", 0.0),
@@ -367,7 +380,7 @@ class OutboundStage:
             if iid in results:
                 res = results[iid]
                 aid = self.cache.save_assessment(
-                    iid, gid, res, allowed=allowed, cache_key=cache_keys[iid],
+                    iid, gid, res, allowed=allowed, job=j, cache_key=cache_keys[iid],
                     rule_id=rule_id, config_version=expected_outbound_ver,
                     context_fp=context_fingerprint(item.get("context")),
                     views=res.get("views", 0),

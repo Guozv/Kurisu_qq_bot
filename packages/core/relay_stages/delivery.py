@@ -6,8 +6,8 @@ import json
 from contextlib import closing
 
 from ..profile_memory import ProfileError
-from ..relay_delivery import active, enqueue, material
-from ..relay_state import config, in_hours, targets
+from ..relay_delivery import active, enqueue, material, next_recovery_slot
+from ..relay_state import config, ident, in_hours, targets
 from ..relay_v2 import (
     STOPPED_CANDIDATE_STATUSES,
     category_matches_lane,
@@ -160,6 +160,18 @@ def sync_delivery_statuses(db, cache, owner_key: str) -> int:
 
 
 class DeliveryStage:
+    def _delivery_stop(self, rc, cand, rule):
+        return rc.execute(
+            """SELECT CASE WHEN status IN ('cancelled','excluded','revoked') THEN status
+                           WHEN paused THEN 'paused' WHEN review_only THEN 'review_only'
+                           ELSE 'revoked' END AS status
+               FROM relay_evaluation_jobs WHERE owner=? AND item_id=?
+                 AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?))
+                 AND (status IN ('cancelled','excluded','revoked') OR paused=1 OR review_only=1
+                      OR (rule_rev>0 AND rule_rev!=?)) LIMIT 1""",
+            (self.cache.owner, cand["item_id"], cand["rule_id"], rule["rev"]),
+        ).fetchone()
+
     def _verify_delivery_credential(self, cand: dict, item: dict, rule: dict, v2: dict) -> str:
         """P0-1: Verify an authoritative outbound approval before allowing Outbox enqueue.
 
@@ -227,16 +239,23 @@ class DeliveryStage:
         with closing(self.rt.db.connect()) as c:
             cfg = config(c, self.rt.s)
         v2 = self._v2(cfg)
+        if not v2.get("enabled") or v2.get("paused") or cfg["blind"].get("running"):
+            return False
         with self.cache._db() as conn:
-            # P0-1: ONLY lease delivery-stage candidates, NEVER waiting_outbound_quota / waiting_intake_quota!
+            # No fixed top-N window: delayed or out-of-hours rules cannot block a ready rule.
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT * FROM relay_candidates WHERE owner=? "
-                    "AND status IN ('pending_delivery','waiting_delivery_quota') "
-                    "AND (next_attempt_at<=? OR next_attempt_at=0) "
-                    "ORDER BY manual_boost DESC, priority_score DESC, enqueued_at ASC LIMIT 20",
-                    (self.cache.owner, now),
+                    """SELECT c.*, i.at AS item_at,
+                              EXISTS(SELECT 1 FROM relay_evaluation_jobs j
+                                     WHERE j.owner=c.owner AND j.item_id=c.item_id AND j.qwen_retry=1
+                                       AND ((j.stage='intake' AND j.rule_id='')
+                                            OR (j.stage='outbound' AND j.rule_id=c.rule_id))) AS recovery
+                       FROM relay_candidates c JOIN items i ON i.id=c.item_id
+                       WHERE c.owner=? AND c.status IN ('pending_delivery','waiting_delivery_quota')
+                         AND c.next_attempt_at<=? AND i.at<=?
+                       ORDER BY c.manual_boost DESC, recovery ASC, c.priority_score DESC, c.enqueued_at ASC""",
+                    (self.cache.owner, now, now - 60),
                 ).fetchall()
             ]
         if not rows:
@@ -245,19 +264,18 @@ class DeliveryStage:
             rule = cfg["rules"].get(cand["rule_id"])
             if not rule or not rule["enabled"]:
                 continue
+            if now - float(cand["item_at"]) < max(60, rule.get("delay", 60)):
+                continue
             if not in_hours(rule, now):
                 continue
             # P0: Final hard check for cancelled, excluded, or revoked associated jobs!
             if cand["status"] in STOPPED_CANDIDATE_STATUSES:
                 continue
             with self.cache._db() as conn:
-                stopped_job = conn.execute(
-                    "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
-                    "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
-                    "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
-                    (self.cache.owner, cand["item_id"], cand["rule_id"]),
-                ).fetchone()
+                stopped_job = self._delivery_stop(conn, cand, rule)
             if stopped_job:
+                if stopped_job["status"] == "paused":
+                    continue
                 self.cache.upsert_candidate(
                     cand["item_id"], cand["gid"], cand["rule_id"],
                     status=stopped_job["status"], skip_reason="任务已停止",
@@ -288,8 +306,6 @@ class DeliveryStage:
                 wait_st = "waiting_manual" if out_model == "manual" else "waiting_outbound_quota"
                 self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status=wait_st, skip_reason=cred_err)
                 continue
-            if now - float(item["at"]) < rule.get("delay", 60):
-                continue
             # P1-5: Determine exact remaining targets (skip targets already in_outbox / sent / duplicate / uncertain).
             try:
                 per_target = json.loads(cand.get("target_statuses") or "{}")
@@ -319,27 +335,30 @@ class DeliveryStage:
                 # (same global lock order as RelayStore.action: bot.sqlite3 -> relay_cache),
                 # re-read authoritative candidate, jobs, rule version & consent before enqueue()!
                 fresh = config(c, self.rt.s)
+                now = self.rt.clock()
+                fresh_v2 = self._v2(fresh)
                 fresh_rule = fresh["rules"].get(cand["rule_id"])
                 if not fresh_rule or not fresh_rule["enabled"] or int(fresh_rule.get("rev", 0) or 0) != expected_rule_rev:
+                    continue
+                if (not fresh_v2.get("enabled") or fresh_v2.get("paused") or fresh["blind"].get("running")
+                        or not fresh["blind"].get("model") or not in_hours(fresh_rule, now)
+                        or cand["gid"] not in fresh_rule["sources"]
+                        or self._is_too_old_for_auto(item, fresh_v2, fresh_rule, now)):
                     continue
                 if not active(c, self.rt.s, fresh, cand["gid"]):
                     self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="revoked", skip_reason="来源授权已撤销")
                     continue
                 with self.cache._db() as rc:
                     fresh_cand = rc.execute(
-                        "SELECT status, target_statuses, candidate_version, cancel_generation "
+                        "SELECT * "
                         "FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
                         (self.cache.owner, cand["item_id"], cand["rule_id"]),
                     ).fetchone()
-                    fresh_stopped = rc.execute(
-                        "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
-                        "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
-                        "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
-                        (self.cache.owner, cand["item_id"], cand["rule_id"]),
-                    ).fetchone()
+                    fresh_stopped = self._delivery_stop(rc, cand, fresh_rule)
                 if (
                     not fresh_cand
-                    or fresh_cand["status"] in STOPPED_CANDIDATE_STATUSES
+                    or fresh_cand["status"] not in DELIVERY_ACTIVE_STATUSES
+                    or fresh_cand["next_attempt_at"] > now
                     or fresh_stopped is not None
                     or int(fresh_cand["candidate_version"] or 1) != expected_cand_ver
                     or int(fresh_cand["cancel_generation"] or 0) != expected_cancel_gen
@@ -366,48 +385,64 @@ class DeliveryStage:
                 except ProfileError as exc:
                     self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="revoked", skip_reason=str(exc)[:100])
                     continue
-                skips = set()
-                gate_cfg = fresh
-                if v2.get("enabled") and not fresh["blind"].get("model"):
-                    gate_cfg = {**fresh, "blind": {**fresh["blind"], "model": effective_outbound_model(fresh_rule, v2)}}
+                if self._verify_delivery_credential(dict(fresh_cand), selected[0], fresh_rule, fresh_v2):
+                    continue
+                max_age = fresh_rule.get("max_auto_age_hours") or fresh_v2["max_auto_age_hours"]
+                deadline = float(item["at"]) + int(max_age) * 3600
+                pace_slots = {}
+                if cand["recovery"]:
+                    for target in remaining_targets:
+                        slot = next_recovery_slot(c, self.key, target)
+                        if slot > now:
+                            pace_slots[target] = slot
+                            outcomes[target] = "recovery_interval"
+                    remaining_targets = [t for t in remaining_targets if t not in pace_slots]
                 dispatched = enqueue(
-                    c, self.rt.s, self.rt.db, gate_cfg, selected, remaining_targets, now,
-                    rule=fresh_rule, skipped=skips, outcomes=outcomes,
-                )
+                    c, self.rt.s, self.rt.db, fresh, selected, remaining_targets, now,
+                    rule=fresh_rule, outcomes=outcomes, deadline=deadline,
+                    mode="recovery" if cand["recovery"] else "automatic",
+                ) if remaining_targets else []
                 quota_targets = [t for t, o in outcomes.items() if o == "hourly_limit"]
-                retry_at = self._next_target_slot(c, quota_targets, now) if quota_targets else 0.0
+                retries = list(pace_slots.values())
+                if quota_targets:
+                    retries.append(self._next_target_slot(c, quota_targets, now))
+                retry_at = min(deadline, *retries) if retries else 0.0
             for t, outcome in outcomes.items():
                 if outcome == "queued":
                     per_target[t] = "in_outbox"
-                elif outcome == "hourly_limit":
+                elif outcome in ("hourly_limit", "recovery_interval"):
                     per_target[t] = "waiting_delivery_quota"
                 elif outcome == "duplicate":
                     per_target[t] = "duplicate"
             agg = _aggregate_outbox_status(per_target)
             reason = (
-                "部分目标群达到每小时发送上限，等待恢复" if retry_at
+                "积压恢复中，目标群两次投递至少间隔 120 秒" if pace_slots
+                else "部分目标群达到每小时发送上限，等待恢复" if retry_at
                 else ("目标群近七天已有相同或相似内容" if agg == "duplicate" else ("已进入 Outbox，等待发送回执" if dispatched else ""))
             )
             ts_json = json.dumps(per_target, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             # Guard post-enqueue writeback: NEVER overwrite a stop state or newer cancel_generation!
             with self.cache._db(write=True) as wc:
-                wc.execute(
+                updated = wc.execute(
                     """UPDATE relay_candidates
                        SET status=?, target_statuses=?, skip_reason=?, next_attempt_at=?,
                            candidate_version=candidate_version+1, updated_at=?
                        WHERE owner=? AND item_id=? AND rule_id=?
                          AND status NOT IN ('cancelled','excluded','revoked')
-                         AND cancel_generation=?""",
-                    (agg, ts_json, reason[:120], retry_at, now, self.cache.owner, item["id"], cand["rule_id"], expected_cancel_gen),
-                )
+                         AND cancel_generation=? AND candidate_version=?""",
+                    (agg, ts_json, reason[:120], retry_at, now, self.cache.owner, item["id"], cand["rule_id"],
+                     expected_cancel_gen, expected_cand_ver),
+                ).rowcount
+                if not updated:
+                    continue
                 wc.execute(
                     """UPDATE relay_evaluation_jobs
                        SET status=?, next_attempt_at=?, lease_owner='', lease_until=0,
                            skip_reason=?, updated_at=?
                        WHERE owner=? AND item_id=? AND rule_id=? AND stage IN ('outbound','delivery')
                          AND status NOT IN ('cancelled','excluded','revoked')
-                         AND cancel_generation=?""",
-                    (agg, retry_at, reason[:120], now, self.cache.owner, item["id"], cand["rule_id"], expected_cancel_gen),
+                         AND paused=0""",
+                    (agg, retry_at, reason[:120], now, self.cache.owner, item["id"], cand["rule_id"]),
                 )
             if dispatched:
                 return True
@@ -432,6 +467,8 @@ class DeliveryStage:
             if not isinstance(jobs_map, dict):
                 return False
             cfg = config(c, self.rt.s)
+            if not cfg["v2"]["enabled"] or cfg["v2"]["paused"] or cfg["blind"].get("running"):
+                return False
             for tgt, job in list(jobs_map.items()):
                 if not isinstance(job, dict) or not job.get("active"):
                     continue
@@ -441,14 +478,14 @@ class DeliveryStage:
                     job["last_message"] = f"补发完成：已入队 {job.get('sent_count', 0)} 条，跳过 {job.get('skipped_count', 0)} 条。"
                     changed = True
                     continue
-                if now < float(job.get("next_dispatch_at") or 0.0):
-                    continue
                 rule = cfg["rules"].get(job.get("rule_id", ""))
-                if not rule or not rule["enabled"]:
+                if not rule or not rule["enabled"] or job.get("rule_rev") != rule["rev"]:
                     job["active"] = False
                     job["queue"] = []
-                    job["last_message"] = "规则已停用或删除，补发已停止。"
+                    job["last_message"] = "规则已修改、停用或删除，补发已停止。"
                     changed = True
+                    continue
+                if now < float(job.get("next_dispatch_at") or 0.0):
                     continue
                 if not cfg["blind"].get("model"):
                     job["active"] = False
@@ -481,11 +518,15 @@ class DeliveryStage:
                     continue
                 hourly = int(rule.get("hourly", job.get("hourly", 6)) or 6)
                 job["hourly"] = hourly
+                job.setdefault("batch_id", ident())
+                # Reapply the same threshold, context, dedupe and consent checks used at confirmation.
+                eligible, _ = self.rt._catchup_candidates(c, cfg, rule, str(tgt), now=now)
+                allowed_ids = {row[2] for row in eligible}
                 # Pop until one item successfully enqueues, hourly cap is hit, or queue empties.
                 while q:
                     iid = q.pop(0)
                     item = self.cache.get(iid)
-                    if not item or item.get("excluded") or item.get("archived"):
+                    if iid not in allowed_ids or not item or item.get("excluded") or item.get("archived"):
                         job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
                         changed = True
                         continue
@@ -514,7 +555,8 @@ class DeliveryStage:
                     try:
                         dispatched = enqueue(
                             c, self.rt.s, self.rt.db, cfg, selected, [str(tgt)], now,
-                            rule=None, outcomes=outcomes, hourly_limit=hourly,
+                            rule=rule, outcomes=outcomes, hourly_limit=hourly,
+                            mode="catchup", batch_id=job["batch_id"],
                         )
                     except ProfileError as exc:
                         err_msg = str(exc)

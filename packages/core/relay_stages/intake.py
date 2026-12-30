@@ -10,8 +10,6 @@ from ..relay_delivery import available
 from ..relay_state import config
 from ..relay_topics import eligible
 from ..relay_v2 import (
-    PRIORITY_HISTORY,
-    PRIORITY_LIVE,
     build_cache_key,
     context_fingerprint,
     effective_intake_model,
@@ -20,7 +18,7 @@ from ..relay_v2 import (
 from .materials import _has_image
 from .scoring import _OFFLINE_CODES, _SPLITTABLE_CODES, _classify_error
 
-INTAKE_ACTIVE_STATUSES = ("pending_intake", "waiting_intake_quota", "waiting_quota", "waiting_vision")
+INTAKE_ACTIVE_STATUSES = ("pending_intake", "waiting_intake_quota", "waiting_quota", "waiting_vision", "model_unavailable")
 
 
 class IntakeStage:
@@ -29,7 +27,7 @@ class IntakeStage:
         with closing(self.rt.db.connect()) as c:
             cfg = config(c, self.rt.s)
         v2 = self._v2(cfg)
-        if v2.get("paused") or v2.get("intake_paused"):
+        if not v2.get("enabled") or v2.get("paused") or v2.get("intake_paused"):
             return False
         self._detect_resumed_sources(cfg, v2)
         await asyncio.to_thread(self._consume_persisted_backfill, cfg, v2)
@@ -55,10 +53,6 @@ class IntakeStage:
                 model=v2["intake_model"],
                 config_version=int(v2.get("intake_config_version", v2.get("config_version", 1))),
             )
-        prefer_history = (
-            not v2.get("history_paused")
-            and self._live_batches_since_history >= 4
-        )
         eff_limit = self._effective_intake_batch_size(v2)
         jobs = await asyncio.to_thread(
             self.cache.lease_jobs,
@@ -66,37 +60,31 @@ class IntakeStage:
             INTAKE_ACTIVE_STATUSES,
             limit=eff_limit,
             lease_owner="intake",
+            lease_seconds=max(180, int(max(v2["qwen_timeout"], v2["gpt_timeout"])) + 90),
             last_gid=self._intake_last_gid,
-            prefer_history=prefer_history,
             exclude_history=bool(v2.get("history_paused")),
             allowed_gids=sources,
             gpt_only_gids=gpt_only_gids,
         )
         if not jobs:
             self._intake_state = "idle"
-            self._live_batches_since_history = 0
             return False
         gid = jobs[0]["gid"]
         self._intake_last_gid = gid
-        if int(jobs[0].get("priority_tier", PRIORITY_LIVE)) == PRIORITY_HISTORY:
-            self._live_batches_since_history = 0
-        elif int(jobs[0].get("priority_tier", PRIORITY_LIVE)) in (0, 1):
-            self._live_batches_since_history += 1
         is_manual = str(jobs[0].get("rule_id", "")).startswith("manual:")
         src = cfg["sources"].get(gid)
         if not src or not src["enabled"] or not src["models"]:
             for j in jobs:
-                self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="来源授权已撤销")
+                self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="来源授权已撤销")
             return True
         # P1-4: Manual rescore honors the exact model stored on the job!
         model = jobs[0]["model"] if (is_manual and jobs[0]["model"] in ("qwen", "gpt")) else effective_intake_model(v2, gid)
         if model == "paused":
             for j in jobs:
-                self.cache.update_job(j["id"], lease_owner="", lease_until=0)
+                self.cache.update_leased_job(j, lease_owner="", lease_until=0)
             return False
         if model == "qwen" and self._qwen_offline_until > now:
-            for j in jobs:
-                self.cache.update_job(j["id"], next_attempt_at=self._qwen_offline_until, lease_owner="", lease_until=0)
+            self._defer_offline(jobs, self._qwen_offline_until)
             return False
         # P1-1: Auto-probe Qwen vision capability if due!
         if self._maybe_probe_vision(model, src):
@@ -112,32 +100,42 @@ class IntakeStage:
         seen_item_ids = set()
         now = self.rt.clock()
         for j in jobs:
+            if j["qwen_retry"] and model != "qwen":
+                self.cache.update_leased_job(
+                    j, status="review_only", lease_owner="", lease_until=0, review_only=1,
+                    skip_reason="模型设置已变更，停止原 Qwen 重试",
+                )
+                continue
+            if model != j["model"]:
+                if not self.cache.update_leased_job(j, model=model):
+                    continue
+                j["model"] = model
             if j["item_id"] in seen_item_ids:
-                self.cache.update_job(j["id"], status="duplicate", lease_owner="", lease_until=0, skip_reason="同批去重")
+                self.cache.update_leased_job(j, status="duplicate", lease_owner="", lease_until=0, skip_reason="同批去重")
                 continue
             seen_item_ids.add(j["item_id"])
             item = self.cache.get(j["item_id"])
             if not item:
-                self.cache.update_job(j["id"], status="expired", lease_owner="", lease_until=0)
+                self.cache.update_leased_job(j, status="expired", lease_owner="", lease_until=0)
                 continue
             if item.get("excluded"):
-                self.cache.update_job(j["id"], status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
+                self.cache.update_leased_job(j, status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
                 continue
             if not eligible(item):
-                self.cache.update_job(j["id"], status="category_mismatch", lease_owner="", lease_until=0, skip_reason="素材不完整")
+                self.cache.update_leased_job(j, status="category_mismatch", lease_owner="", lease_until=0, skip_reason="素材不完整")
                 continue
             # P0-1 vs P1-1: distinguish unauthorized images (`revoked`) vs temporary vision wait (`waiting_vision`)!
             if _has_image(item):
                 if not has_img_consent:
-                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="来源未授权图片外发")
+                    self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="来源未授权图片外发")
                     continue
                 if not vision:
                     next_try = max(now + 30, getattr(self.rt, "next_probe", 0))
-                    self.cache.update_job(j["id"], status="waiting_vision", next_attempt_at=next_try, lease_owner="", lease_until=0, skip_reason="等待 Qwen 视觉探测恢复")
+                    self.cache.update_leased_job(j, status="waiting_vision", next_attempt_at=next_try, lease_owner="", lease_until=0, skip_reason="等待 Qwen 视觉探测恢复")
                     continue
             with closing(self.rt.db.connect()) as c:
                 if not available(c, self.rt.s, gid, item["uid"]):
-                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="发言人被屏蔽")
+                    self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="发言人被屏蔽")
                     continue
             pref_ver = int(v2.get("preference_version", 0)) if v2.get("use_preferences", True) else 0
             ckey = build_cache_key(
@@ -155,7 +153,7 @@ class IntakeStage:
             cached = None if is_manual else self.cache.lookup_assessment_cache(ckey, gid=gid)
             if cached:
                 self.quota.record_cache_hit(model=model, stage="intake", gid=gid)
-                self._route_after_intake(item, cached, cached["id"], cfg, v2, ckey)
+                self._route_after_intake(item, cached, cached["id"], cfg, v2, ckey, intake_job=j)
                 self._last_progress_at = self.rt.clock()
                 continue
             cache_keys[item["id"]] = ckey
@@ -169,8 +167,7 @@ class IntakeStage:
                 decision = self.quota.reserve(model="gpt", stage="intake", gid=gid, v2=v2)
                 if not decision.allowed:
                     for j, _ in items_to_eval:
-                        self.cache.update_job(
-                            j["id"], status="waiting_intake_quota", next_attempt_at=decision.recover_at,
+                        self.cache.update_leased_job(j, status="waiting_intake_quota", next_attempt_at=decision.recover_at,
                             lease_owner="", lease_until=0, skip_reason=decision.reason,
                         )
                     return True
@@ -203,7 +200,7 @@ class IntakeStage:
                 current = config(c, self.rt.s)
             cur_v2 = self._v2(current)
             return (
-                not cur_v2.get("paused")
+                cur_v2.get("enabled") and not cur_v2.get("paused")
                 and int(cur_v2.get("intake_config_version", cur_v2.get("config_version", 1))) == expected_intake_ver
             )
 
@@ -215,11 +212,17 @@ class IntakeStage:
             return intake_ver_ok() and auth_ok()
 
         try:
+            def request_allowed():
+                return allowed() and self._batch_active(items_to_eval)
+
+            if not self._batch_ready(items_to_eval, "intake", model, request_allowed):
+                self.quota.complete(model=model, stage="intake", gid=gid, reserved_at=reserved_at)
+                return True
             try:
                 results, rejected, meta = await self.rt.ai.evaluate_intake(
                     model,
                     rows,
-                    allowed,
+                    request_allowed,
                     vision=vision,
                     image_ocr=ocr,
                     preview_limit=preview_limit,
@@ -238,12 +241,7 @@ class IntakeStage:
                 )
                 if err_code in _OFFLINE_CODES and model == "qwen":
                     until = self._record_qwen_offline(msg)
-                    for j, _ in items_to_eval:
-                        self.cache.update_job_if_active(
-                            j["id"], j.get("cancel_generation", 0),
-                            next_attempt_at=until, lease_owner="", lease_until=0,
-                            last_error_code=err_code, error=msg[:180],
-                        )
+                    self._defer_offline([pair[0] for pair in items_to_eval], until, err_code, msg)
                     return True
                 if err_code in _SPLITTABLE_CODES and self._split_truncated_batch(items_to_eval, stage="intake", v2=v2, error_code=err_code):
                     return True
@@ -319,7 +317,7 @@ class IntakeStage:
                 ckey = cache_keys[iid]
                 ctx_fp = context_fingerprint(item.get("context"))
                 aid = self.cache.save_assessment(
-                    iid, gid, res, allowed=allowed, cache_key=ckey,
+                    iid, gid, res, allowed=allowed, job=j, cache_key=ckey,
                     rule_id=j.get("rule_id", ""),
                     config_version=expected_intake_ver, context_fp=ctx_fp,
                     views=res.get("views", 0),

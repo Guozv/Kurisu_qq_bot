@@ -14,7 +14,7 @@ const tierLabels = {
 };
 const retryableStatuses = [
   'model_unavailable', 'waiting_quota', 'waiting_intake_quota', 'waiting_outbound_quota',
-  'waiting_delivery_quota', 'waiting_vision', 'missing_context', 'delivery_failed', 'cancelled'
+  'waiting_vision', 'missing_context'
 ];
 const waitingStatuses = [
   'pending_intake', 'pending_context', 'pending_outbound', 'pending_delivery',
@@ -25,8 +25,10 @@ const filterStatusOptions = [
   'pending_intake', 'pending_context', 'pending_outbound', 'pending_delivery', 'in_outbox',
   'sending', 'waiting_quota', 'waiting_intake_quota', 'waiting_outbound_quota',
   'waiting_delivery_quota', 'waiting_vision', 'model_unavailable', 'delivery_failed',
-  'delivery_uncertain', 'missing_context', 'intake_done', 'outbound_done', 'sent', 'cancelled'
+  'delivery_uncertain', 'missing_context', 'intake_done', 'outbound_done', 'sent', 'cancelled',
+  'paused', 'review_only', 'excluded', 'revoked'
 ];
+const labelFor = st => st === 'paused' ? '已暂停' : (queueLabels[st] || st);
 function formatRate(val) {
   const n = Number(val);
   if (!Number.isFinite(n) || n <= 0) return '0';
@@ -110,7 +112,7 @@ function queuePanel(data) {
   const gidSel = select(filterRow, '来源群', 'gid', [['', '全部来源'], ...gidSet.entries()]);
   const statusSel = select(filterRow, '任务状态', 'status', [
     ['', '全部状态'],
-    ...filterStatusOptions.map(st => [st, queueLabels[st] || st])
+    ...filterStatusOptions.map(st => [st, labelFor(st)])
   ]);
   const tierSel = select(filterRow, '优先级', 'tier', [
     ['', '全部优先级'],
@@ -177,6 +179,8 @@ function queuePanel(data) {
     const outbound = workers.outbound || {};
     const metrics = q.metrics || {};
     const alerts = q.alerts || [];
+    const health = q.qwen || {};
+    const now = Date.now() / 1000;
     const intakePaused = !!(intake.paused ?? v2.intake_paused);
     const outboundPaused = !!(outbound.paused ?? v2.outbound_paused);
     const historyPaused = !!(workers.history_paused ?? v2.history_paused);
@@ -250,6 +254,13 @@ function queuePanel(data) {
         ), dangerous)
       )
     );
+    if (health.since) {
+      controlsCard.append(node('p', 'Qwen 从 ' + stamp(health.since) + ' 起离线，初评、复评共用退避时间。'
+        + (health.until > now ? '下次尝试 ' + stamp(health.until) : '等待可用任务验证恢复。')
+        + (health.error ? ' 最近错误 ' + health.error : ''), 'relay-warning'));
+    } else if (health.recovered_at) {
+      controlsCard.append(note('Qwen 已于 ' + stamp(health.recovered_at) + ' 恢复连接。'));
+    }
 
     // 4. Performance metrics summary
     const mGrid = box('relay-funnel relay-queue-metrics');
@@ -322,7 +333,8 @@ function queuePanel(data) {
     }
     summaryCard.replaceChildren(
       head('持久化处理队列', note('自动刷新间隔 5 秒')),
-      note('移除 15 分钟回看窗口，服务重启后自动恢复租约并继续未完成任务。'),
+      note('Qwen 忙碌或断线不计失败，单件失败后依次等 1、5、15、30、60 分钟，之后每小时重试。过期初评仅供审阅，素材最多保留 72 小时。'),
+      note('人工任务优先。每处理 3 批新素材，会安排 1 批到期重试。恢复积压时，同一目标群至少间隔 120 秒。'),
       chips
     );
 
@@ -330,42 +342,58 @@ function queuePanel(data) {
     const items = q.items || [];
     const activeFilters = [
       gidSel.value ? groupName(data, gidSel.value) : '',
-      statusSel.value ? (queueLabels[statusSel.value] || statusSel.value) : '',
+      statusSel.value ? labelFor(statusSel.value) : '',
       tierSel.value || ''
     ].filter(Boolean);
     listStatus.textContent = '当前显示 ' + items.length + ' 条任务' + (activeFilters.length ? '（筛选：' + activeFilters.join(' · ') + '）' : '');
     taskList.replaceChildren();
     for (const j of items) {
+      const paused = !!j.paused;
+      const isScoring = ['intake','context','outbound'].includes(j.stage)
+        && (['pending_intake','pending_context','pending_outbound','model_unavailable','waiting_vision',
+             'waiting_quota','waiting_intake_quota','waiting_outbound_quota'].includes(j.status));
+      const waiting = waitingStatuses.includes(j.status) || j.retry_scheduled;
+      const running = Number(j.lease_until) > now;
       const titleRow = actions(
         tierBadge(j.priority_tier),
-        badge(queueLabels[j.status] || j.status, j.status === 'sent', ['model_unavailable', 'delivery_failed', 'delivery_uncertain', 'missing_context'].includes(j.status)),
-        node('strong', j.skip_reason || j.error || '正常')
+        badge(paused ? '已暂停' : (j.retry_scheduled ? 'Qwen 自动重试' : labelFor(j.status)), j.status === 'sent', ['model_unavailable', 'delivery_failed', 'delivery_uncertain', 'missing_context'].includes(j.status)),
+        node('strong', j.skip_reason || (running ? '处理中' : ''))
       );
       if (j.manual_boost) titleRow.append(badge('置顶', true));
-      if (j.last_error_code) titleRow.append(badge(j.last_error_code, false, true));
+      if (j.last_error_code && isScoring) titleRow.append(badge(j.last_error_code, false, true));
       if (j.excluded) titleRow.append(badge('已排除', false, true));
+      if (waiting && j.review_only) titleRow.append(badge('仅供审阅'));
+      if (waiting && !j.review_only && j.near_deadline) titleRow.append(badge('1 小时内截止', false, true));
 
       const infoParts = [
         stageLabels[j.stage] || j.stage,
         j.model ? (models[j.model] || j.model) : '',
         groupName(data, j.gid),
         j.source_kind || '',
-        '尝试 ' + (j.attempts ?? 0) + '/' + (j.max_attempts ?? 0),
+        ['intake','outbound'].includes(j.stage) ? '失败 ' + (j.attempts ?? 0) + ' 次' : '',
+        j.batch_limit && isScoring ? '拆批后每批 ' + j.batch_limit + ' 件' : '',
         j.updated_at ? stamp(j.updated_at) : ''
       ].filter(Boolean);
-      if (j.next_attempt_at && Number(j.next_attempt_at) > Date.now() / 1000) {
-        infoParts.push('下次重试 ' + stamp(j.next_attempt_at));
+      if (waiting && !running && j.next_attempt_at && (j.retry_scheduled || j.next_attempt_at > now)) {
+        infoParts.push((paused ? '原计划 ' : '下次尝试 ') + stamp(j.next_attempt_at));
       }
+      if (waiting && j.auto_deadline) infoParts.push('自动投递截止 ' + stamp(j.auto_deadline));
+      if (isScoring && j.expires_at) infoParts.push('素材到期 ' + stamp(j.expires_at));
 
       const body = box('relay-stack relay-task-body', titleRow, note(infoParts.join(' · ')));
+      if (j.error && j.error !== j.skip_reason && isScoring) body.append(note('最近错误 ' + j.error));
       const btns = actions();
-      if (waitingStatuses.includes(j.status)) {
+      if (waiting && !paused && !running && !j.manual_boost) {
         btns.append(button('优先处理', () => queueControl('prioritize_job', j.id)));
       }
-      if (retryableStatuses.includes(j.status)) {
+      if (isScoring) {
+        btns.append(button(paused ? '恢复' : '暂停', () => data.act('queue_action', {id: j.id, op: paused ? 'resume' : 'pause'})));
+      }
+      if (!paused && !running && (retryableStatuses.includes(j.status) ||
+          (j.stage === 'delivery' && j.status === 'delivery_failed') || (isScoring && j.last_error_code))) {
         btns.append(button('重试', () => data.act('queue_action', {id: j.id, op: 'retry'})));
       }
-      if (waitingStatuses.includes(j.status)) {
+      if (waiting || isScoring || j.status === 'in_outbox') {
         btns.append(button('取消', () => data.act('queue_action', {id: j.id, op: 'cancel'}), dangerous));
       }
       taskList.append(box('relay-row', body, btns));

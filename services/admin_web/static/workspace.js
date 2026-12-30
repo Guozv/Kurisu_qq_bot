@@ -21,22 +21,126 @@ window.KurisuUI=(()=>{
   function toggle(label,checked,onChange,note=''){const wrap=node('div',undefined,'setting-row'),head=node('div',undefined,'setting-heading'),b=node('button',checked?'已开启':'已关闭','switch-button');b.type='button';b.role='switch';b.setAttribute('aria-label',label);b.setAttribute('aria-checked',String(checked));head.append(node('strong',label),b);wrap.append(head);if(note)wrap.append(node('p',note));b.onclick=()=>guard(b,async()=>{b.textContent='正在保存';await onChange(!checked);});return wrap;}
   function segments(label,options,value,onChange,note=''){const wrap=node('div',undefined,'setting-row');wrap.append(node('strong',label));if(note)wrap.append(node('p',note));const buttons=node('div',undefined,'segmented');for(const [id,title] of options){const b=node('button',title);b.type='button';b.setAttribute('aria-pressed',String(value===id));b.onclick=async()=>{for(const child of buttons.children)child.disabled=true;try{await onChange(id);}catch(e){if(authenticated)notice(e.message,true);}finally{for(const child of buttons.children)child.disabled=false;}};buttons.append(b);}wrap.append(buttons);return wrap;}
   function stepper(label,value,limits,onChange){const wrap=node('div',undefined,'setting-row');wrap.append(node('strong',label));const controls=node('div',undefined,'stepper'),range=node('input'),out=node('output',value+' 秒');range.type='range';range.min=limits[0];range.max=limits[1];range.value=value;range.setAttribute('aria-label',label);let draft=value;range.oninput=()=>{draft=Number(range.value);out.textContent=draft+' 秒（待保存）';};controls.append(range,out,button('减少',()=>{draft=Math.max(limits[0],draft-1);range.value=draft;out.textContent=draft+' 秒（待保存）';}),button('增加',()=>{draft=Math.min(limits[1],draft+1);range.value=draft;out.textContent=draft+' 秒（待保存）';}),button('应用',()=>onChange(draft),{primary:true}));for(const n of [8,15,30,60].filter(n=>n>=limits[0]&&n<=limits[1]))controls.append(button(n+' 秒',()=>onChange(n)));wrap.append(controls);return wrap;}
-  async function job(action,params,{confirm='',label='',refresh=true}={}){
-    if(confirm&&!window.confirm(confirm))return null;
-    const routeHash=location.hash,key=action+JSON.stringify(params),scopeLabel=state.group?.group?.name||'全局';
-    if(state.busy.has(key))return null;state.busy.add(key);
-    try{notice((label||'操作')+'正在处理…');showMessage('workspace-error','');
-      const first=await (await request('/api/management/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:crypto.randomUUID(),action,params,confirmed:Boolean(confirm)})})).json();
-      let result=first;
-      for(let attempt=0;['queued','running'].includes(result.state)&&attempt<300;attempt++){
-        await new Promise(resolve=>setTimeout(resolve,800));if(!authenticated)throw new Error('登录已过期。');
-        result=await (await request('/api/management/jobs/'+first.id)).json();
+  // A tab keeps an opaque operation ID until the server has confirmed a terminal state.
+  // Never persist command arguments, results or login credentials in browser storage.
+  const prefix='kurisu.pending.';
+  const pending = new Map();
+  const inflight = new Set();
+  const waiting = r => ['queued','running'].includes(r.state);
+  function canonical(v) {
+    if(Array.isArray(v)) return v.map(canonical);
+    if(!v || typeof v!=='object') return v;
+    return Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])]));
+  }
+  async function operationKey(action,params) {
+    const bytes=new TextEncoder().encode(JSON.stringify([action,canonical(params)]));
+    const digest=await crypto.subtle.digest('SHA-256',bytes);
+    return prefix+Array.from(new Uint8Array(digest), b=>b.toString(16).padStart(2,'0')).join('');
+  }
+  function remember(key,id) {
+    pending.set(key,id);
+    try { sessionStorage.setItem(key,id); } catch { /* in-memory recovery is still available */ }
+  }
+  function forget(key,id) {
+    if(pending.get(key)!==id) return;
+    pending.delete(key);
+    try {sessionStorage.removeItem(key);} catch {}
+  }
+  async function lookup(id) {
+    const item=await (await request('/api/management/jobs/'+id)).json();
+    if(item.id!==id) throw new Error('操作编号不匹配，请查看操作记录。');
+    return item;
+  }
+  function pendingPanel() {
+    const panel=el('workspace-pending');
+    if(!panel || !authenticated) return;
+    panel.replaceChildren();
+    for(const [key,id] of pending) {
+      if(inflight.has(id)) continue;
+      const box=row('操作 '+id.slice(0,8)+' 待核对','已避免重复提交，请先查看原操作的处理结果。');
+      const status=box.main.lastChild;
+      async function inspect() {
+        try {
+          const item=await lookup(id);
+          if(!authenticated || !box.element.isConnected) return;
+          const labels={done:'已完成',failed:'未完成',expired:'已过期',uncertain:'结果待核对'};
+          box.main.firstChild.textContent='操作 '+id.slice(0,8)+' · '+(labels[item.state]||'处理中');
+          status.textContent=waiting(item)?'原操作仍在处理中。':
+            (item.result||'原操作已结束，请在操作记录中核对。').slice(0,160);
+          if(waiting(item)) return;
+        } catch(e) {
+          if(e.status!==404) throw e;
+          status.textContent='尚未查到原操作。再次点击原按钮可用同一编号重试。';
+          return;
+        }
+        box.actions.replaceChildren(link('操作记录','#global/activity'),button('已核对',()=>{
+          forget(key,id); pendingPanel();
+        }));
       }
-      if(['queued','running'].includes(result.state)){notice(scopeLabel+'：操作仍在后台处理，可在全局操作记录中查看。');return result;}
+      box.actions.append(button('查看原操作',inspect),link('操作记录','#global/activity'));
+      panel.append(box.element);
+      inspect().catch(()=>{status.textContent='连接尚未恢复，稍后可再次核对。';});
+    }
+    panel.hidden=!panel.childElementCount;
+  }
+  function restorePending() {
+    try {
+      for(const key of Object.keys(sessionStorage)) {
+        if(!key.startsWith(prefix)) continue;
+        const id=sessionStorage.getItem(key);
+        if(/^[0-9a-f-]{36}$/.test(id)) pending.set(key,id);
+      }
+    } catch {}
+    pendingPanel();
+  }
+  async function job(action,params,{confirm='',label='',refresh=true}={}){
+    const routeHash=location.hash,scopeLabel=state.group?.group?.name||'全局';
+    const payload=canonical(params);
+    const key=await operationKey(action,payload);
+    if(!authenticated || location.hash!==routeHash || state.busy.has(key))return null;
+    state.busy.add(key);
+    const existing=pending.get(key), id=existing||crypto.randomUUID();
+    inflight.add(id);
+    try{
+      let result;
+      if(existing){
+        notice('正在核对原操作…');
+        try {result=await lookup(id);}
+        catch(e){
+          if(e.status!==404)throw e;
+          if(!authenticated || location.hash!==routeHash || !window.confirm('暂未查到原操作，使用原编号重新提交？'))return null;
+        }
+      }
+      if(!result) {
+        if(confirm&&!window.confirm(confirm))return null;
+        remember(key,id);
+        notice((label||'操作')+'正在处理…');showMessage('workspace-error','');
+        try {
+          result=await (await request('/api/management/jobs',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({id,action,params:payload,confirmed:Boolean(confirm)})})).json();
+          if(result.id!==id)throw new Error('无法核对操作编号。');
+        }catch(e){
+          if(!existing && [400,404,409,413,422,429].includes(e.status)){forget(key,id);throw e;}
+          if(!authenticated)throw e;
+          result=await lookup(id);
+        }
+      }
+      for(let attempt=0;waiting(result)&&attempt<300;attempt++){
+        await new Promise(resolve=>setTimeout(resolve,800));
+        if(!authenticated)throw new Error('登录已过期。');
+        result=await lookup(id);
+      }
+      if(waiting(result)){notice(scopeLabel+'：操作仍在后台处理，可在全局操作记录中查看。');return result;}
+      if(['done','failed','expired'].includes(result.state))forget(key,id);
       if(result.state!=='done')throw Object.assign(new Error(result.result||'操作未完成。'),{status:result.data?.status,state:result.state});
       if(authenticated&&location.hash===routeHash){notice(result.result||'已保存。');if(refresh){state.directory=null;await render();}}else if(authenticated)notice(scopeLabel+'：'+(result.result||'操作已完成。'));
       return result;
-    }catch(e){if(authenticated)notice(scopeLabel+'：'+e.message,true);throw e;}finally{state.busy.delete(key);}
+    }catch(e){
+      if(authenticated)notice(scopeLabel+'：'+(pending.has(key)?'操作结果待核对，未重复提交。':'')+e.message,true);
+      throw e;
+    }finally{
+      inflight.delete(id);state.busy.delete(key);pendingPanel();
+    }
   }
   function dialog(title){const d=node('dialog',undefined,'workspace-dialog'),header=node('header'),body=node('div'),footer=node('footer'),error=node('p','','error-message');header.append(node('h2',title),button('关闭',()=>d.close()));d.append(header,body,error,footer);document.body.append(d);d.addEventListener('close',()=>d.remove());d.showModal();return {element:d,body,footer,error};}
   function parse(){
@@ -62,6 +166,7 @@ window.KurisuUI=(()=>{
   function park(){const bank=el('workspace-components');for(const id of ['console-accounts','console-overview','console-profiles']){const n=el(id);if(n){n.hidden=true;bank.append(n);}}}
   function mountExisting(id){const n=el(id);n.hidden=false;el('workspace-content').append(n);return n;}
   async function render(){
+    restorePending();
     if(!authenticated)return;
     const token=++state.generation, route=parse(), shell=window.KurisuShell, target=el('workspace-content');
     state.route=route;state.group=null;state.global=null;park();
@@ -159,7 +264,7 @@ window.KurisuUI=(()=>{
   function quietRefresh(kind,group,token){const key=kind+':'+(group||'');if(state.refreshing.has(key))return;state.refreshing.add(key);const params={kind};if(group)params.group=group;job('ui.refresh',params,{label:'更新目录',refresh:false}).then(async()=>{if(live(token)){state.directory=null;await render();}}).catch(()=>{}).finally(()=>state.refreshing.delete(key));}
   async function reload(directory=false){if(directory)state.directory=null;await render();}
   async function navigate(){if(!authenticated)return;if(state.oldHash&&location.hash!==state.oldHash){if(window.KurisuProfiles?.canLeave&&!window.KurisuProfiles.canLeave()){history.replaceState(null,'',state.oldHash);return;}if(window.KurisuStickers?.canLeave&&!window.KurisuStickers.canLeave()){history.replaceState(null,'',state.oldHash);return;}}document.querySelectorAll('dialog.workspace-dialog[open]').forEach(d=>d.close());showMessage('workspace-notice','');showMessage('workspace-error','');await render();window.scrollTo({top:0});}
-  function clear(){document.title='Kurisu · QQ 管理';state.generation++;state.lastGroup='';state.route=null;state.directory=null;state.group=null;state.global=null;state.oldHash='';state.busy.clear();state.refreshing.clear();for(const timer of state.timers)clearTimeout(timer);state.timers.clear();park();window.KurisuQuiz?.clear();window.KurisuStickers?.clear();for(const id of ['workspace-sidebar','workspace-heading','workspace-tabs','workspace-content'])el(id)?.replaceChildren();showMessage('workspace-error','');showMessage('workspace-notice','');document.querySelectorAll('.workspace-dialog').forEach(d=>d.remove());}
+  function clear(){el('workspace-pending')?.replaceChildren();document.title='Kurisu · QQ 管理';state.generation++;state.lastGroup='';state.route=null;state.directory=null;state.group=null;state.global=null;state.oldHash='';state.busy.clear();state.refreshing.clear();for(const timer of state.timers)clearTimeout(timer);state.timers.clear();park();window.KurisuQuiz?.clear();window.KurisuStickers?.clear();for(const id of ['workspace-sidebar','workspace-heading','workspace-tabs','workspace-content'])el(id)?.replaceChildren();showMessage('workspace-error','');showMessage('workspace-notice','');document.querySelectorAll('.workspace-dialog').forEach(d=>d.remove());}
   window.addEventListener('hashchange',navigate);
   return {el,node,api,state,live,globalTabs,groupTabs,heading,notice,button,link,card,badge,row,field,select,toggle,segments,stepper,job,dialog,stamp,empty,render,reload,refreshDirectory,quietRefresh,mountExisting,clear,activate:navigate};
 })();

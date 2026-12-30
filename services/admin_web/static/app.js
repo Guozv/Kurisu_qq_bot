@@ -148,7 +148,7 @@ async function request(path, options = {}) {
       );
     }
     if (!response.ok) {
-      if (response.status === 429 && path !== "/api/recover-qq") throw new Error("操作较频繁，请稍后再试。");
+      if (response.status === 429 && path !== "/api/recover-qq") throw Object.assign(new Error("操作较频繁，请稍后再试。"), {status:429});
       if (response.status === 403)
         throw new Error("操作验证已过期，请重新登录管理页。");
       if (path.startsWith("/api/login-qr") || path.startsWith("/api/sports/") || path.startsWith("/api/profiles/") || path.startsWith("/api/management/") || path.startsWith("/api/workspace/") || path === "/api/recover-qq") {

@@ -10,11 +10,11 @@
     <link rel="stylesheet" href="/static/management.css" />
     <link rel="stylesheet" href="/static/workspace.css?v=pa44" />
     <link rel="stylesheet" href="/static/shell.css?v=481" />
-    <script src="/static/workspace.js?v=604" defer></script>
+    <script src="/static/workspace.js?v=612" defer></script>
     <script src="/static/sections.js?v=611" defer></script>
     <script src="/static/relay.js?v=604" defer></script>
     <script src="/static/shell.js?v=604" defer></script>
-    <script src="/static/app.js?v=485" defer></script>
+    <script src="/static/app.js?v=612" defer></script>
   </head>
   <body>
     <div class="ambient" aria-hidden="true"></div>
@@ -101,6 +101,7 @@
             <nav id="workspace-tabs" class="workspace-tabs" aria-label="管理项目"></nav>
             <p id="workspace-notice" class="workspace-notice" role="status" hidden></p>
             <p id="workspace-error" class="error-banner" role="alert" hidden></p>
+            <section id="workspace-pending" aria-live="polite" hidden></section>
             <div id="workspace-content"></div>
           </div>
         </section>

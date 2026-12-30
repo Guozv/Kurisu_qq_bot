@@ -106,6 +106,20 @@ def dispatch(service, c, now):
 async def tick(service, gpt):
     now = service.clock()
     keyfile = Path(service.settings.chatgpt_search_dir) / "top20-image.key"
+    # Only skip obviously idle queues. Authorization, leases and subscription checks
+    # are repeated under the write transaction before dispatching any work.
+    with closing(service.db.connect()) as c:
+        if not service._enabled(c):
+            return
+        auto = enabled(c, "auto")
+        if not c.execute(
+            """SELECT 1 FROM top20_targets WHERE expires>?
+               UNION ALL SELECT 1 FROM top20_cards WHERE
+                 (due<=? AND (state IN ('fetch','manual') OR (state='generate' AND ?)))
+                 OR (state='config' AND ?) LIMIT 1""",
+            (now, now, auto, auto and keyfile.is_file()),
+        ).fetchone():
+            return
     with service.db.transaction() as c:
         if not service._enabled(c):
             return

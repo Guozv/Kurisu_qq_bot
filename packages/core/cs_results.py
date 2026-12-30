@@ -838,6 +838,7 @@ class CsResults:
                 if not self._rules(conn):
                     return "idle"
                 meta = _read_state(conn, "cs", "polling", {})
+                previous = dict(meta)
             now = self.clock()
             if now < (meta.get("retry_at") or 0):
                 return meta["state"]
@@ -874,5 +875,6 @@ class CsResults:
             else:
                 state = ERROR_STATES.get(detail_error.code, "network_error") if detail_error else "ready"
                 meta.update(state=state, retry_at=None)
-            self.db.set_state("cs", "polling", meta)
+            if meta != previous:
+                self.db.set_state("cs", "polling", meta)
             return meta["state"]

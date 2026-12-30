@@ -82,6 +82,18 @@ async def process(app):
     from packages.core.napcat import NapCatClient
     store=ManagementStore(app.settings,app.db)
     now=store.clock()
+    # Idle management polling must not compete with a foreground receipt for a write lock.
+    # A new job arriving just after the read is picked up on the next one-second tick.
+    bot = app.settings.bot_qq
+    with closing(app.db.connect()) as conn:
+        if not conn.execute(
+            """SELECT 1 FROM admin_jobs WHERE bot=? AND
+                   (state='queued' OR (state='running' AND started_at<?)
+                    OR (state NOT IN ('running','queued') AND created_at<?))
+               UNION ALL SELECT 1 FROM admin_uploads WHERE bot=? AND at<? LIMIT 1""",
+            (bot, now-600, now-30*86400, bot, now-3600),
+        ).fetchone():
+            return
     with app.db.transaction() as conn:
         conn.execute("DELETE FROM admin_uploads WHERE bot=? AND at<?",(app.settings.bot_qq,now-3600))
         conn.execute("UPDATE admin_jobs SET state='uncertain',result='运行中断，结果需核对；不会自动重试。',finished_at=? WHERE bot=? AND state='running' AND started_at<?",

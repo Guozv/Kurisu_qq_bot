@@ -36,14 +36,16 @@ def reason(exc):
     return "invalid_response" if isinstance(exc, (ValueError, TypeError)) else "provider_error"
 
 
-def pick(rows, now, *, maximum, span, lifetime, last_failed=False):
+def pick(rows, now, *, maximum, span, lifetime, last_failed=False, prefer_retry=False):
     # Give an untried batch a turn even when an older single row keeps failing.
     ready = [r for r in rows if (r["retry_at"] or 0) <= now]
     if not ready:
         return []
     # Even a stream of expiring, broken chunks must leave a turn for untried work.
     # The archive stores the previous outcome across ticks and process restarts.
-    if last_failed and any(not r["chunk"] for r in ready):
+    if prefer_retry and any(r["chunk"] for r in ready):
+        ready = [r for r in ready if r["chunk"]]
+    elif last_failed and any(not r["chunk"] for r in ready):
         ready = [r for r in ready if not r["chunk"]]
     # A due retry near expiry must also make progress under continuous traffic.
     # Backoff still applies. Within the final ten minutes serve the oldest first.

@@ -69,6 +69,7 @@ async def repair(archive, gid):
         _, _, items, _ = await archive._invoke_compaction_llm(
             payload, gid=gid, allowed=allowed, known_ids=source.known_ids, retry_reason=job["reason"],
             **source.routing)
+        archive._provider_result("")
         if len(items) == 1:
             item = items[0]
             if isinstance(item, compaction_protocol.Rejected):
@@ -83,6 +84,7 @@ async def repair(archive, gid):
                     entries[0]["source_segments"] = json.loads(job["segments"])
     except Exception as exc:
         reason = compaction_queue.reason(exc)
+        archive._provider_result(reason)
     with archive.db.transaction() as conn:
         current = archive.clock()
         if valid(conn):

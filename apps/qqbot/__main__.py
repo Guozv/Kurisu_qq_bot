@@ -98,12 +98,15 @@ def main():
                 await asyncio.sleep(15)
 
         async def compact_group_context():
+            archive = router.group_context_archive
+            archive.foreground = lambda: bool(
+                getattr(getattr(router.personal, "metrics", None), "foreground", 0) or router.turns.watching)
             while True:
                 try:
-                    await router.group_context_archive.tick()
+                    await archive.tick()
                 except Exception as exc:
                     logger.warning("Group context archive error: {}", type(exc).__name__)
-                await asyncio.sleep(60)
+                await archive.wait_next()
 
         async def flush_model_stats():
             while True:

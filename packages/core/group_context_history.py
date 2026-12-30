@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from packages.core import chat_runtime, compaction_protocol, compaction_queue, compaction_repair, memory_candidates
+from packages.core import chat_runtime, compaction_protocol, compaction_queue, compaction_repair, compaction_schedule, memory_candidates
 from packages.core.compaction_source import Source
 from packages.core.group_context import normalize_group_reply, suspect_summary
 from packages.core.group_memory_store import CATEGORY_SET, GroupMemoryStore
@@ -65,7 +65,6 @@ BATCH_MIN_OVERFLOW = 10
 BATCH_WAIT_SECONDS = 120
 BATCH_MAX_SIZE = 60
 MAX_SEGMENT_SPAN_SECONDS = 3600
-GROUP_COOLDOWN_SECONDS = 120
 QUIET_MEMORY_AGE = 18 * 3600
 
 def _label_mentioned(label_key: str, audit_text: str) -> bool:
@@ -98,6 +97,13 @@ class GroupContextArchive:
         self.bot = int(settings.bot_qq)
         self.memory_store = memory_store or GroupMemoryStore(settings, db, clock=clock)
         self.lock = asyncio.Lock()
+        self.wakeup = asyncio.Event()
+        self.next_delay = 60
+        self.foreground = lambda: False
+        self._fresh_turns = {}
+        self._model_failures = 0
+        self._retry_after = 0.0
+        self._deferred_since = None
         db.execute_script(SCHEMA + compaction_queue.SCHEMA + chat_runtime.SCHEMA)
         with self.db.transaction() as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(group_context_archives)").fetchall()}
@@ -408,6 +414,10 @@ class GroupContextArchive:
             (self.bot, gid, MAX_BUFFER_ITEMS),
         ).fetchall()
         compaction_queue.discard(conn, self.bot, gid, overflow, now, "capacity")
+        if conn.execute("SELECT 1 FROM group_context_buffer b LEFT JOIN group_memory_processing p "
+                        "USING(bot,gid,message_id) WHERE b.bot=? AND b.gid=? AND coalesce(p.held,0)=0 "
+                        "LIMIT 1 OFFSET ?", (self.bot, gid, self.settings.group_context_messages)).fetchone():
+            self.wakeup.set()
 
     def get_summary(self, gid: int, *, before_at: float | None = None) -> str:
         now = self.clock()
@@ -481,44 +491,77 @@ class GroupContextArchive:
             "error": row["error"] or "",
         }
 
+    async def wait_next(self):
+        # Coalesce bursts. A periodic sweep still handles expiry and quiet extraction.
+        try:
+            await asyncio.wait_for(self.wakeup.wait(), self.next_delay)
+        except TimeoutError:
+            return
+        await asyncio.sleep(2)
+
+    def _provider_result(self, reason):
+        if not reason:
+            self._model_failures = 0
+            self._retry_after = 0
+        elif reason in {"timeout", "provider_error"}:
+            self._model_failures = min(5, self._model_failures + 1)
+            if self._model_failures >= 2:
+                self._retry_after = self.clock() + 15 * 2 ** (self._model_failures-2)
+
     async def tick(self) -> None:
         if self.lock.locked():
             return
         async with self.lock:
+            self.wakeup.clear()
+            self.next_delay = 60
             now = self.clock()
+            lifetime = min(BUFFER_TTL_SECONDS, self.short_ttl_seconds)
             with self.db.transaction() as conn:
-                lifetime = min(BUFFER_TTL_SECONDS, self.short_ttl_seconds)
                 memory_candidates.expire(conn, self.bot, now)
                 compaction_queue.expire(conn, self.bot, now - lifetime, now)
                 conn.execute("DELETE FROM chat_events WHERE bot=? AND at<?", (self.bot, now - 30 * 86400))
                 conn.execute("DELETE FROM chat_progress WHERE bot=? AND created<?", (self.bot, now - 7 * 86400))
+                conn.execute("DELETE FROM group_memory_metrics_daily WHERE bot=? AND day<?",
+                             (self.bot, int((now + 28800) // 86400) - 29))
                 if not self._archive_enabled(conn):
                     return
             if not getattr(self.llm, "configured", False):
                 return
-            window = int(getattr(self.settings, "group_context_messages", 40))
             with closing(self.db.connect()) as conn:
-                groups = [
-                    int(r[0])
-                    for r in conn.execute(
-                        "SELECT b.gid FROM group_context_buffer b "
-                        "LEFT JOIN group_quiet_extracted q USING(bot,gid,message_id) "
-                        "LEFT JOIN group_memory_processing p USING(bot,gid,message_id) "
-                        "WHERE b.bot=? AND coalesce(p.held,0)=0 GROUP BY b.gid HAVING COUNT(*)>? OR "
-                        "MIN(CASE WHEN q.message_id IS NULL AND b.role='user' THEN b.at END)<=?",
-                        (self.bot, window, now - QUIET_MEMORY_AGE),
-                    ).fetchall()
-                ]
-                due = [r[0] for r in conn.execute(
-                    "SELECT DISTINCT gid FROM group_memory_candidates WHERE bot=? AND due<=?", (self.bot, now))]
-            for gid in dict.fromkeys(groups + due):
-                try:
-                    if gid not in due or not await compaction_repair.repair(self, gid):
-                        await self._compact_group(gid)
-                except Exception as exc:
-                    logger.warning("Group compression aborted: %s", type(exc).__name__)
+                groups = compaction_schedule.plan(conn, self.bot, now, self.settings.group_context_messages,
+                                                  QUIET_MEMORY_AGE, lifetime)
+            self.next_delay = min([60, *(compaction_schedule.interval(g.pending) for g in groups)])
+            if not groups or not self.foreground():
+                self._deferred_since = None
+            elif self._deferred_since is None:
+                self._deferred_since = now
+            slots = asyncio.Semaphore(2)
 
-    async def _compact_group(self, gid: int) -> None:
+            async def run(work):
+                async with slots:
+                    # Give priority to interactive work but avoid permanent starvation in busy groups.
+                    yielding = self.foreground() and (
+                        self._deferred_since is None or self.clock() - self._deferred_since < 120)
+                    if yielding or self._retry_after > self.clock():
+                        self.next_delay = 15
+                        return
+                    if self._deferred_since is not None:
+                        self._deferred_since = self.clock()
+                    gid = work.gid
+                    try:
+                        candidate, prefer_retry = compaction_schedule.choose(
+                            work, self.clock(), self._fresh_turns.get(gid, 0))
+                        if candidate and await compaction_repair.repair(self, gid):
+                            self._fresh_turns[gid] = 0
+                            return
+                        waiting = work.retry or work.candidate != float("inf")
+                        await self._compact_group(gid, prefer_retry=prefer_retry, waiting=waiting)
+                    except Exception as exc:
+                        logger.warning("Group compression aborted: %s", type(exc).__name__)
+
+            await asyncio.gather(*(run(work) for work in groups))
+
+    async def _compact_group(self, gid: int, *, prefer_retry=False, waiting=False) -> None:
         now = self.clock()
         window = int(getattr(self.settings, "group_context_messages", 40))
         scope_key = self._scope_key(gid)
@@ -530,7 +573,7 @@ class GroupContextArchive:
                 return
             conn.execute("INSERT OR IGNORE INTO group_context_archives(bot,gid) VALUES(?,?)", (self.bot, gid))
             archive = self._archive_row(conn, gid)
-            if float(archive["lease_until"]) > now or float(archive["last_attempt"]) > now - GROUP_COOLDOWN_SECONDS:
+            if float(archive["lease_until"]) > now:
                 return
             lifetime = min(BUFFER_TTL_SECONDS, self.short_ttl_seconds)
             compaction_queue.expire(conn, self.bot, now - lifetime, now, gid)
@@ -560,11 +603,14 @@ class GroupContextArchive:
                     return
             else:
                 overflow = rows[:-window]
+            cooldown = compaction_schedule.interval(0 if quiet else len(overflow))
+            if float(archive["last_attempt"]) > now - cooldown:
+                return
             if not quiet and len(overflow) < BATCH_MIN_OVERFLOW and (now - float(overflow[0]["at"])) < BATCH_WAIT_SECONDS:
                 return
             batch = compaction_queue.pick(overflow, now, maximum=BATCH_MAX_SIZE,
                                           span=MAX_SEGMENT_SPAN_SECONDS, lifetime=lifetime,
-                                          last_failed=bool(archive["error"]))
+                                          last_failed=bool(archive["error"]), prefer_retry=prefer_retry)
             if not batch:
                 return
             # A later overflow still needs the short summary for previously extracted messages.
@@ -603,6 +649,7 @@ class GroupContextArchive:
                         (self.bot, gid, row["message_id"]),
                     )
                 return
+            self._fresh_turns[gid] = self._fresh_turns.get(gid, 0) + 1 if waiting and not batch[0]["chunk"] else 0
             lease = uuid.uuid4().hex
             conn.execute(
                 "UPDATE group_context_archives SET last_attempt=?, lease_until=?, lease=?, error='' WHERE bot=? AND gid=?",
@@ -758,8 +805,10 @@ class GroupContextArchive:
                         if synth_ignorable:
                             raise ValueError("contradictory_ignorable_payload")
             ltm_raw = raw_ltm if extract_ltm else []
+            self._provider_result("")
         except Exception as exc:
             error = compaction_queue.reason(exc)
+            self._provider_result(error)
             logger.warning("Group context compaction failed: %s", error)
             with self.db.transaction() as conn:
                 if conn.execute(

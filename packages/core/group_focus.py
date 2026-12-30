@@ -265,6 +265,27 @@ def group_focus(history, recent, question, reply_id, attachment, *, current_imag
         current_images=current_images,
         user_id=user_id,
     )
+    # A text answer quoting a single photo is also an unambiguous visual
+    # reference. Require an actual reply edge or a recorded delivery ID;
+    # matching a caption by text alone cannot grant access to an image.
+    skip_visual = match_map_question(question, anchors) or re.search(
+        r"(?:别|不要|不用|无需|不必)(?:再)?(?:看|读|分析|用|发|识别|解读|参考).{0,6}图", question
+    )
+    if skip_visual and not current_images:
+        selected = []
+    elif (mid and linked and not selected and not current_images
+            and len(linked[0].get("image_ids") or ()) == 1
+            and linked[1].speaker == user_id
+            and all(p.get("speaker_id") == user_id for p in linked[0].get("image_sources", ()))
+            and not any(r.get("image_numbers") for r in linked[1].references)
+            and re.search(r"认得|认出|看出|看清|识别|[这那它他她].{0,5}(?:谁|什么|啥|哪|怎么)|[左右][边侧上下]", question)):
+        edge = any(
+            str(m.get("message_id")) == mid and m.get("speaker_id") == bot_id
+            and linked[1].mid and str(m.get("reply_to_message_id")) == linked[1].mid
+            for m in recent
+        )
+        if edge or _answer_parent(history, mid, "") is linked[0]:
+            selected = [linked]
     archive = None
     if linked and mid and linked[1].mid == mid and not current_images:
         archive = linked[1]

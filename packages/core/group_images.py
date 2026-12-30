@@ -207,6 +207,18 @@ def _select(items, question, sender, mentions, context, limit, history):
         return batch[-limit:], []
     if visual or (named and PICTURE.search(question)):
         single = re.search(r"这张|那张|最新(?:的)?(?:一张|图)|最后一张", question)
+        if single and immediate and not re.search(r"最新|最后", question):
+            previous = next(
+                (m for m in reversed(history)
+                 if m.get("role") == "user" and GroupLine.stored_user(m).speaker == sender), None
+            )
+            if previous and str(previous.get("message_id")) in linked_turns:
+                sources = previous.get("image_sources", ())
+                if len(sources) == 1:
+                    exact = [p for p in batch if p.source() == sources[0]]
+                    if exact:
+                        return exact, []
+                    raise MediaUnavailable(MISSING)
         return batch[-1:] if single else batch[-limit:], []
     return [], eligible
 

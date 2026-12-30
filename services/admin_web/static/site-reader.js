@@ -22,7 +22,7 @@ window.KurisuSites=(()=>{
       }
       head.append(bar);
       if(!info.available)U.empty(head,'教务读取服务尚未连接，请稍后刷新。');
-      head.append(U.node('p','仅查询，不提交修改。成绩与学分只在本地核对。其余栏目的必要脱敏内容可由 GPT 整理。','muted'));
+      head.append(U.node('p','仅查询，不提交修改。主人私聊按需查询时，GPT 可读取已授权栏目的必要脱敏内容，包括成绩与学分明细。不会向模型提供登录凭据。','muted'));
       const list=U.card('已授权栏目','可逐项检查和撤销。同一账号、相同栏目与范围验证通过后，恢复因登录过期暂停的周期巡查。');
       if(!info.accounts.length)U.empty(list,'暂无授权。扫码后可在巡查中心添加规则。');
       for(const a of info.accounts){
@@ -66,7 +66,7 @@ window.KurisuSites=(()=>{
         line.append(lines[target]); items.append(line);
       }
       d.body.append(note,phase,box,items,U.node('p',
-        '仅使用学校统一认证（pass.hust.edu.cn）。无需在管理页输入密码或验证码。成绩和学分仅在本地处理，其他栏目的必要脱敏片段可交给 GPT。登录窗口最长开放 10 分钟。','muted'));
+        '仅使用学校统一认证（pass.hust.edu.cn）。无需在管理页输入密码或验证码。授权后，主人私聊按需查询时，已授权栏目的必要脱敏内容（含成绩和学分明细）可交给 GPT，不交给其他模型。登录窗口最长开放 10 分钟。','muted'));
       let flow='',timer,deadline,checking=false,closed=false,attempt=0;
       const ready=new Set();
       const active=()=>!closed&&live()&&d.element.open;

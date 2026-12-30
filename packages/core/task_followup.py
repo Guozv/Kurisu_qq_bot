@@ -69,15 +69,47 @@ def _remember(req, subjects, answer, approval=None):
     return answer
 
 
-def confirm(app, req, result):
-    snapshot = getattr(req, "_task_focus", None)
+def inventory_focus(app, req, rows):
+    """Only task IDs and fixed topic labels may be referenced by a future tool call."""
+    req._inventory_focus = (
+        app.memory.epoch(),
+        {row["id"]: _tag(row) for row in rows if row["frequency"] != "单次"},
+    )
+
+
+def _sent_inventory(app, req, text):
+    # A model-composed list can identify the two subjects. It cannot be an
+    # approval receipt even if it includes a real ID or an imperative sentence.
+    focus = getattr(req, "_inventory_focus", None)
     if (
-        not snapshot
-        or not owner(app.settings, req)
-        or result.state != "sent"
-        or not result.receipts
-        or snapshot[1] != result.text
+        not focus
+        or not isinstance(text, str)
+        or focus[0] != app.memory.epoch()
+        or getattr(req, "_goal_approval", None)
+        or getattr(req, "management_receipt", None)
     ):
+        return
+    listed = focus[1]
+    referenced = {label for identifier, label in listed.items() if identifier in text}
+    shown = set(topics(text))
+    specified = set(topics(req.text))
+    # The two supported templates can also be missing from the actual inventory.
+    # Retain those names only when the delivered answer and question or standard
+    # public descriptions identify the same pair.
+    if TRANSFER in shown and re.search("华科|华中科技大学", text):
+        specified.add(TRANSFER)
+    if CONTEST in shown and re.search("现金奖|奖金", text):
+        specified.add(CONTEST)
+    referenced.update(shown & (specified | set(listed.values())))
+    if len(referenced) == 2:
+        return sorted(referenced), text, None
+
+
+def confirm(app, req, result):
+    if not owner(app.settings, req) or result.state != "sent" or not result.receipts:
+        return
+    snapshot = getattr(req, "_task_focus", None) or _sent_inventory(app, req, result.text)
+    if not snapshot or snapshot[1] != result.text:
         return
     with app.db.transaction() as c:
         scope = app.memory.scope
@@ -216,6 +248,7 @@ def _reconcile(app, req, subjects, rows, *, add):
                 lines.append(prompt)
             else:
                 lines.append(task_inventory.describe(row))
+    req._reconcile_pending = bool(pending)
     approval = pending[0] if len(pending) == awaiting == 1 else None
     if approval:
         lines.append(f"也可引用这条完整回执回复「确认」，只启动 #{approval[1]}。")

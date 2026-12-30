@@ -312,7 +312,7 @@ class Library:
         with self.db.transaction() as c:
             c.execute("DELETE FROM private_documents WHERE scope=? AND expires<=?", (self.scope, now))
 
-    def _claim(self):
+    def _claim(self, ref=None):
         self._expire()
         now = self.clock()
         with closing(self.db.connect()) as c:
@@ -326,10 +326,12 @@ class Library:
         with self.db.transaction() as c:
             c.execute("DELETE FROM private_documents WHERE scope=? AND expires<=?", (self.scope, now))
             self._require(c)
+            selected = " AND d.id=? AND d.version=?" if ref else ""
+            args = (ref["id"], ref["version"]) if ref else ()
             item = c.execute(
-                f"""SELECT id,name,version,body FROM private_documents d WHERE {VISIBLE}
+                f"""SELECT id,name,version,body FROM private_documents d WHERE {VISIBLE}{selected}
                 AND (status='queued' OR (status='running' AND until_at<=?)) ORDER BY uploaded,id LIMIT 1""",
-                (*self._visible(), now),
+                (*self._visible(), *args, now),
             ).fetchone()
             if not item:
                 return
@@ -369,17 +371,22 @@ class Library:
             c.execute("UPDATE private_documents SET progress=? WHERE id=?", (len(rows), item["id"]))
         return True
 
+    async def parse_one(self, ref=None):
+        """Parse only a selected upload during foreground chat, or the next queued item."""
+        task = await asyncio.to_thread(self._claim, ref)
+        if not task:
+            return False
+        item, lease = task
+        result, error = {}, ""
+        try:
+            result = await parse(item["name"].rsplit(".", 1)[1].lower(), item["body"])
+        except ExtractionError as e:
+            error = str(e)
+        return await asyncio.to_thread(self._finish, item, lease, result, error)
+
     async def tick(self):
         try:
-            task = await asyncio.to_thread(self._claim)
-            if task:
-                item, lease = task
-                result, error = {}, ""
-                try:
-                    result = await parse(item["name"].rsplit(".", 1)[1].lower(), item["body"])
-                except ExtractionError as e:
-                    error = str(e)
-                await asyncio.to_thread(self._finish, item, lease, result, error)
+            task = await self.parse_one()
             from packages.core.document_agent import index_next
             indexed = await index_next(self)
             saved = await self.embed()

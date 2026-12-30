@@ -211,7 +211,7 @@ class ChatService:
                 return False
             with self.db.transaction() as conn:
                 conn.execute("DELETE FROM conversations WHERE scope=?", (scope.key,))
-                conn.execute("DELETE FROM state WHERE namespace IN ('agent_working_turns','task_reconciliation') AND key=?", (scope.key,))
+                conn.execute("DELETE FROM state WHERE namespace IN ('agent_working_turns','task_reconciliation','private_action_previews') AND key=?", (scope.key,))
                 if scope.kind == "private":
                     from packages.core.file_context import reset
                     reset(conn, scope.key)
@@ -401,6 +401,22 @@ class ChatService:
             rendered_history, history_images, missing_history = await asyncio.to_thread(
                 self._render_history, scope, image_history, image_limit, display_sources, group_view,
             )
+            if (active_backend == "gpt" and not auto_reply and self._owner_agent(scope, user_id)
+                    and hasattr(self.personal, "answer")):
+                from packages.core.personal_tools import CURRENT
+                if getattr(CURRENT.get(), "_autonomous_revision", None) is not None:
+                    from packages.core import agent_registry, agent_runtime
+                    req = agent_registry.active_request(self, scope, user_id, message_id)
+                    draft = await agent_runtime.answer(
+                        self, req, scope, authorize=authorize_tools, history=history,
+                        rendered=rendered_history, effective=effective, images=images,
+                        attachment=attachment_context, card=card_context, missing=missing_history,
+                        labels=sticker_labels, faces=inline_faces, prepared=prepared,
+                    )
+                    if defer_commit:
+                        return draft
+                    warning = await self._save(draft)
+                    return draft.assistant["content"] + warning if warning else draft.answer
             owner_active_rows = ()
             ddl_history = history
             evicted_chain_msgs = []
@@ -999,6 +1015,10 @@ class ChatService:
                 # Use one receipt time for both halves when merging with working memory.
                 user_message["time"] = assistant_message["time"] = updated
             history += [user_message, assistant_message]
+            # Autonomous turns use the bounded window plus explicitly retrieved evidence.
+            # Do not start an extra model request after the turn budget has closed.
+            if draft.metrics.get("autonomous") and self._owner_agent(scope, user_id):
+                history = history[-HISTORY_MESSAGES:]
             # Save first. A slow or interrupted summary can be retried on a later turn.
             conn.execute("INSERT INTO conversations VALUES(?,?,?,?) ON CONFLICT(scope) DO UPDATE SET "
                          "summary=excluded.summary,messages=excluded.messages,updated_at=excluded.updated_at",

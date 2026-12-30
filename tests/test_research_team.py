@@ -110,11 +110,11 @@ async def test_concurrent_branches_share_cap_and_avoid_duplicate_calls(agent):
     with agent.metrics.track("agent"):
         token = RUN.set(job)
         try:
-            results = await asyncio.gather(*(before_gpt() for _ in range(10)), return_exceptions=True)
+            results = await asyncio.gather(*(before_gpt() for _ in range(16)), return_exceptions=True)
             assert sum(isinstance(r, RunLimitExceeded) for r in results) == 4
         finally:
             RUN.reset(token)
-    assert agent.metrics.summary()["requests"] == 6
+    assert agent.metrics.summary()["requests"] == 12
     assert agent.store.get(job["id"])["tools"] == 1
 
 

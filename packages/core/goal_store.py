@@ -8,7 +8,7 @@ import math
 import secrets
 
 from . import agent_mode, goal_events, goal_followups, goal_graph, goal_tools, patrol, site_reader
-from .agent_metrics import SQL as METRICS
+from .agent_metrics import SQL as METRICS, run_limit
 from .agent_store import packed
 from .goal_schedule import schedule, morning
 from .personal_delivery import put, state
@@ -543,6 +543,7 @@ class Goals:
             (*self.scope, gid, g["run"]),
         ).fetchone()
         data["gpt"] = usage[0] if usage else 0
+        data["gpt_limit"] = run_limit(state(c, "agent_limits", f"{self.s.bot_qq}:{self.s.owner_qq}", {}))
         now = self.clock()
         valid = authorized(c, self.s, g, allow_expired=True)
         blocked = blocked_events(c, self.s, g) if valid else set()

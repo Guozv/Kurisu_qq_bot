@@ -261,7 +261,7 @@ def _limited_data(obj, settings):
 
 
 class OwnerTools:
-    def __init__(self, app, req, allowed):
+    def __init__(self, app, req, allowed, *, calculation=False):
         self.app, self.req, self.allowed = app, req, allowed
         self.names = set()
         self.specs = []
@@ -281,6 +281,16 @@ class OwnerTools:
             or req.share_cards
             or req.has_nonchat_segments
         ):
+            return
+        if calculation:
+            # Typed GPT call. Inputs from files must go through a reviewed workflow.
+            self.key = "python"
+            with closing(self.db.connect()) as c:
+                self.revision = policy(c, self.s)["revision"]
+                if _enabled(c, self.s, self.key, self.revision):
+                    meta = TOOLS[self.key]
+                    self.names.add(meta.name)
+                    self.specs.append(meta.spec(""))
             return
         try:
             text = req.text.strip()

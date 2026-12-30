@@ -3,13 +3,14 @@
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
 
-from packages.core import ai_egress, personal_delivery
-from packages.core.agent_metrics import Metrics, measure
+from packages.core import ai_egress, agent_mode, personal_delivery
+from packages.core.agent_metrics import Metrics, foreground_budget, measure, record_tool
 from packages.core.agent_store import JobStore
 from test_admin_management import ORIGIN, PASSWORD, env as env
 from test_admin_workspace import directory
@@ -42,6 +43,10 @@ def _seed(env):
         measure("gpt", 170, first_ms=74, input_tokens=420, output_tokens=55)
     with metrics.track("direct"):
         measure("queue", 12.3)
+        req = SimpleNamespace(kind="private", bot_id=800, user_id=900, target_id=900)
+        with foreground_budget() as budget:
+            budget.used = 3
+            record_tool(SimpleNamespace(metrics=metrics, settings=env.s), req, "discover_tools", 1, 7, "pending")
 
 
 @pytest.mark.parametrize("width", [375, 1360])
@@ -173,6 +178,23 @@ def test_agent_owner_dashboard(env, width, monkeypatch):
 
         tab("模型用量")
         pw.expect(app).to_contain_text("420 / 55")
+        mode = app.get_by_role("switch", name="启用 v5.3 自主模式")
+        pw.expect(mode).to_have_attribute("aria-checked", "false")
+        mode.click()
+        pw.expect(mode).to_have_attribute("aria-checked", "true")
+        assert agent_mode.autonomous(env.s, env.db)
+        app.locator("summary").filter(has_text="GPT 3 / 12 次").click()
+        pw.expect(app).to_contain_text("discover_tools")
+        pw.expect(app).to_contain_text("待确认 · 7 ms")
+        for field in ("per_run", "team_limit"):
+            control = app.locator(f'input[name="{field}"]')
+            pw.expect(control).to_have_value("12")
+            pw.expect(control).to_have_attribute("max", "12")
+            pw.expect(control).to_have_attribute("min", "1")
+        fits()
+        mode.click()
+        pw.expect(mode).to_have_attribute("aria-checked", "false")
+        assert not agent_mode.autonomous(env.s, env.db)
         button("30 天", app).click()
         pw.expect(app.locator("button.button-primary").filter(has_text="30 天")).to_be_visible()
         app.get_by_label("每日提醒阈值").fill("12")

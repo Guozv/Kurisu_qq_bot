@@ -9,6 +9,7 @@ import re
 import time
 
 from packages.core import agent_mode, artifact_view, document_agent, file_context, owner_tools
+from packages.core.agent_metrics import run_limit
 from packages.core.agent_store import Stale, packed, reason_text
 from packages.core.personal_delivery import package, state
 from packages.core.private_hybrid import clean, private_scope
@@ -372,11 +373,7 @@ def interrupted(app, req, doc, failure):
     now = time.time()
     with app.db.transaction() as c:
         cfg = policy(c, app.settings)
-        cap = min(
-            6,
-            state(c, "agent_limits", app.metrics.key, {}).get("per_run") or 6,
-            state(c, "agent_team", app.metrics.key, {}).get("limit", 6),
-        )
+        cap = run_limit(state(c, "agent_limits", app.metrics.key, {}), state(c, "agent_team", app.metrics.key, {}))
         if not cfg["recovery"] or not cfg["continuation"] or used >= cap or not app.memory._valid(c, ctx):
             return ""
         mid = "continuation:" + token

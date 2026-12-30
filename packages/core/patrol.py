@@ -10,6 +10,7 @@ from contextlib import closing
 from datetime import date
 
 from . import agent_mode, mail_reader, owner_tools, patrol_schedule as timing
+from .agent_metrics import MAX_REQUESTS
 from .agent_store import packed, offline
 from .personal_delivery import route, state
 from .private_hybrid import clean
@@ -248,7 +249,7 @@ def preview(spec, now):
         spec=visible(spec),
         description=describe(spec),
         times=timing.upcoming(spec["schedule"], now),
-        estimate=f"每轮公开搜索 {n} 项，固定来源无变化时免分析。每轮最多请求 GPT 6 次。",
+        estimate=f"每轮公开搜索 {n} 项，固定来源无变化时免分析。每轮最多请求 GPT {MAX_REQUESTS} 次，受已设额度限制。",
     )
 
 

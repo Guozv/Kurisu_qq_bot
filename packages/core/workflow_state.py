@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from contextlib import closing
 
 from packages.core import owner_tools
+from packages.core.agent_metrics import run_limit
 from packages.core.agent_mode import enabled, current
 from packages.core.agent_store import Stale, packed
 from packages.core.personal_delivery import package, route, state
@@ -324,7 +325,7 @@ def detail(c, s, row):
         )
     ]
     team = state(c, "agent_team", f"{s.bot_qq}:{s.owner_qq}", {})
-    per = state(c, "agent_limits", f"{s.bot_qq}:{s.owner_qq}", {}).get("per_run", 0)
+    limits = state(c, "agent_limits", f"{s.bot_qq}:{s.owner_qq}", {})
     reading = None
     if data and data[0].reading:
         plan = data[0]
@@ -364,7 +365,7 @@ def detail(c, s, row):
         tools=spec["tools"],
         goals=goals(data),
         steps=steps,
-        budget=min(team.get("limit", 6), per or 6, 6),
+        budget=run_limit(limits, team),
         outcome="needs_input"
         if row["reason"] in {"attachment_many", "mail_many", "section_many", "section_conflict"}
         else row["state"],

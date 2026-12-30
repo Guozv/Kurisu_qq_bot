@@ -134,7 +134,7 @@ window.KurisuAgent = (() => {
         d.body.append(node('h3','核验结果'),text);
       }
       if(result.error)txt(d.body,result.error);
-      if(result.state==='paused'&&result.requests>=plan.budget&&plan.budget===6)txt(d.body,'本轮 6 次请求已用完，恢复不会清零。请缩小范围重新委托。');
+      if(result.state==='paused'&&result.requests>=plan.budget)txt(d.body,'本轮 '+plan.budget+' 次请求已用完，恢复不会清零。请缩小范围重新委托。');
       feedback(d,'workflow',result.id);
       return;
     }
@@ -423,6 +423,28 @@ window.KurisuAgent = (() => {
       content.replaceChildren(card,metrics);
       await window.KurisuStability?.mount(content,'network',live);
     }
+    function autonomousPanel(info){
+      const cfg=info.autonomous,usage=info.foreground;
+      const panel=U.card('主人私聊 · GPT 自主模式');
+      panel.append(U.toggle('启用 v5.3 自主模式',cfg.enabled,async enabled=>{
+        await api('autonomous',{enabled,revision:cfg.revision});
+        if(live())await refresh();
+      },'仅在主人私聊中，允许 GPT 自主选择已授权的工具。每条消息最多请求 12 次，包含工具内请求、重试和最终回答。'));
+      txt(panel,'近 '+days+' 天 · '+usage.turns+' 条消息，GPT 请求 '+usage.requests+' 次。仅记录工具名称、顺序、状态和耗时。');
+      const states={ok:'成功',pending:'待确认',blocked:'已拦截',denied:'未授权',failed:'失败',error:'异常',timeout:'超时',cancelled:'已取消',invalid:'无效',skipped:'已跳过'};
+      for(const turn of usage.recent){
+        const details=node('details');
+        details.append(node('summary',stamp(turn.at)+' · GPT '+turn.requests+' / 12 次 · 工具 '+turn.steps.length+' 步'));
+        for(const step of turn.steps){
+          const item=U.row(step.seq+'. '+step.name,(states[step.status]||'其他')+' · '+step.ms+' ms');
+          item.main.style.overflowWrap='anywhere';
+          details.append(item.element);
+        }
+        if(!turn.steps.length)txt(details,'本条消息没有工具记录。');
+        panel.append(details);
+      }
+      return panel;
+    }
     function metrics(info){
       const top=U.card(page==='usage'?'后台 GPT 用量':'性能分析','样本以北京时间汇总。仅统计机器人实际观测到的请求与计时。');
       const range=group();
@@ -439,15 +461,17 @@ window.KurisuAgent = (() => {
         if(b)txt(top,'Qwen 重复工作 · 成功 '+b.completed+' / '+b.attempts+' 批，共 '+b.items+' 条，合批减少 '+b.combined+' 次辅助请求。');
       }
       if(page==='usage'){
+        content.append(autonomousPanel(info));
         txt(top,'今日后台请求 '+info.requests+' 次 · 服务商未上报的 Token 用量显示为 —');
         const f=node('div',undefined,'workspace-form');
         const chosen=U.select(f,'复杂研究协作','team',[['on','自动并行'],['off','单模型']],info.team?.enabled?'on':'off');
-        const maximum=U.field(f,'复杂研究每轮 GPT 请求上限（1–6）','team_limit',info.team?.limit||6,'number');
-        maximum.min='1';maximum.max='6';
+        const maximum=U.field(f,'复杂研究每轮 GPT 请求上限（1–12）','team_limit',info.team?.limit||12,'number');
+        maximum.min='1';maximum.max='12';
         f.append(U.button('保存研究设置',async()=>{await api('team',{enabled:chosen.value==='on',limit:Number(maximum.value)});U.notice('研究设置已保存。');await refresh();}));
         const warn=U.field(f,'每日提醒阈值','warn',info.limits.warn,'number');
         const cap=U.field(f,'后台请求硬上限（0 表示关闭）','limit',info.limits.limit,'number');
-        const perRun=U.field(f,'每轮任务 GPT 请求上限（0 表示关闭）','per_run',info.limits.per_run||0,'number');
+        const perRun=U.field(f,'每轮任务 GPT 请求上限（1–12）','per_run',info.limits.per_run||12,'number');
+        perRun.min='1';perRun.max='12';
         top.append(f,U.button('保存额度设置',async()=>{
           await api('config',{warn:Number(warn.value),limit:Number(cap.value),per_run:Number(perRun.value)});U.notice('额度设置已保存。');await refresh();
         }));

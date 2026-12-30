@@ -463,6 +463,23 @@ class Dialogue:
             item["report"] = req._report_id
             item["project"] = self.app.memory.project_id(req)
             item["epoch"] = self.app.memory.epoch()
+        elif getattr(req, "_agent_tools", None) and ctx and ctx.get("epoch") is not None:
+            # Preserve the conversational reference without replaying tool contents.
+            # The next turn has to re-read live records and re-check its grants.
+            if ctx.get("ambiguous") or not self.app.valid(req):
+                return
+            question = _safe_text(req.text, self.s)
+            if not question:
+                return
+            tools = set(req._agent_tools)
+            answer = "[上轮使用 " + "、".join(sorted(tools)) + "，详情请按需重新查询]"
+            if tools <= {"list_agent_tasks", "get_agent_task", "reconcile_tasks"}:
+                answer = _safe_text(result.text, self.s) or answer
+            item.update(question=question, answer=answer, incoming=str(req.message_id),
+                        project=ctx.get("project_id", 0), epoch=ctx["epoch"],
+                        hits=[*ctx.get("hits", ()), *ctx.get("history_hits", ())])
+            if grant := getattr(req, "_site_grant", None):
+                item["site"] = {k: grant.get(k) for k in ("kind", "account", "target")}
         elif grant := getattr(req, "_site_grant", None):
             # A later question can refer to the timetable. Its rows never enter history.
             if (

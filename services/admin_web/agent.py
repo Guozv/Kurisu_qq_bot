@@ -6,13 +6,13 @@ import time
 from contextlib import closing
 from datetime import datetime
 from fastapi import Depends, HTTPException
-from packages.core.agent_metrics import Metrics, ZONE
+from packages.core.agent_metrics import MAX_REQUESTS, Metrics, ZONE, run_limit
 from packages.core.agent_store import JobStore, LABELS, describe, reason_text
-from packages.core import patrol, ai_egress, execution_audit, file_continuation, private_reliability
+from packages.core import agent_mode, patrol, ai_egress, execution_audit, file_continuation, private_reliability
 from packages.core.profile_memory import ProfileError
 from packages.core.private_hybrid import configured, private_scope, batch_stats
 from packages.core.private_memory import PrivateMemory
-from packages.core.personal_delivery import delivery_token, route
+from packages.core.personal_delivery import delivery_token, put, route
 
 
 # Keep connection diagnostics separate from stopped jobs that need different inputs.
@@ -486,9 +486,12 @@ def install(app, settings, db, authenticated):
         if days not in (1, 7, 30):
             raise HTTPException(422, "时间范围无效。")
         data = metrics.summary(days)
-        data["team"] = {"enabled": True, "limit": 6, **db.get_state("agent_team", metrics.key, {})}
+        data["team"] = {"enabled": True, **db.get_state("agent_team", metrics.key, {})}
+        data["team"]["limit"] = run_limit({}, data["team"])
+        data["limits"]["per_run"] = run_limit(data["limits"])
         data["runtime"] = db.get_state("agent_performance", metrics.key, {})
         with closing(db.connect()) as c:
+            data["autonomous"] = agent_mode.autonomous_policy(c, settings)
             data["execution"] = execution_audit.summary(c, settings, days)
             data["batches"] = batch_stats(db, settings, days)
             data["tasks"] = {
@@ -500,15 +503,33 @@ def install(app, settings, db, authenticated):
             }
         return data
 
+    @app.post(base + "/autonomous", dependencies=auth)
+    def change_autonomous(body: dict):
+        if (
+            set(body) != {"enabled", "revision"}
+            or type(body["enabled"]) is not bool
+            or type(body["revision"]) is not int
+        ):
+            raise HTTPException(422, "请使用当前页面的自主模式开关。")
+        with db.transaction() as c:
+            if not route(c, settings) or (settings.bot_qq, settings.owner_qq) != store.scope:
+                raise HTTPException(403, "主人账号已变更。")
+            policy = agent_mode.autonomous_policy(c, settings)
+            if policy["revision"] != body["revision"]:
+                raise HTTPException(409, "设置已变化，请刷新。")
+            policy.update(enabled=body["enabled"], revision=policy["revision"] + 1)
+            put(c, agent_mode.AUTONOMOUS_NS, private_scope(settings), policy)
+        return policy
+
     @app.post(base + "/team", dependencies=auth)
     def team(body: dict):
         if (
             set(body) != {"enabled", "limit"}
             or type(body["enabled"]) is not bool
             or type(body["limit"]) is not int
-            or not 1 <= body["limit"] <= 6
+            or not 1 <= body["limit"] <= MAX_REQUESTS
         ):
-            raise HTTPException(422, "每轮复杂研究允许 1 至 6 次 GPT 请求。")
+            raise HTTPException(422, f"每轮复杂研究允许 1 至 {MAX_REQUESTS} 次 GPT 请求。")
         db.set_state("agent_team", metrics.key, body)
         return {"ok": True}
 
@@ -520,18 +541,19 @@ def install(app, settings, db, authenticated):
             set(body) in ({"warn", "limit"}, {"warn", "limit", "per_run"})
             and all(type(n) is int and 0 <= n <= 100000 for n in body.values())
             and body["warn"] > 0
+            and 1 <= body.get("per_run", MAX_REQUESTS) <= MAX_REQUESTS
         ):
             with db.transaction() as c:
                 row = c.execute(
                     "SELECT value FROM state WHERE namespace='agent_limits' AND key=?", (metrics.key,)
                 ).fetchone()
                 limits = {**(json.loads(row[0]) if row else {}), **body}
-                if not limits.get("per_run"):
+                if limits.get("per_run") == MAX_REQUESTS:
                     limits.pop("per_run", None)
                 c.execute(
                     "INSERT OR REPLACE INTO state VALUES('agent_limits',?,?)",
                     (metrics.key, json.dumps(limits)),
                 )
         else:
-            raise HTTPException(422, "阈值需为正整数，上限 0 表示不限制。")
+            raise HTTPException(422, "阈值需为正整数，每日上限可设为 0，每轮上限为 1 至 12 次。")
         return {"ok": True}

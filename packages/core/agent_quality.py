@@ -344,20 +344,28 @@ def feedback(app, req):
             category, choice, target = "depth", "deep", str(turn)
         else:
             category, choice = "reply", style
-            identifier = app.memory._record(
-                c, "create", kind="procedure", text=LABELS[style], insert_only=True
-            )
-            if identifier is None:
-                return "私人记忆中已保留相同偏好或候选，本次未改动。"
-            version = c.execute(
-                "SELECT version FROM private_memories WHERE scope=? AND id=?", (app.memory.scope, identifier)
-            ).fetchone()[0]
-            target = f"{identifier}:{version}"
-        c.execute(
-            "INSERT INTO agent_feedback(bot,owner,at,category,choice,target,nonce,removed) VALUES(?,?,?,?,?,?,?,?)",
-            (*_scope(s), time.time(), category, choice, target, nonce, int(revert)),
+        return _save_choice(c, app, nonce, category, choice, target)
+
+
+def _save_choice(c, app, nonce, category, choice, target=""):
+    """Persist a validated owner preference together with its linked memory."""
+    s = app.settings
+    revert = category == "undo"
+    if category == "reply":
+        identifier = app.memory._record(
+            c, "create", kind="procedure", text=LABELS[choice], insert_only=True
         )
-        return "已撤销上一条反馈。" if revert else "已记录反馈，可在「质量与反馈」中撤销。\n" + LABELS[choice]
+        if identifier is None:
+            return "私人记忆中已保留相同偏好或候选，本次未改动。"
+        version = c.execute(
+            "SELECT version FROM private_memories WHERE scope=? AND id=?", (app.memory.scope, identifier)
+        ).fetchone()[0]
+        target = f"{identifier}:{version}"
+    c.execute(
+        "INSERT INTO agent_feedback(bot,owner,at,category,choice,target,nonce,removed) VALUES(?,?,?,?,?,?,?,?)",
+        (*_scope(s), time.time(), category, choice, target, nonce, int(revert)),
+    )
+    return "已撤销上一条反馈。" if revert else "已记录反馈，可在「质量与反馈」中撤销。\n" + LABELS[choice]
 
 
 FAILURES = {

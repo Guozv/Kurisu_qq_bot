@@ -22,7 +22,11 @@ def backup(db, directory, day):
             # Temporary imports are deliberately absent from daily snapshots.
             target.execute("PRAGMA foreign_keys=ON")
             tables = {r[0] for r in target.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            removed = target.execute("DELETE FROM state WHERE namespace='private_file_focus'").rowcount if "state" in tables else 0
+            removed = 0
+            if "state" in tables:
+                removed = target.execute(
+                    "DELETE FROM state WHERE namespace IN ('private_file_focus','private_action_previews')"
+                ).rowcount
             for table in ("mail_reads", "owner_artifacts", "workflow_inputs", "patrol_requests", "patrol_pending_events"):
                 if table in tables:
                     removed += target.execute(f"DELETE FROM {table}").rowcount
@@ -46,6 +50,13 @@ def task(settings, db):
     async def tick():
         local = datetime.now(ZoneInfo(settings.timezone))
         day = local.date().isoformat()
+        with db.transaction() as c:
+            c.execute(
+                """DELETE FROM state WHERE namespace='private_action_previews'
+                   AND NOT EXISTS (SELECT 1 FROM json_each(state.value)
+                       WHERE json_extract(json_each.value, '$.expires')>?)""",
+                (local.timestamp(),),
+            )
         if db.get_state("maintenance", "backup_day") != day:
             backup(db, settings.data_dir / "backups", day)
             db.set_state("maintenance", "backup_day", day)

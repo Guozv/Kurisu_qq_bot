@@ -668,6 +668,8 @@ class Router:
         req.goal_checked = False
         req.management_checked = False
         req.management_receipt = ""
+        req._autonomous_revision = None
+        req._agent_check = None
         req.sticker_context = {}
         req.turn = None
         if (argument := quiz.argument(self, req)) is not None:
@@ -851,6 +853,17 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
         private_owner = owner and req.kind == "private"
+        # Route owner GPT text before the legacy admin, goal and document classifiers.
+        if private_owner and self.personal and not split_command(text)[0] and self._direct_gpt(req):
+            from packages.core.agent_mode import autonomous_revision
+            revision = autonomous_revision(self.settings, self.db)
+            if revision is not None:
+                if len(text) > 6000:
+                    return "消息过长，请控制在 6,000 字符以内。"
+                if req.attachments and not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
+                    return "图片和语音聊天功能已关闭。"
+                req._autonomous_revision = revision
+                return await self._agent_answer(req, text=text, defer_commit=defer_commit)
         if private_owner and getattr(self.personal, "goals", None):
             from packages.core import goal_dialogue
             req.goal_checked = True
@@ -1027,7 +1040,7 @@ class Router:
         forbidden = network_forbidden(text)
         literal_chat = text.startswith(("/", "#"))
         check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
-        if not auto_reply:
+        if not auto_reply and getattr(req, "_autonomous_revision", None) is None:
             from packages.core.profile_dialogue import handle_profile_request
             profile_reply = await handle_profile_request(self,req)
             if profile_reply is not None:

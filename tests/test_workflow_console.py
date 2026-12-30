@@ -93,7 +93,7 @@ def test_workflow_console(env, agent, monkeypatch, width):
             "查询 GitHub octo/demo 并分析",
             "授权工具 · 公开 GitHub",
             "验收要求 · 取得指定范围内的原始依据",
-            "GPT 请求预算 · 每轮 6 次",
+            "GPT 请求预算 · 每轮 12 次",
             "最近执行轮 GPT 请求 3 次",
             "GPT 规划",
             "GPT 形成结论",

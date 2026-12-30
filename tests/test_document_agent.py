@@ -157,7 +157,7 @@ async def test_refuse_false_success(doc):
     doc.gpt.return_value = dict(content="已发送给你。[1]")
     r = await answer(doc.router, req("我是应数强基班的，给我只保留本班章节", reply_message_id=99))
     assert "已发送" not in r and not out(doc.db)
-    assert 1 < doc.gpt.await_count <= 6
+    assert 1 < doc.gpt.await_count <= 12
 
 
 async def test_retry_uncertain_is_not_automatic(doc):

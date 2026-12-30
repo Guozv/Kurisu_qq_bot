@@ -13,7 +13,7 @@ import sys
 import time
 
 from packages.core import agent_mode, pdf_delivery
-from packages.core.agent_metrics import DOCUMENT_ATTEMPTS, GUARD, span
+from packages.core.agent_metrics import DOCUMENT_ATTEMPTS, GUARD, run_limit, span
 from packages.core.document_outline import build_outline, match_sections, pdf_bookmarks
 from packages.core.pdf_export import PdfExportError, export_pdf
 from packages.core.private_documents import VISIBLE
@@ -688,7 +688,7 @@ async def _decide(router, req, reader, query, matches, export, valid):
     ) or not lib.db.get_state("features", "multimodal", s.multimodal_enabled):
         tools = [t for t in tools if t["function"]["name"] != "render_document_page"]
     count = repairs = 0
-    limit = min(6, lib.db.get_state("agent_limits", f"{s.bot_qq}:{s.owner_qq}", {}).get("per_run") or 6)
+    limit = run_limit(lib.db.get_state("agent_limits", f"{s.bot_qq}:{s.owner_qq}", {}))
     guard = GUARD.set(current)
     attempts = [0, limit]
     budget = DOCUMENT_ATTEMPTS.set(attempts)
@@ -799,7 +799,7 @@ async def _decide(router, req, reader, query, matches, export, valid):
     )
 
 
-async def run(router, req, lib, doc):
+async def run(router, req, lib, doc, *, export=None):
     if not owner(lib.s, req) or not req.message_id or not router.personal.valid(req):
         return ""
     with closing(lib.db.connect()) as c:
@@ -811,7 +811,8 @@ async def run(router, req, lib, doc):
     query = clean(question, lib.s, limit=2000)
     if not query or len(question) > 2000:
         return "请简化请求并移除敏感参数。"
-    export = wants_export(query)
+    if export is None:
+        export = wants_export(query)
     if (doc.get("artifact") or question != req.text) and (
         export or re.search(r"收进项目|归档到项目|保存到项目|保存到知识库|收录到知识库|加入知识库", question)
     ):

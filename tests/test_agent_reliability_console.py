@@ -202,7 +202,7 @@ def test_agent_recovery_controls_mobile(env, agent, monkeypatch):
         button("查看步骤").click()
         dialog = page.locator("dialog[open]")
         for caption in (
-            "本轮剩余 4 次",
+            "本轮剩余 10 次",
             "关联资料",
             "文件 #2 · 示例.pdf",
             "阶段性通知",

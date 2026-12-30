@@ -10,7 +10,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 
 from . import patrol, patrol_public, patrol_schedule as timing, transfer_watch
-from .agent_metrics import BudgetExceeded, GUARD, RunLimitExceeded, ZONE
+from .agent_metrics import MAX_REQUESTS, BudgetExceeded, GUARD, RunLimitExceeded, ZONE
 from .agent_research import decode_object
 from .agent_store import packed, Stale
 from .personal_delivery import package
@@ -38,7 +38,7 @@ def model(app, allowed):
 
         if not check():
             raise Stale
-        if count >= 6:
+        if count >= MAX_REQUESTS:
             raise RunLimitExceeded("已达到单轮预算。")
         count += 1
         token = GUARD.set(check)
@@ -852,7 +852,7 @@ async def run(app, job):
     from .site_reader import SiteExpired
 
     spec = json.loads(job["spec"])
-    job["research_cap"] = 6
+    job["research_cap"] = MAX_REQUESTS
 
     def expired():
         return spec["schedule"]["until"] and spec["schedule"]["until"] < app.store.clock()

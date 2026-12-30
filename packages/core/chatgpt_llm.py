@@ -10,7 +10,7 @@ import time
 
 import httpx
 
-from packages.core.agent_metrics import DOCUMENT_ATTEMPTS, RUN, GUARD, BudgetExceeded, before_gpt, measure
+from packages.core.agent_metrics import GUARD, BudgetExceeded, before_gpt, measure
 from packages.core import ai_egress, gpt_recovery
 from packages.core.chatgpt_transport import ResponsesPool, completed as _completed_chat
 from packages.core.gpt_recovery import GPTFailure
@@ -117,6 +117,8 @@ def _to_responses_tools(tools, tool_choice):
         }
         if isinstance(fn.get("description"), str) and fn["description"]:
             item["description"] = fn["description"]
+        if type(fn.get("strict")) is bool:
+            item["strict"] = fn["strict"]
         converted.append(item)
     choice = "auto"
     if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
@@ -383,7 +385,6 @@ class ChatGPTLLMClient(ResponsesPool):
         # A transport handshake cannot submit a prompt. Only an unsent connection
         # failure may retain the reservation, within this one call and deadline.
         reserved_connection = False
-        workflow = DOCUMENT_ATTEMPTS.get() is not None or (RUN.get() or {}).get("kind") == "workflow"
         strict = bool(initial_route[0]) or bool(policy)
         connect_deadline = min(deadline, time.monotonic() + gpt_recovery.CONNECT_WINDOW)
         connect_failures = 0
@@ -506,7 +507,7 @@ class ChatGPTLLMClient(ResponsesPool):
                         reserved_connection = True
                         err_stage = "connect"
                     elif isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                        reserved_connection = workflow and stage == "headers"
+                        reserved_connection = stage == "headers" and not handshake.written
                         connect_failures += 1
                         if connect_failures > len(_CONNECT_BACKOFF):
                             raise

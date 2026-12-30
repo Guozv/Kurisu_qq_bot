@@ -13,6 +13,7 @@ dependencies = [
   "curl_cffi>=0.17,<1",
   "cairosvg>=2.7,<3",
   "mcp>=1.9,<2",
+  "jsonschema>=4.20,<5",
   "google-auth>=2.38,<3",
   "google-auth-oauthlib>=1.2,<2",
   "requests>=2.32,<3",

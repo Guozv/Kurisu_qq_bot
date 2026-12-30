@@ -8,7 +8,7 @@ import json
 import re
 from urllib.parse import quote
 from datetime import datetime
-from packages.core.agent_metrics import GUARD, ZONE, span
+from packages.core.agent_metrics import GUARD, ZONE, run_limit, span
 from packages.core.agent_store import Stale, packed
 from packages.core.link_intent import normalize_link_url
 from packages.core.link_reader import LinkReader, LinkReadUnavailable
@@ -91,11 +91,7 @@ class Research:
         key = self.app.metrics.key
         config = self.store.db.get_state("agent_team", key, {})
         if self.parallel:
-            job["research_cap"] = min(
-                config.get("limit", 6),
-                self.store.db.get_state("agent_limits", key, {}).get("per_run") or 6,
-                6,
-            )
+            job["research_cap"] = run_limit(self.store.db.get_state("agent_limits", key, {}), config)
         self.parallel = self.parallel and config.get("enabled", True)
         job["team_active"] = self.parallel
 

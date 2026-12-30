@@ -214,7 +214,7 @@ window.KurisuGoals=(()=>{
     if(!stopped)head.append(node('small','剩余 '+remaining+' 天'));
     const stats=node('dl',undefined,'goal-stats');
     const items=[['下次巡查（北京）',stamp(goal.next_at)],['当前频率',frequency(goal.interval)],
-      ['已执行',goal.runs+' 次'],['发现变化',goal.changes+' 项'],['待确认',goal.pending+' 项'],['本轮 GPT',goal.gpt+' / 6 次']];
+      ['已执行',goal.runs+' 次'],['发现变化',goal.changes+' 项'],['待确认',goal.pending+' 项'],['本轮 GPT',goal.gpt+' / '+goal.gpt_limit+' 次']];
     for(const [label,value] of items){
       const cell=node('div');cell.append(node('dt',label),node('dd',value));stats.append(cell);
     }
@@ -255,7 +255,7 @@ window.KurisuGoals=(()=>{
   }
   function budget(goal){
     const list=node('dl',undefined,'goal-budget');
-    const limits=[['GPT 请求',goal.gpt,6,'次'],['工具步骤',goal.tools,20,'步'],
+    const limits=[['GPT 请求',goal.gpt,goal.gpt_limit,'次'],['工具步骤',goal.tools,20,'步'],
       ['重新规划',goal.replans,3,'次'],['执行时间',goal.elapsed,1800,'秒']];
     for(const [label,used,max,unit] of limits){
       const item=node('div'),left=Math.max(0,max-Math.ceil(used||0));

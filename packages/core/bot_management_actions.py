@@ -302,6 +302,14 @@ def current(app, step):
 
 
 def snapshot(app, steps):
+    # An autonomous preview can also arrive through the legacy confirmation
+    # handler after a mode change. The original authorization must still hold.
+    if any("agent_revision" in item for item in steps):
+        from .agent_mode import autonomous_revision
+
+        revision = autonomous_revision(app.settings, app.db)
+        if revision is None or any(item.get("agent_revision") != revision for item in steps):
+            raise ProfileError("自主模式授权已变化，请重新预览。")
     store = workspace(app)
     groups = {r["id"]: r["name"] for r in store.groups()["items"]}
     return ledger.digest(

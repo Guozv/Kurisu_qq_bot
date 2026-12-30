@@ -55,6 +55,15 @@ class PersonalAgent:
         )
 
     def valid(self, req):
+        revision = getattr(req, "_autonomous_revision", None)
+        if revision is not None:
+            if (agent_mode.autonomous_revision(self.settings, self.db) != revision
+                    or self.router.chat.backends.resolve(req) != "gpt"
+                    or not self.db.get_state("features", "gpt", self.settings.chatgpt_chat_enabled)):
+                return False
+            guard = getattr(req, "_agent_check", None)
+            if guard and not guard():
+                return False
         return (
             owner(self.settings, req)
             and (not self.answer_disabled() if getattr(req, "agent_turn", False) else self.enabled())
@@ -212,7 +221,26 @@ class PersonalAgent:
             return None
         if disabled := self.answer_disabled():
             return disabled
-        if forced_backend:
+        if getattr(req, "_autonomous_revision", None) is not None:
+            from packages.core import agent_actions, agent_sources, file_context
+
+            if not req.message_id:
+                return "无法核对本条消息编号，未执行操作。"
+            if not self.db.get_state("features", "gpt", self.settings.chatgpt_chat_enabled):
+                return "GPT 聊天功能已关闭。"
+            if prior := self.store.receipt("qq:" + str(req.message_id)):
+                return prior
+            confirmed = await agent_actions.confirm(self, req)
+            if confirmed is not None:
+                return confirmed
+            file_context.begin(self, req)
+            if req.document_files or getattr(req, "_file_wait_image", False) or getattr(req, "_file_notice", None):
+                result = await agent_sources.ingest(self, req)
+                if result is not None:
+                    return result
+            req.personal = {**await self.memory.prepare(req), **(req.personal or {})}
+            self.dialogue.enrich(req)
+        elif forced_backend:
             # A one-shot model command does not grant new private actions.
             req.personal = {}
         else:
@@ -275,6 +303,7 @@ class PersonalAgent:
         if (
             getattr(result, "state", None) == "sent"
             and learn
+            and not getattr(req, "_private_tool_used", False)
             and req.personal
             and self.valid(req)
             and not self.store.receipt("qq:" + str(req.message_id))

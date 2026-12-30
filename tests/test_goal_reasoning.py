@@ -114,13 +114,13 @@ async def test_per_run_cap_counts_transport_fallbacks_across_calls(claimed):
         return dict(content="ok")
 
     a.gpt.side_effect = transport
-    for _ in range(3):
+    for _ in range(6):
         assert await a.ask("核对", "进度") == "ok"
     with pytest.raises(RunLimitExceeded):
         await a.ask("核对", "进度")
-    assert a.gpt.await_count == 3
-    assert rows(a, "SELECT requests FROM agent_run_usage") == [{"requests": 6}]
-    assert rows(a, "SELECT requests FROM agent_usage") == [{"requests": 6}]
+    assert a.gpt.await_count == 6
+    assert rows(a, "SELECT requests FROM agent_run_usage") == [{"requests": 12}]
+    assert rows(a, "SELECT requests FROM agent_usage") == [{"requests": 12}]
     assert not run(a)["inflight"] and GUARD.get() is None and RUN.get() is None
 
 

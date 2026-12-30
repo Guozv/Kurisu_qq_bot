@@ -8,12 +8,15 @@ import secrets
 import json
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from packages.core.llm_errors import LLMUnavailable
 from packages.core import gpt_recovery
 
+MAX_REQUESTS = 12
+FOREGROUND = ContextVar("agent_foreground_budget", default=None)
 ZONE = ZoneInfo("Asia/Shanghai")
 RUN = ContextVar("agent_run", default=None)
 GUARD = ContextVar("agent_request_guard", default=None)
@@ -28,6 +31,9 @@ CREATE INDEX IF NOT EXISTS agent_samples_date ON agent_samples(bot,owner,at);
 CREATE INDEX IF NOT EXISTS agent_samples_stage ON agent_samples(bot,owner,stage,at);
 CREATE UNIQUE INDEX IF NOT EXISTS agent_gpt_terminal ON agent_samples(bot,owner,source,turn)
  WHERE stage='gpt_request';
+CREATE TABLE IF NOT EXISTS agent_foreground(
+ bot INTEGER, owner INTEGER, at REAL, requests INTEGER, steps TEXT);
+CREATE INDEX IF NOT EXISTS agent_foreground_date ON agent_foreground(bot,owner,at);
 CREATE TABLE IF NOT EXISTS agent_run_usage(
  bot INTEGER, owner INTEGER, job TEXT, run INTEGER, requests INTEGER NOT NULL,
  PRIMARY KEY(bot,owner,job));
@@ -75,6 +81,7 @@ class _Samples(list):
         super().__init__()
         self.recovery = gpt_recovery.CURRENT.get()
         self.job_key = None
+        self.requests = 0
 
     def record_terminal(self, c, bot, owner, source, tid):
         if self.recovery:
@@ -160,21 +167,101 @@ def today():
     return datetime.now(ZONE).date().isoformat()
 
 
+def run_limit(config, team=None):
+    """Legacy zero/unbounded configurations still respect the hard ceiling."""
+    return min(MAX_REQUESTS, config.get("per_run") or MAX_REQUESTS, (team or {}).get("limit", MAX_REQUESTS))
+
+
+@dataclass
+class _ForegroundBudget:
+    used: int = 0
+    closed: bool = False
+    steps: list = field(default_factory=list)
+    metrics: Metrics | None = None
+
+    @property
+    def remaining(self):
+        return MAX_REQUESTS - self.used
+
+
+@contextmanager
+def foreground_budget():
+    # Nested tools and asyncio tasks share the object, including provider retries.
+    current = FOREGROUND.get()
+    if current is not None:
+        yield current
+        return
+    ctx = TRACE.get()
+    budget = _ForegroundBudget(metrics=ctx[0] if ctx else None)
+    token = FOREGROUND.set(budget)
+    try:
+        yield budget
+    finally:
+        budget.closed = True
+        FOREGROUND.reset(token)
+        if budget.metrics and (budget.used or budget.steps):
+            budget.metrics.record_foreground(budget)
+
+
+_TOOL_STATUS = {
+    "ok",
+    "failed",
+    "error",
+    "blocked",
+    "denied",
+    "timeout",
+    "cancelled",
+    "skipped",
+    "invalid",
+    "pending",
+}
+_CONTROL_TOOLS = {"discover_tools", "request_deep_reasoning", "read_private_context", "final_answer"}
+
+
+def record_tool(app, req, name, seq, elapsed_ms, status):
+    """Store only enumerated operations and bounded numeric measurements."""
+    from packages.core.private_hybrid import owner
+
+    budget = FOREGROUND.get()
+    if not budget or budget.closed or not owner(app.settings, req) or len(budget.steps) >= 64:
+        return
+    if type(seq) is not int or not 0 <= seq <= 64 or type(elapsed_ms) not in (float, int):
+        return
+    if not 0 <= elapsed_ms <= 3600000:
+        return
+    if type(name) is not str or type(status) is not str:
+        return
+    if name not in _CONTROL_TOOLS:
+        from packages.core.agent_registry import tools
+
+        if name not in {tool.name for tool in tools()}:
+            name = "unknown"
+    budget.metrics = app.metrics
+    budget.steps.append(
+        dict(name=name, seq=seq, ms=round(elapsed_ms), status=status if status in _TOOL_STATUS else "other")
+    )
+
+
 # Per-interactive document turn. Count provider retries as well as model tool rounds.
 DOCUMENT_ATTEMPTS = ContextVar("document_attempts", default=None)
 
 
 async def before_gpt():
-    counter = DOCUMENT_ATTEMPTS.get()
-    if counter is not None:
-        if counter[0] >= counter[1]:
-            raise RunLimitExceeded("文件任务已达到请求次数上限。")
-        counter[0] += 1
     guard = GUARD.get()
     if guard and not guard():
         from packages.core.agent_store import Stale
 
         raise Stale
+    counter = DOCUMENT_ATTEMPTS.get()
+    if counter is not None and counter[0] >= counter[1]:
+        raise RunLimitExceeded("文件任务已达到请求次数上限。")
+    budget = FOREGROUND.get()
+    if budget is not None:
+        if budget.closed or not budget.remaining:
+            raise RunLimitExceeded("本条消息已达到请求次数上限。")
+        budget.used += 1
+    if counter is not None:
+        counter[0] += 1
     ctx = TRACE.get()
     if ctx is None:
         return
@@ -233,6 +320,27 @@ class Metrics:
                 except Exception:
                     pass
 
+    def record_foreground(self, budget):
+        try:
+            with self.db.transaction() as c:
+                c.execute(
+                    "INSERT INTO agent_foreground VALUES(?,?,?,?,?)",
+                    (
+                        self.bot,
+                        self.owner,
+                        time.time(),
+                        budget.used,
+                        json.dumps(sorted(budget.steps, key=lambda s: s["seq"])),
+                    ),
+                )
+                c.execute(
+                    "DELETE FROM agent_foreground WHERE bot=? AND owner=? AND at<?",
+                    (self.bot, self.owner, time.time() - 30 * 86400),
+                )
+        except Exception:
+            # Diagnostics must never affect delivery.
+            pass
+
     def reserve(self):
         day = today()
         with self.db.transaction() as c:
@@ -242,6 +350,11 @@ class Metrics:
             config = json.loads(row[0]) if row else {}
             limit = config.get("limit", 0)
             job = RUN.get()
+            # A preview or maintenance pass has no durable lease. Serialize
+            # its counter with daily reservations, including parallel calls.
+            samples = TRACE.get()[3] if not job and TRACE.get() else None
+            if samples is not None and samples.requests >= run_limit(config):
+                raise RunLimitExceeded
             if job:
                 from packages.core.agent_store import Stale
 
@@ -269,18 +382,16 @@ class Metrics:
                     (self.bot, self.owner, job["id"], job["run"]),
                 ).fetchone()
                 used = count[0] if count else 0
-                cap = job.get("research_cap")
-                if job.get("kind") == "goal":
-                    cap = 6
-                elif cap:
+                cap = run_limit(config)
+                if job.get("research_cap") and job.get("kind") != "goal":
                     policy_row = c.execute(
                         "SELECT value FROM state WHERE namespace='agent_team' AND key=?", (self.key,)
                     ).fetchone()
                     policy = json.loads(policy_row[0]) if policy_row else {}
                     if job.get("team_active") and not policy.get("enabled", True):
                         raise Stale
-                    cap = min(cap, policy.get("limit", 6))
-                if (config.get("per_run", 0) and used >= config["per_run"]) or (cap and used >= cap):
+                    cap = min(job["research_cap"], run_limit(config, policy))
+                if used >= cap:
                     raise RunLimitExceeded
                 c.execute(
                     "INSERT OR REPLACE INTO agent_run_usage VALUES(?,?,?,?,?)",
@@ -292,6 +403,8 @@ class Metrics:
                 (self.bot, self.owner, day, limit, limit),
             ).rowcount:
                 raise BudgetExceeded
+            if samples is not None:
+                samples.requests += 1
             n = c.execute(
                 "SELECT requests FROM agent_usage WHERE bot=? AND owner=? AND day=?",
                 (self.bot, self.owner, day),
@@ -374,6 +487,20 @@ class Metrics:
                 "SELECT requests FROM agent_usage WHERE bot=? AND owner=? AND day=?",
                 (self.bot, self.owner, today()),
             ).fetchone()
+            scope = (self.bot, self.owner, time.time() - days * 86400)
+            turns, attempts = c.execute(
+                "SELECT count(*),coalesce(sum(requests),0) FROM agent_foreground "
+                "WHERE bot=? AND owner=? AND at>=?",
+                scope,
+            ).fetchone()
+            recent = [
+                dict(at=at, requests=count, steps=json.loads(steps))
+                for at, count, steps in c.execute(
+                    "SELECT at,requests,steps FROM agent_foreground WHERE bot=? AND owner=? AND at>=? "
+                    "ORDER BY at DESC LIMIT 10",
+                    scope,
+                )
+            ]
         groups = []
         for (source, stage), rows in sorted(samples.items()):
             ms, first, inp, out, error = zip(*rows, strict=True)
@@ -409,6 +536,7 @@ class Metrics:
                 latest_error_at=latest[0] or None,
                 by_source=list(source_counts.values()),
             ),
+            foreground=dict(turns=turns, requests=attempts, recent=recent),
             samples=groups,
             requests=usage[0] if usage else 0,
             limits={"warn": 40, "limit": 0, **self.db.get_state("agent_limits", self.key, {})},

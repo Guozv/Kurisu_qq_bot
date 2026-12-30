@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from packages.core import ai_egress, gpt_recovery
+from packages.core.agent_metrics import before_gpt, measure
 from packages.core.chatgpt_transport import ResponsesPool, completed
 from packages.core.chatgpt_login import API, ChatGPTLogin, LoginError
 from packages.core.link_intent import LinkIntentError, normalize_link_url
@@ -199,6 +200,11 @@ class ChatGPTSearch(ResponsesPool):
                     return None, "", "revoked"
                 if ai_egress.route() != route:
                     return None, "", "unavailable"
+                # retry_delay only permits known pre-write failures.
+                if not attempt:
+                    await before_gpt()
+                else:
+                    measure("connect_retry", 0)
                 handshake = gpt_recovery.Handshake(
                     connect_deadline, route=route, authorize=lambda: allowed() and self.login.current(access.revision),
                 )

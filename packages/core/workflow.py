@@ -9,7 +9,7 @@ import time
 
 from packages.core import agent_public, owner_tools, workflow_private
 from packages.core.agent_dialogue import private_search
-from packages.core.agent_metrics import STAGES, BudgetExceeded, RunLimitExceeded, span
+from packages.core.agent_metrics import STAGES, BudgetExceeded, RunLimitExceeded, run_limit, span
 from packages.core.agent_mode import enabled, current
 from packages.core.agent_research import Research, decode_object
 from packages.core.agent_schedule import CALENDAR
@@ -285,10 +285,9 @@ class Workflow(Research):
     def __init__(self, app, job):
         super().__init__(app, job)
         self.plan, self.cache = get_plan(app, job)
-        self.job["research_cap"] = min(
-            self.store.db.get_state("agent_team", app.metrics.key, {}).get("limit", 6),
-            self.store.db.get_state("agent_limits", app.metrics.key, {}).get("per_run", 0) or 6,
-            6,
+        self.job["research_cap"] = run_limit(
+            self.store.db.get_state("agent_limits", app.metrics.key, {}),
+            self.store.db.get_state("agent_team", app.metrics.key, {}),
         )
         self.tools = {f"{t.key}_{i}": t for i, t in enumerate(self.plan.tools, 1)}
 

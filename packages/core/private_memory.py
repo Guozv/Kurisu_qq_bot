@@ -190,7 +190,10 @@ class PrivateMemory:
     def _invalidate(self, c, cfg, **changes):
         # Old inbox work cannot recreate forgotten records or leak their text after revocation.
         c.execute("DELETE FROM private_work WHERE scope=?", (self.scope,))
-        c.execute("DELETE FROM state WHERE namespace='agent_working_turns' AND key=?",(self.scope,))
+        c.execute(
+            "DELETE FROM state WHERE namespace IN ('agent_working_turns','private_action_previews') AND key=?",
+            (self.scope,),
+        )
         return change(
             c, self.settings, cfg, epoch=cfg["epoch"] + 1, invalid_before=cfg["epoch"] + 1, **changes
         )

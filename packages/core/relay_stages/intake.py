@@ -153,7 +153,7 @@ class IntakeStage:
                 image_ocr=ocr,
                 context_fp=context_fingerprint(item.get("context")),
                 preference_version=pref_ver,
-                auth_scope=f"{self._auth_scope(gid)}:{rev}:{version}",
+                auth_scope=f"{self._auth_scope(gid)}:{rev}:{version}:{origin(j, item)}:{bool(v2.get('use_preferences', True))}",
                 model_version=repr((identity, True, v2.get("gpt_reasoning_effort"))),
             )
             cached = None if is_manual else self.cache.lookup_assessment_cache(ckey, gid=gid)

@@ -109,6 +109,7 @@ def reuse(conn, job, key, owner, now, cutoff, config_version):
         """SELECT a.* FROM relay_assessments a JOIN items i ON a.item_id=i.id AND a.gid=i.gid
            WHERE a.owner=? AND a.gid=? AND a.stage=? AND a.cache_key=?
              AND a.cached_from='' AND a.status='completed' AND a.score IS NOT NULL
+             AND a.rule_id NOT LIKE 'manual:%' AND a.origin NOT IN ('manual','repair')
              AND i.at>? AND i.excluded=0
            ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1""",
         (owner, j["gid"], job["stage"], key, cutoff),
@@ -123,6 +124,7 @@ def reuse(conn, job, key, owner, now, cutoff, config_version):
     if (
         latest
         and latest["status"] == "completed"
+        and latest["origin"] not in ("manual", "repair")
         and latest["cache_key"] == key
         and (latest["id"] == source["id"] or latest["cached_from"] == source["id"])
     ):

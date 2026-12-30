@@ -177,7 +177,7 @@ class DeliveryStage:
                 return "尚未获得人工批准发送"
             return ""
         if out_model == "local":
-            intake = self.cache.latest_assessment(item["id"], "intake")
+            intake = self.cache.latest_assessment(item["id"], "intake", rule_id="")
             if not intake or intake.get("status") != "completed":
                 return "缺少有效的初评结果"
             score = primary_score_for(intake, lane)
@@ -187,7 +187,7 @@ class DeliveryStage:
             if score is None or score < threshold:
                 return f"初评 {score} 分低于门槛 {threshold} 分"
             return ""
-        # gpt / qwen outbound mode: require a completed outbound assessment (or exact same-model reuse)
+        # Model-based delivery requires a rule-specific approval. Intake alone never authorizes it.
         outbound = self.cache.latest_assessment(item["id"], "outbound", rule_id=rule["id"])
         if outbound and outbound.get("status") == "completed" and outbound.get("model") == out_model:
             if not outbound.get("recommend"):
@@ -199,13 +199,6 @@ class DeliveryStage:
             if type(score) is not int or score < threshold:
                 return f"复评 {score} 分低于门槛 {threshold} 分"
             return ""
-        # Allow explicit same-model reuse ONLY when intake was scored by the exact same model & prompt!
-        intake = self.cache.latest_assessment(item["id"], "intake")
-        if intake and intake.get("status") == "completed" and intake.get("model") == out_model and intake.get("prompt_version") == v2["prompt_version"]:
-            score = primary_score_for(intake, lane)
-            threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
-            if category_matches_lane(intake.get("category", ""), lane, context_required=needs_ctx) and score is not None and score >= threshold:
-                return ""
         return f"缺少有效的 {out_model.upper()} 出库复评结果"
 
     def _next_target_slot(self, c, target_list: list[str], now: float) -> float:

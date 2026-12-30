@@ -265,7 +265,7 @@ class RuleStage:
                 continue
             if self._is_too_old_for_auto(item, v2, rule, self.rt.clock()):
                 continue
-            intake = self.cache.latest_assessment(item["id"], "intake")
+            intake = self.cache.latest_assessment(item["id"], "intake", rule_id="")
             if not intake:
                 continue
             repeats = repeats_by_gid.setdefault(item["gid"], self._repeat_counts(item["gid"]))

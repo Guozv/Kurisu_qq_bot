@@ -303,6 +303,7 @@ class RelayStore:
             for r in rc.execute(
                 "SELECT item_id, category, score, recommend, status FROM relay_assessments "
                 "WHERE owner=? AND stage='outbound' AND rule_id=? AND status='completed' "
+                "AND origin NOT IN ('manual','repair') "
                 "ORDER BY created_at ASC, rowid ASC",
                 (self.cache.owner, rule["id"]),
             ).fetchall():
@@ -311,6 +312,7 @@ class RelayStore:
             for r in rc.execute(
                 "SELECT item_id, category, humor_score, art_score, score, context_required, status FROM relay_assessments "
                 "WHERE owner=? AND stage IN ('intake','legacy') AND status IN ('completed','legacy') "
+                "AND rule_id NOT LIKE 'manual:%' AND origin NOT IN ('manual','repair') "
                 "ORDER BY (stage='legacy') DESC, created_at ASC, rowid ASC",
                 (self.cache.owner,),
             ).fetchall():

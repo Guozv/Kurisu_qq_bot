@@ -202,3 +202,24 @@ async def test_cancelled_source_and_input_change_never_use_a_stale_cache_entry(l
     lab.advance_new_item("原文", gid="102")
     await lab.rt.v2.step_intake()
     assert len(lab.ai.intake_calls) == 3
+
+
+async def test_manual_review_cannot_supply_an_automatic_credential(lab):
+    lab.add_source()
+    lab.enable_v2(independent_review=True)
+    rule = lab.add_rule(outbound_model="qwen")
+    c = lab.rt.cache
+    item_id = lab.advance_new_item("有人工分析但没有独立出库结论")
+    await lab.rt.v2.step_intake()
+    c.save_assessment(
+        item_id, "101", score(value=96, stage="outbound", recommend=True),
+        rule_id="manual:outbound:qwen", cache_key="reserved",
+    )
+    assert not c.lookup_assessment_cache("reserved", gid="101")
+    with c._db() as conn:
+        job = dict(conn.execute("SELECT * FROM relay_evaluation_jobs WHERE stage='outbound'").fetchone())
+        cand = dict(conn.execute("SELECT * FROM relay_candidates WHERE item_id=?", (item_id,)).fetchone())
+    assert c.reuse_assessment(job, "reserved", 1) is None
+    assert not c.latest_assessment(item_id, "outbound", rule_id=rule["id"])
+    assert lab.rt.v2._verify_delivery_credential(cand, c.get(item_id), rule, lab.rt.view()["v2"])
+    assert not lab.outbox()

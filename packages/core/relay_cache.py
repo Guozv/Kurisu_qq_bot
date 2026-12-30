@@ -884,8 +884,9 @@ class RelayCache:
         if not self.owner or not cache_key:
             return None
         sql = (
-            "SELECT a.* FROM relay_assessments a JOIN items i ON i.id=a.item_id "
-            "WHERE a.owner=? AND a.cache_key=? AND a.status='completed' AND a.score IS NOT NULL AND a.cached_from='' AND i.excluded=0 AND i.at>?"
+            "SELECT a.* FROM relay_assessments a JOIN items i ON i.id=a.item_id AND i.gid=a.gid "
+            "WHERE a.owner=? AND a.cache_key=? AND a.status='completed' AND a.score IS NOT NULL AND a.cached_from='' AND i.excluded=0 AND i.at>? "
+            "AND a.rule_id NOT LIKE 'manual:%' AND a.origin NOT IN ('manual','repair')"
         )
         args = [self.owner, cache_key, self.clock() - TTL]
         if gid is not None:
@@ -904,8 +905,10 @@ class RelayCache:
         if valid_only:
             sql += " AND status='completed' AND score IS NOT NULL"
         else:
-            # Automated decisions must not see reconstructed library-only scores.
+            # Library-only records are not automatic approvals.
             sql += " AND origin!='repair'"
+            if rule_id is not None and not str(rule_id).startswith('manual:'):
+                sql += " AND origin!='manual'"
         if rule_id is not None:
             sql += " AND rule_id=?"
             args.append(str(rule_id))

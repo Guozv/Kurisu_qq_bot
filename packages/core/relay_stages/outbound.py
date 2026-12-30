@@ -11,7 +11,6 @@ from ..relay_delivery import available
 from ..relay_state import config
 from ..relay_v2 import (
     build_cache_key,
-    can_reuse_intake_as_outbound,
     context_fingerprint,
     effective_outbound_model,
     standard_version,
@@ -143,7 +142,7 @@ class OutboundStage:
                 self.cache.update_job(j["id"], status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
                 self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
                 continue
-            intake = self.cache.latest_assessment(item["id"], "intake")
+            intake = self.cache.latest_assessment(item["id"], "intake", rule_id="")
             ctx_fp = context_fingerprint(item.get("context"))
             ckey = build_cache_key(
                 content_fp=item.get("fingerprint", ""),
@@ -155,24 +154,11 @@ class OutboundStage:
                 image_ocr=ocr,
                 context_fp=ctx_fp,
                 preference_version=pref_ver,
-                auth_scope=f"{self._auth_scope(gid)}:{rev}:{version}",
+                auth_scope=f"{self._auth_scope(gid)}:{rev}:{version}:{origin(j, item)}:{bool(v2.get('use_preferences', True))}",
                 model_version=repr((identity, v2.get("independent_review", True), v2.get("gpt_reasoning_effort"))),
             )
-            if not is_manual_job and (
-                out_model == "local"
-                or (
-                    intake
-                    and can_reuse_intake_as_outbound(
-                        intake,
-                        outbound_model=out_model,
-                        prompt_version=v2["prompt_version"],
-                        input_cache_key=ckey,
-                        intake_cache_key=intake.get("cache_key", ""),
-                        context_fp=ctx_fp,
-                    )
-                )
-            ):
-                self._apply_local_outbound(j, item, intake, rule, v2, reuse_reason="本地规则判定" if out_model == "local" else "同模型同输入复用初评")
+            if not is_manual_job and out_model == "local":
+                self._apply_local_outbound(j, item, intake, rule, v2, reuse_reason="本地规则判定")
                 continue
             cached = None if is_manual_job else self.cache.lookup_assessment_cache(ckey, gid=gid)
             if cached:

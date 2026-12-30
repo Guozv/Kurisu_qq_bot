@@ -2,7 +2,7 @@ import importlib
 import pkgutil
 from dataclasses import dataclass
 
-from packages.core.plugin_queries import PreviewSpec
+from packages.core.plugin_queries import PreviewField, PreviewSpec
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,21 @@ class PluginSpec:
     previews: tuple[PreviewSpec, ...] = ()
     agent_tools: tuple = ()
     group_direct: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        # Keep third-party two-tuple declarations loadable during migration.
+        if not self.previews or all(isinstance(v, PreviewSpec) for v in self.previews):
+            return
+        normalized = []
+        for value in self.previews:
+            if isinstance(value, PreviewSpec):
+                normalized.append(value)
+            elif isinstance(value, tuple) and len(value) == 2:
+                kind, callback = value
+                normalized.append(PreviewSpec(kind, kind, callback, (PreviewField("query", "查询内容"),)))
+            else:
+                raise ValueError("Invalid plugin preview")
+        object.__setattr__(self, "previews", tuple(normalized))
 
 
 def load_plugins():

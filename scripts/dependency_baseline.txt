@@ -1,5 +1,3 @@
-packages/core/admin_management.py -> apps.qqbot.router.Request
-packages/core/admin_management.py -> apps.qqbot.transport.send_reply
 packages/core/admin_workspace.py -> apps.qqbot.router.Request
 packages/core/admin_workspace.py -> apps.qqbot.router.Request
 packages/core/admin_workspace.py -> apps.qqbot.transport.send_reply

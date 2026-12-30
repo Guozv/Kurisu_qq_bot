@@ -65,9 +65,9 @@ add("aidaily.brief","日报与公告","查看最近日报","#AI日报",effect="�
 add("aidaily.detail","日报与公告","向主人 QQ 重发详细日报","#AI日报 详细",danger=True,effect="向主人 QQ 私聊发送合并转发")
 for cmd,label in (("subscribe","订阅 Steam 群通知"),("unsubscribe","取消 Steam 群通知")):
     add("steam."+cmd,"Steam 与赛事",label,"#steam "+cmd+" {group}",[GROUP])
-add("steam.price","Steam 与赛事","查询游戏史低","#steam 史低 {query}",[field("query","游戏名、AppID 或链接")],effect="查询；图表可能发送至主人 QQ")
-add("steam.deals","Steam 与赛事","查询优惠推荐","#steam 优惠 {filter}",[field("filter","预算、类型等筛选条件",required=False)],effect="查询；图表可能发送至主人 QQ")
-add("steam.new","Steam 与赛事","查看新游戏","#steam 新游",effect="查询；图表可能发送至主人 QQ")
+add("steam.price","Steam 与赛事","查询游戏史低","#steam 史低 {query}",[field("query","游戏名、AppID 或链接")],effect="仅在管理页显示查询结果")
+add("steam.deals","Steam 与赛事","查询优惠推荐","#steam 优惠 {filter}",[field("filter","预算、类型等筛选条件",required=False)],effect="仅在管理页显示查询结果")
+add("steam.new","Steam 与赛事","查看新游戏","#steam 新游",effect="仅在管理页显示查询结果")
 for cmd,label in (("状态","赛事订阅状态"),("订阅群","默认赛事订阅群"),("大赛","近期大赛")):
     add("cs."+cmd,"Steam 与赛事",label,"#cs "+cmd,effect="仅查询")
 add("cs.refresh","Steam 与赛事","刷新近期大赛","#cs 大赛 刷新 {count}",[field("count","数量","integer")],effect="联网查询")

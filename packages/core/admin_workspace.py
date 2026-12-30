@@ -1151,6 +1151,8 @@ async def query(app, params, operation_id):
         if plugin.private_only or plugin.owner_only:
             # An owner-only result must never become a transferable QQ artifact.
             return {"message": "查询完成，仅供主人查看。", "data": {"text": content["text"], "has_image": False}}
+        # Persist the authorization snapshot, never another copy of the user's query.
+        content["source"] = {"kind": spec.kind, "plugin": plugin.name, "gid": gid, "access": packed(initial)}
         identifier = uuid.uuid4().hex
         conn.execute(
             "DELETE FROM admin_artifacts WHERE bot=? AND created_at<?",
@@ -1164,6 +1166,21 @@ async def query(app, params, operation_id):
         "message": "查询完成，结果只在网页展示。",
         "data": {"artifact_id": identifier, "text": content["text"], "has_image": bool(content["image"])},
     }
+
+
+def require_preview(conn, settings, plugins, data):
+    source = data.get("source") or {}
+    gid = source.get("gid")
+    for plugin in plugins:
+        if plugin.name != source.get("plugin") or plugin.private_only or plugin.owner_only:
+            continue
+        for spec in plugin.previews:
+            if spec.kind == source.get("kind"):
+                values = {"group": gid, "kind": spec.kind}
+                current = _preview_access(conn, settings, plugin, spec, values, gid)
+                if packed(current) == source.get("access"):
+                    return
+    raise ProfileError("原查询授权或订阅已变化，请重新查询。", 409)
 
 
 async def send_artifact(app, params, operation_id):
@@ -1186,6 +1203,22 @@ async def send_artifact(app, params, operation_id):
     if not row:
         raise ProfileError("结果已过期，请重新查询。", 404)
     data = json.loads(row[0])
+    with closing(app.db.connect()) as conn:
+        require_preview(conn, app.settings, app.plugins, data)
+
+    def allowed():
+        if gid and gid not in app.groups:
+            return False
+        with closing(app.db.connect()) as conn:
+            if not conn.execute("SELECT 1 FROM admin_artifacts WHERE bot=? AND id=? AND created_at>?",
+                                (app.settings.bot_qq, identifier, time.time() - 3600)).fetchone():
+                return False
+            try:
+                require_preview(conn, app.settings, app.plugins, data)
+            except ProfileError:
+                return False
+        return True
+
     result = (
         MediaReply(text=data["text"], image=base64.b64decode(data["image"]))
         if data["image"]
@@ -1214,7 +1247,7 @@ async def send_artifact(app, params, operation_id):
             req,
             result,
             send,
-            lambda: not gid or gid in app.groups,
+            allowed,
             quote_reply=False,
         )
     finally:

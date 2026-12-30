@@ -265,7 +265,11 @@ def install(app, settings, db, authenticated):
             ).fetchone()
         if not row:
             raise HTTPException(404, "预览已过期，请重新查询。")
+        from apps.qqbot.registry import load_plugins
+        from packages.core.admin_workspace import require_preview
         value = json.loads(row[0])
+        with closing(db.connect()) as conn:
+            call(require_preview, conn, settings, load_plugins(), value)
         if not value.get("image"):
             raise HTTPException(404, "结果中没有图片。")
         image = base64.b64decode(value["image"])

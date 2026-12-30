@@ -5,15 +5,33 @@ from contextlib import closing
 
 from packages.core.admin_catalog import render
 from packages.core.profile_memory import ProfileError
-from apps.qqbot.router import Request
 from apps.qqbot.transport import send_reply
 from packages.core.chat import ConversationScope
 from packages.core.napcat import NapCatClient
 
 
 async def run(app, row, params, now):
+    from apps.qqbot.router import Request
+
     status = "done"
     action, command, values = render(row["action"], params)
+    if row["action"] in {"steam.price", "steam.deals", "steam.new"}:
+        from packages.core.outbound_media import MediaReply
+        from services.steam_notifier.operations import read
+        from services.steam_notifier.queries import parse_query
+
+        # Preserve the legacy free-form filters without touching the owner's QQ result cursor.
+        scope = ConversationScope(app.settings.bot_qq, "private", app.settings.owner_qq)
+        query = parse_query(scope, app.settings.owner_qq, command.split(maxsplit=1)[1])
+        async with asyncio.timeout(240):
+            result = await read(app.steam, query, remember=False)
+        if result is None or row["owner"] != app.settings.owner_qq:
+            raise ProfileError("Steam 查询不可用。", 409)
+        if isinstance(result, MediaReply):
+            result = result.rejected_text or result.text
+        elif query.mode == "new":
+            result = result.text(app.settings.timezone)
+        return result.partition("\n发送 #steam 详情")[0].partition("\n#steam 详情")[0], status
     if action["mode"] == "upload":
         with closing(app.db.connect()) as conn:
             asset = conn.execute(

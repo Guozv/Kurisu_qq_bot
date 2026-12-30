@@ -300,3 +300,35 @@ async def test_steam_query_discovery_and_selector_aliases_remain_compatible(pane
     assert result["state"] == "done" and read.call_args.args[0].filters.genre == expected
     invalid = await run(panel, "ui.query", {"kind": "steam_deals", "genre": "unsupported"}, "invalid-genre")
     assert invalid["state"] == "failed" and read.call_count == 1
+
+
+@pytest.mark.parametrize("change", ["access", "switch", "subscriptions"])
+async def test_saved_preview_rechecks_authorization_before_explicit_send(panel, monkeypatch, change):
+    monkeypatch.setattr(hltv, "query_hltv", Mock(return_value="群内战绩"))
+    job = await run(panel, "ui.query", {"kind": "hltv_stats", "group": "101"})
+    artifact = job["data"]["artifact_id"]
+    if change == "access":
+        panel.db.set_state("access", "groups", [102])
+    elif change == "switch":
+        panel.db.set_state("features", "hltv", False)
+    else:
+        with panel.db.transaction() as c:
+            c.execute("UPDATE cs_subscriptions SET created_at=2")
+    result = await run(panel, "ui.artifact.send", {"artifact": artifact, "group": "102"}, "send-preview", True)
+    assert result["state"] == "failed" and result["data"]["status"] in (403, 409)
+
+
+def test_legacy_preview_declaration_uses_standard_text_field():
+    callback = AsyncMock()
+    spec, = PluginSpec("other", "测试", {}, None, previews=(("other_read", callback),)).previews
+    assert dict([spec]) == {"other_read": callback}
+    assert spec.parse({"kind": "other_read", "query": "文本"})["query"] == "文本"
+
+
+async def test_legacy_steam_preview_does_not_use_private_send(panel, monkeypatch):
+    from packages.core.outbound_media import MediaReply
+    lookup = AsyncMock(return_value=MediaReply("网页内容", b"preview"))
+    monkeypatch.setattr("services.steam_notifier.operations.read", lookup)
+    result = await run(panel, "steam.price", {"query": "Test Game"})
+    assert result["state"] == "done" and result["result"] == "网页内容"
+    assert lookup.await_args.kwargs["remember"] is False

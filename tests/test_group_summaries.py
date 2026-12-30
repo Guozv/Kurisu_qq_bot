@@ -332,3 +332,24 @@ async def test_worker_wakes_on_fourth_eviction_and_does_not_use_disabled_fallbac
     await runner.tick()
     assert app.llm.complete.await_count == 1 and len(pending(app)) == 4
     app.chat.gpt_llm.complete.assert_not_awaited()
+
+
+async def test_daily_backup_excludes_temporary_history_and_worker_purges_even_when_chat_stops(app, tmp_path):
+    import sqlite3
+    from packages.core import maintenance
+
+    await save(app, "需要归档的内容")
+    await save(app, "仍在当前窗口")
+    with app.db.transaction() as c:
+        c.execute("INSERT INTO group_compaction_stages VALUES(800,101,'test','example','临时分段')")
+    assert len(pending(app)) == 1
+    path = maintenance.backup(app.db, tmp_path / "samples", "test")
+    with closing(sqlite3.connect(path)) as c:
+        for table in ("group_compaction_stages", "group_summary_pending"):
+            assert not c.execute(f"SELECT 1 FROM {table}").fetchone()
+    assert len(pending(app)) == 1
+    with app.db.transaction() as c:
+        c.execute("UPDATE group_summary_pending SET queued_at=?", (time.time()-86401,))
+    tick, _, _ = maintenance.task(app.settings, app.db)
+    await tick()
+    assert not pending(app)

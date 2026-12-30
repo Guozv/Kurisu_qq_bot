@@ -65,6 +65,9 @@ def summaries(app, scope=GROUP):
 async def test_forty_turns_same_window_and_five_calls_instead_of_twenty(app):
     app.settings.chat_keep_turns = 20
     runner = app.chat.group_summaries
+    # This workload uses the actual enqueue clock. A frozen time can precede later
+    # enqueues on a busy test worker and incorrectly make a full batch not due.
+    runner.clock = time.time
     app.chat.group_summaries = None
     for i in range(40):
         await save(app, f"轮次{i}", scope=SECOND)

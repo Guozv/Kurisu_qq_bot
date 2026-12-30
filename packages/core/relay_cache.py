@@ -20,6 +20,7 @@ from .relay_v2 import (
     CANCELLABLE_CANDIDATE_STATUSES,
     CANCELLABLE_JOB_STATUSES,
     CATEGORY_TO_PRIMARY,
+    CONTEXT_PRIMARIES,
     LEGACY_CATEGORY_MAP,
     PRIORITY_HISTORY,
     PRIORITY_LIVE,
@@ -211,7 +212,7 @@ CREATE TABLE IF NOT EXISTS relay_model_usage (
 CREATE INDEX IF NOT EXISTS rmu_owner_day ON relay_model_usage(owner,day,model);
 """
 
-_SELECT = """SELECT i.payload,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related FROM items i
+_SELECT = """SELECT i.payload,i.scoring_version,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related FROM items i
  LEFT JOIN attachments a ON a.item_id=i.id"""
 
 
@@ -223,6 +224,8 @@ def _item(row, now):
     if row is not None:
         item = dict(json.loads(row["payload"]), excluded=bool(row["excluded"]), reply="")
         keys = row.keys()
+        if "scoring_version" in keys and not row["scoring_version"]:
+            item["legacy_material"] = True
         if "archived" in keys:
             item["archived"] = bool(row["archived"])
             item["archive_reason"] = str(row["archive_reason"] or "")
@@ -301,8 +304,11 @@ class RelayCache:
                         init_conn.execute("PRAGMA secure_delete=ON")
                         init_conn.execute("PRAGMA temp_store=MEMORY")
                         init_conn.executescript(_SCHEMA)
+                        # A bot and its admin process can both be the first V2.2 reader.
+                        init_conn.execute("BEGIN IMMEDIATE")
                         self._migrate_v2_columns(init_conn)
                         self._migrate_legacy_reviews(init_conn)
+                        init_conn.commit()
                         self._ready = True
                     finally:
                         init_conn.close()
@@ -383,13 +389,34 @@ class RelayCache:
         ):
             if col not in cand_cols:
                 conn.execute(f"ALTER TABLE relay_candidates ADD COLUMN {col} {ddl}")
+        assessment_cols = {r["name"] for r in conn.execute("PRAGMA table_info(relay_assessments)")}
+        for col, ddl in (
+            ("share_score", "INTEGER CHECK(share_score BETWEEN 0 AND 100)"),
+            ("samples", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col not in assessment_cols:
+                conn.execute(f"ALTER TABLE relay_assessments ADD COLUMN {col} {ddl}")
         item_cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)")}
         for col, ddl in (
+            ("scoring_version", "INTEGER NOT NULL DEFAULT 0"),
             ("archived", "INTEGER NOT NULL DEFAULT 0"),
             ("archive_reason", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col not in item_cols:
                 conn.execute(f"ALTER TABLE items ADD COLUMN {col} {ddl}")
+        if "scoring_version" not in item_cols:
+            # Leave authorized intake/manual reviews and already approved deliveries alone.
+            # Mark pre-upgrade automatic routing only. Old scores remain readable as-is.
+            states = ("pending_context", "pending_outbound", "waiting_outbound_quota",
+                      "waiting_quota", "waiting_vision", "waiting_manual", "qwen_retry", "paused")
+            placeholders = ",".join("?" for _ in states)
+            for table, stages in (("relay_evaluation_jobs", "AND stage IN ('context','outbound')"),
+                                  ("relay_candidates", "")):
+                conn.execute(
+                    f"UPDATE {table} SET status='review_only',skip_reason='V2.2 上线前采集，仅供审阅' "
+                    f"WHERE status IN ({placeholders}) AND rule_id NOT LIKE 'manual:%' {stages}",
+                    states,
+                )
         conn.execute("CREATE INDEX IF NOT EXISTS items_archived ON items(archived, at DESC)")
 
     @staticmethod
@@ -675,9 +702,10 @@ class RelayCache:
                 args,
             ).fetchone()
             rows = conn.execute(
-                "SELECT i.payload,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related,r.body AS review,"
+                "SELECT i.payload,i.scoring_version,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related,r.body AS review,"
                 "ia.id AS ia_id,ia.stage AS ia_stage,ia.model AS ia_model,ia.model_version AS ia_mv,"
                 "ia.prompt_version AS ia_pv,ia.category AS ia_cat,ia.primary_category AS ia_pcat,"
+                "ia.share_score AS ia_share,ia.samples AS ia_samples,oa.samples AS oa_samples,"
                 "ia.description AS ia_desc,ia.humor_score AS ia_humor,ia.art_score AS ia_art,"
                 "ia.quality_score AS ia_qual,ia.score AS ia_score,ia.context_required AS ia_ctx,"
                 "ia.context_reason AS ia_ctx_reason,ia.tags AS ia_tags,ia.reason AS ia_reason,"
@@ -731,6 +759,8 @@ class RelayCache:
                         "category": row["ia_cat"],
                         "primary_category": row["ia_pcat"],
                         "description": row["ia_desc"],
+                        "share_score": row["ia_share"],
+                        "samples": json.loads(row["ia_samples"]),
                         "humor_score": row["ia_humor"],
                         "art_score": row["ia_art"],
                         "quality_score": row["ia_qual"],
@@ -743,7 +773,7 @@ class RelayCache:
                         "status": row["ia_status"],
                         "error": row["ia_err"],
                         "views": row["ia_views"],
-                        "legacy": bool(row["ia_legacy"]),
+                        "legacy": bool(row["ia_legacy"]) or row["ia_pv"] in ("relay-v2.0", "relay-v2.1"),
                         "at": row["ia_at"],
                     }
                 if row["oa_id"]:
@@ -762,6 +792,8 @@ class RelayCache:
                         "status": row["oa_status"],
                         "error": row["oa_err"],
                         "views": row["oa_views"],
+                        "samples": json.loads(row["oa_samples"]),
+                        "legacy": row["oa_pv"] in ("relay-v2.0", "relay-v2.1"),
                         "at": row["oa_at"],
                     }
                 if row["ia_score"] is not None and row["oa_score"] is not None:
@@ -795,6 +827,9 @@ class RelayCache:
         stage = assessment.get("stage", "intake")
         status = assessment.get("status", "completed")
         tags = json.dumps(assessment.get("tags", []), ensure_ascii=False, separators=(",", ":"))
+        needs_context = bool(assessment.get("context_required")) or (
+            CATEGORY_TO_PRIMARY.get(assessment.get("category")) in CONTEXT_PRIMARIES
+        )
         rec = assessment.get("recommend")
         rec_int = None if rec is None else int(bool(rec))
         with self._db(write=True) as conn:
@@ -813,25 +848,33 @@ class RelayCache:
                     id,item_id,owner,gid,stage,rule_id,model,model_version,prompt_version,cache_key,
                     category,primary_category,description,humor_score,art_score,quality_score,score,
                     recommend,context_required,context_reason,context_fp,tags,reason,confidence,
-                    status,error,views,input_tokens,output_tokens,ms,config_version,legacy,created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)""",
+                    status,error,views,input_tokens,output_tokens,ms,config_version,legacy,created_at,share_score,samples
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)""",
                 (
                     aid, item_id, self.owner, str(gid), stage, str(rule_id or ""),
                     str(assessment.get("model") or ""), str(assessment.get("model_version") or ""),
                     str(assessment.get("prompt_version") or PROMPT_VERSION), str(cache_key or ""),
                     str(assessment.get("category") or ""), str(assessment.get("primary_category") or ""),
                     str(assessment.get("description") or "")[:150],
-                    assessment.get("humor_score"), assessment.get("art_score"),
+                    assessment.get("humor_score", assessment.get("share_score")), assessment.get("art_score"),
                     assessment.get("quality_score"), assessment.get("score"),
-                    rec_int, int(bool(assessment.get("context_required"))),
+                    rec_int, int(needs_context),
                     str(assessment.get("context_reason") or "")[:100], str(context_fp or ""),
                     tags, str(assessment.get("reason") or "")[:100],
                     assessment.get("confidence"), status,
                     str(assessment.get("error") or "")[:200],
                     int(views or 0), input_tokens, output_tokens, ms,
-                    int(config_version or 1), now,
+                    int(config_version or 1), now, assessment.get("share_score"),
+                    json.dumps(assessment.get("samples") or {}, separators=(",", ":")),
                 ),
             )
+            if needs_context and status == "completed":
+                # Preserve a missing-context veto for previews, catch-up and delayed sends.
+                # Never replace a verified attachment or persist model-generated discussion.
+                conn.execute(
+                    "INSERT OR IGNORE INTO attachments(item_id,body,expires,deps) VALUES (?,NULL,0,'[]')",
+                    (item_id,),
+                )
             if allowed and not allowed():
                 conn.rollback()
                 return None
@@ -882,6 +925,8 @@ class RelayCache:
             "category": row["category"],
             "primary_category": row["primary_category"],
             "description": row["description"],
+            "share_score": row["share_score"],
+            "samples": json.loads(row["samples"]),
             "humor_score": row["humor_score"],
             "art_score": row["art_score"],
             "quality_score": row["quality_score"],
@@ -900,7 +945,7 @@ class RelayCache:
             "output_tokens": row["output_tokens"],
             "ms": row["ms"],
             "config_version": row["config_version"],
-            "legacy": bool(row["legacy"]),
+            "legacy": bool(row["legacy"]) or row["prompt_version"] in ("relay-v2.0", "relay-v2.1"),
             "at": row["created_at"],
         }
 
@@ -2216,7 +2261,7 @@ class RelayCache:
             if self._known(conn, gid, mid):
                 return "duplicate"
             conn.execute(
-                "INSERT INTO items(id,gid,mid,at,kind,reply,collected,payload,size) VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO items(id,gid,mid,at,kind,reply,collected,payload,size,scoring_version) VALUES (?,?,?,?,?,?,?,?,?,22)",
                 (identifier, gid, mid, at, item["kind"], "", collected, payload, size),
             )
             conn.executemany(

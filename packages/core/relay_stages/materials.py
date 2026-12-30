@@ -8,7 +8,7 @@ from contextlib import closing
 
 from ..relay_delivery import active
 from ..relay_state import config
-from ..relay_v2 import CATEGORY_TO_PRIMARY, effective_outbound_model
+from ..relay_v2 import CATEGORY_TO_PRIMARY, effective_outbound_model, primary_score_for
 
 
 def _item_body(row: dict) -> str:
@@ -26,8 +26,8 @@ def _needs_context(item: dict, assessment: dict) -> bool:
         return True
     if CATEGORY_TO_PRIMARY.get(assessment.get("category", "")) == "上下文依赖":
         return True
-    humor = assessment.get("humor_score")
-    if type(humor) is int and humor >= 30 and (assessment.get("context_reason") or "").strip():
+    share = primary_score_for(assessment, "fun")
+    if type(share) is int and share >= 30 and (assessment.get("context_reason") or "").strip():
         return True
     return False
 
@@ -104,6 +104,11 @@ class MaterialStage:
             return True
         if not rule or not rule["enabled"] or not is_active:
             self.cache.update_job(job["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更")
+            return True
+        if item.get("legacy_material") or not rule.get("context_enabled", True):
+            reason = "V2.2 上线前采集或规则未启用关联讨论，仅供审阅"
+            self.cache.update_job(job["id"], status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
+            self.cache.upsert_candidate(item["id"], gid, rule["id"], status="review_only", skip_reason=reason)
             return True
         src_rev = cfg["sources"][gid]["rev"]
         rule_id = rule["id"]

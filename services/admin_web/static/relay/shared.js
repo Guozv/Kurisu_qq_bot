@@ -19,21 +19,21 @@ const queueLabels = {
   review_only:'仅供审阅', waiting_manual:'待人工审核', cancelled:'已取消'
 };
 const signalLabels = {
-  like:'喜欢', dislike:'不喜欢', top_tier:'顶级好屎', not_funny:'不好笑',
+  like:'喜欢', dislike:'不喜欢', top_tier:'顶级好屎', not_funny:'没槽点',
   wrong_category:'分类错误', needs_context:'缺少上下文', manual_score:'人工评分', exclude:'排除'
 };
 const allCats = data => Object.values(data.categories || {}).flat();
 
 const kinds = {forward:'合并转发', image:'图片'};
 const supported = item => Object.hasOwn(kinds,item.kind);
-const lanes = {fun:'搞笑精选',art:'瑟图 · 二次元插画'};
+const lanes = {fun:'好屎精选',art:'瑟图 · 二次元插画'};
 const scope = '只采集合并转发和纯图片消息（单图、多图、梗图、GIF）。跳过 QQ 商城表情和纯表情刷屏。普通群聊不单独入库，仅在选中需要上下文的截图后，临时提取关联讨论并匿名附上。';
-const standard = '只选笑点完整、离开原群也能看懂的内容。留意打包记录里的妙答、聊天截图、抽象帖子配神评、抽象梗图、搞笑新闻、长图、漫画和整活拼图。一句双关、图文错位或动图里的动作反差也能构成笑点。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。';
+const standard = '有槽点就搬，不要求笑点。抽象、离谱、逆天发言、尴尬名场面、奇葩新闻、吃瓜材料、荒诞事件、怪图都算。留意打包记录、聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画、整活拼图和动图。综合看抽象程度、槽点、分享欲、上下文完整性和主人偏好。通知、判决书等文书和额度提醒截图必须匹配匿名关联讨论。排除普通日常、反应表情、普通照片和纯壁纸。';
 const standards = {fun:standard,art:'只选非露骨的二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除真人照片、露骨内容、聊天截图和表情包。'};
 const artScope = '瑟图只收非露骨二次元插画。请为每个来源群开启图片外发授权，使用支持视觉的模型，并单独选择目标群。';
 const staging = '素材库暂存候选，入库不代表入选。识别为表情包的素材会自动归档（仅用于模型测试），不进入素材库与转发流程；普通照片和壁纸仍可能暂存供筛选。';
 const autoReview = '选定 Qwen 并授权来源群使用模型后，新采集和手动补拉的素材会自动评分，不调用 GPT。图片需另行授权，每条最多发送 5 张预览图。';
-const reviewPolicy = '搞笑素材看笑点，插画单独看画面质量、构图和创意。排除素材后，已有分数会保留，未评分的不会再送给模型。';
+const reviewPolicy = '好屎精选看槽点和分享价值，不要求笑点，插画单独看画面质量、构图和创意。排除素材后，已有分数会保留，未评分的不会再送给模型。';
 const reviewScope = '评分仅供审阅，与转发规则的筛选结果独立，不会触发发送。';
 const modelScope = '文字盲测只使用已打包的聊天记录。图片筛选还需来源群授权图片外发，且模型支持视觉处理。';
 const models = {qwen:'Qwen', gpt:'GPT'};

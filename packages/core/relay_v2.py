@@ -8,25 +8,45 @@ import math
 from datetime import datetime, timedelta, timezone
 
 BJ = timezone(timedelta(hours=8))
-PROMPT_VERSION = "relay-v2.1"
+PROMPT_VERSION = "relay-v2.2"
+SHARE_CATEGORIES = ("抽象发言", "离谱发言", "逆天发言", "尴尬名场面", "奇葩新闻", "吃瓜材料", "荒诞事件", "怪图")
+SHARE_GUIDE = (
+    "好屎精选（fun）有槽点就搬，不要求笑点、铺垫、反转或完整故事。"
+    "抽象、离谱、逆天发言、尴尬名场面、奇葩新闻、吃瓜材料、荒诞事件、怪图，以及原有的梗和神回复都可以。"
+    "综合判断抽象程度、具体槽点、分享欲、上下文完整性和主人偏好，不固定加权。"
+    "一个具体细节就能让人想转给群友吐槽也可给高分。75至100值得直接分享，50至74有槽点可再看，"
+    "0至49平淡或信息不足。普通日常、普通照片、纯壁纸、单张反应表情和成套表情包不入选。"
+    "通知、文书、判决书、额度提醒等截图必须匹配同群匿名关联讨论，不得脑补。"
+)
+FUN_STANDARD = (
+    "有槽点就搬，不要求笑点。抽象、离谱、逆天发言、尴尬名场面、奇葩新闻、吃瓜材料、荒诞事件、怪图都算。"
+    "留意打包记录、聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画、整活拼图和动图。"
+    "综合看抽象程度、槽点、分享欲、上下文完整性和主人偏好。通知、判决书等文书和额度提醒截图必须匹配匿名关联讨论。"
+    "排除普通日常、反应表情、普通照片和纯壁纸。"
+)
+LEGACY_FUN_STANDARDS = frozenset((
+    "只选笑点完整、离开原群也能看懂的内容。优先选有反转的聊天记录或聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画和整活拼图。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。",
+    "只选笑点完整、离开原群也能看懂的内容。留意打包记录里的妙答、聊天截图、抽象帖子配神评、抽象梗图、搞笑新闻、长图、漫画和整活拼图。一句双关、图文错位或动图里的动作反差也能构成笑点。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。",
+))
 REACTION_CAP = 19
 REACTION_CATEGORIES = frozenset({"反应表情", "单纯情绪表达", "反应动图"})
 REACTION_GUIDE = (
     "先判断整件素材是否主要用作聊天表情包。人物或动物特写、Q版贴纸、熊猫头、表情加短句、"
     "复读刷屏、循环动作GIF，以及打包成套的反应图，只要主要用于代替一句回应或表达情绪，都算表情包。"
     "例如笑哭、点头、无语、收到、卖萌、嘲讽。不要因可爱、画工精致、配字夸张或多图而当作高分梗图或写真。"
-    "有独立情节、铺垫和笑点的漫画、聊天记录按完整内容判断，不因夹有表情而降分。"
+    "有具体槽点或独立情节的漫画、聊天记录按完整内容判断，不因夹有表情而降分。"
 )
 
 # Fixed two-level taxonomy (Part B 4.3).
 CATEGORY_TREE: dict[str, tuple[str, ...]] = {
     "聊天记录": ("合并转发", "聊天截图"),
+    "好屎精选": SHARE_CATEGORIES,
     "搞笑图片": ("抽象梗图", "神评论", "搞笑新闻"),
     "叙事图片": ("长图", "漫画", "整活拼图"),
     "动态图片": ("动态梗图", "反应动图"),
-    "上下文依赖": ("通知截图", "事件截图", "文书截图"),
+    "上下文依赖": ("通知截图", "事件截图", "文书截图", "额度提醒"),
     "插画": ("二次元插画", "艺术创作"),
-    "普通内容": ("普通照片", "普通截图", "壁纸"),
+    "普通内容": ("普通日常", "普通照片", "普通截图", "壁纸"),
     "表情": ("反应表情", "单纯情绪表达"),
     "其他": ("无法辨认", "无法分类"),
 }
@@ -159,20 +179,22 @@ ASSESSMENT_STATUSES = (
     "legacy",
 )
 
-FUN_PRIMARIES = frozenset(("聊天记录", "搞笑图片", "叙事图片", "动态图片"))
+FUN_PRIMARIES = frozenset(("好屎精选", "聊天记录", "搞笑图片", "叙事图片", "动态图片"))
 ART_PRIMARIES = frozenset(("插画",))
 CONTEXT_PRIMARIES = frozenset(("上下文依赖",))
 
 DEFAULT_INTAKE_THRESHOLDS = {
+    "好屎精选": 50,
     "聊天记录": 50,
     "搞笑图片": 50,
     "叙事图片": 50,
     "动态图片": 50,
     "搞笑长图": 50,
     "动态梗图": 50,
-    "插画": 55,
+    "插画": 50,
 }
 DEFAULT_OUTBOUND_THRESHOLDS = {
+    "好屎精选": 75,
     "聊天记录": 75,
     "搞笑图片": 75,
     "叙事图片": 75,
@@ -291,7 +313,7 @@ def normalize_v2_config(raw: dict | None) -> dict:
         if raw["retry_backoff"]:
             base["retry_backoff"] = list(raw["retry_backoff"][:6])
     if (isinstance(raw.get("prompt_version"), str) and 1 <= len(raw["prompt_version"]) <= 32
-            and raw["prompt_version"] != "relay-v2.0"):
+            and raw["prompt_version"] not in ("relay-v2.0", "relay-v2.1")):
         base["prompt_version"] = raw["prompt_version"]
     return base
 
@@ -316,7 +338,7 @@ def intake_threshold_for(category: str, lane: str, v2: dict, rule: dict | None =
         return rule["intake_threshold"]
     thresholds = v2.get("intake_thresholds", DEFAULT_INTAKE_THRESHOLDS)
     if lane == "art":
-        return thresholds.get("插画", 55)
+        return thresholds.get("插画", 50)
     primary = CATEGORY_TO_PRIMARY.get(category, "")
     if category == "长图":
         return thresholds.get("搞笑长图", thresholds.get("叙事图片", 50))
@@ -342,21 +364,22 @@ def outbound_threshold_for(category: str, lane: str, v2: dict, rule: dict | None
 
 
 def category_matches_lane(category: str, lane: str, *, context_required: bool = False) -> bool:
-    if context_required:
-        return lane != "art"
+    if category in REACTION_CATEGORIES or (context_required and lane != "fun"):
+        return False
     primary = CATEGORY_TO_PRIMARY.get(category)
     if not primary:
         return False
     if lane == "art":
         return primary in ART_PRIMARIES
     if lane == "fun":
-        return primary in FUN_PRIMARIES or primary in CONTEXT_PRIMARIES
+        return primary in FUN_PRIMARIES or (context_required and primary in CONTEXT_PRIMARIES)
     return False
 
 
 def primary_score_for(assessment: dict, lane: str) -> int | None:
-    key = "art_score" if lane == "art" else "humor_score"
-    value = assessment.get(key)
+    value = assessment.get("art_score" if lane == "art" else "share_score")
+    if value is None and lane == "fun":
+        value = assessment.get("humor_score")
     if type(value) is int and 0 <= value <= 100:
         return value
     score = assessment.get("score")
@@ -421,19 +444,22 @@ def validate_intake_assessment(
     if not isinstance(category, str) or category not in CATEGORY_TO_PRIMARY:
         raise ValueError(f"invalid category: {category!r}")
     description = _strict_str(raw.get("description"), 150, "description")
-    humor_score = _strict_score(raw.get("humor_score"), "humor_score")
+    share_score = _strict_score(raw.get("share_score", raw.get("humor_score")), "share_score")
+    if "humor_score" in raw and _strict_score(raw["humor_score"], "humor_score") != share_score:
+        raise ValueError("conflicting share scores")
     art_score = _strict_score(raw.get("art_score"), "art_score")
     quality_score = _strict_score(raw.get("quality_score"), "quality_score")
     context_required = raw.get("context_required")
     if type(context_required) is not bool:
         raise ValueError("context_required must be boolean")
+    context_required |= CATEGORY_TO_PRIMARY[category] in CONTEXT_PRIMARIES
     context_reason = _strict_str(raw.get("context_reason", ""), 100, "context_reason", allow_empty=True)
     tags = raw.get("tags")
     if not isinstance(tags, list) or len(tags) > 5:
         raise ValueError("tags must be a list of at most 5 strings")
     clean_tags = [_strict_str(t, 24, "tag") for t in tags]
     if model != "manual" and category in REACTION_CATEGORIES:
-        humor_score = min(REACTION_CAP, humor_score)
+        share_score = min(REACTION_CAP, share_score)
         art_score = min(REACTION_CAP, art_score)
         context_required, context_reason = False, ""
     reason = _strict_str(raw.get("reason"), 100, "reason")
@@ -446,10 +472,11 @@ def validate_intake_assessment(
         "category": category,
         "primary_category": CATEGORY_TO_PRIMARY[category],
         "description": description,
-        "humor_score": humor_score,
+        "share_score": share_score,
+        "humor_score": share_score,  # V2.1 readers
         "art_score": art_score,
         "quality_score": quality_score,
-        "score": max(humor_score, art_score),
+        "score": art_score if CATEGORY_TO_PRIMARY[category] in ART_PRIMARIES else share_score,
         "context_required": context_required,
         "context_reason": context_reason,
         "tags": clean_tags,
@@ -490,6 +517,7 @@ def validate_outbound_assessment(
         "category": category,
         "primary_category": CATEGORY_TO_PRIMARY[category],
         "score": score,
+        "context_required": CATEGORY_TO_PRIMARY[category] in CONTEXT_PRIMARIES,
         "recommend": recommend,
         "reason": reason,
         "confidence": confidence,
@@ -516,6 +544,7 @@ def build_cache_key(
     stage: str,
     prompt_version: str = PROMPT_VERSION,
     rule_standard_ver: str = "",
+    intake_positions=(),
     preview_limit: int = 5,
     image_ocr: bool = True,
     context_fp: str = "",
@@ -543,6 +572,8 @@ def build_cache_key(
         "pref": int(preference_version),
         "as": auth_scope,
     }
+    if intake_positions:
+        body["intake_positions"] = list(intake_positions)
     raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()
 

@@ -94,6 +94,9 @@ class RuleStage:
         ):
             return
         # Historical backfill OR pre-cutover/pre-V2 items stay review_only!
+        if item.get("legacy_material"):
+            self.cache.update_job_if_active(intake_job_id, expected_gen, status="review_only", skip_reason="V2.2 上线前采集，仅供审阅")
+            return
         if item.get("historical"):
             self.cache.update_job_if_active(intake_job_id, expected_gen, status="review_only", skip_reason="历史补拉仅供审阅")
             return
@@ -134,22 +137,6 @@ class RuleStage:
                 )
                 continue
             lane = rule.get("lane", "fun")
-            if needs_ctx and rule.get("context_enabled", True) and item["kind"] == "image" and lane != "art":
-                matched_any = True
-                self.cache.upsert_candidate(
-                    item["id"], gid, rule["id"], status="pending_context",
-                    intake_assessment_id=intake_id, context_status="pending",
-                    context_reason=assessment.get("context_reason", "") or "需要关联讨论",
-                    priority_score=int(assessment.get("humor_score") or 0),
-                )
-                self.cache.enqueue_job(
-                    item["id"], gid, "context", rule_id=rule["id"], rule_rev=rule["rev"],
-                    status="pending_context", context_required=True,
-                    config_version=v2["config_version"],
-                    priority_score=int(assessment.get("humor_score") or 0),
-                )
-                continue
-
             if not category_matches_lane(assessment["category"], lane, context_required=needs_ctx):
                 best_skip = "category_mismatch"
                 self.cache.upsert_candidate(
@@ -158,6 +145,29 @@ class RuleStage:
                     skip_reason=f"分类不匹配：{assessment['category']}",
                 )
                 continue
+            if needs_ctx and (not rule.get("context_enabled", True) or item["kind"] != "image"):
+                best_skip = "missing_context"
+                self.cache.upsert_candidate(
+                    item["id"], gid, rule["id"], status="missing_context", intake_assessment_id=intake_id,
+                    context_status="missing", skip_reason="需要匿名关联讨论，规则未启用补查或素材不支持",
+                )
+                continue
+            if needs_ctx:
+                matched_any = True
+                self.cache.upsert_candidate(
+                    item["id"], gid, rule["id"], status="pending_context",
+                    intake_assessment_id=intake_id, context_status="pending",
+                    context_reason=assessment.get("context_reason", "") or "需要关联讨论",
+                    priority_score=int(primary_score_for(assessment, lane) or 0),
+                )
+                self.cache.enqueue_job(
+                    item["id"], gid, "context", rule_id=rule["id"], rule_rev=rule["rev"],
+                    status="pending_context", context_required=True,
+                    config_version=v2["config_version"],
+                    priority_score=int(primary_score_for(assessment, lane) or 0),
+                )
+                continue
+
             score = primary_score_for(assessment, lane)
             threshold = intake_threshold_for(assessment["category"], lane, v2, rule)
             if score is None or score < threshold:
@@ -182,9 +192,7 @@ class RuleStage:
                 priority_score=int(score),
             )
         if not matched_any:
-            final_status = "review_only" if best_skip == "review_only" else (
-                "intake_below" if best_skip == "intake_below" else "category_mismatch"
-            )
+            final_status = best_skip if best_skip in ("review_only", "intake_below", "missing_context") else "category_mismatch"
             self.cache.update_job_if_active(intake_job_id, expected_gen, status=final_status, skip_reason=best_skip)
         else:
             # Wake outbound worker immediately when any candidate needs context or outbound review.
@@ -219,7 +227,7 @@ class RuleStage:
             )
             return
         lane = rule.get("lane", "fun")
-        needs_ctx = bool(item.get("context_required"))
+        needs_ctx = _needs_context(item, verdict)
         score = verdict.get("score")
         threshold = outbound_threshold_for(verdict.get("category", ""), lane, v2, rule)
         if not category_matches_lane(verdict.get("category", ""), lane, context_required=needs_ctx):
@@ -232,7 +240,7 @@ class RuleStage:
             self.cache.update_job(job["id"], status="outbound_below", lease_owner="", lease_until=0, skip_reason=reason[:120], priority_score=int(score or 0))
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="outbound_below", outbound_assessment_id=out_id, priority_score=int(score or 0), skip_reason=reason[:120])
             return
-        if needs_ctx and not item.get("context"):
+        if needs_ctx and (not rule.get("context_enabled", True) or not item.get("context")):
             reason = "缺少可核验的关联讨论"
             self.cache.update_job(job["id"], status="missing_context", lease_owner="", lease_until=0, skip_reason=reason)
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="missing_context", outbound_assessment_id=out_id, skip_reason=reason)
@@ -261,7 +269,7 @@ class RuleStage:
             if row["gid"] not in rule.get("sources", []):
                 continue
             item = self.cache.get(row["item_id"])
-            if not item or item.get("excluded") or item.get("historical"):
+            if not item or item.get("excluded") or item.get("historical") or item.get("legacy_material"):
                 continue
             if self._is_too_old_for_auto(item, v2, rule, self.rt.clock()):
                 continue

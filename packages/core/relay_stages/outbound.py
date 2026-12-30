@@ -14,6 +14,7 @@ from ..relay_v2 import (
     context_fingerprint,
     effective_outbound_model,
     standard_version,
+    primary_score_for,
 )
 from .materials import _has_image
 from .scoring import _OFFLINE_CODES, _SPLITTABLE_CODES, _classify_error
@@ -57,7 +58,7 @@ class OutboundStage:
                 "lane": "fun",
                 "standard": "",
                 "enabled": True,
-                "image_ocr": True,
+                "image_ocr": self._ocr_policy(cfg, gid),
                 "preferences_enabled": True,
                 "outbound_model": jobs[0]["model"] or "gpt",
                 "threshold": 75,
@@ -112,6 +113,11 @@ class OutboundStage:
             if not item:
                 self.cache.update_job(j["id"], status="expired", lease_owner="", lease_until=0)
                 continue
+            if not is_manual_job and item.get("legacy_material"):
+                reason = "V2.2 上线前采集，仅供审阅"
+                self.cache.update_job(j["id"], status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
+                self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
+                continue
             if item.get("excluded"):
                 self.cache.update_job(j["id"], status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
                 if not is_manual_job:
@@ -141,6 +147,9 @@ class OutboundStage:
                 self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
                 continue
             intake = self.cache.latest_assessment(item["id"], "intake")
+            positions = ((intake or {}).get("samples") or {}).get("positions", [])
+            if positions:
+                item["_intake_positions"] = positions
             ctx_fp = context_fingerprint(item.get("context"))
             ckey = build_cache_key(
                 content_fp=item.get("fingerprint", ""),
@@ -148,6 +157,7 @@ class OutboundStage:
                 stage="outbound",
                 prompt_version=v2["prompt_version"],
                 rule_standard_ver=standard_version(lane, standard),
+                intake_positions=positions,
                 preview_limit=preview_limit,
                 image_ocr=ocr,
                 context_fp=ctx_fp,
@@ -226,7 +236,7 @@ class OutboundStage:
             hints = {
                 item["id"]: {
                     "category": intake["category"],
-                    "humor_score": intake["humor_score"],
+                    "share_score": primary_score_for(intake, "fun"),
                     "art_score": intake["art_score"],
                     "reason": intake["reason"],
                 }

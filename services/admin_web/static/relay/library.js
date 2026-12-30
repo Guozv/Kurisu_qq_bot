@@ -19,7 +19,7 @@ function catchupDialog(data) {
   const form = box('relay-stack');
   d.body.append(form);
   form.append(note('只补发素材库中尚未发往目标群、且达到规则门槛的合格素材（自动排除已归档表情包、人工排除、缺上下文及近 7 天重复内容）。'));
-  const ruleSel = select(form, '转发规则', 'rule_id', enabledRules.map(r => [r.id, r.name+'（'+(lanes[r.lane]||'搞笑')+' ≥ '+r.threshold+'）']), enabledRules[0].id);
+  const ruleSel = select(form, '转发规则', 'rule_id', enabledRules.map(r => [r.id, r.name+'（'+(lanes[r.lane]||'好屎精选')+' ≥ '+r.threshold+'）']), enabledRules[0].id);
   const targetWrap = box('');
   form.append(targetWrap);
   let targetSel = select(targetWrap, '目标群', 'target', (enabledRules[0].targets || []).map(t => [String(t), groupLabel(data, t)]));
@@ -57,7 +57,7 @@ function catchupDialog(data) {
       ].filter(Boolean).join(' · ') || '无';
       previewBox.replaceChildren(
         node('strong', '可补发 '+res.count+' 条达标未发素材'),
-        note('目标群：'+groupLabel(data, res.target)+' · 门槛：'+(lanes[res.lane]||'搞笑')+' ≥ '+res.threshold+' 分'),
+        note('目标群：'+groupLabel(data, res.target)+' · 门槛：'+(lanes[res.lane]||'好屎精选')+' ≥ '+res.threshold+' 分'),
         note('节奏：每条间隔 60 秒，遵守每小时上限 '+res.hourly+' 批/小时，预计耗时约 '+res.estimated_minutes+' 分钟。'),
         note('已跳过：'+skippedLine),
       );
@@ -165,17 +165,17 @@ async function library(data) {
       if (ia) {
         const tagLine = [ia.category,...(ia.tags||[])].filter(Boolean).join(' · ');
         if (tagLine) scores.append(node('strong',tagLine));
-        scores.append(scoreBar('初评'+(ia.legacy?'(旧)':''),ia.score,ia.reason||ia.error,models[ia.model]||ia.model));
+        scores.append(scoreBar('初评'+(ia.legacy?'（旧版）':''),ia.score,ia.reason||ia.error,models[ia.model]||ia.model));
       } else {
         scores.append(reviewLine(item.review));
       }
-      if (oa) scores.append(scoreBar('复评',oa.score,oa.reason||oa.error,models[oa.model]||oa.model));
+      if (oa) scores.append(scoreBar('复评'+(oa.legacy?'（旧版）':''),oa.score,oa.reason||oa.error,models[oa.model]||oa.model));
       scores.append(scoreBar('人工',item.manual_score ?? null,item.feedback?.map(f=>signalLabels[f.signal]||f.signal).join('、')||''));
       const quick = actions(
         button('喜欢',() => data.act('feedback',{item_id:item.id,signal:'like'})),
         button('不喜欢',() => data.act('feedback',{item_id:item.id,signal:'dislike'})),
         button('顶级好屎',() => data.act('feedback',{item_id:item.id,signal:'top_tier'})),
-        button('不好笑',() => data.act('feedback',{item_id:item.id,signal:'not_funny'})),
+        button('没槽点',() => data.act('feedback',{item_id:item.id,signal:'not_funny'})),
         button('修正分类',() => fixCategoryDialog(data,item)),
         button('缺少上下文',() => data.act('feedback',{item_id:item.id,signal:'needs_context'})),
         button('人工评分',() => feedbackScoreDialog(data,item)),

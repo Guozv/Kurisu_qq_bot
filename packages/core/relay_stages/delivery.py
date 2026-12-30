@@ -11,12 +11,15 @@ from ..relay_state import config, in_hours, targets
 from ..relay_v2 import (
     STOPPED_CANDIDATE_STATUSES,
     category_matches_lane,
+    context_fingerprint,
     effective_outbound_model,
     outbound_threshold_for,
     primary_score_for,
 )
 
 DELIVERY_ACTIVE_STATUSES = ("pending_delivery", "waiting_delivery_quota")
+_CONTEXT_MISSING = "缺少可核验的匿名关联讨论"
+_CONTEXT_CHANGED = "关联讨论已变化或过期"
 
 
 def _aggregate_outbox_status(per_target: dict[str, str]) -> str:
@@ -168,6 +171,11 @@ class DeliveryStage:
         out_model = effective_outbound_model(rule, v2)
         lane = rule.get("lane", "fun")
         needs_ctx = bool(item.get("context_required"))
+        if needs_ctx and (
+            not rule.get("context_enabled", True) or item.get("kind") != "image"
+            or not item.get("context") or lane != "fun"
+        ):
+            return _CONTEXT_MISSING
         if out_model == "manual":
             if not int(cand.get("manual_approved") or 0):
                 return "尚未获得人工批准发送"
@@ -186,6 +194,10 @@ class DeliveryStage:
         # gpt / qwen outbound mode: require a completed outbound assessment (or exact same-model reuse)
         outbound = self.cache.latest_assessment(item["id"], "outbound", rule_id=rule["id"])
         if outbound and outbound.get("status") == "completed" and outbound.get("model") == out_model:
+            if outbound.get("context_required") and not needs_ctx:
+                return _CONTEXT_MISSING
+            if (needs_ctx or outbound.get("context_fp")) and outbound.get("context_fp") != context_fingerprint(item.get("context")):
+                return _CONTEXT_CHANGED
             if not outbound.get("recommend"):
                 return "出库模型未推荐转发"
             score = outbound.get("score")
@@ -197,7 +209,14 @@ class DeliveryStage:
             return ""
         # Allow explicit same-model reuse ONLY when intake was scored by the exact same model & prompt!
         intake = self.cache.latest_assessment(item["id"], "intake")
-        if intake and intake.get("status") == "completed" and intake.get("model") == out_model and intake.get("prompt_version") == v2["prompt_version"]:
+        if intake and intake.get("status") == "completed" and intake.get("model") == out_model and (
+            intake.get("prompt_version") == v2["prompt_version"]
+            or (
+                item.get("legacy_material") and cand.get("status") in DELIVERY_ACTIVE_STATUSES
+                and cand.get("outbound_assessment_id") == intake.get("id")
+                and intake.get("prompt_version") in ("relay-v2.0", "relay-v2.1")
+            )
+        ):
             score = primary_score_for(intake, lane)
             threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
             if category_matches_lane(intake.get("category", ""), lane, context_required=needs_ctx) and score is not None and score >= threshold:
@@ -284,6 +303,15 @@ class DeliveryStage:
             # P0-1: Mandatory outbound credential check! NEVER send without valid approval.
             cred_err = self._verify_delivery_credential(cand, item, rule, v2)
             if cred_err:
+                if cred_err in (_CONTEXT_MISSING, _CONTEXT_CHANGED):
+                    with self.cache._db(write=True) as conn:
+                        for table in ("relay_candidates", "relay_evaluation_jobs"):
+                            conn.execute(
+                                f"UPDATE {table} SET status='missing_context',skip_reason=?,updated_at=? "
+                                "WHERE owner=? AND item_id=? AND rule_id=? AND status IN (?,?)",
+                                (cred_err, now, self.cache.owner, item["id"], rule["id"], *DELIVERY_ACTIVE_STATUSES),
+                            )
+                    continue
                 out_model = effective_outbound_model(rule, v2)
                 wait_st = "waiting_manual" if out_model == "manual" else "waiting_outbound_quota"
                 self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status=wait_st, skip_reason=cred_err)

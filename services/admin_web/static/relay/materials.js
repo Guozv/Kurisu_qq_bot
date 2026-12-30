@@ -104,6 +104,14 @@ function scoreBar(label, score, reason='', modelLabel='') {
   );
   return wrap;
 }
+function samplingDetails(assessment) {
+  const sample = assessment.samples;
+  if (!sample?.positions?.length) return note(assessment.views ? '预览 '+assessment.views+' 张，未记录原图序号' : '无图片预览');
+  const extra = (sample.views || []).filter(v => v.kind!=='image')
+    .map(v => '图 '+v.position+' 用了 '+v.count+(v.kind==='panels'?' 张切片':' 帧动图'));
+  return note(['共 '+sample.total+' 张原图，抽看第 '+sample.positions.join('、')+' 张',...extra,
+    '合计 '+assessment.views+' 张预览'].join(' · '));
+}
 function itemDetailModal(data, item) {
   const d = modal('素材评分详情');
   const meta = box('relay-stack');
@@ -111,12 +119,16 @@ function itemDetailModal(data, item) {
     meta.append(node('strong','入库初评 · '+(models[item.intake.model]||item.intake.model)+(item.intake.legacy?'（旧版）':'')),
       note([item.intake.category,item.intake.primary_category,'置信度 '+(item.intake.confidence??'—'),'提示词 '+item.intake.prompt_version].filter(Boolean).join(' · ')),
       note('描述：'+(item.intake.description||'—')),
-      note('搞笑 '+item.intake.humor_score+' / 插画 '+item.intake.art_score+' / 质量 '+item.intake.quality_score),
+      note((item.intake.share_score!=null ? '分享 '+item.intake.share_score :
+        item.intake.humor_score!=null ? '旧版搞笑分 '+item.intake.humor_score : '分享 —')+
+        ' / 插画 '+(item.intake.art_score??'—')+' / 质量 '+(item.intake.quality_score??'—')),
+      samplingDetails(item.intake),
       note('理由：'+(item.intake.reason||item.intake.error||'—')));
     if (item.intake.tags?.length) meta.append(actions(...item.intake.tags.map(t => badge(t))));
   }
   if (item.outbound) {
-    meta.append(node('strong','出库复评 · '+(models[item.outbound.model]||item.outbound.model)),
+    meta.append(node('strong','出库复评 · '+(models[item.outbound.model]||item.outbound.model)+(item.outbound.legacy?'（旧版）':'')),
+      samplingDetails(item.outbound),
       note([item.outbound.category,item.outbound.score+' 分',item.outbound.recommend?'推荐转发':'不推荐','置信度 '+(item.outbound.confidence??'—')].join(' · ')),
       note('理由：'+(item.outbound.reason||item.outbound.error||'—')));
   }

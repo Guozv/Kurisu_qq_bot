@@ -37,7 +37,7 @@ window.KurisuRelay = (() => {
   const standard = '只选笑点完整、离开原群也能看懂的内容。留意打包记录里的妙答、聊天截图、抽象帖子配神评、抽象梗图、搞笑新闻、长图、漫画和整活拼图。一句双关、图文错位或动图里的动作反差也能构成笑点。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。';
   const standards = {fun:standard,art:'只选非露骨的二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除真人照片、露骨内容、聊天截图和表情包。'};
   const artScope = '瑟图只收非露骨二次元插画。请为每个来源群开启图片外发授权，使用支持视觉的模型，并单独选择目标群。';
-  const staging = '素材库暂存候选，入库不代表入选。反应表情、普通照片和壁纸也可能暂存，由模型在正式筛选时判断。';
+  const staging = '素材库暂存候选，入库不代表入选。识别为表情包的素材会自动归档（仅用于模型测试），不进入素材库与转发流程；普通照片和壁纸仍可能暂存供筛选。';
   const autoReview = '选定 Qwen 并授权来源群使用模型后，新采集和手动补拉的素材会自动评分，不调用 GPT。图片需另行授权，每条最多发送 5 张预览图。';
   const reviewPolicy = '搞笑素材看笑点，插画单独看画面质量、构图和创意。排除素材后，已有分数会保留，未评分的不会再送给模型。';
   const reviewScope = '评分仅供审阅，与转发规则的筛选结果独立，不会触发发送。';
@@ -322,7 +322,7 @@ window.KurisuRelay = (() => {
   }
 
   function canSend(data,items) {
-    return available(data) && items.length===1 && (!items[0].context_required || !!items[0].context) && supported(items[0]) && !items[0].excluded && !items[0].incomplete &&
+    return available(data) && items.length===1 && (!items[0].context_required || !!items[0].context) && supported(items[0]) && !items[0].excluded && !items[0].archived && !items[0].incomplete &&
       data.sources.some(s => s.enabled && s.gid===items[0].gid);
   }
   function preview(data,item,pick) {
@@ -462,7 +462,8 @@ window.KurisuRelay = (() => {
     const outboundModel = select(controls,'出库模型','outbound_model',[['','全部'],['gpt','GPT'],['qwen','Qwen'],['local','本地规则'],['manual','人工审核']]);
     const divFilter = select(controls,'状态/分歧','special',[
       ['','全部素材'],['high','评分分歧 ≥20'],['qwen_high','Qwen 高 / GPT 低'],['gpt_high','GPT 高 / Qwen 低'],
-      ['sent','已发送'],['unsent','未发送'],['context','需要上下文'],['excluded','已人工排除'],['failed','失败/异常']
+      ['sent','已发送'],['unsent','未发送'],['context','需要上下文'],['excluded','已人工排除'],
+      ['failed','失败/异常'],['archived','已归档表情包（仅测模型）']
     ]);
     const query = field(controls,'关键词','query','','search');
     query.maxLength = 80;
@@ -490,11 +491,12 @@ window.KurisuRelay = (() => {
       if (divFilter.value==='context') params.set('context_only','true');
       if (divFilter.value==='excluded') params.set('excluded_only','true');
       if (divFilter.value==='failed') params.set('failed_only','true');
+      if (divFilter.value==='archived') params.set('archived_only','true');
       const {items:rows,total,reviewed=0} = await api('relay/items?'+params);
       const items = rows.filter(supported);
       if (!live(data.token) || request!==seq) return;
       if (offset && !items.length) return load(0);
-      summary.textContent = (data.v2?.enabled ? '已评分 ' : 'Qwen 已评分 ')+reviewed+' / '+total+' 条';
+      summary.textContent = (divFilter.value==='archived' ? '已归档表情包（仅测模型） ' : (data.v2?.enabled ? '已评分 ' : 'Qwen 已评分 '))+reviewed+' / '+total+' 条';
       panel.replaceChildren();
       let anchor = -1;
       const boxes = items.map((item,index) => {
@@ -504,6 +506,7 @@ window.KurisuRelay = (() => {
         meta.append(badge(kinds[item.kind]),node('strong',groupName(data,item.gid)),
           note([item.name,stamp(item.at)].filter(Boolean).join(' · ')));
         if (item.historical) meta.append(badge('历史'));
+        if (item.archived) meta.append(badge('已归档 · 仅测模型',false,true));
         if (item.excluded) meta.append(badge('已排除',false,true));
         if (item.incomplete) meta.append(badge('内容不全，仅预览',false,true));
         if (item.queue?.status) meta.append(badge(queueLabels[item.queue.status]||item.queue.status,item.queue.status==='sent',['model_unavailable','delivery_failed','delivery_uncertain','missing_context'].includes(item.queue.status)));

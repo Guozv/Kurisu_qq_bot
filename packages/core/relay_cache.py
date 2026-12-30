@@ -211,7 +211,7 @@ CREATE TABLE IF NOT EXISTS relay_model_usage (
 CREATE INDEX IF NOT EXISTS rmu_owner_day ON relay_model_usage(owner,day,model);
 """
 
-_SELECT = """SELECT i.payload,i.excluded,a.expires,a.body AS related FROM items i
+_SELECT = """SELECT i.payload,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related FROM items i
  LEFT JOIN attachments a ON a.item_id=i.id"""
 
 
@@ -222,6 +222,10 @@ def _key(gid, mid):
 def _item(row, now):
     if row is not None:
         item = dict(json.loads(row["payload"]), excluded=bool(row["excluded"]), reply="")
+        keys = row.keys()
+        if "archived" in keys:
+            item["archived"] = bool(row["archived"])
+            item["archive_reason"] = str(row["archive_reason"] or "")
         if row["expires"] is not None:
             item["context_required"] = True
             if row["related"] and row["expires"] > now:
@@ -379,6 +383,14 @@ class RelayCache:
         ):
             if col not in cand_cols:
                 conn.execute(f"ALTER TABLE relay_candidates ADD COLUMN {col} {ddl}")
+        item_cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)")}
+        for col, ddl in (
+            ("archived", "INTEGER NOT NULL DEFAULT 0"),
+            ("archive_reason", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in item_cols:
+                conn.execute(f"ALTER TABLE items ADD COLUMN {col} {ddl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS items_archived ON items(archived, at DESC)")
 
     @staticmethod
     def _migrate_legacy_reviews(conn):
@@ -428,10 +440,11 @@ class RelayCache:
         now = self.clock()
         conn.execute(
             """UPDATE relay_feedback SET item_id=NULL, sample_summary='', note='', tags='[]'
-               WHERE item_id IS NOT NULL AND item_id IN (SELECT id FROM items WHERE at<=?)""",
+               WHERE item_id IS NOT NULL AND item_id IN (SELECT id FROM items WHERE at<=? AND archived=0)""",
             (now - TTL,),
         )
-        conn.execute("DELETE FROM items WHERE at<=?", (now - TTL,))
+        # Keep archived reaction stickers past 72h TTL exclusively for model testing (bounded by MAX_BYTES).
+        conn.execute("DELETE FROM items WHERE at<=? AND archived=0", (now - TTL,))
         conn.execute("DELETE FROM removed WHERE expires<=?", (now,))
         conn.execute(
             "UPDATE attachments SET body=NULL,deps='[]' WHERE expires<=? AND body IS NOT NULL", (now,)
@@ -459,9 +472,11 @@ class RelayCache:
         with self._db() as conn:
             return dict(
                 conn.execute(
-                    "SELECT count(*) AS count,coalesce(sum(size),0) AS bytes, "
-                    "count(*) FILTER (WHERE collected>=?) AS today_collected "
-                    "FROM items WHERE kind IN ('image','forward') AND at>?",
+                    "SELECT count(*) FILTER (WHERE archived=0) AS count,"
+                    "count(*) FILTER (WHERE archived=1) AS archived_count,"
+                    "coalesce(sum(size) FILTER (WHERE archived=0),0) AS bytes, "
+                    "count(*) FILTER (WHERE archived=0 AND collected>=?) AS today_collected "
+                    "FROM items WHERE kind IN ('image','forward') AND (at>? OR archived=1)",
                     (start.timestamp(), now - TTL),
                 ).fetchone()
             )
@@ -516,13 +531,30 @@ class RelayCache:
         context_only=False,
         excluded_only=False,
         failed_only=False,
+        archived_only=False,
         sent_ids=None,
         delivery_status="",
     ):
         """Only the owner library may join review/V2 metadata. Keep get/list isolated."""
         if not gids:
             return [], 0, 0
-        where, args = self._filters(tuple(gids), query, kind, 0)
+        if archived_only:
+            # Archived reaction stickers stay accessible for model testing even past 72h TTL.
+            where, args = " WHERE i.kind IN ('image','forward') AND i.archived=1", []
+            where += " AND i.gid IN (" + ",".join("?" for _ in gids) + ")"
+            args.extend(str(gid) for gid in gids)
+            if kind:
+                where += " AND i.kind=?"
+                args.append(kind)
+            if query:
+                where += """ AND (instr(lower(json_extract(i.payload,'$.name')),lower(?))
+                  OR json_extract(i.payload,'$.uid')=? OR i.mid=?
+                  OR EXISTS (SELECT 1 FROM json_each(i.payload,'$.nodes') n
+                             WHERE instr(lower(json_extract(n.value,'$.text')),lower(?))))"""
+                args += [query] * 4
+        else:
+            where, args = self._filters(tuple(gids), query, kind, 0)
+            where += " AND i.archived=0"
         # Keep SQL clean with correlated subqueries for latest intake, outbound, manual feedback & job.
         intake_id_sql = (
             "(SELECT a.id FROM relay_assessments a WHERE a.item_id=i.id AND a.owner=? "
@@ -643,7 +675,7 @@ class RelayCache:
                 args,
             ).fetchone()
             rows = conn.execute(
-                "SELECT i.payload,i.excluded,a.expires,a.body AS related,r.body AS review,"
+                "SELECT i.payload,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related,r.body AS review,"
                 "ia.id AS ia_id,ia.stage AS ia_stage,ia.model AS ia_model,ia.model_version AS ia_mv,"
                 "ia.prompt_version AS ia_pv,ia.category AS ia_cat,ia.primary_category AS ia_pcat,"
                 "ia.description AS ia_desc,ia.humor_score AS ia_humor,ia.art_score AS ia_art,"
@@ -915,7 +947,11 @@ class RelayCache:
             )
         jid = secrets.token_hex(10)
         with self._db(write=True) as conn:
-            if not conn.execute("SELECT 1 FROM items WHERE id=? AND at>?", (item_id, now - TTL)).fetchone():
+            is_manual_job = rid.startswith("manual:")
+            if not conn.execute(
+                "SELECT 1 FROM items WHERE id=? AND (at>? OR (archived=1 AND ?))",
+                (item_id, now - TTL, int(is_manual_job)),
+            ).fetchone():
                 return None
             existing = conn.execute(
                 "SELECT id,status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? AND stage=? AND rule_id=?",
@@ -1038,7 +1074,7 @@ class RelayCache:
         with self._db(write=True) as conn:
             # Expire stale leases on items already past 72h TTL.
             conn.execute(
-                "DELETE FROM relay_evaluation_jobs WHERE owner=? AND item_id IN (SELECT id FROM items WHERE at<=?)",
+                "DELETE FROM relay_evaluation_jobs WHERE owner=? AND item_id IN (SELECT id FROM items WHERE at<=? AND archived=0)",
                 (self.owner, now - TTL),
             )
             # Determine target priority tier first (starvation guard: allow P3 turn when prefer_history=True).
@@ -1269,7 +1305,7 @@ class RelayCache:
                 f"""SELECT i.id, i.gid, i.at, i.excluded,
                            coalesce(json_extract(i.payload,'$.historical'),0) AS is_hist
                     FROM items i
-                    WHERE i.kind IN ('image','forward') AND i.at>? AND i.gid IN ({ph})
+                    WHERE i.kind IN ('image','forward') AND i.at>? AND i.archived=0 AND i.gid IN ({ph})
                       {cursor_clause}
                       AND NOT coalesce(json_extract(i.payload,'$.incomplete'),0)
                       AND NOT EXISTS (
@@ -1380,7 +1416,7 @@ class RelayCache:
         s_ph = ",".join("?" for _ in statuses)
         where = (
             f"WHERE c.owner=? AND c.gid IN ({g_ph}) AND c.status IN ({s_ph}) "
-            "AND i.at>? AND i.excluded=0"
+            "AND i.at>? AND i.excluded=0 AND i.archived=0"
         )
         args = [self.owner, *[str(g) for g in gids], *statuses, self.clock() - TTL]
         with self._db() as conn:
@@ -1716,6 +1752,106 @@ class RelayCache:
             )
             return cur.rowcount == 1
 
+    def archive_reaction_item(self, item_id, *, reason="reaction"):
+        """Archive a reaction sticker out of the material library (kept solely for model testing)."""
+        if not item_id:
+            return False
+        now = self.clock()
+        msg = "表情包已归档（仅用于模型测试）"
+        with self._db(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE items SET archived=1, archive_reason=? WHERE id=? AND archived=0",
+                (str(reason or "reaction")[:32], item_id),
+            )
+            if self.owner:
+                conn.execute(
+                    """UPDATE relay_candidates
+                       SET status='excluded', manual_approved=0, next_attempt_at=0,
+                           cancel_generation=cancel_generation+1, candidate_version=candidate_version+1,
+                           skip_reason=?, updated_at=?
+                       WHERE owner=? AND item_id=? AND status NOT IN ('sent','delivery_uncertain')""",
+                    (msg, now, self.owner, item_id),
+                )
+                conn.execute(
+                    """UPDATE relay_evaluation_jobs
+                       SET status='category_mismatch', lease_owner='', lease_until=0,
+                           cancel_generation=cancel_generation+1, skip_reason=?, updated_at=?
+                       WHERE owner=? AND item_id=? AND rule_id NOT LIKE 'manual:%'
+                         AND status NOT IN ('sent','delivery_uncertain','cancelled','excluded','revoked')""",
+                    (msg, now, self.owner, item_id),
+                )
+            return bool(cur.rowcount)
+
+    def archive_existing_reaction_stickers(self):
+        """Idempotently archive existing items classified as reaction stickers (for model testing only).
+
+        Respects active owner `wrong_category` overrides to non-reaction categories and
+        never modifies already-sent or delivery_uncertain records.
+        """
+        from .relay_v2 import REACTION_CATEGORIES
+
+        if not self.owner:
+            return 0
+        now = self.clock()
+        cats = tuple(REACTION_CATEGORIES)
+        ph = ",".join("?" for _ in cats)
+        msg = "表情包已归档（仅用于模型测试）"
+        with self._db(write=True) as conn:
+            rows = conn.execute(
+                f"""SELECT DISTINCT i.id FROM items i
+                    WHERE i.archived=0
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM relay_assessments a
+                              WHERE a.item_id=i.id AND a.owner=? AND a.stage IN ('intake','legacy')
+                                AND a.id=(
+                                    SELECT b.id FROM relay_assessments b
+                                    WHERE b.item_id=i.id AND b.owner=? AND b.stage=a.stage
+                                    ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1
+                                )
+                                AND a.category IN ({ph})
+                          )
+                          OR EXISTS (
+                              SELECT 1 FROM reviews r
+                              WHERE r.item_id=i.id AND r.owner=?
+                                AND json_extract(r.body,'$.category') IN ({ph})
+                          )
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM relay_feedback f
+                          WHERE f.item_id=i.id AND f.owner=? AND f.active=1
+                            AND f.signal='wrong_category'
+                            AND f.corrected_category!=''
+                            AND f.corrected_category NOT IN ({ph})
+                      )""",
+                (self.owner, self.owner, *cats, self.owner, *cats, self.owner, *cats),
+            ).fetchall()
+            ids_ = [r[0] for r in rows]
+            if not ids_:
+                return 0
+            iph = ",".join("?" for _ in ids_)
+            conn.execute(
+                f"UPDATE items SET archived=1, archive_reason='reaction' WHERE id IN ({iph})",
+                ids_,
+            )
+            conn.execute(
+                f"""UPDATE relay_candidates
+                    SET status='excluded', manual_approved=0, next_attempt_at=0,
+                        cancel_generation=cancel_generation+1, candidate_version=candidate_version+1,
+                        skip_reason=?, updated_at=?
+                    WHERE owner=? AND item_id IN ({iph}) AND status NOT IN ('sent','delivery_uncertain')""",
+                (msg, now, self.owner, *ids_),
+            )
+            conn.execute(
+                f"""UPDATE relay_evaluation_jobs
+                    SET status='category_mismatch', lease_owner='', lease_until=0,
+                        cancel_generation=cancel_generation+1, skip_reason=?, updated_at=?
+                    WHERE owner=? AND item_id IN ({iph}) AND rule_id NOT LIKE 'manual:%'
+                      AND status NOT IN ('sent','delivery_uncertain','cancelled','excluded','revoked')""",
+                (msg, now, self.owner, *ids_),
+            )
+            return len(ids_)
+
     def recover_stale_leases(self):
         """Release expired worker leases on startup so unfinished jobs resume cleanly."""
         now = self.clock()
@@ -1944,7 +2080,7 @@ class RelayCache:
         cutoff = self.clock() - TTL
         with self._db() as conn:
             return _item(
-                conn.execute(_SELECT + " WHERE i.id=? AND i.at>?", (item_id, cutoff)).fetchone(), self.clock()
+                conn.execute(_SELECT + " WHERE i.id=? AND (i.at>? OR i.archived=1)", (item_id, cutoff)).fetchone(), self.clock()
             )
 
     def attach_context(self, item, context):
@@ -1986,7 +2122,7 @@ class RelayCache:
         with self._db() as conn:
             row = conn.execute(
                 "SELECT m.body,m.mime FROM images m JOIN items i ON i.id=m.item_id "
-                "WHERE i.kind IN ('image','forward') AND i.gid=? AND m.id=? AND i.at>?",
+                "WHERE i.kind IN ('image','forward') AND i.gid=? AND m.id=? AND (i.at>? OR i.archived=1)",
                 (str(gid), image_id, self.clock() - TTL),
             ).fetchone()
             return tuple(row) if row else None

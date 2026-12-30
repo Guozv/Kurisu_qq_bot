@@ -69,6 +69,7 @@ def install(app, settings, db, authenticated):
         context_only: bool = False,
         excluded_only: bool = False,
         failed_only: bool = False,
+        archived_only: bool = False,
         delivery_status: str = "",
     ):
         q_list = [x.strip() for x in queue_statuses.split(",") if x.strip()][:20] if queue_statuses else None
@@ -94,6 +95,7 @@ def install(app, settings, db, authenticated):
             context_only=context_only,
             excluded_only=excluded_only,
             failed_only=failed_only,
+            archived_only=archived_only,
             delivery_status=delivery_status,
         )
         result.setdefault("reviewed", 0)

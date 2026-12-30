@@ -1444,3 +1444,99 @@ def test_relay_rule_hourly_limit_relaxed_to_30_with_default_6(lab):
         lab.act("rule", rule={**updated, "hourly": 31})
 
 
+# ---------- 20. Reaction sticker auto-archive (model testing only) ----------
+
+async def test_reaction_stickers_auto_archived_hidden_from_library_and_kept_for_testing(lab):
+    from packages.core.profile_memory import ProfileError
+
+    lab.add_source("101")
+    lab.enable_v2(intake_batch_size=4, intake_coalesce_seconds=0)
+    lab.add_rule(outbound_model="local", delay=60)
+    lab.now += 10
+
+    sticker_id = lab.add_item("", kind="image", img_count=1, age=0)
+    good_id = lab.add_item("搞笑段子", kind="forward", age=0)
+
+    # Pre-existing V1 reaction sticker (to verify idempotent migration archival).
+    old_sticker = lab.add_item("", kind="image", img_count=1, age=300, enqueue=False)
+    lab.rt.cache.save_review(
+        lab.rt.cache.get(old_sticker),
+        {"score": 10, "category": "反应表情", "reason": "表情包", "at": lab.now - 300, "views": 1, "status": "scored"},
+        lambda: True,
+    )
+    # Pre-existing sticker corrected by owner to 抽象梗图 MUST NOT be archived!
+    corrected_id = lab.add_item("", kind="image", img_count=1, age=300, enqueue=False)
+    lab.rt.cache.save_review(
+        lab.rt.cache.get(corrected_id),
+        {"score": 15, "category": "反应表情", "reason": "表情包", "at": lab.now - 300, "views": 1, "status": "scored"},
+        lambda: True,
+    )
+    lab.act("feedback", item_id=corrected_id, signal="wrong_category", corrected_category="抽象梗图")
+
+    # Startup sync archives old_sticker ONLY (not corrected_id).
+    lab.rt.v2.startup_sync()
+    assert lab.rt.cache.get(old_sticker)["archived"] is True
+    assert lab.rt.cache.get(corrected_id)["archived"] is False
+    # Idempotent: second call archives 0.
+    assert lab.rt.cache.archive_existing_reaction_stickers() == 0
+
+    # Mock intake: classify sticker_id as 反应表情, good_id as 聊天截图.
+    async def handler(model, rows, allowed, **kw):
+        out = {}
+        for r in rows:
+            if r["id"] == sticker_id:
+                out[r["id"]] = dict(
+                    stage="intake", model=model, model_version="qwen-mock",
+                    prompt_version=PROMPT_VERSION, category="反应表情",
+                    primary_category="表情", description="笑哭表情包",
+                    humor_score=12, art_score=5, quality_score=80, score=12,
+                    context_required=False, context_reason="", tags=["表情"],
+                    reason="单纯反应表情", confidence=0.95, status="completed", views=1, at=lab.now,
+                )
+            else:
+                out[r["id"]] = dict(
+                    stage="intake", model=model, model_version="qwen-mock",
+                    prompt_version=PROMPT_VERSION, category="聊天截图",
+                    primary_category="聊天记录", description="反转段子",
+                    humor_score=85, art_score=5, quality_score=85, score=85,
+                    context_required=False, context_reason="", tags=["梗"],
+                    reason="好笑", confidence=0.9, status="completed", views=1, at=lab.now,
+                )
+        return out, {}, dict(ms=10.0, input_tokens=1, output_tokens=1, views=len(rows), model_version="qwen-mock")
+
+    lab.ai.intake_handler = handler
+    assert await lab.rt.v2.step_intake(seed=False)
+    lab.now += 65
+    await lab.rt.v2.step_outbound()
+    await lab.rt.v2.step_delivery()
+
+    # sticker_id MUST be auto-archived, excluded from normal library, visible in archived_only!
+    assert lab.rt.cache.get(sticker_id)["archived"] is True
+    assert lab.rt.cache.get(sticker_id)["archive_reason"] == "reaction"
+    normal_ids = {i["id"] for i in lab.rt.items()["items"]}
+    archived_ids = {i["id"] for i in lab.rt.items(archived_only=True)["items"]}
+    assert good_id in normal_ids
+    assert corrected_id in normal_ids
+    assert sticker_id not in normal_ids
+    assert old_sticker not in normal_ids
+    assert {sticker_id, old_sticker} <= archived_ids
+
+    # Only good_id entered Outbox; stickers NEVER enter Outbox or preview!
+    assert len(lab.outbox()) == 1
+    with pytest.raises(ProfileError):
+        lab.act("preview", ids=[sticker_id], targets=["202"])
+
+    # Archived stickers survive 72h TTL prune AND remain rescorable for model testing!
+    lab.now += 73 * 3600
+    lab.rt.cache.prune()
+    assert lab.rt.cache.get(sticker_id) is not None
+    assert lab.rt.cache.get(good_id) is None
+    res = lab.act("rescore", ids=[sticker_id], stage="intake", model="qwen")
+    assert res["queued"] == 1
+    assert sticker_id in {i["id"] for i in lab.rt.items(archived_only=True)["items"]}
+    # Running manual rescore updates score WITHOUT auto-sending!
+    lab.ai.intake_handler = None
+    assert await lab.rt.v2.step_intake(seed=False)
+    assert len(lab.outbox()) == 1
+
+

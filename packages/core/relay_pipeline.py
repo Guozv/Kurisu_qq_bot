@@ -36,6 +36,7 @@ from .relay_v2 import (
     PRIORITY_LIVE,
     PRIORITY_RETRY,
     PROMPT_VERSION,
+    REACTION_CATEGORIES,
     STOPPED_CANDIDATE_STATUSES,
     build_cache_key,
     can_reuse_intake_as_outbound,
@@ -635,6 +636,7 @@ class RelayPipelineV2:
         if not v2.get("enabled"):
             return 0
         removed = self.cache.migrate_redundant_history_intake_jobs()
+        archived_n = self.cache.archive_existing_reaction_stickers()
         sources = self._active_intake_sources(cfg, v2)
         seeded = 0
         if sources:
@@ -657,8 +659,11 @@ class RelayPipelineV2:
             gid: (effective_intake_model(v2, gid) if (src["enabled"] and src["models"]) else "paused")
             for gid, src in cfg["sources"].items()
         }
-        if seeded or removed:
-            logger.info("Relay V2.1 startup sync: cleaned=%d redundant history jobs, seeded=%d unscored items", removed, seeded)
+        if seeded or removed or archived_n:
+            logger.info(
+                "Relay V2.1 startup sync: cleaned=%d redundant history jobs, archived=%d reaction stickers, seeded=%d unscored items",
+                removed, archived_n, seeded,
+            )
         if seeded:
             self.notify_intake()
         return seeded
@@ -1066,6 +1071,13 @@ class RelayPipelineV2:
             return
         if item.get("excluded"):
             self.cache.update_job_if_active(intake_job_id, expected_gen, status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
+            return
+        if item.get("archived") or assessment.get("category") in REACTION_CATEGORIES:
+            self.cache.archive_reaction_item(item["id"], reason="reaction")
+            self.cache.update_job_if_active(
+                intake_job_id, expected_gen, status="category_mismatch",
+                lease_owner="", lease_until=0, skip_reason="表情包已归档（仅用于模型测试）",
+            )
             return
         needs_ctx = _needs_context(item, assessment)
         if not self.cache.update_job_if_active(
@@ -1973,6 +1985,14 @@ class RelayPipelineV2:
 
     def _apply_outbound_verdict(self, job: dict, item: dict, verdict: dict, out_id: str, rule: dict, v2: dict):
         gid, rule_id = item["gid"], rule["id"]
+        if item.get("archived") or verdict.get("category") in REACTION_CATEGORIES:
+            self.cache.archive_reaction_item(item["id"], reason="reaction")
+            self.cache.update_job_if_active(
+                job["id"], job.get("cancel_generation", 0),
+                status="category_mismatch", lease_owner="", lease_until=0,
+                skip_reason="表情包已归档（仅用于模型测试）",
+            )
+            return
         lane = rule.get("lane", "fun")
         needs_ctx = bool(item.get("context_required"))
         score = verdict.get("score")
@@ -2066,6 +2086,9 @@ class RelayPipelineV2:
                 continue
             if item.get("excluded"):
                 self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="excluded", skip_reason="人工排除")
+                continue
+            if item.get("archived"):
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="excluded", skip_reason="表情包已归档（仅用于模型测试）")
                 continue
             # P0-2: Final hard guard against historical or pre-cutover/pre-rule material!
             if item.get("historical") or self._is_too_old_for_auto(item, v2, rule, now):

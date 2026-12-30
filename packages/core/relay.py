@@ -156,6 +156,7 @@ class RelayStore:
         context_only=False,
         excluded_only=False,
         failed_only=False,
+        archived_only=False,
         delivery_status="",
     ):
         require(
@@ -202,6 +203,7 @@ class RelayStore:
             context_only=bool(context_only),
             excluded_only=bool(excluded_only),
             failed_only=bool(failed_only),
+            archived_only=bool(archived_only),
             sent_ids=sent_ids,
             delivery_status=delivery_status if delivery_status in ("sent", "unsent") else "",
         )
@@ -823,6 +825,7 @@ class RelayStore:
                 require(item and item["gid"] in cfg["sources"], "素材不存在。", 404)
                 if decision == "approve_send":
                     require(not item.get("excluded"), "已排除的素材不能批准发送。", 409)
+                    require(not item.get("archived"), "已归档的表情包仅用于模型测试，不能转发。", 409)
                     # P1-2: ALL 4 snapshot fields are strictly required!
                     require(rule_id, "请明确指定要批准的转发规则（禁止自动猜测目标群）。", 422)
                     require(type(data.get("rule_rev")) is int, "缺少规则版本号 rule_rev。", 422)
@@ -1117,6 +1120,7 @@ class RelayStore:
             elif action == "preview":
                 require(cfg["blind"].get("model"), "请先完成盲测并选择模型。", 409)
                 rows = material(c, self.s, self.cache, ids(data.get("ids"), 1))
+                require(not rows[0].get("archived"), "已归档的表情包仅用于模型测试，不能预览发送。", 409)
                 gid = rows[0]["gid"]
                 if "pick_id" in data:
                     selected = c.execute(

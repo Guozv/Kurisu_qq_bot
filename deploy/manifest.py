@@ -14,14 +14,17 @@ PROJECT = "myllm-qqbot"
 ROOT = Path(__file__).resolve().parents[1]
 STORE = ROOT / "deploy/production"
 POINTER = STORE / "pointers.json"
-OPTIONAL = {"speech": "speech", "chatgpt-web": "webchat", "napcat": "legacy-napcat"}
+OPTIONAL = {"speech": "speech", "napcat": "legacy-napcat"}
+# Older immutable release pairs must still validate for rollback. These
+# profiles never belong to a new capture, staged release or start policy.
+RETIRED_PROFILES = {"chatgpt-web": "webchat"}
 ACTIVE = ("flaresolverr", "qqbot", "hltv-mcp", "steam", "gmail", "ddl", "maintenance",
           "bilibili", "pixiv", "hustrun")
 OLD_ROLES = (*ACTIVE, *OPTIONAL)
 LEGACY_JOBS = ("steam", "ddl", "maintenance")
 OPTIONAL_V2 = {**OPTIONAL, **dict.fromkeys(LEGACY_JOBS, "legacy-workers"), "hltv-mcp": "mcp"}
 ROLES = (*OLD_ROLES, "worker")
-POLICY = {"worker"} | set(ACTIVE) | {"speech", "chatgpt-web"}
+POLICY = {"worker"} | set(ACTIVE) | {"speech"}
 PROTECTED_HYBRID_KEYS = (
     "HYBRID_ENABLED",
     "LOCAL_LLM_BASE_URL",
@@ -151,6 +154,10 @@ def stage(name, base, predecessor, images, env_files=(), *, allow_hybrid_env_dro
     model = json.loads(command("docker", "compose", "--project-directory", str(ROOT),
                                "--env-file", str(ROOT / ".env"), "--profile", "*", "-f", str(base),
                                "config", "--format", "json"))
+    for role in RETIRED_PROFILES:
+        if role in model["services"]:
+            raise ValueError("use the current compose file without retired services")
+        entries.pop(role, None)
     contracts = model.get("x-kurisu-role-env", {})
     if "worker" in model["services"] and "worker" not in entries:
         entries["worker"] = dict(entries["steam"])
@@ -260,7 +267,10 @@ def check(path):
     entries = meta(path)
     expected = ROLES if "worker" in services else OLD_ROLES
     profiles = OPTIONAL_V2 if "worker" in services else OPTIONAL
-    if set(entries) != set(expected) or set(services) != set(expected):
+    legacy = {role: profile for role, profile in RETIRED_PROFILES.items() if role in services}
+    profiles = {**profiles, **legacy}
+    expected = set(expected) | legacy.keys()
+    if set(entries) != expected or set(services) != expected:
         raise ValueError("incomplete release")
     if "worker" in entries and entries["worker"]["id"] != entries["qqbot"]["id"]:
         raise ValueError("qqbot/worker image parity failed")
@@ -340,6 +350,9 @@ def activate(target, *, dry=False, allow_hybrid_env_drop=False):
     a, b = check(old), check(new)
     if old != new:
         _guard_env_regression(a, b, allow_drop=allow_hybrid_env_drop)
+    for role in RETIRED_PROFILES.keys() & (a.keys() - b.keys()):
+        if active_optional(role):
+            raise ValueError(f"stop the retired {role} service before activation")
     old_active, new_active = defaults(a), defaults(b)
     retired = old_active - new_active
     added = new_active - old_active

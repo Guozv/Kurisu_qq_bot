@@ -72,7 +72,6 @@ def app(tmp_path):
         owner_qq=9,
         allowed_groups="101,102",
         data_dir=tmp_path,
-        chatgpt_web_enabled=False,
         group_context_enabled=False,
         hltv_tool_mode="off",
         cs_enabled=True,

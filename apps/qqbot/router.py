@@ -19,7 +19,7 @@ from packages.core.media import MediaRef, MediaUnavailable
 from packages.core.message_images import MessageImageResolver
 from packages.core.image_search import ImageSearchClient, extract_image_query
 from packages.core.link_intent import LinkIntentError, extract_link_request
-from packages.core.share_cards import ShareCard, render_share_cards
+from packages.core.share_cards import ShareCard
 from packages.core.tibo import TiboService
 from packages.core.link_reader import LinkReader
 from packages.core.url_auto_summary import UrlAutoSummaryStore, summarize_url_with_deepseek
@@ -113,9 +113,6 @@ class Context:
             setattr(self, name, getattr(self.router, name))
 
     @property
-    def web(self): return self.router.web
-
-    @property
     def kind(self): return self.request.kind
 
     @property
@@ -126,7 +123,7 @@ class Context:
 
 
 class Router:
-    def __init__(self, settings, db, llm=None, web=None):
+    def __init__(self, settings, db, llm=None):
         self.settings, self.db = settings, db
         self.llm = llm or LLMClient(settings)
         self.cs = CsResults(settings, db)
@@ -155,7 +152,6 @@ class Router:
         self.pixiv = PixivJobs(settings, db)
         self.blacklist = GroupReplyBlacklist(db, settings.bot_qq)
         self.chat.blacklist = self.blacklist
-        self._web = web
         self.hustrun = HustStore(settings, db)
         self.quiz = QuizStore(settings, db)
         self.plugins = load_plugins()
@@ -163,7 +159,7 @@ class Router:
         self._auto_checks: dict[str, asyncio.Task | None] = {}
         self.reply_tasks = ReplyTasks(self)
         # Standalone routers can be embedded without the QQ agent runtime.
-        # Once started, losing the coordinator must never reopen browser chat.
+        # Once started, losing the coordinator must not bypass the personal agent.
         self.personal_required = False
         self._personal = None
         db.execute_script(reasoning_turn.SCHEMA)
@@ -199,21 +195,6 @@ class Router:
     @property
     def agent_private(self):
         return self.personal_required or self.personal is not None
-
-    @property
-    def web(self):
-        if self._web is None:
-            from packages.core.webchat import WebChatClient
-            self._web = WebChatClient(self.settings, self.db)
-        return self._web
-
-    @web.setter
-    def web(self, client):
-        self._web = client
-
-    @property
-    def web_private(self):
-        return not self.agent_private and self.web.enabled
 
     @property
     def groups(self):
@@ -321,9 +302,6 @@ class Router:
         return self._permitted(req) or self._url_auto_eligible(req) or self._auto_reply_eligible(req)
 
     def _research_budget(self, req):
-        selection = select(req)
-        if selection.uses_web(req, self.web_private):
-            return 0
         if self._direct_gpt(req):
             if self.settings.websearch_auto or self.settings.cs_enabled or self.settings.linkreader_enabled:
                 return (
@@ -337,14 +315,12 @@ class Router:
             return 0
         if req.kind == "group" and self.settings.group_chat_thinking == "enabled":
             return self.settings.group_research_seconds
-        if req.kind == "private" and self.settings.private_chat_thinking == "enabled" and not self.web_private:
+        if req.kind == "private" and self.settings.private_chat_thinking == "enabled":
             return self.settings.private_research_seconds
         return 0
 
     def _direct_gpt(self, req):
         selection = select(req)
-        if selection.uses_web(req, self.web_private):
-            return False
         backends = getattr(self.chat, "backends", None)
         return selection.oneshot or bool(backends and backends.resolve(req) == "gpt")
 
@@ -436,7 +412,7 @@ class Router:
         if retired_search_command(text):
             return None
         selection = select(req)
-        timed = selection.api_turn(self.plugins) and not selection.uses_web(req, self.web_private)
+        timed = selection.api_turn(self.plugins)
         direct_gpt = timed and self._direct_gpt(req)
         budget = TurnBudget(
             received, self._turn_timeout(req) if timed else None, direct_gpt,
@@ -590,14 +566,10 @@ class Router:
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         ctx = Context(self, req, defer_commit=defer_commit)
         gpt_oneshot = selection.oneshot
-        web_private = private_owner and selection.uses_web(req, self.web_private)
         if selection.help_topic is not None:
             return usage_guide(self, req, selection.help_topic)
-        sticker_command = command in {"表情", "sticker"}
         if error := self._input_error(req, selection):
             return error
-        if req.attachments and not sticker_command and web_private:
-            return "图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。"
         if command in {"reset", "memory"}:
             args = argument.split()
             if command == "memory":
@@ -605,8 +577,6 @@ class Router:
                     return ("使用 #memory reset me 清空自己的本群记忆。" if req.kind == "group"
                             else "使用 #memory reset 清空当前会话记忆。")
                 args = args[1:]
-            if web_private:
-                return "当前使用 ChatGPT 网页会话；发送 #web new 开始新对话，原网页对话会保留。"
             try:
                 if req.kind == "group":
                     return await self.resets.handle(scope, req, args)
@@ -639,8 +609,6 @@ class Router:
             self.set_group_access(group,parts[0] == "allow")
             return "已更新群允许名单。"
         forbidden = network_forbidden(text)
-        if forbidden and web_private:
-            return "当前网页通道无法保证关闭检索。可以切到模型 API 通道后再问。"
         for plugin in self.plugins:
             if command not in plugin.commands:
                 continue
@@ -750,8 +718,7 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         private_owner = owner and req.kind == "private"
-        web_private = private_owner and self.web_private and not forced_backend
-        gpt_turn = not web_private and (forced_backend or self.chat.backends.resolve(scope)) == "gpt"
+        gpt_turn = (forced_backend or self.chat.backends.resolve(scope)) == "gpt"
         if req.share_cards and not text.strip():
             text = "看看这条分享卡片。"
         check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
@@ -761,22 +728,14 @@ class Router:
                 return result
         media = await request_media.for_turn(
             self, req, scope, text, auto_reply=auto_reply, prefetched_media=prefetched_media,
-            forced_backend=forced_backend,
         )
         if media is None or isinstance(media, str):
             return media
         prepared, attachment_context = media.prepared, media.context
-        text, intent_text = media.text, media.intent_text
+        text = media.text
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
             return None if auto_reply else "聊天功能已关闭，可以使用 #help 查看其他功能。"
         req.sticker_context = {"has_images":bool(req.attachments or (prepared and prepared.images)),"recent":[]}
-        emotes = {}
-        if web_private and network_forbidden(intent_text):
-            return '当前网页通道无法保证关闭检索。可以切到模型 API 通道后再问。'
-        if web_private:
-            web_text = text + "\n\n" + render_share_cards(req.share_cards) if req.share_cards else text
-            answer = await self.web.reply(web_text, bot_id=req.bot_id, message_id=req.message_id, **emotes)
-            return self._decorate_chat(req, answer)
         try:
             image_attachments = tuple(ref for ref in req.attachments if ref.kind == "image") if auto_reply else req.attachments
             kwargs = {"attachments": image_attachments} if ((not auto_reply or prepared is not None) and image_attachments) else {}
@@ -824,7 +783,7 @@ class Router:
             try:
                 answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
                                                authorize_tools=lambda: check_perm() and self.turns.valid(req) and self._personal_current(req),
-                                               **kwargs, **emotes)
+                                               **kwargs)
                 outcome = "success" if answer else "failed"
             except (TimeoutError, asyncio.CancelledError):
                 outcome = "timeout"
@@ -882,29 +841,24 @@ class Router:
     def _quote_allowed(self, scope, context):
         return request_media.quote_allowed(self, scope, context)
 
-    async def prepare_request_media(self, req, scope, *, allow_api=False):
-        return await request_media.prepare_request(self, req, scope, allow_api=allow_api)
+    async def prepare_request_media(self, req, scope):
+        return await request_media.prepare_request(self, req, scope)
 
     async def optional_health(self):
-        async def reachable(url):
-            endpoint = urlsplit(url)
-            try:
-                async with asyncio.timeout(0.8):
-                    _, writer = await asyncio.open_connection(endpoint.hostname, endpoint.port)
-                    writer.close()
-                    await writer.wait_closed()
-                    return True
-            except (TimeoutError, OSError, ValueError):
-                return False
-
-        web, speech = await asyncio.gather(reachable(self.settings.chatgpt_web_url),
-                                          reachable(self.settings.speech_url))
-        return {"chatgpt_web": web, "speech": speech}
+        endpoint = urlsplit(self.settings.speech_url)
+        try:
+            async with asyncio.timeout(0.8):
+                _, writer = await asyncio.open_connection(endpoint.hostname, endpoint.port)
+                writer.close()
+                await writer.wait_closed()
+                return {"speech": True}
+        except (TimeoutError, OSError, ValueError):
+            return {"speech": False}
 
     def status(self, optional=None):
         lines = ["服务状态："]
         now = time.time()
-        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "steam_catalog", "bilibili", "pixiv", "maintenance", "chatgpt_web", "speech", "hustrun"):
+        for name in ("qqbot", "dispatcher", "gmail", "ddl", "steam", "steam_catalog", "bilibili", "pixiv", "maintenance", "speech", "hustrun"):
             if optional is not None and name in optional:
                 if not optional[name]:
                     lines.append(f"{name}: 按需关闭或服务不可达")
@@ -927,15 +881,12 @@ class Router:
         gpt_model = _active_model(self.chat.gpt_llm, gpt_st)
         gpt_ready = bool(gpt_st.get("connected") and gpt_st.get("plan") and gpt_model)
         lines.append("聊天默认后端：" + backend_label(default_backend))
-        if self.web_private:
-            lines.append("私聊通道：ChatGPT 网页")
+        detail = backend_label(private_backend) + (f" / {gpt_model}" if private_backend == "gpt" and gpt_model else "")
+        if self.agent_private:
+            reason = self.personal.answer_disabled() if self.personal else AGENT_UNAVAILABLE
+            lines.append(f"私聊通道：{reason or f'个人助手（{detail}）'}")
         else:
-            detail = backend_label(private_backend) + (f" / {gpt_model}" if private_backend == "gpt" and gpt_model else "")
-            if self.agent_private:
-                reason = self.personal.answer_disabled() if self.personal else AGENT_UNAVAILABLE
-                lines.append(f"私聊通道：{reason or f'个人助手（{detail}）'}")
-            else:
-                lines.append(f"私聊通道：模型 API（{detail}）")
+            lines.append(f"私聊通道：模型 API（{detail}）")
         lines.append("GPT 授权：" + (f"已连接（{gpt_model}）" if gpt_ready else "未连接"))
         overrides = self.chat.backends.group_overrides(self.groups)
         if overrides:

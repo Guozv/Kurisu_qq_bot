@@ -22,7 +22,6 @@ from packages.core.outbound_media import MediaReply, extract_sticker_hint, outbo
 from packages.core.stickers import (
     AUTO_COOLDOWN, AUTO_TTL, REPEAT_WINDOW, VISION_INTERVAL, StickerError, StickerService, StickerVision,
 )
-from packages.core.webchat import WebChatClient
 from test_sticker_notes import description
 
 
@@ -93,7 +92,7 @@ class FakeVision:
 @pytest.fixture
 def kit(tmp_path):
     settings = Settings(_env_file=None, bot_qq=101, owner_qq=202, allowed_groups="300",
-                        data_dir=tmp_path, chatgpt_web_enabled=False, refine_enabled=False, private_chat_persona="kurisu",
+                        data_dir=tmp_path, refine_enabled=False, private_chat_persona="kurisu",
                         llm_base_url="https://model.invalid/v1", llm_model="test-chat",
                         vision_model="test-vision")
     db, media, clock, vision = Database(settings.database_path), Media(), Clock(), FakeVision()
@@ -335,8 +334,8 @@ async def test_neronet_download_fallback_and_size_guard(kit, monkeypatch):
     assert len(seen) == 2
 
 
-async def test_chat_and_web_stickers_preserve_short_reply_and_block_serious_turns(kit, monkeypatch):
-    settings, db, _, _, _, router = kit
+async def test_chat_stickers_preserve_short_reply_and_block_serious_turns(kit, monkeypatch):
+    _, db, _, _, _, router = kit
     service = router.stickers
     service.vision.answers = [(True, "开心"), (True, "开心")]
     service.offer(event(target=400), [image_segment(sub_type=1), image_segment("other", sub_type=1)])
@@ -380,24 +379,20 @@ async def test_chat_and_web_stickers_preserve_short_reply_and_block_serious_turn
     assert calls[-1][-1]["content"] == owner().text
     assert extract_sticker_hint("正文\n[[表情:开心]]\n[[表情:开心]]", ("开心",)) == ("正文", None)
 
-    forwarded = []
+    async def next_answer(messages, scope, generation, *, role_reminder):
+        calls.append(messages)
+        return "嗯哼[[qq:赞]]，干得漂亮。\n[[表情包:前:开心]]"
 
-    async def web_send(text, _request_id):
-        forwarded.append(text)
-        return {"status": "completed", "reply": "嗯哼[[qq:赞]]，干得漂亮。\n[[表情包:前:开心]]"}
-
-    router.web = WebChatClient(settings, db)
-    router.web.set_enabled(True)
-    monkeypatch.setattr(router.web, "send", web_send)
+    monkeypatch.setattr(router.chat, "_answer", next_answer)
     service.clock.add(AUTO_COOLDOWN)
-    web_reply = await router.handle(owner(),send=send)
-    assert web_reply.optional_state=="sent" and [message[0].type for message in wire[-2:]]==["text","image"]
+    next_reply = await router.handle(owner(),send=send)
+    assert next_reply.optional_state=="sent" and [message[0].type for message in wire[-2:]]==["text","image"]
     images=[message[0].data["file"] for message in wire if message[0].type=="image"]
     assert len(images)==2 and images[0]!=images[1]
-    assert forwarded[0] == owner().text
+    assert calls[-1][-1]["content"] == owner().text
     report=await router.handle(owner("谢谢，请写代码。"),send=send)
     assert report.text=="嗯哼，干得漂亮。" and report.optional_state=="none"
-    assert forwarded[1] == "谢谢，请写代码。"
+    assert calls[-1][-1]["content"] == "谢谢，请写代码。"
 
 
 @pytest.mark.parametrize("fmt", ["PNG", "GIF", "WEBP"])

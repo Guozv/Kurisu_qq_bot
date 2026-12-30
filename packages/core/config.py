@@ -185,14 +185,6 @@ class Settings(BaseSettings):
     pixiv_r18_review_enabled: bool = False
     pixiv_review_model: str = ""
     pixiv_review_delivery: Literal["file", "image"] = "file"
-    chatgpt_web_enabled: bool = False
-    chatgpt_web_url: str = "http://chatgpt-web:8090"
-    chatgpt_web_token: SecretStr = SecretStr("")
-    chatgpt_web_profile_dir: Path = Path("data/chatgpt-web/profile")
-    chatgpt_web_timeout_seconds: float = Field(default=180, ge=10, le=600)
-    chatgpt_web_headless: bool = False
-    chatgpt_web_base_url: str = "https://chatgpt.com"
-    chatgpt_web_vnc_password: SecretStr = SecretStr("")
 
     @property
     def database_path(self) -> Path:

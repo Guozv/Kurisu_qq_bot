@@ -633,11 +633,8 @@ async def test_gpt_management_commands_and_group_oneshot(tmp_path):
     assert "gpt-6.3-mini" in await env.router.handle(Request(800, 201, "private", 201, "#gpt model gpt-6.3-mini"))
     assert env.gpt_state["model"] == "gpt-6.3-mini"
 
-    # Web bridge enabled warning on #gpt on
-    env.router.web.set_enabled(True)
     on_msg = await env.router.handle(Request(800, 201, "private", 201, "#gpt on"))
-    assert "网页通道已开启" in on_msg and "#web off" in on_msg
-    env.router.web.set_enabled(False)
+    assert on_msg == "主人私聊已切换为 GPT。"
 
     # #status shows backend details
     status_out = await env.router.handle(Request(800, 201, "private", 201, "#status"))
@@ -659,8 +656,8 @@ async def test_gpt_management_commands_and_group_oneshot(tmp_path):
     normal = await env.router.handle(Request(800, 202, "group", 101, "普通提问", addressed=True))
     assert "默认DeepSeek回复" in normal
 
-    # One-shot #gpt + image works even when #web on is active for owner
-    env.router.web.set_enabled(True)
+    # An image alone is enough for a one-shot GPT request.
+    await env.router.handle(Request(800, 201, "private", 201, "#gpt off"))
     b64 = base64.b64encode(PNG_1X1).decode("ascii")
     env.router.chat.media.prepare = AsyncMock(
         return_value=PreparedMedia(
@@ -671,7 +668,7 @@ async def test_gpt_management_commands_and_group_oneshot(tmp_path):
         Request(800, 201, "private", 201, "#gpt", attachments=(MediaRef("image", "f2"),))
     )
     assert "附图单次GPT" in img_oneshot
-    env.router.web.set_enabled(False)
+    assert env.router.chat.backends.resolve(ConversationScope(800, "private", 201)) == "deepseek"
 
     # Unapproved group & blacklisted user blocked
     assert await env.router.handle(Request(800, 202, "group", 999, "#gpt 越权群", addressed=False)) is None

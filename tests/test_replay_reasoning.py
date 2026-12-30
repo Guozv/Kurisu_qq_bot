@@ -48,7 +48,6 @@ async def test_shortcuts_do_not_generate(row, route):
 )
 async def test_single_real_decision_only(scope, context, tool, expected, monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("CHATGPT_WEB_ENABLED", "true")
     monkeypatch.setenv("LLM_API_KEY", "not-a-real-credential")
 
     async def respond(messages, **kwargs):

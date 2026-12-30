@@ -13,7 +13,7 @@ from packages.core.websearch import SearchBundle, SearchResult
 
 def setup(tmp_path, **options):
     config = Settings(_env_file=None, bot_qq=8, owner_qq=9, allowed_groups="10", data_dir=tmp_path,
-                      refine_enabled=False, chatgpt_web_enabled=False, **options)
+                      refine_enabled=False, **options)
     db = Database(config.database_path)
     llm = AsyncMock()
     router = Router(config, db, llm=llm)

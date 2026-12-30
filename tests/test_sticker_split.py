@@ -151,7 +151,7 @@ async def test_wire_payload_sticker_position_body_delivery_and_clean_history(tmp
     env = {**os.environ, "BOT_BIND_HOST":"127.0.0.1","BOT_PORT":str(port),"BOT_QQ":"100","OWNER_QQ":"200",
            "ALLOWED_GROUPS":"300","DATA_DIR":str(tmp_path),"ONEBOT_ACCESS_TOKEN":token,
            "LLM_BASE_URL":f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}","LLM_MODEL":"synthetic",
-           "WEBSEARCH_ENABLED":"false","REFINE_ENABLED":"false","CHATGPT_WEB_ENABLED":"false",
+           "WEBSEARCH_ENABLED":"false","REFINE_ENABLED":"false",
            "GROUP_CONTEXT_ENABLED":"false","HLTV_MCP_ENABLED":"false",
            "NAPCAT_HTTP_URL":"http://127.0.0.1:9"}
     root = Path(__file__).resolve().parents[1]

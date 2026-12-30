@@ -143,12 +143,11 @@ def quote_allowed(app, scope, context):
     return True
 
 
-async def prepare_request(app, req, scope, *, allow_api=False):
+async def prepare_request(app, req, scope):
     enabled = app.db.get_state("features", "multimodal", app.settings.multimodal_enabled)
     text_quote = req.reply_message_id is not None and not (
         req.attachments or req.forward_ids or req.has_nonchat_segments
     )
-    web_private = req.kind == "private" and app.web_private and not allow_api
     map_reply = req.kind == "group" and match_map_question(req.text, (req.quoted_text,))
     if (
         not req.attachments
@@ -172,15 +171,10 @@ async def prepare_request(app, req, scope, *, allow_api=False):
                 data, ensure_ascii=False
             )
     if text_quote and (map_reply or not re.search(r"图|照片|截图|那张|这张", req.text)):
-        if web_private and req.quoted_text:
-            # Browser chat only receives the current user text, as before.
-            return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""
         if not (enabled and app.settings.vision_enabled):
             return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""
     if not enabled:
         raise MediaUnavailable("图片和语音聊天功能已关闭。", reason="disabled")
-    if web_private and not text_quote:
-        raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。")
     refs, context, notes = req.attachments, "", ()
     text_quote_only = False
     if req.reply_message_id is not None or req.forward_ids:
@@ -198,10 +192,6 @@ async def prepare_request(app, req, scope, *, allow_api=False):
         quote = getattr(resolved, "plain_quote", "")
         plain = text_quote and bool(quote) and not (resolved.refs or resolved.notes)
         text_quote_only = plain and sticker_quote_ok(quote)
-        if web_private:
-            if plain:
-                return PreparedMedia(text_quote_only=text_quote_only), ""
-            raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。")
         context, notes = resolved.context, resolved.notes
         if not app._quote_allowed(scope, context):
             raise MediaUnavailable("引用图片已不可用，请重新发图。", reason="blocked")
@@ -234,15 +224,13 @@ class TurnMedia:
     prepared: PreparedMedia | None
     context: str
     text: str
-    intent_text: str
 
 
 async def for_turn(
-    app, req, scope, text, *, auto_reply, prefetched_media, forced_backend
+    app, req, scope, text, *, auto_reply, prefetched_media
 ) -> TurnMedia | str | None:
     """Silent skips return None. A direct attachment failure returns a user-facing explanation."""
     prepared, attachment_context = None, ""
-    intent_text = text
     if auto_reply:
         if not app.db.get_state("features", "chat", app.settings.chat_enabled):
             return None
@@ -260,10 +248,7 @@ async def for_turn(
     elif req.attachments or req.reply_message_id is not None or req.forward_ids:
         media_started = time.monotonic()
         try:
-            if forced_backend:
-                prepared, attachment_context = await app.prepare_request_media(req, scope, allow_api=True)
-            else:
-                prepared, attachment_context = await app.prepare_request_media(req, scope)
+            prepared, attachment_context = await app.prepare_request_media(req, scope)
         except MediaUnavailable as exc:
             if req.reply_message_id or any(ref.kind == "image" for ref in req.attachments):
                 await vision_diagnostics.failed(
@@ -274,10 +259,8 @@ async def for_turn(
                     elapsed_ms=round(1000 * (time.monotonic() - media_started)),
                 )
             return str(exc)
-        if prepared.transcript:
-            intent_text = (text + "\n\n语音转写：" + prepared.transcript) if text else prepared.transcript
         if not text.strip() and attachment_context:
             records = json.loads(attachment_context).get("shared_message_context", [])
             if any(record.get("share_cards") is True for record in records):
-                text = intent_text = "看看引用或转发的分享卡片。"
-    return TurnMedia(prepared, attachment_context, text, intent_text)
+                text = "看看引用或转发的分享卡片。"
+    return TurnMedia(prepared, attachment_context, text)

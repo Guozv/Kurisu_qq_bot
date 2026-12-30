@@ -6,7 +6,7 @@
 
 从管理页顶部的「个人助手」进入。「今日概览」列出待办、运行中的任务和待确认事项。所有时间均为北京时间。QQ 端只接受 `OWNER_QQ` 对应账号的私聊，群成员不能查看个人任务、报告、邮件或私人记忆。
 
-首次启用请确认 `BOT_QQ` 与 `OWNER_QQ` 是不同账号，`qqbot`、`worker` 和管理页使用同版代码并共享数据库。收邮件还需启动 `gmail` 并[连接 Gmail](notifications.md#连接-gmail)。`#web` 只管理[独立网页会话](chat.md#chatgpt-网页桥接)，开关不影响个人助手。
+首次启用请确认 `BOT_QQ` 与 `OWNER_QQ` 是不同账号，`qqbot`、`worker` 和管理页使用同版代码并共享数据库。收邮件还需启动 `gmail` 并[连接 Gmail](notifications.md#连接-gmail)。
 
 ## GPT 自主模式
 

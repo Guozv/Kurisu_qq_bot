@@ -1,6 +1,6 @@
 # 生产发布清单与按需服务
 
-已有生产清单时，`deploy/start.sh` 只启动常驻服务。B 站常驻。网页桥与语音分别用 `bash deploy/release.sh chatgpt-web` 和 `bash deploy/release.sh speech` 显式启动；停止只需针对相应容器。保留浏览器资料、模型和配置。退役的 NapCat 不在生产入口允许的启动目标内。Compose 的两个可选 profile 名分别为 webchat 和 speech。
+已有生产清单时，`deploy/start.sh` 只启动常驻服务，包括 B 站。需要语音识别时，运行 `bash deploy/release.sh speech` 启动语音服务。退役的 NapCat 和旧浏览器服务只保留历史清单校验能力，生产入口不再允许启动它们。
 
 先构建新镜像并保留原版本，再用 `bash deploy/release.sh --stage <新版本> --image qqbot=<本地镜像>` 生成候选。发布清单为 `deploy/production/<版本>/images.yaml`，与同目录的基础 compose.yaml 成对使用，生产入口自动设置项目根路径。更新凭据时，提供权限受限的服务级 env 文件并追加 `--env 服务=secrets/文件`。每份清单引用固定镜像及独立保存的环境文件，后续修改根 .env 不会替换已捕获的服务环境。私有 env 和 deploy/production/pointers.json 只保存在部署主机。
 

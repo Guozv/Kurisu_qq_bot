@@ -116,7 +116,7 @@ async def run(case):
     events, queries = Counter(), []
     with tempfile.TemporaryDirectory() as directory:
         settings = Settings(_env_file=None, data_dir=Path(directory), bot_qq=800, owner_qq=900,
-                            allowed_groups="100", chatgpt_web_enabled=False, hltv_mcp_url="", cs_enabled=True,
+                            allowed_groups="100", hltv_mcp_url="", cs_enabled=True,
                             group_context_enabled=False, group_chat_persona="kurisu", llm_timeout_seconds=20)
         db = Database(settings.database_path)
         db.set_state("features", "cs", True)

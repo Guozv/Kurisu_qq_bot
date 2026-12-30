@@ -78,11 +78,6 @@ async def handle(ctx, command, argument):
     feature_on = bool(ctx.db.get_state("features", "gpt", ctx.settings.chatgpt_chat_enabled))
     st = _gpt_status(gpt_llm)
     ready = bool(st.get("connected") and st.get("plan") and _active_model(gpt_llm, st))
-    web_note = (
-        "\n提示：当前 #web 网页通道已开启，私聊仍优先走网页；发送 #web off 后即可切到模型 API 通道。"
-        if ctx.router.web_private
-        else ""
-    )
     auth_note = "" if ready else "\n注意：ChatGPT 尚未完成授权，请先在连接管理页登录。"
 
     if sub == "status" and len(parts) == 1:
@@ -104,7 +99,6 @@ async def handle(ctx, command, argument):
             (
                 f"主人私聊：{label(private_effective)}"
                 + ("（独立覆盖）" if private_override else "（跟随默认）")
-                + (" [当前被 #web 网页通道接管]" if ctx.router.web_private else "")
             ),
         ]
         if ctx.allowed_groups:
@@ -122,7 +116,7 @@ async def handle(ctx, command, argument):
         backends.set_private(target)
         reply = f"主人私聊已切换为 {label(target)}。"
         if target == "gpt":
-            reply += auth_note + web_note
+            reply += auth_note
         return reply
 
     if sub == "default" and len(parts) == 2 and parts[1].lower() in VALID_BACKENDS:
@@ -141,7 +135,7 @@ async def handle(ctx, command, argument):
             return f"主人私聊已恢复跟随全局默认（当前为 {label(eff)}）。"
         reply = f"主人私聊已设置为 {label(choice)}。"
         if choice == "gpt":
-            reply += auth_note + web_note
+            reply += auth_note
         return reply
 
     if sub == "group":

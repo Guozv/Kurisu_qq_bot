@@ -27,8 +27,7 @@ def incoming(text, *, group=False, addressed=False, user=9, target=None):
 
 @pytest.fixture
 def router(tmp_path):
-    settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=8, owner_qq=9, allowed_groups="10",
-                        chatgpt_web_enabled=False)
+    settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=8, owner_qq=9, allowed_groups="10")
     service = Router(settings, Database(settings.database_path))
     service.chat.reply = AsyncMock(return_value="聊天正文")
     service.group_history = SimpleNamespace(configured=False)
@@ -75,19 +74,26 @@ async def test_noncommands_reach_chat_verbatim(router, text):
 
 
 @pytest.mark.parametrize("prefix", ["#", "/"])
-@pytest.mark.parametrize("name", ["search", "搜", "websearch", "SEARCH"])
+@pytest.mark.parametrize("name", ["search", "搜", "websearch", "SEARCH", "web", "WEB"])
 async def test_retired_tokens_are_silent_before_chat_or_external_tools(router, prefix, name):
+    router.autoreply.set_enabled(10, True)
+    router.url_auto_summary.update(10, {"enabled": True})
+    router.llm = SimpleNamespace(configured=True, complete=AsyncMock())
+    router.link_reader.read = AsyncMock()
+    assert router._url_auto_eligible(incoming("https://example.org", group=True))
     text = f"{prefix}{name} 查今天的赛果 https://example.org"
     for req in (incoming(text), incoming(text, group=True, addressed=True), incoming(text, group=True)):
         assert await router.handle(req) is None
     router.chat.reply.assert_not_awaited()
     router.image_search.reply.assert_not_awaited()
     router.reminders.handle.assert_not_awaited()
+    router.link_reader.read.assert_not_awaited()
+    router.llm.complete.assert_not_awaited()
 
 
-async def test_retired_search_cannot_acquire_evidence_from_the_chat_api(router):
+async def test_retired_commands_cannot_acquire_evidence_from_the_chat_api(router):
     router.chat.search = AsyncMock(configured=True)
-    for text in ("#搜 近况", "/websearch now"):
+    for text in ("#搜 近况", "/websearch now", "#web bind https://example.org/private-thread"):
         turn = KnowledgeTurn(router.chat, ConversationScope(8, "private", 9), text, CsCoverage())
         assert await turn.schemas() == []
         assert await turn.dispatch("web_search", {"query": "Example"}) == {"status": "denied"}
@@ -117,12 +123,15 @@ async def test_help_for_all_plugins_and_chat_uses_current_examples(router):
     names = {name for p in router.plugins for name in p.commands}
     legacy = re.compile(r"(?<![\w./])/(" + "|".join(map(re.escape, names | {"search", "help", "reset"}))
                         + r")(?=\s|[，。；、]|$)")
+    assert "web" not in names
+    assert "用法" in await router.handle(incoming("#feature web on"))
+    assert router.db.get_state("features", "web") is None
     root = await router.handle(incoming("#help"))
     assert all(f"#{name}" in root for name in names)
     for topic in ["", "chat", "admin", *(p.name for p in router.plugins)]:
         guide = await router.handle(incoming("#help " + topic))
         assert not legacy.search(guide)
-        assert "#search" not in guide and "#websearch" not in guide
+        assert "#search" not in guide and "#web" not in guide
 
 
 def test_old_queued_notices_only_rewrite_bot_authored_commands():

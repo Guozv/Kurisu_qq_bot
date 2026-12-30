@@ -53,7 +53,7 @@ def worker():
         actual_send = httpx.AsyncClient.send
         with tempfile.TemporaryDirectory() as tmp:
             settings = Settings(_env_file=None, data_dir=Path(tmp), bot_qq=800, owner_qq=900,
-                                allowed_groups="100", chatgpt_web_enabled=False, hltv_mcp_url="",
+                                allowed_groups="100", hltv_mcp_url="",
                                 group_chat_persona="kurisu", private_chat_persona="kurisu",
                                 group_context_enabled=False, cs_enabled=True, private_chat_temperature=0.95,
                                 private_chat_thinking="disabled", llm_timeout_seconds=22)

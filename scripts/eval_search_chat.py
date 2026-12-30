@@ -139,7 +139,6 @@ async def trial(settings, item, number, tmp):
             bot_qq=800,
             owner_qq=900,
             allowed_groups="100",
-            chatgpt_web_enabled=False,
             hltv_mcp_url="",
             hltv_tool_mode="local",
             sticker_enabled=False,

@@ -50,9 +50,6 @@ class Selection:
             and (self.oneshot or not any(self.command in plugin.commands for plugin in plugins))
         )
 
-    def uses_web(self, req, web_private):
-        return req.kind == "private" and web_private and not self.oneshot
-
 
 def select(req):
     has_media = bool(

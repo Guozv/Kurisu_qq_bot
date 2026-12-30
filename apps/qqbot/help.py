@@ -34,7 +34,6 @@ ALIASES = {
     "语音": "multimodal",
     "media": "multimodal",
     "黑名单": "blacklist",
-    "网页": "web",
     "gpt": "gpt",
     "模型": "gpt",
     "龙语": "gptlang",
@@ -125,7 +124,7 @@ def guide(router, req, argument):
     if req.kind == "private" and not owner and topic != "hustrun":
         return "当前私聊仅开放校园跑指南，请发送 -help 校园跑。"
     if topic == "chat":
-        reset = "#web new 开始新对话" if private_owner and router.web_private else "#reset 清空当前会话记忆"
+        reset = "#reset 清空当前会话记忆"
         if req.kind == "group":
             reset = "#memory reset me 仅清空自己的本群记忆。主人或本群获授权者可用 #reset 发起整群重置，需要再次确认"
         return (

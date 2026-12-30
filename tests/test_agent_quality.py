@@ -235,8 +235,8 @@ def test_quality_browser(env, agent, width):
         page.get_by_text("个人助手 · medium").wait_for()
         page.get_by_text("普通档回答 · medium").wait_for()
         page.evaluate("location.hash='#global/models'")
-        page.get_by_text("启用后，主人私聊仍由个人助手处理").wait_for()
-        page.get_by_role("switch", name="启用网页桥接").wait_for()
+        page.get_by_text("主人私聊中的提问、闲聊、看图和委托都由个人助手处理").wait_for()
+        page.get_by_role("button", name="刷新可用模型", exact=True).wait_for()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
         assert not errors
         browser.close()

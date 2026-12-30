@@ -615,7 +615,10 @@ class PersonalAgent:
             await tick(self)
 
     def start(self, tasks):
-        for fn, delay in (
+        from functools import partial
+        from apps.qqbot.background import permanent
+
+        for index, (fn, delay) in enumerate((
             (self.continue_files, 2),
             (self.goal_once, 5),
             (self.questions.tick, 2),
@@ -627,10 +630,10 @@ class PersonalAgent:
             (self.proactive, 30),
             (self.clean_old, 3600),
             (self.weekly_quality, 600),
-        ):
-            tasks.append(asyncio.create_task(self.loop(fn, delay)))
-        tasks.append(asyncio.create_task(self.metrics.heartbeat()))
-        tasks.append(asyncio.create_task(self.memory.library.loop(lambda:self.metrics.foreground)))
+        )):
+            tasks.append(permanent(self.db, f"agent-{index}", partial(self.loop, fn, delay)))
+        tasks.append(permanent(self.db, "agent-metrics", self.metrics.heartbeat))
+        tasks.append(permanent(self.db, "agent-files", partial(self.memory.library.loop, lambda: self.metrics.foreground)))
 
 
 def private_trial(settings, db):

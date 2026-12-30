@@ -54,6 +54,20 @@ def install(app, s, db, authenticated):
                 else:
                     local = "configured"
             view = dict(network=network, local=local, now=time.time(), jobs=[], counts={}, owner=False)
+            view["restarts"] = [
+                name for name, in c.execute(
+                    """SELECT key FROM state WHERE namespace='supervision'
+                       AND json_extract(value,'$.at')>? ORDER BY json_extract(value,'$.at') DESC LIMIT 5""",
+                    (view["now"] - 3600,),
+                ) if re.fullmatch(r"[A-Za-z0-9_:-]{1,80}", name)
+            ]
+            view["background_errors"] = [
+                name for name, in c.execute(
+                    """SELECT key FROM state WHERE namespace='health' AND key LIKE 'plugin:%'
+                       AND json_extract(value,'$.status')='error' AND json_extract(value,'$.at')>? LIMIT 5""",
+                    (view["now"] - 3600,),
+                ) if re.fullmatch(r"[A-Za-z0-9_:-]{1,80}", name)
+            ]
             if not owner(c):
                 return view
             view["owner"] = True

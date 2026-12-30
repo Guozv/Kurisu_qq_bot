@@ -296,13 +296,17 @@ class MailQueue:
     async def tick(self, process):
         if not self.bot or not self.owner:
             return "disabled"
-        now = time.time()
+        pending = (" FROM personal_mail WHERE bot=? AND owner=? AND "
+                   "(status='queued' OR (status='running' AND until_at<=?))")
+        with closing(self.db.connect()) as c:
+            if not c.execute("SELECT 1" + pending + " LIMIT 1", (self.bot, self.owner, time.time())).fetchone():
+                return "idle"
         lease = secrets.token_hex(16)
         with self.db.transaction() as c:
+            # The unlocked check is only a hint. Another process may hold the lease now.
+            now = time.time()
             row = c.execute(
-                "SELECT * FROM personal_mail WHERE bot=? AND owner=? AND "
-                "(status='queued' OR (status='running' AND until_at<=?)) ORDER BY stamp,id LIMIT 1",
-                (self.bot, self.owner, now),
+                "SELECT *" + pending + " ORDER BY stamp,id LIMIT 1", (self.bot, self.owner, now)
             ).fetchone()
             if not row:
                 return "idle"

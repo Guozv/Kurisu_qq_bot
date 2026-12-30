@@ -159,6 +159,8 @@ window.KurisuShell=(()=>{
       actions.append(a);
     }
     const inbox=card('待处理'),alerts=[];
+    for(const name of data.restarts||[])alerts.push(['近 1 小时有后台任务重启 · '+name,'查看状态','#global/status']);
+    for(const name of data.background_errors||[])alerts.push(['后台任务执行异常 · '+name,'查看状态','#global/status']);
     if(!data.owner)alerts.push(['助手暂未连接','检查机器人状态','#global/status']);
     if(data.expired)alerts.push([data.expired+' 项 HUB 授权过期','重新授权','#global/agent/sites']);
     if(tone(data.network)==='warn')alerts.push(['GPT 专线'+network[data.network],'查看网络','#global/agent/network']);

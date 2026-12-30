@@ -16,7 +16,8 @@ from apps.qqbot.plugins import quiz
 from packages.core import ai_egress
 from packages.core.agent_metrics import span
 from apps.qqbot.transport import send_reply
-from apps.qqbot.background import run_plugin_task
+from apps.qqbot.background import permanent, run_plugin_task
+from functools import partial
 from packages.core.chat import ConversationScope
 from packages.core.config import Settings
 from packages.core.db import Database
@@ -82,7 +83,10 @@ def main():
 
         async def heartbeat():
             while True:
-                db.set_state("health", "qqbot", {"at": time.time(), "status": "running"})
+                try:
+                    db.set_state("health", "qqbot", {"at": time.time(), "status": "running"})
+                except Exception as exc:
+                    logger.warning("Heartbeat unavailable: {}", type(exc).__name__)
                 await asyncio.sleep(15)
 
         async def compact_group_context():
@@ -107,18 +111,22 @@ def main():
                     logger.warning("URL auto-summary stats flush error: {}", type(exc).__name__)
 
         from packages.core import post_preview
-        tasks.append(asyncio.create_task(post_preview.serve(router)))
-        tasks.append(asyncio.create_task(router.turns.maintain()))
-        tasks.append(asyncio.create_task(router.hybrid.detect_llama()))
-        tasks.append(asyncio.create_task(background()))
-        tasks.append(asyncio.create_task(router.relay.capture.run()))
-        tasks.append(asyncio.create_task(router.relay.run()))
-        tasks.append(asyncio.create_task(heartbeat()))
-        tasks.append(asyncio.create_task(compact_group_context()))
-        tasks.append(asyncio.create_task(flush_model_stats()))
+        tasks.append(asyncio.create_task(router.hybrid.detect_llama(), name="hybrid-probe"))
+        for name, factory in (
+            ("preview", partial(post_preview.serve, router)),
+            ("group-maintenance", router.turns.maintain),
+            ("dispatcher", background),
+            ("relay-capture", router.relay.capture.run),
+            ("relay", router.relay.run),
+            ("heartbeat", heartbeat),
+            ("group-archive", compact_group_context),
+            ("model-stats", flush_model_stats),
+        ):
+            tasks.append(permanent(db, name, factory))
         for plugin in router.plugins:
             for task in plugin.background_tasks:
-                tasks.append(asyncio.create_task(run_plugin_task(router, plugin, task)))
+                name = f"plugin:{plugin.name}:{task.name}"
+                tasks.append(permanent(db, name, partial(run_plugin_task, router, plugin, task)))
 
     @driver.on_bot_connect
     async def qq_connected(bot: BaseBot):

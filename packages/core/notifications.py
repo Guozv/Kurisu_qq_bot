@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import re
 import time
 from contextlib import closing
@@ -37,6 +38,8 @@ class Dispatcher:
         self.settings, self.db, self.client = settings, db, client
         self.cs_results = cs_results
         self.media_task = None
+        self._media_row_id = None
+        self._interrupted = set()
         self.pixiv_client = PixivClient(settings)
         self.blacklist = GroupReplyBlacklist(db, getattr(settings, "bot_qq", 0))
         self.hustrun = HustStore(settings, db)
@@ -104,10 +107,31 @@ class Dispatcher:
             for row in expired:
                 recover_reminders(self.settings,self.db,conn,row)
 
+    def _repair_receipts(self):
+        # Repair only our interrupted rows. Another upload may still own its row.
+        if not self._interrupted:
+            return
+        with self.db.transaction() as conn:
+            for identifier in self._interrupted:
+                self._recover_sending(conn, identifier)
+        self._interrupted.clear()
+
+    def _reap_media(self):
+        task, identifier = self.media_task, self._media_row_id
+        if task is None or not task.done():
+            return
+        self.media_task = self._media_row_id = None
+        # result() consumes the completed child's failure, never caller cancellation.
+        try:
+            task.result()
+        except (Exception, asyncio.CancelledError) as exc:
+            if identifier is not None:
+                self._interrupted.add(identifier)
+            logging.getLogger(__name__).warning("Media dispatch interrupted (%s)", type(exc).__name__)
+
     async def tick(self):
-        if self.media_task and self.media_task.done():
-            await self.media_task
-            self.media_task = None
+        self._reap_media()
+        self._repair_receipts()
         now = time.time()
         with closing(self.db.connect()) as conn:
             due = conn.execute(
@@ -153,9 +177,14 @@ class Dispatcher:
         if row["message_format"] in MEDIA_FORMATS or (
             row["message_format"] == "forward" and row["dedupe_key"].startswith(("aidaily:", "personal:"))
         ):
+            self._media_row_id = row["id"]
             self.media_task = asyncio.create_task(self._send(dict(row)))
             return "media_uploading"
-        await self._send(dict(row))
+        try:
+            await self._send(dict(row))
+        except (Exception, asyncio.CancelledError):
+            self._interrupted.add(row["id"])
+            raise
         return "ok"
 
     async def _reserve_send(self):
@@ -455,6 +484,12 @@ class Dispatcher:
         if self.media_task:
             self.media_task.cancel()
             await asyncio.gather(self.media_task, return_exceptions=True)
+        self._reap_media()
+        try:
+            self._repair_receipts()
+        except Exception as exc:
+            # Startup also reconciles sending rows, even after a hard shutdown.
+            logging.getLogger(__name__).warning("Receipt recovery deferred (%s)", type(exc).__name__)
         close_client = getattr(self.client, "close", None)
         if callable(close_client):
             await close_client()

@@ -231,6 +231,10 @@ class Router:
     def groups(self):
         return self.db.get_state("access", "groups", self.settings.group_ids)
 
+    async def run_admin_command(self, row, params, now):
+        from .admin_commands import run
+        return await run(self, row, params, now)
+
     def set_feature(self,name,enabled):
         features = {"chat", "gmail", "ddl", "steam", "refine", "websearch", "group_profile_learning", "url_auto_summary"} | {p.name for p in self.plugins}
         if name not in features or type(enabled) is not bool:

@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import memory_candidates, memory_conflicts, memory_events, memory_lifecycle
+from . import memory_candidates, memory_conflicts, memory_events, memory_lifecycle, memory_ranking, memory_trace
 
 from packages.core import group_memory_policy as policy
 from packages.core.group_context import suspect_summary
@@ -229,7 +229,7 @@ class GroupMemoryStore:
         self.clock = clock
         self.bot = int(settings.bot_qq)
         self.timezone = "Asia/Shanghai"
-        db.execute_script(SCHEMA)
+        db.execute_script(SCHEMA + memory_trace.SCHEMA)
         with self.db.transaction() as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(group_long_term_meta)").fetchall()}
             if "revision" not in cols:
@@ -624,7 +624,10 @@ class GroupMemoryStore:
                     row = parent
                 self._close_pending(conn, row)
                 self._change(conn, row, values)
-            self._bump_revision(gid, conn)
+            if action in ("confirm", "invalidate"):
+                self._bump_epoch(gid, conn)
+            else:
+                self._bump_revision(gid, conn)
             return True
 
     def _enforce_cap(self, gid: int, conn) -> int:
@@ -684,6 +687,7 @@ class GroupMemoryStore:
         q_lower = q.casefold()
         q_terms = _terms(q_lower)
         scored: list[tuple[float, dict]] = []
+        adjust = memory_ranking.intent(q,now)
         for row in rows:
             pub = self._public_row(row)
             summary = pub["summary"]
@@ -717,9 +721,12 @@ class GroupMemoryStore:
 
             if score <= 0:
                 continue
+            modifier=adjust(pub)
+            if modifier is None:
+                continue
             age_days = max(0.0, (now - float(row["end_at"])) / 86400.0)
             recency_factor = 1.0 / (1.0 + age_days / 90.0)
-            final_score = score * (0.75 + 0.25 * recency_factor)
+            final_score = score * (0.66 + 0.16 * recency_factor + .18 * memory_ranking.trust(row,now) + modifier)
             scored.append((final_score, pub))
 
         scored.sort(key=lambda item: (-item[0], -item[1]["end_at"], -item[1]["id"]))
@@ -730,7 +737,7 @@ class GroupMemoryStore:
 
     @staticmethod
     def _search_result(pub: dict) -> dict:
-        return {k: pub[k] for k in ("id", "topic", "category", "category_label", "time_range", "summary",
+        return {k: pub[k] for k in ("id", "version", "topic", "category", "category_label", "time_range", "summary",
                                      "participants", "conflict", "conflict_note", "event")}
 
     def record_access(self, gid: int, item_ids, *, conn=None) -> None:
@@ -823,6 +830,7 @@ class GroupMemoryStore:
             "DELETE FROM group_long_term_memories WHERE bot=? AND gid=?",
             (self.bot, int(gid)),
         )
+        memory_trace.forget(conn, self.bot, int(gid))
         memory_candidates.purge(conn, self.bot, int(gid))
         self._bump_epoch(int(gid), conn)
         return cur.rowcount
@@ -845,6 +853,7 @@ class GroupMemoryStore:
                     (row["id"], self.bot, gid),
                 )
                 removed += 1
+        memory_trace.forget(conn, self.bot, gid, uid)
         memory_candidates.purge(conn, self.bot, gid, uid)
         self._bump_epoch(gid, conn)
         return removed

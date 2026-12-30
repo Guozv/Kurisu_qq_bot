@@ -12,6 +12,7 @@ from contextlib import closing
 from contextvars import copy_context
 from pathlib import Path
 
+from packages.core import memory_ranking, memory_events
 from packages.core.group_context import suspect_summary
 from packages.core.term_engine import overlaps
 from packages.core.agent_metrics import span
@@ -369,6 +370,7 @@ class SemanticMemory:
                 return []
             boost = (target,) if target else members
             now = self.store.clock()
+            adjust_time = memory_ranking.intent(query, now)
             rows = conn.execute(
                 "SELECT m.*, v.vector FROM group_long_term_memories m LEFT JOIN group_memory_vectors v "
                 "ON v.bot=m.bot AND v.gid=m.gid AND v.memory_id=m.id AND v.model=? AND v.version=m.version "
@@ -383,14 +385,16 @@ class SemanticMemory:
                     query.strip(" @？?!！。，,~～").casefold() == n.casefold() for n in pub["participants"]
                 ):
                     continue
+                modifier=adjust_time(pub)
+                if modifier is None:
+                    continue
                 docs.append(_NOISE.sub(" ", _document(pub)).casefold())
                 exact = any(
                     k.casefold() in query.casefold() for k in (pub["topic"], *pub["keywords"]) if len(k) >= 2
                 )
                 related = any(self.store.is_related(row, uid) for uid in boost)
-                age = max(0, now - (row["confirmed_at"] or row["end_at"])) / (90 * 86400)
-                trust = float(row["confidence"]) / (1 + age)
-                candidates.append((pub, row["vector"], 0.1 * related + 0.1 * trust, exact))
+                trust = memory_ranking.trust(row,now)
+                candidates.append((pub, row["vector"], 0.1 * related + 0.1 * trust + modifier, exact))
         matches = overlaps(docs, _NOISE.sub(" ", query).casefold(), _NOISE.sub(" ", topic).casefold())
         for i, (a, b) in enumerate(matches):
             pub, blob, adjust, exact = candidates[i]
@@ -428,6 +432,10 @@ class SemanticMemory:
                 continue
             seen.add(key)
             marker = "待核对，存在分歧" if pub.get("conflict") else "历史记录"
+            if pub.get("origin")=="observed":
+                marker="群内观察，未经本人确认"
+            if event := memory_events.render(pub.get("event")):
+                marker+=" · "+event
             line = f"\n【{marker}】{pub['time_range']} {pub['topic']}｜{pub['summary']}"
             if len(text) + len(line) > 600 and hits:
                 break
@@ -458,7 +466,6 @@ class SemanticMemory:
                 subjects = set(_unique_ints(json.loads(row["subjects_json"])))
                 direct = set(_unique_ints(json.loads(row["direct_participants_json"])))
                 relations = subjects | direct | set(_unique_ints(json.loads(row["evidence_speakers_json"])))
-                age = max(0, now - (row["confirmed_at"] or row["end_at"])) / (90 * 86400)
                 docs.append(
                     (
                         pub,
@@ -468,7 +475,7 @@ class SemanticMemory:
                         subjects,
                         direct,
                         relations,
-                        float(row["confidence"]) / (1 + age),
+                        memory_ranking.trust(row,now),
                         row["vector"],
                     )
                 )
@@ -495,6 +502,7 @@ class SemanticMemory:
                 _, q, t, members, _ = key
                 boost = {target} if target else set(members)
                 keyword, topic = terms(q), terms(t)
+                adjust_time = memory_ranking.intent(q,self.store.clock())
                 plain = q.strip(" @？?!！。，,~～").casefold()
                 folded = q.casefold()
                 den = max(1, min(len(keyword), 4))
@@ -516,8 +524,11 @@ class SemanticMemory:
                         kw = 1.0
                     if cosine < 0.65 and kw < 0.5 and (cosine < 0.52 or not kw):
                         continue
+                    modifier=adjust_time(pub)
+                    if modifier is None:
+                        continue
                     value = (
-                        0.2 * min(1, kw)
+                        0.2 * min(1, kw) + modifier
                         + 0.1 * min(1, len(topic & tokens) / top)
                         + 0.1 * bool(boost & relations)
                         + 0.1 * trust

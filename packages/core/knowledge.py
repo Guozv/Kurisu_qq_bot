@@ -36,7 +36,7 @@ from packages.core.ddl_tool import (
     ensure_ddl_receipt,
     format_ddl_receipt,
 )
-from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, SEARCH_GROUP_MEMORY, GroupMemoryTool
+from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, MEMORY_NAMES, GroupMemoryTool
 from packages.core.group_images import IMAGE_TOOL_NAMES
 from packages.core.vision_window import add_images
 from packages.core.link_intent import LinkIntentError, normalize_link_url
@@ -179,7 +179,7 @@ class KnowledgeTurn:
         self.authorize = None
         self.image_tool = None
         self.group_memory_tool = (
-            GroupMemoryTool(chat, scope, authorize=self._group_memory_authorized)
+            GroupMemoryTool(chat, scope, authorize=self._group_memory_authorized,question=question,sender=sender)
             if scope.kind == "group" and not observation
             else None
         )
@@ -524,7 +524,7 @@ class KnowledgeTurn:
     async def schemas(self):
         local_tools = []
         if self.memory_tool_available():
-            local_tools.append(SEARCH_GROUP_MEMORY)
+            local_tools.extend(self.group_memory_tool.schemas())
         if self.ddl_tool_available():
             local_tools.append(MANAGE_DDL)
         if self.ddl_tainted():
@@ -920,10 +920,10 @@ class KnowledgeTurn:
         return topic, query, original_key, public_sport
 
     async def dispatch(self, name, args):
-        if name == "search_group_memory":
+        if name in MEMORY_NAMES:
             if self.group_memory_tool is None:
                 return {"ok": False, "error": "本群长期记忆检索不可用。"}
-            return self.group_memory_tool.call(args)
+            return self.group_memory_tool.call(args,name=name)
         if self.ddl_tainted():
             return {"status": "denied", "gap": "private_ddl_tainted"}
         if contains_private_ddl_title(args, self.ddl_private_titles):
@@ -1571,7 +1571,7 @@ class KnowledgeTurn:
         if self.ddl_tainted():
             offered = []
         else:
-            offered = [t for t in tools if t["function"]["name"] not in {"search_group_memory", "manage_ddl"}]
+            offered = [t for t in tools if t["function"]["name"] not in {*MEMORY_NAMES, "manage_ddl"}]
             if not self.integrated_group and self.prefer_hltv and self.hltv_requested and not self.count:
                 offered = list(self.hltv_requested.values())
             elif not self.integrated_group and self.hltv_attempted and not self.hltv_ok and not self.strict_hltv:
@@ -1579,8 +1579,9 @@ class KnowledgeTurn:
             if not self.sources or (self.native_web and
                                     (len(self.opened_pages) >= MAX_PAGES or not self.sources.keys() - self.opened_pages)):
                 offered = [t for t in offered if t["function"]["name"] != "read_webpage"]
-        if self.memory_tool_available() and any(t["function"]["name"] == "search_group_memory" for t in tools):
-            offered.append(SEARCH_GROUP_MEMORY)
+        if self.memory_tool_available():
+            allowed = {t["function"]["name"] for t in tools}
+            offered.extend(t for t in self.group_memory_tool.schemas() if t["function"]["name"] in allowed)
         if self.ddl_tool_available() and any(t["function"]["name"] == "manage_ddl" for t in tools):
             offered.append(MANAGE_DDL)
         return offered
@@ -1687,7 +1688,7 @@ class KnowledgeTurn:
                 results[idx] = {"role": "tool", "tool_call_id": call["id"],
                                 "content": json.dumps(result, ensure_ascii=False)}
                 continue
-            if name == "search_group_memory":
+            if name in MEMORY_NAMES:
                 try:
                     raw = f.get("arguments") if isinstance(f, dict) else None
                     args = json.loads(raw) if isinstance(raw, str) and len(raw) <= 2048 else None

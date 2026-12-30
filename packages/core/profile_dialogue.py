@@ -19,7 +19,7 @@ PROMPT = """识别当前发言是否明确要求读取或纠正群友画像。�
 暂停/恢复记录本人：set_member_learning，payload.enabled 为布尔。忘掉全部动态画像：clear_dynamic。
 所有操作必须与真实请求人的明确意图一致。普通成员只能查看自己画像（show），无权新增、修改、删除、清空或暂停画像；owner 可查看或修改给出的成员。若普通成员明确要求新增/修改/删除/清空/暂停画像，仍返回对应的写入 action（upsert_fact/delete_fact/set_member_learning/clear_dynamic）以便程序明确拒绝。
 模糊外号、指代不明、无法唯一确定要删除的条目时返回 {"action":"clarify","message":"一句简短澄清问题"}。
-返回 JSON {"action":"...","user_id":"材料中的账号","evidence":"当前请求中支持这项操作的连续原文",
+返回 JSON {"action":"...","user_id":"材料中的临时成员编号，如 P1","evidence":"当前请求中支持这项操作的连续原文",
 "payload":{}}。show不需要payload。upsert_fact的payload含topic、kind(fact/observation/joke/recent)、text(简洁中文)、
 alias(新别名或空串)、replaces(本人明确否认的人工简介连续原句或旧别名数组)、可选id(已有动态条目ID)。
 修改已有动态条目必须复用id；删除用payload.id。不能顺带修改用户未要求的内容，不自动删除整份画像。
@@ -27,6 +27,27 @@ alias(新别名或空串)、replaces(本人明确否认的人工简介连续原�
 不要把未涉及的内容包含在old里。例如“用Python，偏好Vim”改编辑器，只把“偏好Vim”替换成“改用Emacs”，保留Python。
 若旧人工条目已被明确否认，将对应旧句放入replaces；不要改写其他人工信息。
 敏感身份推断、密码、联系方式、住址、学校账号不写入画像。"""
+
+
+def _project(request, members, actor, other_ids):
+    # Only this request can resolve these labels. Do not hand out account numbers
+    # through actor, mapping keys, user_id fields or free-text references.
+    tags={uid:f"P{i}" for i,uid in enumerate(members,1)}
+    ids=(*members,*other_ids)
+    pattern=re.compile(r"(?<!\d)(?:"+"|".join(map(re.escape,tags))+r")(?!\d)")
+
+    def clean(value):
+        if isinstance(value,dict):
+            return {k:clean(v) if k!="id" else v for k,v in value.items() if k!="user_id"}
+        if isinstance(value,list):
+            return [clean(v) for v in value]
+        if isinstance(value,str):
+            return redact_privacy(value,known_ids=ids)
+        return value
+
+    prompt=clean(pattern.sub(lambda m:tags[m[0]],request))
+    return ({"actor":tags[str(actor)],"request":prompt,"members":{tags[k]:clean(v) for k,v in members.items()}},
+            {tag:uid for uid,tag in tags.items()})
 
 
 async def handle_profile_request(router,req):
@@ -52,8 +73,8 @@ async def handle_profile_request(router,req):
                                                        (memory.bot,operation_id)).fetchone():
             return "这条画像修改已经保存，不会重复执行。"
         ids=list(memory._group(conn,gid)["members"]) if owner else [str(req.user_id)]
-        if str(req.user_id) not in ids:
-            ids.append(str(req.user_id))
+        if str(req.user_id) not in ids[:50]:
+            ids.insert(0,str(req.user_id))
         members={uid:memory.detail(gid,int(uid),conn=conn) for uid in ids[:50]}
         material={uid:{"base":member["base"],"effective":member["effective"],
                        "learning_active":member["learning_active"],
@@ -63,9 +84,9 @@ async def handle_profile_request(router,req):
     if not getattr(llm,"configured",False):
         return None
     try:
+        projected,lookup=_project(req.text,material,req.user_id,(gid,memory.bot,router.settings.owner_qq))
         async with asyncio.timeout(8):
-            raw=await llm.complete([{"role":"system","content":PROMPT},{"role":"user","content":packed({
-                "actor":str(req.user_id),"owner":owner,"request":req.text,"members":material})}],
+            raw=await llm.complete([{"role":"system","content":PROMPT},{"role":"user","content":packed({**projected,"owner":owner})}],
                 max_tokens=900,temperature=.1,thinking="disabled")
         result=json.loads(raw.strip().removeprefix("```json").removesuffix("```"))
         action=result.get("action")
@@ -75,11 +96,11 @@ async def handle_profile_request(router,req):
             message=result.get("message")
             return message if isinstance(message,str) and 1<=len(message)<=160 else None
         evidence=result.get("evidence")
-        if not isinstance(evidence,str) or not 2<=len(evidence)<=len(req.text) or evidence not in req.text:
+        if not isinstance(evidence,str) or len(evidence)<2 or (evidence not in projected["request"] and evidence not in req.text):
             return None
         if action in _WRITE_ACTIONS and not owner:
             return "群友画像仅限主人修改，你没有改动画像的权限。"
-        uid=result.get("user_id")
+        uid=lookup.get(result.get("user_id"),result.get("user_id"))
         if uid not in members or (not owner and uid!=str(req.user_id)):
             return None
         if action=="show":
@@ -88,9 +109,12 @@ async def handle_profile_request(router,req):
             known_ids=tuple({int(gid),int(uid),int(memory.bot),int(getattr(router.settings,"owner_qq",0) or 0)}-{0})
             safe_hist=redact_privacy(effective.get("history_summary",""),known_ids=known_ids,limit=200)
             hist_line=f"\n历史画像：{safe_hist}" if safe_hist and not suspect_summary(safe_hist) else ""
-            return (f"当前本群画像：{effective['card'] or effective['nickname'] or uid}\n"
-                    f"称呼：{'、'.join(effective['aliases']) or '暂无'}\n"
-                    f"{effective['bio'] or '暂时没有记录。'}{hist_line}\n"
+            name=redact_privacy(effective['card'] or effective['nickname'],known_ids=known_ids)
+            aliases=redact_privacy('、'.join(effective['aliases']),known_ids=known_ids)
+            bio=redact_privacy(effective['bio'],known_ids=known_ids)
+            return (f"当前本群画像：{name or '群成员'}\n"
+                    f"称呼：{aliases or '暂无'}\n"
+                    f"{bio or '暂时没有记录。'}{hist_line}\n"
                     f"自动学习：{'开启' if member['learning_active'] else '暂停'}")
         if action not in _WRITE_ACTIONS or req.message_id is None:
             return None

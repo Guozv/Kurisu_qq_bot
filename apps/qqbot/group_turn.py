@@ -9,7 +9,7 @@ import time
 from weakref import WeakValueDictionary
 from dataclasses import dataclass, field, replace
 
-from packages.core import chat_runtime, memory_topics
+from packages.core import chat_runtime, memory_topics, memory_trace
 from packages.core.group_history import GroupContext
 from packages.core.memory_privacy import redact_private_links
 from packages.core.semantic_memory import SemanticMemory
@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 @dataclass(repr=False)
 class Turn:
     generation: int
+    trace: object = None
     hits: list = field(default_factory=list)
     focus: object = None
     updates: list = field(default_factory=list)
@@ -100,6 +101,8 @@ class GroupTurns:
         key = f"{req.bot_id}:group:{req.target_id}"
         if turn.generation != self.generations.get(key, 0):
             return False
+        if turn.trace and not turn.trace.valid(self.chat.group_memory):
+            return False
         return not turn.hits or (self.config(req)["recall"] and self.semantic.valid(req.target_id, turn.hits))
 
     async def prepare(self, scope, req, text, context):
@@ -109,6 +112,7 @@ class GroupTurns:
             self.start(scope, req)
         turn = req.turn
         turn.hits.clear()
+        turn.trace=memory_trace.Trace(scope.bot_id,scope.target_id)
         config = self.config(req)
         blocks = []
         topic = ""

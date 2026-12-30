@@ -13,6 +13,7 @@ from packages.core.knowledge import COMPLEX
 from packages.core.search_evidence import network_forbidden, observe, turn_deadline
 from packages.core.cs_results import CsResults
 from packages.core.hltv_mcp_client import hltv_tools
+from packages.core import memory_trace
 from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.qq_probe import supervisor_status
 from packages.core.media import MediaRef, MediaUnavailable
@@ -822,6 +823,7 @@ class Router:
                 kwargs["share_cards"] = req.share_cards
             measured = time.monotonic()
             outcome = "failed"
+            trace_token = memory_trace.bind(req.turn)
             try:
                 answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
                                                authorize_tools=lambda: check_perm() and self.turns.valid(req) and self._personal_current(req),
@@ -831,6 +833,7 @@ class Router:
                 outcome = "timeout"
                 raise
             finally:
+                memory_trace.reset(trace_token)
                 if req.kind == "group":
                     chat_runtime.event(self.db, req.bot_id, req.target_id, "chat", outcome,
                                        ms=(time.monotonic()-measured)*1000)
@@ -839,6 +842,7 @@ class Router:
             if isinstance(answer, PreparedTurn):
                 if req.turn:
                     answer.memory_hits = tuple(req.turn.hits)
+                    answer.memory_trace = req.turn.trace
                 if answer.metrics.get("ddl_calls") or answer.metrics.get("agent_operation"):
                     req.sticker_context = {}
                 answer.answer = self._decorate_chat(req, answer.answer) or answer.assistant["content"]

@@ -1,0 +1,196 @@
+import json
+from types import SimpleNamespace
+from contextlib import closing
+from unittest.mock import AsyncMock
+
+import pytest
+
+from apps.qqbot.router import Router, Request
+from packages.core import memory_trace
+from packages.core.chat import ConversationScope
+from packages.core.group_history import GroupContext
+from test_group_memory_tool import env as env
+from test_memory_v2 import decision
+
+
+def router(env):
+    app = Router(env.s, env.db, llm=env.llm)
+    app.chat.group_memory = env.store
+    app.chat.interactions.clock = lambda: env.now[0]
+    return app
+
+
+def delivered(env, *, topic="游戏", text="我喜欢打CS", owner=201, uid=201, receipt="5555", other=None):
+    claims = (
+        [
+            {
+                "topic": topic,
+                "summary": text,
+                "category": "fact",
+                "subjects": [owner],
+                "publisher": owner,
+                "speakers": [owner, 203],
+                "evidence_speakers": [owner],
+            }
+        ]
+        if not other
+        else other
+    )
+    env.store.upsert_memories(101, claims)
+    hits = tuple((i["id"], i["version"]) for i in env.store.list_items(101)["items"])
+    draft = SimpleNamespace(memory_hits=hits, scope=ConversationScope(800, "group", 101), sender=uid)
+    delivery = SimpleNamespace(id="d" + receipt, state="sent")
+    with env.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO chat_deliveries(id,scope,sender,incoming,created_at,state,body_total,receipts)"
+            "VALUES(?,'800:group:101',?,'8',?,'sent',1,?)",
+            (delivery.id, uid, env.now[0] - 5, json.dumps([receipt])),
+        )
+        memory_trace.save(conn, draft, delivery, env.store)
+    return hits
+
+
+def feedback(app, text="你记错了。", *, uid=201, gid=101, mid=300, reply=5555, **extra):
+    req = Request(800, uid, "group", gid, text, message_id=mid, reply_message_id=reply, **extra)
+    app.observe_group(req)
+    return req.feedback
+
+
+@pytest.mark.parametrize("message", ["你记错了。", "那是我开玩笑的。", "不是我说的，是小明说的。"])
+def test_self_can_withdraw_only_own_item_without_attributing_to_a_third_party(env, message):
+    app = router(env)
+    key = delivered(env)[0][0]
+    before = env.store.get_epoch(101)
+    assert feedback(app, message)
+    assert env.store.upsert_memories(101, [{"topic":"游戏","summary":"过时的抽取"}], expected_epoch=before) == 0
+    assert not env.store.search(101, "游戏")
+    assert "小明" not in str(env.store.history(101, key))
+    assert len(env.store.history(101, key)) == 2
+    feedback(app, message)
+    assert len(env.store.history(101, key)) == 2
+
+
+def test_other_member_cannot_invalidate_private_or_unrelated_facts(env):
+    app = router(env)
+    delivered(env)
+    assert not feedback(app, uid=203, reply=5566)
+    assert not feedback(app, gid=102, uid=203)
+    assert "审核" in feedback(app, uid=203)
+    assert env.store.search(101, "游戏")
+    assert feedback(app, uid=900, mid=301)
+    assert not env.store.search(101, "游戏")
+
+
+def test_cancellation_scoped_to_verified_event_and_version(env):
+    app = router(env)
+    delivered(env, other=[decision()])
+    assert feedback(app, "那个活动早就取消了。", uid=201)
+    (row,) = env.store.search(101, "春游")
+    assert row["event"]["state"] == "cancelled"
+    assert not feedback(app, "你记错了", uid=900, mid=400) or env.store.search(101, "春游")
+    assert env.store.search(101, "春游")
+
+
+def test_preference_correction_preserves_history_and_changes_effective_value(env):
+    app = router(env)
+    key = delivered(env)[0][0]
+    assert feedback(app, "我现在已经不玩这个游戏了。")
+    latest, old = env.store.history(101, key)
+    assert "不再" in latest["summary"] and "喜欢打CS" not in latest["summary"]
+    assert "喜欢打CS" in old["summary"]
+
+
+def test_ambiguous_correction_and_disabled_feedback_do_not_apply(env):
+    app = router(env)
+    delivered(env, other=[decision(), {"topic": "其他", "summary": "其他内容"}])
+    assert "哪" in feedback(app)
+    assert len(env.store.list_items(101)["items"]) == 2
+    env.db.set_state("chat_controls", "800:group:101", {"feedback": False})
+    assert not feedback(app, "那个活动早就取消了", mid=301)
+    assert not feedback(app, "你记错了", mid=302, forward_ids=("x",))
+
+
+def test_member_and_group_erasure_remove_provenance_and_pending_reviews(env):
+    app = router(env)
+    delivered(env)
+    feedback(app, uid=203)
+    with closing(env.db.connect()) as c:
+        assert c.execute("SELECT count(*) FROM group_memory_traces").fetchone()[0] == 1
+        assert c.execute("SELECT count(*) FROM group_memory_reviews").fetchone()[0] == 1
+        env.archive.reset_member(101, 203)
+        assert c.execute("SELECT count(*) FROM group_memory_traces").fetchone()[0] == 0
+        assert c.execute("SELECT count(*) FROM group_memory_reviews").fetchone()[0] == 0
+
+
+async def test_tool_refs_recorded_only_after_real_delivery(env):
+    app = router(env)
+    app.chat.backends.set_group(101, "gpt")
+    app.group_history = SimpleNamespace(
+        configured=True,
+        fetch=AsyncMock(return_value=GroupContext("800:group:101", earlier_summary="这段讨论严禁存入诊断")),
+    )
+    env.db.set_state("chat_controls", "800", {"recall": False})
+    env.store.upsert_memories(101, [decision()])
+    app.chat.gpt_llm = SimpleNamespace(
+        configured=True,
+        model="gpt-test",
+        complete=AsyncMock(),
+        complete_message=AsyncMock(
+            side_effect=[
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "t1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_group_event",
+                                "arguments": json.dumps({"query": "春游"}),
+                            },
+                        }
+                    ],
+                },
+                {"role": "assistant", "content": "春游定在周六了。"},
+            ]
+        ),
+    )
+    sent = []
+
+    async def send(*args, **kwargs):
+        sent.append(1)
+        return {"message_id": 4444}
+
+    req = Request(800, 201, "group", 101, "春游什么时候？", message_id=10)
+    await app.handle(req, send=send)
+    assert sent
+    with closing(env.db.connect()) as conn:
+        row = conn.execute("SELECT * FROM group_memory_traces").fetchone()
+        assert row and "event" in row["refs"] and row["short_at"]
+        assert "春游" not in repr(tuple(row)) and "这段讨论" not in repr(tuple(row))
+
+
+def test_unquoted_correction_never_reaches_past_a_different_reply(env):
+    app = router(env)
+    delivered(env)
+    with env.db.transaction() as c:
+        c.execute(
+            "INSERT INTO chat_deliveries(id,scope,sender,incoming,created_at,state,body_total,receipts)"
+            "VALUES('other','800:group:101',201,'9',?,'sent',1,'[888]')",
+            (env.now[0] - 3,),
+        )
+    assert not feedback(app, reply=None)
+    assert env.store.has_memories(101)
+
+
+def test_owner_review_requires_current_version(env):
+    from packages.core import memory_feedback
+    from packages.core.profile_memory import ProfileError
+
+    app = router(env)
+    hit = delivered(env)[0]
+    assert "审核" in feedback(app, uid=203)
+    assert env.store.manage_item(101, hit[0], "pin")
+    with pytest.raises(ProfileError), env.db.transaction() as c:
+        memory_feedback.review(c, env.store, 101, 1, True)
+    assert env.store.has_memories(101)

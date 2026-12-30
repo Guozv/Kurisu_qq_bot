@@ -7,7 +7,7 @@ import time
 import uuid
 from contextlib import closing
 
-from packages.core import memory_events, profile_policy as policy
+from packages.core import memory_events, memory_trace, profile_policy as policy
 from packages.core.group_context import suspect_summary
 from packages.core.memory_privacy import redact_privacy
 
@@ -565,6 +565,7 @@ class ProfileMemory:
             with self.db.transaction() as transaction:
                 return self.reset(gid,uid,conn=transaction)
         gid=number(gid)
+        memory_trace.forget(conn,self.bot,gid,uid)
         selector=" AND uid=?" if uid is not None else ""
         args=(self.bot,gid,*((uid,) if uid is not None else ()))
         doc=self._doc(conn,gid,uid or 0)
@@ -588,12 +589,18 @@ class ProfileMemory:
             self._version(conn,gid,uid,doc,"owner:"+str(self.settings.owner_qq),"edit_base")
             return dict(base)
 
-    def rendered_group(self,group,*,query="",compact=False):
+    def rendered_group(self,group,*,query="",compact=False,revisions=None):
         gid = group["group_id"]
         with closing(self.db.connect()) as conn:
+            conn.execute("BEGIN")
             corrections=memory_events.rules(conn,self.bot,gid)
-            return {**group,"members":{uid:self.effective(base,self._doc(conn,gid,int(uid)),gid=gid,query=query,compact=compact,corrections=corrections)
-                                        for uid,base in group["members"].items()}}
+            members={}
+            for uid,base in group["members"].items():
+                doc=self._doc(conn,gid,int(uid))
+                if revisions is not None:
+                    revisions[int(uid)]=doc["revision"]
+                members[uid]=self.effective(base,doc,gid=gid,query=query,compact=compact,corrections=corrections)
+            return {**group,"members":members}
 
     def invalidate_pending(self):
         with self.db.transaction() as conn:

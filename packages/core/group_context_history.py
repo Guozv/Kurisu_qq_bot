@@ -13,7 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from packages.core import chat_runtime, compaction_protocol, compaction_queue, compaction_repair, compaction_schedule, memory_candidates
-from packages.core import memory_events, memory_evidence, memory_topics
+from packages.core import memory_events, memory_evidence, memory_topics, memory_trace
 from packages.core.compaction_source import Source
 from packages.core.group_context import normalize_group_reply, suspect_summary
 from packages.core.group_memory_store import CATEGORY_SET, GroupMemoryStore
@@ -567,6 +567,7 @@ class GroupContextArchive:
             lifetime = min(BUFFER_TTL_SECONDS, self.short_ttl_seconds)
             with self.db.transaction() as conn:
                 memory_candidates.expire(conn, self.bot, now)
+                memory_trace.sweep(conn, self.bot, now)
                 compaction_queue.expire(conn, self.bot, now - lifetime, now)
                 conn.execute("DELETE FROM chat_events WHERE bot=? AND at<?", (self.bot, now - 30 * 86400))
                 conn.execute("DELETE FROM chat_progress WHERE bot=? AND created<?", (self.bot, now - 7 * 86400))
@@ -1036,6 +1037,8 @@ class GroupContextArchive:
             "epoch=epoch+1, version=version+1, updated_at=?, lease='', lease_until=0, error='' WHERE bot=? AND gid=?",
             (self.clock(), self.bot, gid),
         )
+        if not clear_long_term:
+            conn.execute("DELETE FROM group_memory_traces WHERE bot=? AND gid=? AND short_at>0",(self.bot,gid))
         if clear_long_term:
             self.memory_store.reset_group(gid, conn=conn)
 

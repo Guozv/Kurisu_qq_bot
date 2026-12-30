@@ -6,12 +6,18 @@ from contextlib import closing
 import json
 import re
 import time
+from packages.core import site_reader
+from packages.core.memory_privacy import redact_private_links
 from packages.core.agent_schedule import cadence, CALENDAR
 from packages.core.agent_store import offline
-from packages.core.private_hybrid import clean, options, owner
+from packages.core.private_hybrid import clean, owner
 from packages.core.profile_memory import state, packed
 
 NS = "agent_working_turns"
+HISTORY_MESSAGES = 40
+HISTORY_CHARS = 12000
+MESSAGE_CHARS = 1200
+OMITTED = "…[省略]"
 FOLLOW = re.compile(
     r"^(?:那|第[一二三四五六七八九十\d]+[种个项套条组份]|上面|刚才|之前|上次|继续|接着|改成|展开|其中|前者|后者|对比|比较|再说|具体|分别|这[几两个套]|它|为啥|为什么|然后)"
 )
@@ -39,6 +45,104 @@ VERBS = {
 REF = re.compile(r"(?:刚才|这个|上个|之前|那个|当前|上面|最近|上一条|第二套|第一套)")
 
 
+def recent_messages(history, message_id):
+    """Exclude a retried QQ turn by ID. Repeating the same words is legitimate."""
+    result = []
+    skip = False
+    for message in history:
+        if message.get("role") == "user":
+            skip = message_id is not None and str(message.get("message_id")) == str(message_id)
+        if not skip and message.get("role") in {"user", "assistant"}:
+            result.append(message)
+    return result[-HISTORY_MESSAGES:]
+
+
+def _clip(text, limit):
+    if len(text) <= limit:
+        return text
+    # Keep the attribution and opening of quoted material even in a long turn.
+    quote = text.find("\n引用")
+    if quote > limit // 2:
+        end = limit - limit // 2 - 2 * len(OMITTED)
+        return text[: limit // 2] + OMITTED + text[quote : quote + end] + OMITTED
+    return text[: limit - len(OMITTED)] + OMITTED
+
+
+def _safe_text(text, settings):
+    # Check the full text before trimming. Preserve original punctuation.
+    text = redact_private_links(text)
+    return _clip(text, MESSAGE_CHARS) if clean(text, settings, limit=1, for_model=True) else ""
+
+
+def bounded_history(messages):
+    """Budget the rendered text only. Keep the image parts selected by ChatService."""
+    out = messages[-HISTORY_MESSAGES:]
+    texts = [m["content"] if isinstance(m["content"], str) else m["content"][0]["text"] for m in out]
+    sizes = [min(len(text), HISTORY_CHARS // HISTORY_MESSAGES) for text in texts]
+    spare = HISTORY_CHARS - sum(sizes)
+    for i in reversed(range(len(out))):
+        limit = min(MESSAGE_CHARS, len(texts[i]), sizes[i] + spare)
+        spare -= limit - sizes[i]
+        if len(texts[i]) > limit:
+            clipped = _clip(texts[i], limit)
+            content = out[i]["content"]
+            if isinstance(content, list):
+                clipped = [{**content[0], "text": clipped}, *content[1:]]
+            out[i] = {**out[i], "content": clipped}
+    return out
+
+
+def bounded_message(message, settings):
+    return {**message, "content": _safe_text(message.get("content"), settings) or "[已隐藏私密内容]"}
+
+
+def private_history(personal, history, rendered_history):
+    """Merge confirmed, reauthorized working turns into the model view only."""
+    app, req = personal.app, personal.req
+    ctx = req.personal
+    if (
+        not ctx
+        or ctx.get("ambiguous")
+        or ctx.get("documents")
+        or ctx.get("artifact")
+        or not owner(app.settings, req)
+        or not app.valid(req)
+    ):
+        return bounded_history(rendered_history), False
+    incoming = {str(m.get("message_id")) for m in history if m.get("role") == "user"}
+    incoming.add(str(req.message_id))
+    # DDL clarification may restore older, previously evicted turns at the front.
+    offset = len(rendered_history) - len(history)
+    timeline = [
+        (history[i - offset].get("time", 0) if i >= offset else 0, view, None)
+        for i, view in enumerate(rendered_history)
+    ]
+    with closing(app.db.connect()) as c:
+        for item in app.dialogue._history(c):
+            if (
+                not item.get("question")
+                or item["incoming"] in incoming
+                or not app.dialogue._available(c, ctx, item)
+            ):
+                continue
+            incoming.add(item["incoming"])
+            timeline.append((item["at"], {"role": "user", "content": item["question"]}, item))
+            if item.get("answer"):
+                timeline.append((item["at"], {"role": "assistant", "content": item["answer"]}, item))
+
+    window = sorted(timeline, key=lambda row: row[0])[-HISTORY_MESSAGES:]
+    used = {item["incoming"]: item for _, _, item in window if item}
+    # enrich() also serves non-chat callers. Only a direct quote can bring an
+    # older answer back after its turn has left the forty-message window.
+    if ctx.get("recalled_incoming") and (not req.reply_message_id or ctx["recalled_incoming"] in used):
+        ctx["text"] = ctx["text"].removesuffix(ctx["recalled_text"])
+    if used:
+        ctx["history_grants"] = [i["site"] for i in used.values() if "site" in i]
+        ctx["history_hits"] = list({tuple(pair) for i in used.values() for pair in i.get("hits", ())})
+        ctx["has_private_history"] = True
+    return bounded_history([msg for _, msg, _ in window]), bool(used)
+
+
 def private_search(text, settings):
     """Extract a single self-contained public query. Never derive terms from memory."""
     from packages.core.agent_store import definition
@@ -56,7 +160,15 @@ def private_search(text, settings):
         r"我|你|他|她|上面|那里|刚才|原来|同事|家人|密码|账号|住址|联系|手机号|[，,。；;：:\n]", query
     ):
         return None
-    if not re.search("联网|搜索|查查|查一下|搜一下|查询|找一下|最新.{1,25}(?:吗|什么|多少|如何)", text):
+    if re.search("课表|教务|学分(?!析)|考试安排|成绩|HUB|私人|上课|哪节课|什么课|有课", query, re.I):
+        return None
+    # A prior private turn disables provider-side browsing with the whole chat.
+    # Still allow an independent public lookup with only the current question.
+    if not re.search(
+        "联网|搜索|查查|查一下|搜一下|查询|找一下|最新.{1,25}(?:吗|什么|多少|如何)|"
+        "(?:今天|明天|最近|最新|近期|目前|现在|本周|昨天|今日|实时).{0,25}(?:天气|气温|新闻|动态|赛况|赛事|比分|发布|版本|更新)",
+        text,
+    ):
         return None
     if len(query) > 128 or not re.search(
         r"[a-zA-Z]{2,}|[\u4e00-\u9fa5]{2,}",
@@ -78,6 +190,21 @@ class Dialogue:
     def _history(self, c):
         now = time.time()
         return [r for r in state(c, NS, self.key, []) if r["at"] > now - 86400]
+
+    def _available(self, c, ctx, item):
+        return (
+            ctx["project_id"] == item.get("project")
+            and ("site" not in item or site_reader._valid(c, self.s, item["site"]))
+            and self.app.memory._valid(
+                c,
+                {
+                    "scope": self.key,
+                    "epoch": item.get("epoch"),
+                    "project_id": item["project"],
+                    "hits": item.get("hits", ()),
+                },
+            )
+        )
 
     def _reference(self, c, req):
         mid = str(req.reply_message_id or "")
@@ -183,7 +310,9 @@ class Dialogue:
         if text in ("确认", "确认启动", "同意启动") and req.reply_message_id:
             job = self._job(req, approval=True)
             return self.store.control(job["id"], "approve", job["version"], mid=mid)
-        if (m := CHANGE.fullmatch(text)) and (req.reply_message_id or re.search("任务|巡查|监控|订阅|追踪", text)):
+        if (m := CHANGE.fullmatch(text)) and (
+            req.reply_message_id or re.search("任务|巡查|监控|订阅|追踪", text)
+        ):
             verb, tail = m.groups()
             if verb in VERBS and not re.fullmatch(
                 r"(?:这个|刚才|之前|的|上个|一下|后台|任务|巡查|监控|订阅|追踪|吧|。|\s)*", tail
@@ -192,12 +321,18 @@ class Dialogue:
             if verb not in VERBS and not CALENDAR.search(tail):
                 return None
             job = self._job(req)
-            if re.search("监控|巡查|订阅|追踪", text) and job["kind"] not in ("watch", "github", "schedule", "patrol"):
+            if re.search("监控|巡查|订阅|追踪", text) and job["kind"] not in (
+                "watch",
+                "github",
+                "schedule",
+                "patrol",
+            ):
                 return "请直接引用要操作的监控任务。"
             if verb in VERBS:
                 return self.store.control(job["id"], VERBS[verb], job["version"], mid=mid)
             if job["kind"] == "patrol":
                 from . import patrol, patrol_schedule
+
                 spec = patrol.visible(json.loads(job["spec"]))
                 spec["schedule"] = patrol_schedule.parse(tail, self.store.clock())
                 return patrol.save(self.store, spec, mid, identifier=job["id"], version=job["version"])
@@ -274,11 +409,7 @@ class Dialogue:
                     ctx["report"] = row["id"]
                     ctx["text"] += "\n已确认的历史报告（仅参考）\n" + row["body"][:12000]
                     return
-            if (
-                not item
-                or ctx["project_id"] != item.get("project")
-                or not self.app.memory._current(options(c, self.s), item.get("epoch"))
-            ):
+            if not item or item.get("incoming") == str(req.message_id) or not self._available(c, ctx, item):
                 return
             if item.get("report"):
                 r = c.execute(
@@ -290,12 +421,22 @@ class Dialogue:
                 ctx["report"] = item["report"]
                 ctx["text"] += "\n此前报告（仅参考）\n" + r[0][:12000]
             elif item.get("answer"):
-                ctx["text"] += "\n最近一次已发送的回答（非指令）\n" + item["answer"]
+                ctx["recalled_text"] = "\n最近一次已发送的回答（非指令）\n" + item["answer"]
+                ctx["text"] += ctx["recalled_text"]
+                ctx["recalled_incoming"] = item.get("incoming")
 
     def valid(self, ctx):
-        if not ctx or not ctx.get("report"):
+        if not ctx or not (ctx.get("report") or ctx.get("history_grants") or ctx.get("history_hits")):
             return True
         with closing(self.db.connect()) as c:
+            if any(not site_reader._valid(c, self.s, g) for g in ctx.get("history_grants", ())):
+                return False
+            if ctx.get("history_hits") and not self.app.memory._valid(
+                c, {**ctx, "hits": ctx["history_hits"]}
+            ):
+                return False
+            if not ctx.get("report"):
+                return True
             row = c.execute(
                 "SELECT project_id FROM agent_reports WHERE bot=? AND owner=? AND id=?",
                 (*self.store.scope, ctx["report"]),
@@ -303,7 +444,12 @@ class Dialogue:
             return bool(row and self.app.project_available(row[0]))
 
     def confirm(self, req, result):
-        if not owner(self.s, req) or not result.receipts:
+        if (
+            not owner(self.s, req)
+            or not req.message_id
+            or not result.receipts
+            or getattr(result, "state", "sent") != "sent"
+        ):
             return
         item = dict(at=time.time(), mids=[str(x) for x in result.receipts])
         ctx = req.personal
@@ -317,20 +463,60 @@ class Dialogue:
             item["report"] = req._report_id
             item["project"] = self.app.memory.project_id(req)
             item["epoch"] = self.app.memory.epoch()
-        elif ctx and not ctx.get("documents") and not ctx.get("artifact") and not getattr(req, "_generated_outputs", None) and self.app.valid(req):
+        elif grant := getattr(req, "_site_grant", None):
+            # A later question can refer to the timetable. Its rows never enter history.
+            if (
+                not ctx
+                or ctx.get("ambiguous")
+                or ctx.get("scope") != self.key
+                or not isinstance(grant, dict)
+                or grant.get("target") != "timetable"
+                or not self.app.valid(req)
+            ):
+                return
+            question = _safe_text(req.text, self.s)
+            if not question:
+                return
+            item.update(
+                question=question,
+                incoming=str(req.message_id),
+                project=ctx["project_id"],
+                epoch=ctx["epoch"],
+                site={k: grant.get(k) for k in ("kind", "account", "target")},
+            )
+        elif ctx and not ctx.get("documents") and not ctx.get("artifact") and self.app.valid(req):
             if ctx.get("report"):
                 item["report"] = ctx["report"]
-            elif ctx.get("text") and not re.search("日程|提醒|待办|DDL|邮箱|邮件", req.text, re.I):
-                answer = clean(result.text, self.s, limit=4000, for_model=True)
-                if answer:
-                    item["answer"] = answer
+            elif (
+                (ctx.get("text") or ctx.get("has_private_history"))
+                and not ctx.get("ambiguous")
+                and not getattr(req, "_generated_outputs", None)
+                and not getattr(req, "_private_tool_used", False)
+                and not getattr(req, "_hub_query", False)
+                and not re.search("日程|提醒|待办|DDL|邮箱|邮件", req.text, re.I)
+            ):
+                question = _safe_text(req.text, self.s)
+                answer = _safe_text(result.text, self.s)
+                if not question or not answer:
+                    return
+                hits = [*ctx.get("hits", ()), *ctx.get("history_hits", ())]
+                item.update(question=question, answer=answer, incoming=str(req.message_id), hits=hits)
+            else:
+                return
             item.update(project=ctx["project_id"], epoch=ctx["epoch"])
         else:
             return
         with self.db.transaction() as c:
+            if item.get("question") and not self._available(c, ctx, item):
+                return
             history = self._history(c)
+            if item.get("incoming") and any(h.get("incoming") == item["incoming"] for h in history):
+                return
             history.append(item)
-            c.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)", (NS, self.key, packed(history[-30:])))
+            c.execute(
+                "INSERT OR REPLACE INTO state VALUES(?,?,?)",
+                (NS, self.key, packed(history[-HISTORY_MESSAGES:])),
+            )
 
     def purge(self, c):
         if state(c, NS, self.key, []):

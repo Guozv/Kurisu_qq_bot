@@ -264,7 +264,7 @@ class Service:
             local = d.get("local") is True
             if local and record["target"] not in ("grade", "credit"):
                 raise Rejected("blocked")
-            return {"rows": await replay(self.pw, record, local=local)}
+            return {"rows": await replay(self.pw, record, local=local, include_day=True)}
         act = d["action"]
         if act == "revoke":
             self.vault.revoke(scope, d["account"])

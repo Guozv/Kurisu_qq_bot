@@ -291,6 +291,10 @@ async def handle(app, req, mid):
     ):
         return
     text = req.text.strip()
+    from . import hub_tool
+
+    if response := await hub_tool.direct(app, req):
+        return response
     if not text or offline(text) or DENY.search(mask_mail(text)):
         return
     if re.fullmatch(
@@ -338,20 +342,6 @@ async def handle(app, req, mid):
         if project is None:
             raise ValueError("请先选择任务归属的项目。")
         return patrol.save(app.store, patrol.visible(spec), mid, project=project, epoch=app.memory.epoch())
-    if re.fullmatch(
-        r"(?:请|帮我|给我)?(?:查一下|查查|查询|查看|看看|打开|查)(?:我的|个人|本学期|HUB|教务系统|最新|一下)*(成绩|学分|课表|考试安排|教务通知)[。？?]?",
-        text,
-        re.I,
-    ):
-        key = next(k for k, v in SCHOOL.items() if re.search(v, text))
-        src = target_site(app, key)
-        if key in ("grade", "credit"):
-            items = await site_reader.local_scores(app.settings, app.db, src, allowed=allowed)
-        else:
-            rows = await site_reader.collect(app.settings, app.db, src, allowed=allowed)
-            items = [r["title"] + " " + r["text"] for r in rows]
-        req._site_grant = src
-        return ("教务查询 · " + patrol.SITES[key] + "\n" + "\n".join(items))[:3000]
     follow = FOLLOW.search(text)
     if not targets and follow and (previous := reference(app, req, follow)):
         targets = previous

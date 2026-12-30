@@ -638,7 +638,8 @@ class Router:
             return False
         if grant := getattr(req, "_site_grant", None):
             from packages.core.site_reader import valid
-            return valid(self.settings, self.db, grant)
+            if not valid(self.settings, self.db, grant):
+                return False
         return req.kind != "private" or req.personal is None or bool(self.personal and self.personal.valid(req))
 
     async def _handle_quiz(self, req, argument, send):

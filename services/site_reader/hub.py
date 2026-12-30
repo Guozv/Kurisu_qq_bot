@@ -549,8 +549,22 @@ async def launch(playwright, ips, saved, port):
             await proc.close()
 
 
-async def replay(pw, saved, *, local=False):
+async def replay(pw, saved, *, local=False, include_day=False):
     async with browser(pw, saved=saved) as (_, page, used, issues):
+        completed = set()
+        if (
+            include_day
+            and not local
+            and saved["target"] == "timetable"
+            and academic.view(saved["url"], "timetable")
+        ):
+
+            def observed(request):
+                if request.resource_type in {"xhr", "fetch"} and request.frame == page.main_frame:
+                    if day := academic.daily(request.url):
+                        completed.add(day)
+
+            page.on("requestfinished", observed)
         try:
             await page.goto(saved["url"], wait_until="domcontentloaded", timeout=12000)
             await academic.load(page, saved["target"])
@@ -563,6 +577,16 @@ async def replay(pw, saved, *, local=False):
             raise Rejected("expired")
         if issues:
             raise Rejected("changed")
+        # Never infer a date from the saved allowlist, a week lookup or a request
+        # still in flight. Require one unambiguous, completed daily schedule read.
+        if completed and academic.view(page.url, "timetable") and completed == {
+            request for url in used if (request := academic.daily(url))
+        }:
+            days = {value for _, value in completed}
+            if len(days) == 1 and any(path == "/schedule/getStudentScheduleByDate" for path, _ in completed):
+                day = days.pop()
+                for row in rows:
+                    row["date"] = day
         # Keep only exact URLs exercised during the standalone read probe.
         saved["allowed"] = sorted(used)
         return rows

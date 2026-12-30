@@ -3,41 +3,27 @@ from functools import partial
 import time
 import asyncio
 from urllib.parse import urlsplit
-import json
 import logging
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 from packages.core.chat import ChatService, ConversationScope, PreparedTurn
 from packages.core.autoreply import AutoReplyStore, should_auto_reply
 from packages.core.hybrid import AuxiliaryModelRouter, Revoked
-from packages.core.competition import match_map_question
 from packages.core.knowledge import COMPLEX
 from packages.core.search_evidence import network_forbidden, observe, turn_deadline
 from packages.core.cs_results import CsResults
 from packages.core.hltv_mcp_client import hltv_tools
 from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.qq_probe import supervisor_status
-from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
+from packages.core.media import MediaRef, MediaUnavailable
 from packages.core.message_images import MessageImageResolver
 from packages.core.image_search import ImageSearchClient, extract_image_query
 from packages.core.link_intent import LinkIntentError, extract_link_request
 from packages.core.share_cards import ShareCard, render_share_cards
 from packages.core.tibo import TiboService
-from packages.core.link_reader import LinkReader, LinkReadUnavailable
-from packages.core.url_auto_summary import (
-    BlockedDomainError,
-    UrlAutoSummaryStore,
-    canonical_dedupe_key,
-    check_page_quality,
-    domain_blocked,
-    extract_auto_url_source,
-    format_url_summary,
-    has_private_link,
-    is_pure_link_message,
-    is_video_url,
-    summarize_url_with_deepseek,
-)
-from packages.core.outbound_media import StickerHint, sticker_quote_ok
+from packages.core.link_reader import LinkReader
+from packages.core.url_auto_summary import UrlAutoSummaryStore, summarize_url_with_deepseek
+from packages.core.outbound_media import StickerHint
 from packages.core.stickers import StickerService
 from packages.core.group_history import GroupHistoryClient
 from packages.core.group_context import revoke_group_summaries
@@ -49,6 +35,7 @@ from packages.core.websearch import SearchClient, SearchUnavailable
 from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
+from apps.qqbot import group_replies, link_summaries, request_media
 from apps.qqbot.registry import load_plugins
 from packages.platform import usage
 from apps.qqbot.plugins import quiz
@@ -316,38 +303,7 @@ class Router:
                 and not self.blacklist.blocked(req.target_id, req.user_id))
 
     def _auto_reply_eligible(self, req: Request) -> bool:
-        if req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id:
-            return False
-        if req.kind != "group" or req.addressed or req.target_id not in self.groups:
-            return False
-        if self.blacklist.blocked(req.target_id, req.user_id):
-            return False
-        if self.chat.profiles.is_bot(req.target_id, req.user_id):
-            return False
-        if has_private_link(req):
-            return False
-        if not self.db.get_state("features", "chat", self.settings.chat_enabled):
-            return False
-        if not self.db.get_state("features", "autoreply", getattr(self.settings, "autoreply_enabled", True)):
-            return False
-        if not self.autoreply.enabled(req.target_id):
-            return False
-        stripped = req.text.strip()
-        if len(stripped) > 2000:
-            return False
-        if not stripped:
-            if req.share_cards:
-                return True
-            has_image = any(ref.kind == "image" for ref in req.attachments)
-            vision_on = bool(
-                self.settings.vision_enabled
-                and self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
-            )
-            return has_image and vision_on
-        selection = select(req)
-        if selection.command or stripped.startswith("/") or selection.help_topic is not None or retired_search_command(stripped):
-            return False
-        return True
+        return group_replies.eligible(self, req)
 
     def _url_auto_permitted(
         self,
@@ -357,36 +313,10 @@ class Router:
         urls: tuple[str, ...] | list[str] = (),
         from_share_card: bool = False,
     ) -> bool:
-        if req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id:
-            return False
-        if req.kind != "group" or req.addressed or req.target_id not in self.groups:
-            return False
-        if self.blacklist.blocked(req.target_id, req.user_id):
-            return False
-        if self.chat.profiles.is_bot(req.target_id, req.user_id):
-            return False
-        if not self.db.get_state("features", "linkreader", self.settings.linkreader_enabled):
-            return False
-        if not self.db.get_state("features", "url_auto_summary", getattr(self.settings, "url_auto_summary_enabled", True)):
-            return False
-        cfg = self.url_auto_summary.config(req.target_id)
-        if not cfg["enabled"]:
-            return False
-        if from_share_card and not cfg["include_share_cards"]:
-            return False
-        candidates = (url, *urls)
-        for target in candidates:
-            if target and domain_blocked(target, cfg["blocked_domains"]):
-                return False
-        return True
+        return link_summaries.permitted(self, req, url=url, urls=urls, from_share_card=from_share_card)
 
     def _url_auto_eligible(self, req: Request) -> bool:
-        if not self._url_auto_permitted(req):
-            return False
-        if not getattr(self.llm, "configured", False):
-            return False
-        cfg = self.url_auto_summary.config(req.target_id)
-        return extract_auto_url_source(req, include_share_cards=cfg["include_share_cards"]) is not None
+        return link_summaries.eligible(self, req)
 
     def _can_handle(self, req: Request) -> bool:
         return self._permitted(req) or self._url_auto_eligible(req) or self._auto_reply_eligible(req)
@@ -432,270 +362,21 @@ class Router:
                                complex_question=COMPLEX.search(req.text))
 
     def _supersede_check(self, key):
-        # Leave the slot occupied until cleanup. A provider may suppress cancellation
-        # or have finished before the handler gets a chance to resume.
-        if check := self._auto_checks.get(key):
-            self._auto_checks[key] = None
-            check.cancel()
+        return group_replies.supersede(self, key)
 
     async def _judge_auto_reply(self, req, scope):
-        def current():
-            return (self._auto_checks.get(scope.key) is not None and self.turns.valid(req)
-                    and self._auto_reply_eligible(req))
-
-        group_context = (
-            await self.group_history.fetch(scope, message_id=req.message_id, message_time=req.message_time)
-            if self.group_history.configured
-            else None
-        )
-        if not current():
-            return None
-        prefetched_media = (None, "", ())
-        judge_images = ()
-        if any(ref.kind == "image" for ref in req.attachments):
-            pre_prepared, pre_ctx, pre_refs = await self._prepare_auto_reply_media(
-                req, scope, include_shared=False
-            )
-            if not current() or (not req.text.strip() and (pre_prepared is None or not pre_prepared.images)):
-                return None
-            if pre_prepared and pre_prepared.images:
-                if not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
-                    return None
-                prefetched_media = (pre_prepared, pre_ctx, pre_refs)
-                judge_images = pre_prepared.images
-        level = self.autoreply.config(req.target_id)["level"]
-        if self.chat.interactions.restrained(req.target_id):
-            level = "low"
-        options = {}
-        if self.settings.hybrid_enabled and not judge_images:
-            options = {"hybrid": self.hybrid, "allowed": current}
-        with span("judge"):
-            passed = await should_auto_reply(
-                self.chat, scope, req, group_context=group_context, level=level, images=judge_images, **options
-            )
-        if not current():
-            return None
-        chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", "judge_pass" if passed else "judge_skip")
-        if not passed:
-            return None
-        # Quoted images are for the answer only. Resolve them after the judge but
-        # before entering the execution lock, rechecking their source at use.
-        if req.reply_message_id is not None or req.forward_ids:
-            prefetched_media = await self._prepare_auto_reply_media(req, scope, prefetched=prefetched_media)
-        return group_context, prefetched_media
+        return await group_replies.judge(self, req, scope, decide=should_auto_reply)
 
     async def _handle_auto_reply(self, req: Request, scope: ConversationScope, lock: asyncio.Lock, *, send=None):
-        if (scope.key in self._auto_checks or lock.locked() or not self._auto_reply_eligible(req)
-                or not self.autoreply.can_check(req.target_id) or (send and self.chat.deliveries.seen(scope, req))):
-            return None
-        self.autoreply.mark_checked(req.target_id)
-        self.turns.start(scope, req)
-        check = self._auto_checks[scope.key] = asyncio.create_task(self._judge_auto_reply(req, scope))
-        try:
-            result = await check
-            # Providers may swallow the cancellation forwarded by the parent task.
-            if asyncio.current_task().cancelling():
-                raise asyncio.CancelledError
-            if not result or self._auto_checks[scope.key] is None or lock.locked():
-                return None
-            # Keep the check revocable until the lock has actually been handed over.
-            await lock.acquire()
-        except asyncio.CancelledError:
-            if asyncio.current_task().cancelling() or self._auto_checks[scope.key] is not None:
-                raise
-            return None
-        finally:
-            current = self._auto_checks.pop(scope.key)
-        try:
-            group_context, prefetched_media = result
-            if (current is None or not self.turns.valid(req) or not self._auto_reply_eligible(req)
-                    or not self.autoreply.can_check(req.target_id, in_flight=True)
-                    or (send and self.chat.deliveries.seen(scope, req))):
-                return None
-            self.reply_tasks.advance(scope.key)
-            started = time.monotonic()
-            seconds = self._turn_timeout(req, automatic=True)
-            try:
-                with turn_deadline(seconds), reasoning_turn.track(self.settings, self.db, scope, automatic=True):
-                    async with asyncio.timeout(seconds):
-                        for attempt in range(2):
-                            answer = await self._chat_turn(
-                                req, text=req.text.strip(), defer_commit=True, auto_reply=True,
-                                prefetched_group_context=group_context, prefetched_media=prefetched_media,
-                            )
-                            if not answer or not self.turns.valid(req):
-                                return None
-                            outcome = self.turns.review(req, retried=bool(attempt))
-                            if outcome == "keep":
-                                break
-                            chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", outcome)
-                            if outcome == "cancel" or not self._auto_reply_eligible(req):
-                                return None
-                            group_context = self.turns.updated_context(scope, req, group_context)
-            except TimeoutError:
-                return None
-            finally:
-                observe("turn", time.monotonic() - started)
-            if not answer or not self._auto_reply_eligible(req):
-                return None
-            if not send:
-                if isinstance(answer, PreparedTurn):
-                    async with self.chat.lock(scope):
-                        if not self.turns.valid(req) or not self._auto_reply_eligible(req):
-                            return None
-                        await self.chat._save(answer)
-                    answer = answer.answer
-                self.autoreply.mark_replied(req.target_id)
-                return answer
-            draft = answer if isinstance(answer, PreparedTurn) else None
-            if draft:
-                answer = draft.answer
-                draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
-            report = await send_reply(
-                self.chat.deliveries,
-                scope,
-                req,
-                answer,
-                send,
-                lambda: self._auto_reply_eligible(req) and self.turns.valid(req),
-                metrics=draft.metrics if draft else None,
-                on_confirm=partial(self.chat.confirm, draft) if draft else None,
-                quote_reply=False, schedule=self.reply_tasks.scheduler(scope, req),
-                after_text=self._after_text_sticker(req),
-            )
-            if report is not None and (report.parts_sent > 0 or report.state == "sent"):
-                self.autoreply.mark_replied(req.target_id)
-                chat_runtime.event(self.db, req.bot_id, req.target_id, "auto", "sent")
-            return report
-        finally:
-            lock.release()
+        return await group_replies.handle(self, req, scope, lock, send=send, deliver=send_reply)
 
     async def _handle_url_auto_summary(self, req: Request, scope: ConversationScope, *, send=None):
-        gid = int(req.target_id)
-        cfg = self.url_auto_summary.config(gid)
-        found = extract_auto_url_source(req, include_share_cards=cfg["include_share_cards"])
-        if not found:
-            return None
-        url, from_share_card = found
-        if domain_blocked(url, cfg["blocked_domains"]):
-            self.url_auto_summary.record_stat(gid, "skipped_blocked_domain")
-            return None
-        lock = self.url_summary_locks.setdefault(gid, asyncio.Lock())
-        if lock.locked() or self.url_summary_semaphore.locked():
-            self.url_auto_summary.record_stat(gid, "skipped_busy")
-            return None
-        async with self.url_summary_semaphore:
-            async with lock:
-                if not self._url_auto_permitted(req, url=url, from_share_card=from_share_card):
-                    self.url_auto_summary.record_stat(gid, "skipped_revoked")
-                    return None
-                if send and self.chat.deliveries.seen(scope, req):
-                    return None
-                dedupe_key = canonical_dedupe_key(url)
-                if self.url_auto_summary.is_duplicate(gid, dedupe_key):
-                    self.url_auto_summary.record_stat(gid, "skipped_duplicate")
-                    return None
-                if self.url_auto_summary.in_cooldown(gid):
-                    self.url_auto_summary.record_stat(gid, "skipped_cooldown")
-                    return None
-
-                seen_urls: list[str] = [url]
-
-                def _record_url(target_url: str | None) -> None:
-                    if target_url and target_url not in seen_urls:
-                        seen_urls.append(target_url)
-
-                def _check_hop(target_url: str) -> None:
-                    _record_url(target_url)
-                    latest_cfg = self.url_auto_summary.config(gid)
-                    if domain_blocked(target_url, latest_cfg["blocked_domains"]):
-                        raise BlockedDomainError("domain_blocked")
-
-                try:
-                    page = await self.link_reader.read(url, url_policy=_check_hop)
-                except BlockedDomainError:
-                    self.url_auto_summary.record_stat(gid, "skipped_blocked_domain")
-                    return None
-                except LinkReadUnavailable:
-                    self.url_auto_summary.record_stat(gid, "skipped_unreadable")
-                    return None
-                _record_url(page.url)
-                latest_cfg = self.url_auto_summary.config(gid)
-                if any(domain_blocked(u, latest_cfg["blocked_domains"]) for u in seen_urls):
-                    self.url_auto_summary.record_stat(gid, "skipped_blocked_domain")
-                    return None
-                if not self._url_auto_permitted(req, urls=seen_urls, from_share_card=from_share_card):
-                    self.url_auto_summary.record_stat(gid, "skipped_revoked")
-                    return None
-                final_dedupe = canonical_dedupe_key(page.url)
-                if self.url_auto_summary.is_duplicate(gid, final_dedupe):
-                    self.url_auto_summary.record_stat(gid, "skipped_duplicate")
-                    return None
-                self.url_auto_summary.record_stat(gid, "parsed")
-                if not check_page_quality(page):
-                    self.url_auto_summary.record_stat(gid, "skipped_low_quality")
-                    return None
-                self.url_auto_summary.record_stat(gid, "llm_calls")
-                known_ids = (gid, self.settings.bot_qq, self.settings.owner_qq, req.user_id)
-                item = await summarize_url_with_deepseek(
-                    self.llm, self.settings, page, known_ids=known_ids, hybrid=self.hybrid, gid=gid,
-                    allowed=lambda: self._url_auto_permitted(req, urls=seen_urls, from_share_card=from_share_card),
-                )
-                if item is None:
-                    self.url_auto_summary.record_stat(gid, "skipped_llm_error")
-                    return None
-                if not self._url_auto_permitted(req, urls=seen_urls, from_share_card=from_share_card):
-                    self.url_auto_summary.record_stat(gid, "skipped_revoked")
-                    return None
-                video = is_video_url(url) or is_video_url(page.url)
-                answer = format_url_summary(item, url=page.url, include_url=False, is_video=video)
-                extra_keys = (final_dedupe,) if final_dedupe != dedupe_key else ()
-                if not send:
-                    self.url_auto_summary.mark_delivered(gid, dedupe_key, extra_keys=extra_keys, uncertain=False)
-                    return answer
-                report = await send_reply(
-                    self.chat.deliveries,
-                    scope,
-                    req,
-                    answer,
-                    send,
-                    lambda: self._url_auto_permitted(req, urls=seen_urls, from_share_card=from_share_card),
-                    quote_reply=True,
-                )
-                if report is None:
-                    return None
-                if report.state == "sent" or report.parts_sent > 0:
-                    self.url_auto_summary.mark_delivered(gid, dedupe_key, extra_keys=extra_keys, uncertain=False)
-                    if report.receipts:
-                        self.group_context_archive.offer_bot_reply(scope, report.receipts[0], answer)
-                elif report.state == "uncertain":
-                    # Keep cooldown and 10-minute dedupe on uncertain delivery so we never replay blindly.
-                    self.url_auto_summary.mark_delivered(gid, dedupe_key, extra_keys=extra_keys, uncertain=True)
-                elif report.error == "AccessRevoked":
-                    self.url_auto_summary.record_stat(gid, "skipped_revoked")
-                else:
-                    self.url_auto_summary.record_stat(gid, "send_failed")
-                return report
+        return await link_summaries.handle(
+            self, req, scope, send=send, summarize=summarize_url_with_deepseek, deliver=send_reply,
+        )
 
     def observe_group(self, req):
-        if req.observed or req.kind != "group" or quiz.argument(self, req) is not None:
-            return
-        req.observed = True
-        if (req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id
-                or req.target_id not in self.groups or self.blacklist.blocked(req.target_id, req.user_id)
-                or has_private_link(req)):
-            return
-        if req.reply_message_id is not None and self.db.get_state("features", "chat", self.settings.chat_enabled):
-            req.feedback = self.chat.interactions.feedback(req)
-            if req.feedback:
-                # feedback() verified the quoted receipt belongs to this bot and this group.
-                req.addressed = True
-                return
-        # A queued direct question has its own turn. It must not cancel an
-        # automatic answer already being written via the topic freshness check.
-        if not req.addressed:
-            self.turns.observe(req)
-        self.chat.interactions.observe(req)
+        return group_replies.observe_group(self, req)
 
     def _personal_current(self, req):
         if req.post_valid is not None and not req.post_valid():
@@ -750,28 +431,8 @@ class Router:
             if not send:
                 return req.feedback
             return await send_reply(self.chat.deliveries, scope, req, req.feedback, send, lambda: self._permitted(req))
-        url_group_active = (not direct) and self._url_auto_permitted(req)
-        url_eligible = (not direct) and self._url_auto_eligible(req)
-        is_auto = (not direct) and self._auto_reply_eligible(req)
-        if not direct and not url_group_active and not is_auto:
-            return None
         if not direct:
-            scope = ConversationScope(req.bot_id, req.kind, req.target_id)
-            if url_eligible:
-                try:
-                    url_res = await self._handle_url_auto_summary(req, scope, send=send)
-                except Revoked:
-                    # Mixed text + link must not start an auto-reply after the request was withdrawn.
-                    return None
-                if url_res is not None:
-                    return url_res
-            if url_group_active and (is_pure_link_message(req) or has_private_link(req)):
-                # Never fall through to ordinary auto-reply / GPT for pure links or private links.
-                return None
-            if not is_auto:
-                return None
-            lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
-            return await self._handle_auto_reply(req, scope, lock, send=send)
+            return await group_replies.route(self, req, send=send)
         text = req.text.lstrip()
         if retired_search_command(text):
             return None
@@ -1099,43 +760,14 @@ class Router:
             handled, result = await self._chat_shortcut(req, scope, text, gpt_turn, defer_commit)
             if handled:
                 return result
-        prepared, attachment_context = None, ""
-        intent_text = text
-        if auto_reply:
-            if not self.db.get_state("features", "chat", self.settings.chat_enabled):
-                return None
-            prepared, attachment_context, _ = prefetched_media or (None, "", ())
-            if (prepared or attachment_context) and (
-                not self.settings.vision_enabled
-                or not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
-                or not self._quote_allowed(scope, attachment_context)
-            ):
-                return None
-            if (not text or any(ref.kind == "image" for ref in req.attachments)) and not (prepared and prepared.images):
-                return None
-        elif req.attachments or req.reply_message_id is not None or req.forward_ids:
-            media_started = time.monotonic()
-            try:
-                if forced_backend:
-                    prepared, attachment_context = await self.prepare_request_media(
-                        req, scope, allow_api=True
-                    )
-                else:
-                    prepared, attachment_context = await self.prepare_request_media(req, scope)
-            except MediaUnavailable as exc:
-                if req.reply_message_id or any(ref.kind == "image" for ref in req.attachments):
-                    await vision_diagnostics.failed(
-                        self.db, scope, getattr(exc, "reason", "unavailable"),
-                        mode="quote" if req.reply_message_id else "current",
-                        elapsed_ms=round(1000 * (time.monotonic() - media_started)),
-                    )
-                return str(exc)
-            if prepared.transcript:
-                intent_text = (text + "\n\n语音转写：" + prepared.transcript) if text else prepared.transcript
-            if not text.strip() and attachment_context:
-                records = json.loads(attachment_context).get("shared_message_context", [])
-                if any(record.get("share_cards") is True for record in records):
-                    text = intent_text = "看看引用或转发的分享卡片。"
+        media = await request_media.for_turn(
+            self, req, scope, text, auto_reply=auto_reply, prefetched_media=prefetched_media,
+            forced_backend=forced_backend,
+        )
+        if media is None or isinstance(media, str):
+            return media
+        prepared, attachment_context = media.prepared, media.context
+        text, intent_text = media.text, media.intent_text
         if not self.db.get_state("features", "chat", self.settings.chat_enabled):
             return None if auto_reply else "聊天功能已关闭，可以使用 #help 查看其他功能。"
         req.sticker_context = {"has_images":bool(req.attachments or (prepared and prepared.images)),"recent":[]}
@@ -1241,195 +873,18 @@ class Router:
         return answer
 
     async def _prepare_auto_reply_media(self, req, scope, *, prefetched=None, include_shared=True):
-        """Only current and quoted media. ChatService selects recent images after the judge."""
-        if not (
-            self.settings.vision_enabled
-            and self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
-        ):
-            return None, "", ()
-
-        max_images = max(1, self.settings.media_max_images)
-
-        def _merge(base: PreparedMedia | None, extra: PreparedMedia | None) -> PreparedMedia | None:
-            if extra is None or not extra.images:
-                return base
-            if base is None:
-                return extra
-            offset = len(base.images)
-            return PreparedMedia(
-                images=base.images + extra.images,
-                transcript=base.transcript,
-                notes=base.notes + extra.notes,
-                text_quote_only=False,
-                sticker_positions=base.sticker_positions + tuple(pos + offset for pos in extra.sticker_positions),
-                image_ms=getattr(base, "image_ms", 0) + getattr(extra, "image_ms", 0),
-            )
-
-        if prefetched is not None:
-            prepared, context, used_refs = prefetched
-            seen_refs = list(used_refs)
-        else:
-            prepared, context = None, ""
-            current_refs = tuple(ref for ref in req.attachments if ref.kind == "image")[:max_images]
-            seen_refs = list(current_refs)
-            if current_refs:
-                try:
-                    prepared = await self.chat.media.prepare(scope, current_refs)
-                except MediaUnavailable:
-                    prepared = None
-                    seen_refs.clear()
-
-        if include_shared and (req.reply_message_id is not None or req.forward_ids):
-            try:
-                resolved = await self.message_images.resolve(
-                    scope,
-                    req.user_id,
-                    reply_message_id=req.reply_message_id,
-                    forward_ids=req.forward_ids,
-                )
-            except (MediaUnavailable, TimeoutError):
-                resolved = None
-            if resolved is not None:
-                if not self._quote_allowed(scope, resolved.context):
-                    return None, "", ()
-                resolved_images = tuple(ref for ref in resolved.refs if ref.kind == "image")
-                existing_count = len(prepared.images) if prepared else 0
-                room = max(0, max_images - existing_count)
-                chosen = tuple(ref for ref in resolved_images if ref not in seen_refs)[:room]
-                extra_prepared = None
-                if chosen:
-                    try:
-                        extra_prepared = await self.chat.media.prepare(scope, chosen)
-                    except MediaUnavailable:
-                        extra_prepared = None
-                if extra_prepared:
-                    if not self._quote_allowed(scope, resolved.context):
-                        return None, "", ()
-                    seen_refs.extend(chosen)
-                prepared = _merge(prepared, extra_prepared)
-                if resolved.context:
-                    try:
-                        data = json.loads(resolved.context)
-                    except (TypeError, ValueError):
-                        data = {}
-                    prepared_count = len(prepared.images) if prepared else 0
-                    ref_to_num = {ref: idx + 1 for idx, ref in enumerate(seen_refs[:prepared_count])}
-                    for record in data.get("shared_message_context", []):
-                        nums = []
-                        for old_n in record.get("image_numbers", []):
-                            if 1 <= old_n <= len(resolved.refs):
-                                ref = resolved.refs[old_n - 1]
-                                mapped = ref_to_num.get(ref)
-                                if mapped and mapped not in nums:
-                                    nums.append(mapped)
-                        record["image_numbers"] = nums
-                    context = json.dumps(data, ensure_ascii=False)
-
-        return prepared, context, tuple(seen_refs)
+        return await request_media.prepare_automatic(
+            self, req, scope, prefetched=prefetched, include_shared=include_shared,
+        )
 
     def _has_image_receipt(self, req, scope):
-        if not req.reply_message_id or req.forward_ids:
-            return False
-        if scope.kind == "private":
-            return (req.user_id == self.settings.owner_qq and getattr(req, "_autonomous_revision", None) is not None
-                    and self.personal.dialogue.has_image_reply(req))
-        from contextlib import closing
-        from packages.core.group_focus import receipt_parent
-        with closing(self.db.connect()) as c:
-            row = c.execute("SELECT messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()
-        source = row and receipt_parent(json.loads(row[0]), str(req.reply_message_id))
-        # The linked picture will still be checked against the group's current
-        # reset markers and sender restrictions in GroupImageTool.select().
-        return bool(self.group_history.configured and source and source.get("image_ids"))
+        return request_media.has_image_receipt(self, req, scope)
 
     def _quote_allowed(self, scope, context):
-        """A reply may predate the last reset, even when QQ still has the file."""
-        if scope.kind != "group" or not context:
-            return True
-        from packages.core.group_focus import shared_records
-        for row in shared_records(context):
-            if row.get("source") != "quote" or not row.get("image_numbers"):
-                continue
-            uid = row.get("speaker_id")
-            if type(uid) is not int or uid <= 0 or self.blacklist.blocked(scope.target_id, uid):
-                return False
-            boundary = max(
-                self.db.get_state("group_context_reset", scope.key, {}).get("at", 0),
-                self.db.get_state("group_member_reset", f"{scope.key}:{uid}", {}).get("at", 0),
-            )
-            if boundary and (row.get("quoted_at") or 0) <= boundary:
-                return False
-        return True
+        return request_media.quote_allowed(self, scope, context)
 
     async def prepare_request_media(self, req, scope, *, allow_api=False):
-        enabled = self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
-        text_quote = req.reply_message_id is not None and not (
-            req.attachments or req.forward_ids or req.has_nonchat_segments)
-        web_private = req.kind == "private" and self.web_private and not allow_api
-        map_reply = req.kind == "group" and match_map_question(req.text, (req.quoted_text,))
-        if (not req.attachments and not (enabled and self.settings.vision_enabled)
-                and (req.has_quoted_share_card or req.forward_ids)):
-            resolved = await self.message_images.resolve(
-                scope, req.user_id, reply_message_id=req.reply_message_id, forward_ids=req.forward_ids,
-            )
-            data = json.loads(resolved.context) if resolved.context else {}
-            records = data.get("shared_message_context", [])
-            if resolved.notes and not resolved.refs:
-                raise MediaUnavailable("\n".join(resolved.notes))
-            if any(record.get("share_cards") is True for record in records):
-                for record in records:
-                    record["image_numbers"] = []
-                return PreparedMedia(text_quote_only=True, notes=resolved.notes), json.dumps(data, ensure_ascii=False)
-        if text_quote and (map_reply or not re.search(r"图|照片|截图|那张|这张", req.text)):
-            if web_private and req.quoted_text:
-                # Browser chat only receives the current user text, as before.
-                return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""
-            if not (enabled and self.settings.vision_enabled):
-                return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""
-        if not enabled:
-            raise MediaUnavailable("图片和语音聊天功能已关闭。", reason="disabled")
-        if web_private and not text_quote:
-            raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。")
-        refs, context, notes = req.attachments, "", ()
-        text_quote_only = False
-        if req.reply_message_id is not None or req.forward_ids:
-            if not self.settings.vision_enabled:
-                raise MediaUnavailable("图片理解功能已关闭。", reason="disabled")
-            resolved = await self.message_images.resolve(scope, req.user_id,
-                reply_message_id=req.reply_message_id, forward_ids=req.forward_ids)
-            if resolved.notes and not resolved.refs and not req.attachments:
-                if not getattr(resolved, "quote_rejected", False) and self._has_image_receipt(req, scope):
-                    # A confirmed local answer can refer to a photo even when
-                    # the transport can no longer expand the quoted message.
-                    return PreparedMedia(), ""
-                raise MediaUnavailable("\n".join(resolved.notes))
-            quote = getattr(resolved, "plain_quote", "")
-            plain = text_quote and bool(quote) and not (resolved.refs or resolved.notes)
-            text_quote_only = plain and sticker_quote_ok(quote)
-            if web_private:
-                if plain:
-                    return PreparedMedia(text_quote_only=text_quote_only), ""
-                raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。")
-            context, notes = resolved.context, resolved.notes
-            if not self._quote_allowed(scope, context):
-                raise MediaUnavailable("引用图片已不可用，请重新发图。", reason="blocked")
-            extra = tuple(ref for ref in resolved.refs if ref not in refs)
-            room = max(0, self.settings.media_max_images - sum(ref.kind == "image" for ref in refs))
-            refs += extra[:room]
-            if context:
-                combined_images = [ref for ref in refs if ref.kind == "image"]
-                numbers = {i + 1: combined_images.index(ref) + 1 for i, ref in enumerate(resolved.refs)
-                           if ref in combined_images}
-                data = json.loads(context)
-                for record in data.get("shared_message_context", []):
-                    record["image_numbers"] = [numbers[n] for n in record.get("image_numbers", []) if n in numbers]
-                context = json.dumps(data, ensure_ascii=False)
-            if len(extra) > room:
-                notes += ("本轮图片较多，先读取其中四张；其余图片可分次引用询问。",)
-        prepared = await self.chat.media.prepare(scope, refs) if refs else PreparedMedia()
-        if not self._quote_allowed(scope, context):
-            raise MediaUnavailable("引用图片已不可用，请重新发图。", reason="blocked")
-        return replace(prepared, notes=prepared.notes + notes, text_quote_only=text_quote_only), context
+        return await request_media.prepare_request(self, req, scope, allow_api=allow_api)
 
     async def optional_health(self):
         async def reachable(url):

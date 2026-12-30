@@ -35,8 +35,11 @@ def classify(text):
 def _trace(conn, bot, gid, receipt, actor, now):
     # Never infer an unrelated group member's source from an unquoted reaction.
     rows = conn.execute(
-        "SELECT t.* FROM group_memory_traces t JOIN chat_deliveries d ON t.delivery=d.id "
-        "WHERE t.bot=? AND t.gid=? AND d.scope=? AND d.state='sent' AND d.sender=t.recipient AND d.created_at<=? "
+        # Include untraced deliveries in the uniqueness check. A reused receipt
+        # must not resolve to an older message just because it has a trace.
+        "SELECT t.* FROM chat_deliveries d LEFT JOIN group_memory_traces t "
+        "ON t.delivery=d.id AND t.bot=? AND t.gid=? AND t.recipient=d.sender "
+        "WHERE d.scope=? AND d.state='sent' AND d.created_at<=? "
         "AND d.created_at>=? AND "
         + (
             "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(d.receipts) THEN d.receipts ELSE '[]' END) "
@@ -51,7 +54,7 @@ def _trace(conn, bot, gid, receipt, actor, now):
         + " LIMIT 2",
         (bot, gid, f"{bot}:group:{gid}", now + 1, now - (7 * 86400 if receipt else 120), receipt or actor),
     ).fetchall()
-    return rows[0] if len(rows) == 1 else None
+    return rows[0] if len(rows) == 1 and rows[0]["delivery"] is not None else None
 
 
 def _suitable(kind, row):
@@ -157,17 +160,18 @@ def receive(chat, req):
         if not snapshot or not interactions._fresh(conn, gid, actor, snapshot["at"]):
             return None
         matches = []
-        for identifier, (version, source) in json.loads(snapshot["refs"]).items():
+        refs = json.loads(snapshot["refs"])
+        if len(refs) > 1 and kind in {"wrong", "joke", "speaker"}:
+            return "这条回复参考了多条记忆。你想纠正哪一件事？请补充具体主题。"
+        for identifier, (version, source) in refs.items():
             if source in {"timeline", "history"}:
                 continue
             row = store._lookup(conn, gid, int(identifier))
-            if (
-                row
-                and row["status"] == "active"
-                and row["version"] == version
-                and (row["expires_at"] is None or row["expires_at"] > store.clock())
-                and _suitable(kind, row)
-            ):
+            if not row or row["version"] != version or store._public_row(row)["status"] != "active":
+                # Dropping a stale match can silently redirect a correction to
+                # the remaining fact or to an unrelated profile preference.
+                return "原回复引用的记忆已经变更或过期，请说明要改的具体内容。" if receipt else None
+            if _suitable(kind, row):
                 matches.append(row)
         if len(matches) > 1:
             return "这条回复参考了多条记忆。你想纠正哪一件事？请补充具体主题。"
@@ -222,7 +226,7 @@ def review(conn, store, gid, key, approve):
         raise ProfileError("建议已处理或不存在。", 409)
     if approve:
         row = store._lookup(conn, gid, record["memory_id"])
-        if not row or row["status"] != "active" or row["version"] != record["version"]:
+        if not row or store._public_row(row)["status"] != "active" or row["version"] != record["version"]:
             raise ProfileError("记忆已经变更，请刷新核对。", 409)
         apply(conn, store, row, record["kind"], owner=True)
     conn.execute(

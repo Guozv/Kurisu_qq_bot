@@ -194,3 +194,39 @@ def test_owner_review_requires_current_version(env):
     with pytest.raises(ProfileError), env.db.transaction() as c:
         memory_feedback.review(c, env.store, 101, 1, True)
     assert env.store.has_memories(101)
+
+
+def test_ambiguous_receipt_with_other_untraced_delivery_is_not_actionable(env):
+    app = router(env)
+    delivered(env)
+    with env.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO chat_deliveries(id,scope,sender,incoming,created_at,state,body_total,receipts) "
+            "VALUES('other','800:group:101',201,'9',?,'sent',1,'[5555]')",
+            (env.now[0] - 3,),
+        )
+    feedback(app)
+    assert env.store.has_memories(101)
+
+
+def test_delayed_event_cancellation_cannot_revive_expired_event(env):
+    from packages.core import memory_feedback
+    from packages.core.profile_memory import ProfileError
+
+    app = router(env)
+    delivered(env, other=[decision(expires_at=env.now[0] + 1)])
+    assert "审核" in feedback(app, "那个活动早就取消了。", uid=203)
+    env.now[0] += 2
+    assert not env.store.has_memories(101)
+    with pytest.raises(ProfileError), env.db.transaction() as conn:
+        memory_feedback.review(conn, env.store, 101, 1, True)
+    assert not env.store.has_memories(101)
+
+
+def test_stale_sibling_cannot_disambiguate_a_generic_correction(env):
+    app = router(env)
+    delivered(env, other=[decision(), {"topic": "其他", "summary": "其他内容"}])
+    other = next(r for r in env.store.list_items(101)["items"] if r["topic"] == "其他")
+    assert env.store.manage_item(101, other["id"], "pin")
+    assert "哪" in feedback(app, "你记错了", uid=900)
+    assert env.store.search(101, "春游")

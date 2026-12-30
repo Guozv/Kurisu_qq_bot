@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -16,7 +17,7 @@ _SESSION = re.compile(
     r"第[一二三四五六七八九十百零\d]{1,6}(?:届|场|次|轮|期|站)|(?:上|下|本)半场|(?:春|秋)季赛|(?:上午|下午|早|晚)场"
 )
 _WEEK = re.compile(r"(上上|上|这|本|下下|下)?(?:星期|周|礼拜)([一二三四五六日天])")
-_DATE = re.compile(r"(?:(\d{4})[年./-])?(\d{1,2})(?:月|[./-])(\d{1,2})(?:日|号)?")
+_DATE = evidence.CALENDAR_DATE
 _RELATIVE = re.compile(r"大后天|前天|昨天|今天|今晚|明天|明早|明晚|后天")
 _DAY = {"前天": -2, "昨天": -1, "今天": 0, "今晚": 0, "明天": 1, "明早": 1, "明晚": 1, "后天": 2, "大后天": 3}
 _PLACE = re.compile(
@@ -215,7 +216,7 @@ def decisions(rows):
     return rules
 
 
-def rules(conn, bot, gid):
+def rules(conn, bot, gid, *, now=None):
     if (
         not gid
         or not conn.execute(
@@ -225,10 +226,11 @@ def rules(conn, bot, gid):
         return []
     return decisions(
         conn.execute(
-            "SELECT topic,event_key,event_json,summary,status,conflict FROM group_long_term_memories "
+            "SELECT topic,event_key,event_json,summary,status,"
+            "(conflict=1 AND (conflict_until IS NULL OR conflict_until>?)) AS conflict FROM group_long_term_memories "
             "WHERE bot=? AND gid=? AND event_json!='' AND parent_id IS NULL "
             "AND (version>1 OR status='invalid' OR conflict=1 OR event_json LIKE '%cancelled%')",
-            (bot, gid),
+            (time.time() if now is None else now, bot, gid),
         )
     )
 

@@ -62,12 +62,16 @@ def _suitable(kind, row):
     return True
 
 
+def _personal_fact(row, uid):
+    subjects = set(json.loads(row["subjects_json"]))
+    return subjects == {uid} if subjects else row["publisher"] == uid and row["origin"] == "self"
+
+
 def _own(row, uid, kind):
     if row["origin"] == "owner" or row["pinned"]:
         return False
-    subjects = set(json.loads(row["subjects_json"]))
     if row["category"] == "fact":
-        return subjects == {uid} if subjects else row["publisher"] == uid and row["origin"] == "self"
+        return _personal_fact(row, uid)
     return row["publisher"] == uid and kind in {"cancel", "wrong", "joke", "speaker"}
 
 
@@ -167,6 +171,7 @@ def receive(chat, req):
                 and row["version"] == version
                 and (row["expires_at"] is None or row["expires_at"] > store.clock())
                 and _suitable(kind, row)
+                and (kind != "stopped" or _personal_fact(row, actor))
             ):
                 matches.append(row)
         if len(matches) > 1:
@@ -200,6 +205,7 @@ def receive(chat, req):
         )
         if not result.rowcount:
             return "这条反馈已经处理过了。"
+        memory_candidates.count(conn, bot, gid, at, "feedback" if can_apply else "suggestion")
         if not can_apply:
             return "收到纠错建议，已交给主人审核，当前记忆保持原样。"
         apply(conn, store, row, kind, owner=actor == chat.settings.owner_qq)
@@ -218,13 +224,16 @@ def review(conn, store, gid, key, approve):
         "SELECT * FROM group_memory_reviews WHERE id=? AND bot=? AND gid=? AND status='pending'",
         (key, store.bot, gid),
     ).fetchone()
-    if not record:
+    if not record or record["at"] < store.clock() - 30 * 86400:
         raise ProfileError("建议已处理或不存在。", 409)
     if approve:
         row = store._lookup(conn, gid, record["memory_id"])
-        if not row or row["status"] != "active" or row["version"] != record["version"]:
+        if not row or store._public_row(row)["status"] != "active" or row["version"] != record["version"]:
             raise ProfileError("记忆已经变更，请刷新核对。", 409)
+        if record["kind"] == "stopped" and not _personal_fact(row, record["actor"]):
+            raise ProfileError("反馈人不是这条偏好的唯一当事人，请忽略该建议。", 409)
         apply(conn, store, row, record["kind"], owner=True)
+    memory_candidates.count(conn, store.bot, gid, store.clock(), "approved" if approve else "rejected_review")
     conn.execute(
         "UPDATE group_memory_reviews SET status=? WHERE id=?", ("approved" if approve else "rejected", key)
     )

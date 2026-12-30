@@ -433,10 +433,12 @@ class GroupMemoryStore:
                 match_subject=lambda r: _same_subject(r, cat, relations["subjects"], publisher))
             disputed = raw.get("conflict") is True or ambiguous
             memory_events.write(values,event)
+            metric = "updated"
             if previous is None:
                 if disputed or correction and not publisher:
                     values.update(status="pending", conflict=1)
                 self._insert(conn, gid, values)
+                metric = "disputed" if values.get("status") == "pending" else "new"
             elif previous["status"] == "invalid" or previous["end_at"] > end_at:
                 # A late batch must never resurrect a superseded or invalidated decision.
                 continue
@@ -453,7 +455,14 @@ class GroupMemoryStore:
                             memory_events.conflict(previous,event,summary))
                 combined = _unique_ints([*json.loads(previous["speakers_json"]), *speakers])
                 values["speakers_json"] = json.dumps(combined)
-                if not replace and memory_lifecycle.duplicate(previous,values):
+                # Replaying the same edit must not create a new version. The same wording on
+                # a different day ("改到明天") is a real calendar change, not a duplicate.
+                identical_edit = (
+                    replace and previous["status"] == "active" and not previous["conflict"]
+                    and previous["summary"] == summary
+                    and (not event.get("date") or event["date"] == memory_events.load(previous).get("date"))
+                )
+                if (not replace or identical_edit) and memory_lifecycle.duplicate(previous,values):
                     # Retain conservative erasure membership, never increase support or lifetime for echoes.
                     if len(combined)>len(json.loads(previous["speakers_json"])):
                         conn.execute("UPDATE group_long_term_memories SET speakers_json=? "
@@ -467,11 +476,13 @@ class GroupMemoryStore:
                 renewed = (expired and not conflict and authorized and previous["summary"] == summary and
                            (values["expires_at"] is None or values["expires_at"] > now))
                 if replace or renewed:
+                    metric = "corrected" if replace else "updated"
                     memory_conflicts.fields(previous,values,event,preserve=True)
                     self._close_pending(conn, previous)
                     values.update(status="active", conflict=0, conflict_until=None, publisher=previous["publisher"] or publisher)
                     self._change(conn, previous, values)
                 elif conflict and previous["summary"] != summary:
+                    metric = "disputed"
                     memory_conflicts.fields(previous,values,event)
                     values.update(status="pending", conflict=1, parent_id=previous["id"])
                     # Never mix disputed evidence into confirmed identity or text fields.
@@ -517,6 +528,7 @@ class GroupMemoryStore:
                     )
                     memory_lifecycle.combine(previous,values,model=raw.get("confidence"))
                     self._change(conn, previous, values)
+            memory_candidates.count(conn, self.bot, gid, now, metric)
             saved += 1
 
         evicted = self._enforce_cap(gid, conn)
@@ -624,6 +636,7 @@ class GroupMemoryStore:
                     row = parent
                 self._close_pending(conn, row)
                 self._change(conn, row, values)
+            memory_candidates.count(conn, self.bot, gid, self.clock(), "manual_" + action)
             if action in ("confirm", "invalidate"):
                 self._bump_epoch(gid, conn)
             else:
@@ -818,7 +831,8 @@ class GroupMemoryStore:
             if cur.rowcount > 0:
                 memory_candidates.purge(conn, self.bot, gid, topic=row["topic"])
                 self._refresh_conflict(conn, row)
-                self._bump_revision(gid, conn)
+                self._bump_epoch(gid, conn)
+                memory_candidates.count(conn, self.bot, gid, self.clock(), "manual_delete")
                 return True
             return False
 

@@ -9,6 +9,7 @@ from packages.core.group_context_history import GroupContextArchive
 from packages.core.group_memory_store import GroupMemoryStore
 from packages.core.profile_memory import ProfileError, number
 from services.admin_web.memories import install_memory_routes, memory_view
+from services.admin_web import memory_center
 
 
 def install(app, settings, db, authenticated):
@@ -221,6 +222,8 @@ def install(app, settings, db, authenticated):
         return parsed
 
     install_memory_routes(app, authenticated, store, group_memory, call)
+    memory_center.install(app, authenticated, store, group_memory, group_archive, call,
+                          "/api/workspace/groups/{gid}/memories")
 
     @app.get("/api/workspace/groups/{gid}/memories", dependencies=[Depends(authenticated)])
     def group_memories(gid: str, query: str = "", category: str = "", offset: int = 0,

@@ -34,10 +34,13 @@ _NEG = re.compile(
 _RHETORICAL = re.compile(
     r"怎么(?:会|可能)|哪(?:会|能|有|可能)|谁(?:说|会|敢)|难道|才不|才没|不是不|并非不|不可能不|不见得"
 )
+_NOT_CANCELLED = re.compile(r"(?:不(?:会|用|是)?|并未|尚未|未|没(?:有)?)取消")
 _CANCEL = re.compile(r"取消|作废|不办了|不去了|停办|终止|解散|停课|不开了|撤销")
 _RESCHEDULE = re.compile(r"推迟|延期|延后|改期|暂缓")
 _JOKE = re.compile(r"我是(?:马云|秦始皇).{0,12}(?:转|打钱|v我)|骗你的|说笑的|开个玩笑|滑稽|\[狗头\]", re.I)
-_SELF = re.compile(r"(?:^|[。！,!，\s])我(?:自己|本人)?(?:喜欢|爱|不|是|在|参加|报名|准备|决定|讨厌|打算)")
+_SELF = re.compile(
+    r"(?:^|[。！,!，\s])(?:我(?:自己|本人)?|本人|俺)(?:喜欢|爱|不|是|在|参加|报名|准备|决定|讨厌|打算|想|支持|愿意|考虑|拒绝|同意|计划|偏好)"
+)
 _FLAG = re.compile(r"(?:(?:确定|已经|已定|照常|肯定|一定)(?!不)|确认举行|照旧)")
 _WEEK = re.compile(r"(?:星期|周|礼拜)([一二三四五六日天])")
 _LOCATION = re.compile(
@@ -51,7 +54,14 @@ _CLOCK = re.compile(r"(?<!\d)([01]?\d|2[0-3])[:：]([0-5]\d)(?!\d)")
 _CN_CLOCK = re.compile(
     r"(?P<period>早上|上午|下午|晚上|傍晚|中午|凌晨)?(?P<hour>[零一二两三四五六七八九十]{1,3}|\d{1,2})[时点](?P<minutes>半|\d{1,2}分?)?"
 )
-_DATE = re.compile(r"(?:(\d{4})[年./-])?(\d{1,2})[月./-](\d{1,2})[号日]?")
+CALENDAR_DATE = re.compile(
+    r"(?<![\da-zA-Z.])(?<!版本)(?:(\d{4})[年./-])?(\d{1,2})[月./-](\d{1,2})[号日]?"
+    r"(?![\d.]|\s*(?:元|块|万|千克|公斤|毫升|厘米|米|公里|分|秒|小时|倍|%|GB|TB|MB))",
+    re.I,
+)
+_RELATIVE = re.compile(r"大后天|前天|昨天|今天|今晚|明天|明早|明晚|后天")
+_WEEK_SPAN = re.compile(r"(上上|上|这|本|下下|下)(?:周|星期|礼拜)[一二三四五六日天]")
+_REPLACEMENT = re.compile(r"(?:改成|改至|改为|改到|换成|换到|换为|更正为|调整为|延期到|推迟到)")
 _SPLIT = re.compile(r"[，,。!！;；\n]|但是|不过|而是|其实|只是|改为|改成|改到|换到|换成")
 _DIGITS = dict(zip("零一二三四五六七八九两", [*range(10), 2], strict=True))
 
@@ -79,9 +89,15 @@ def clock_values(text: str) -> list[str]:
 def values(text: str) -> dict[str, set]:
     """Compare like-for-like values only. Time changes and event identity are separate decisions."""
     text = unicodedata.normalize("NFKC", text)
+    dates = CALENDAR_DATE.findall(text)
     result = {
+        "relative": {
+            "今天" if v == "今晚" else "明天" if v in ("明早", "明晚") else v for v in _RELATIVE.findall(text)
+        },
+        "period": {"本" if v == "这" else v for v in _WEEK_SPAN.findall(text)},
+        "year": {year for year, _, _ in dates if year},
         "weekday": {x.replace("天", "日") for x in _WEEK.findall(text)},
-        "date": {(int(m), int(d)) for _, m, d in _DATE.findall(text) if 0 < int(m) < 13 and 0 < int(d) < 32},
+        "date": {(int(m), int(d)) for _, m, d in dates if 0 < int(m) < 13 and 0 < int(d) < 32},
         "time": set(clock_values(text)),
         "location": set(_LOCATION.findall(text)),
     }
@@ -93,6 +109,11 @@ def values(text: str) -> dict[str, set]:
 
 def mismatched(said: str, summary: str) -> bool:
     known = values(said)
+    # An explicit replacement supersedes only the fields it changed.
+    if _REPLACEMENT.search(said):
+        revised = values(_REPLACEMENT.split(said)[-1])
+        known.update({key: numbers for key, numbers in revised.items() if numbers})
+        summary = _REPLACEMENT.split(summary)[-1]
     return any(known.get(key) and not selected <= known[key] for key, selected in values(summary).items())
 
 
@@ -110,6 +131,12 @@ def _focus(text: str, summary: str) -> str:
 
 def polarity_error(text: str, summary: str) -> bool:
     focus = _focus(text, summary)
+    if _NOT_CANCELLED.search(text) and "取消" in summary and not _NOT_CANCELLED.search(summary):
+        return True
+    if _NEG.search(summary) and not _NEG.search(text) and not _CANCEL.search(text):
+        # Opposite direction: an affirmative quote must not acquire a negation.
+        if re.search(r"不(?:喜欢|想|打算|同意|支持|爱|考虑|愿意|参加|打|去|用|在)", summary):
+            return True
     if _CANCEL.search(text) and not _CANCEL.search(summary):
         if not re.search(r"(?:未|没|不|没有)取消", text) and (
             _CANCEL.search(focus) or _FLAG.search(summary) or re.search(r"(?:^|[，,。])取消了", text)
@@ -159,6 +186,16 @@ def check_item(item, messages, human_seqs):
     documents = [messages[n - 1] for n in dict.fromkeys(refs)]
     speaker = documents[0].get("speaker", "")
     subjects = item.get("subjects")
+    if len(documents) == 1 and item.get("category") == "fact" and _SELF.search(documents[0]["text"]):
+        # A model may omit subjects entirely. Match only explicit labels actually
+        # present in this batch, never infer a name from a third party's account.
+        summary = item["summary"].lstrip(" @")
+        for row in messages:
+            other = row.get("speaker", "")
+            if other and other != speaker and summary.startswith(other) and other not in documents[0]["text"]:
+                tail = summary[len(other) :].lstrip("：: ")
+                if _SELF.match("我" + tail):
+                    raise ValueError("actor_mismatch")
     issue = assess(
         [row["text"] for row in documents],
         item["summary"],

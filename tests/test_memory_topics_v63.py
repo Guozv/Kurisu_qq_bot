@@ -167,4 +167,5 @@ async def test_fixed_topic_pairs_without_model_calls():
                     source.transcript[n]["thread"] == source.transcript[expected[n]]["thread"]
                     and source.transcript[n]["thread"] != source.transcript[1 - expected[n]]["thread"]
                 )
+    print(f"topic assignments={sum(probes)}/{len(probes)}")
     assert sum(probes) / len(probes) >= 0.90, probes

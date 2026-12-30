@@ -62,7 +62,10 @@ def test_self_can_withdraw_only_own_item_without_attributing_to_a_third_party(en
     key = delivered(env)[0][0]
     before = env.store.get_epoch(101)
     assert feedback(app, message)
-    assert env.store.upsert_memories(101, [{"topic":"游戏","summary":"过时的抽取"}], expected_epoch=before) == 0
+    assert (
+        env.store.upsert_memories(101, [{"topic": "游戏", "summary": "过时的抽取"}], expected_epoch=before)
+        == 0
+    )
     assert not env.store.search(101, "游戏")
     assert "小明" not in str(env.store.history(101, key))
     assert len(env.store.history(101, key)) == 2
@@ -194,3 +197,66 @@ def test_owner_review_requires_current_version(env):
     with pytest.raises(ProfileError), env.db.transaction() as c:
         memory_feedback.review(c, env.store, 101, 1, True)
     assert env.store.has_memories(101)
+
+
+def test_first_person_feedback_cannot_offer_someone_elses_preference_for_review(env):
+    chat = router(env)
+    delivered(env)
+    result = feedback(chat, "我现在已经不玩这个游戏了。", uid=203)
+    assert not result or "审核" not in result
+    with closing(env.db.connect()) as conn:
+        assert conn.execute("SELECT count(*) FROM group_memory_reviews").fetchone()[0] == 0
+    assert env.store.search(101, "游戏")
+
+
+def test_daily_snapshot_excludes_ephemeral_links_and_pending_corrections(env, tmp_path):
+    import sqlite3
+    from packages.core.maintenance import backup
+
+    app = router(env)
+    delivered(env)
+    assert "审核" in feedback(app, uid=203)
+    with env.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO group_context_buffer VALUES(800,101,'10',201,'A','user','原文',?,0)", (env.now[0],)
+        )
+        conn.execute("INSERT INTO group_topic_edges VALUES(800,101,'10','original-reference')")
+        assert conn.execute("SELECT count(*) FROM group_memory_traces").fetchone()[0] == 1
+    copy = backup(env.db, tmp_path / "isolated", "sample")
+    with closing(sqlite3.connect(copy)) as conn:
+        for table in (
+            "group_topic_edges",
+            "group_memory_traces",
+            "group_memory_reviews",
+            "group_context_buffer",
+        ):
+            assert conn.execute("SELECT count(*) FROM " + table).fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM group_long_term_memories").fetchone()[0] == 1
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+    with closing(env.db.connect()) as conn:
+        assert conn.execute("SELECT count(*) FROM group_memory_traces").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM group_memory_reviews").fetchone()[0] == 1
+
+
+async def test_background_maintenance_expires_chat_edges_and_audit_without_model(env):
+    import time
+    from packages.core import maintenance
+
+    env.now[0] = time.time() - 31 * 86400
+    app = router(env)
+    delivered(env)
+    assert "审核" in feedback(app, uid=203)
+    with env.db.transaction() as conn:
+        conn.executemany(
+            "INSERT INTO group_context_buffer VALUES(800,101,?,201,'A','user','原文',?,0)",
+            [("old", time.time() - 86460), ("fresh", time.time() - 60)],
+        )
+        conn.executemany("INSERT INTO group_topic_edges VALUES(800,101,?,'opaque')", [("old",), ("fresh",)])
+    tick, *_ = maintenance.task(env.s, env.db)
+    assert await tick() == "ok"
+    with closing(env.db.connect()) as c:
+        assert [r[0] for r in c.execute("SELECT message_id FROM group_context_buffer")] == ["fresh"]
+        assert [r[0] for r in c.execute("SELECT message_id FROM group_topic_edges")] == ["fresh"]
+        assert c.execute("SELECT count(*) FROM group_memory_traces").fetchone()[0] == 0
+        assert c.execute("SELECT count(*) FROM group_memory_reviews").fetchone()[0] == 0
+    env.llm.complete.assert_not_awaited()

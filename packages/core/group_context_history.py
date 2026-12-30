@@ -478,7 +478,7 @@ class GroupContextArchive:
                 "SELECT summary, segments_json, cutoff_at FROM group_context_archives WHERE bot=? AND gid=?",
                 (self.bot, gid),
             ).fetchone()
-            corrections = memory_events.rules(conn,self.bot,gid)
+            corrections = memory_events.rules(conn, self.bot, gid, now=self.clock())
             group_reset = _state_value(conn, "group_context_reset", scope_key, {}) or {}
         if not row:
             return ""
@@ -514,7 +514,7 @@ class GroupContextArchive:
                 "SELECT COUNT(*) FROM group_context_buffer WHERE bot=? AND gid=?",
                 (self.bot, gid),
             ).fetchone()[0]
-            corrections = memory_events.rules(conn,self.bot,gid)
+            corrections = memory_events.rules(conn, self.bot, gid, now=self.clock())
             group_reset = _state_value(conn, "group_context_reset", self._scope_key(gid), {}) or {}
         if not row:
             return {"summary": "", "segments": [], "cutoff_at": 0, "updated_at": 0, "buffered_count": int(buffered), "error": ""}
@@ -720,7 +720,7 @@ class GroupContextArchive:
                 old_segments = []
             reset_at = float(group_reset["at"]) if group_reset.get("at") else 0.0
             valid_old = [] if quiet else self._filter_segments(old_segments, now=now, reset_at=reset_at, gid=gid)
-            valid_old = memory_events.filter_segments(valid_old,memory_events.rules(conn,self.bot,gid))
+            valid_old = memory_events.filter_segments(valid_old,memory_events.rules(conn, self.bot, gid, now=self.clock()))
             signature = compaction_queue.signature(usable, archive_version, ltm_epoch, extract_ltm)
             saved = conn.execute(
                 "SELECT segment FROM group_compaction_stages WHERE bot=? AND gid=? AND chunk=? AND signature=?",
@@ -967,7 +967,7 @@ class GroupContextArchive:
             cur_reset = _state_value(conn, "group_context_reset", scope_key, {}) or {}
             cur_reset_at = float(cur_reset["at"]) if cur_reset.get("at") else 0.0
             segments = self._filter_segments(cur_segments, now=commit_now, reset_at=cur_reset_at, gid=gid)
-            segments = memory_events.filter_segments(segments,memory_events.rules(conn,self.bot,gid))
+            segments = memory_events.filter_segments(segments,memory_events.rules(conn, self.bot, gid, now=self.clock()))
             new_seg_valid = bool(segment_summary) and start_at >= commit_cutoff and end_at >= commit_cutoff
             expected_old_window = (
                 (segments[-(MAX_SEGMENTS - 1):] if MAX_SEGMENTS > 1 else [])

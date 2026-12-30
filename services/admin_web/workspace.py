@@ -163,6 +163,17 @@ def install(app, settings, db, authenticated):
     from packages.core.personal_delivery import put, route, state
     owner_scope = settings.bot_qq, settings.owner_qq
 
+    @app.get("/api/workspace/queries", dependencies=[Depends(authenticated)])
+    def queries():
+        from apps.qqbot.registry import load_plugins
+
+        with closing(db.connect()) as conn:
+            return {"items": [
+                {**spec.manifest(), "private": plugin.private_only or plugin.owner_only,
+                 "enabled": spec.enabled(conn, settings, plugin)}
+                for plugin in load_plugins() for spec in plugin.previews
+            ]}
+
     @app.get("/api/workspace/global", dependencies=[Depends(authenticated)])
     async def global_view():
         data = store.global_view()

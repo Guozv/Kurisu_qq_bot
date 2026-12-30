@@ -2,6 +2,7 @@ import json
 import re
 
 from apps.qqbot.registry import PluginSpec
+from packages.core.plugin_queries import PreviewField, PreviewSpec
 from packages.core.group_context import normalize_group_reply
 from packages.core.link_intent import LinkIntentError, extract_link_request
 from packages.core.link_reader import LinkReadUnavailable
@@ -23,41 +24,52 @@ READ_POLICY = (
 )
 
 
-async def reply(ctx, command):
-    if not ctx.db.get_state("features", "linkreader", ctx.settings.linkreader_enabled):
+async def _read(app, command, allowed, *, group_user=None):
+    if not app.db.get_state("features", "linkreader", app.settings.linkreader_enabled):
         return "网页阅读功能已关闭。"
-    if not ctx.router._permitted(ctx.request):
+    if not allowed():
         return None
 
     try:
-        page = await ctx.router.link_reader.read(command.url)
+        page = await app.link_reader.read(command.url)
     except LinkReadUnavailable as exc:
         return str(exc)
-    if not ctx.router._permitted(ctx.request):
+    if not allowed():
         return None
-    if not ctx.db.get_state("features", "linkreader", ctx.settings.linkreader_enabled):
+    if not app.db.get_state("features", "linkreader", app.settings.linkreader_enabled):
         return "网页阅读功能已关闭。"
 
-    group = ctx.kind == "group"
-    persona = group_system_prompt(ctx.settings) if group else private_system_prompt(ctx.settings)
+    group = group_user is not None
+    persona = group_system_prompt(app.settings) if group else private_system_prompt(app.settings)
     material = {"question": command.question, "page_title": page.title, "page_text": page.text,
                 "page_truncated": page.truncated}
     source = f"\n\n原文：{page.url}"
     try:
-        answer = await ctx.router.llm.complete([
+        answer = await app.llm.complete([
             {"role": "system", "content": persona},
             {"role": "system", "content": READ_POLICY},
             {"role": "user", "content": json.dumps(material, ensure_ascii=False)},
-        ], max_tokens=min(ctx.settings.llm_max_tokens, 1200))
+        ], max_tokens=min(app.settings.llm_max_tokens, 1200))
     except LLMUnavailable:
         title = f"《{page.title}》" if page.title else "网页"
         return f"已读取{title}，模型暂时无法整理。以下是正文开头。\n\n{page.text[:450]}" + source
 
     if group:
-        answer = normalize_group_reply(answer, ctx.request.bot_id, ctx.user_id)
+        answer = normalize_group_reply(answer, app.settings.bot_qq, group_user)
     if page.truncated:
         answer += "\n\n正文较长，本次仅参考了前段。"
     return answer.strip() + source
+
+
+async def reply(ctx, command):
+    return await _read(ctx.router, command, lambda: ctx.router._permitted(ctx.request),
+                       group_user=ctx.user_id if ctx.kind == "group" else None)
+
+
+async def preview(app, params):
+    command = extract_link_request(params["query"], explicit=True)
+    owner = app.settings.bot_qq, app.settings.owner_qq
+    return await _read(app, command, lambda: owner == (app.settings.bot_qq, app.settings.owner_qq))
 
 
 async def _handle_auto(ctx, parts):
@@ -200,4 +212,6 @@ PLUGIN = PluginSpec(
     "linkreader", "阅读网页并概括正文或回答问题",
     {"读链接": "阅读公开网页", "read": "读链接的英文别名"}, handle, group_direct=("read", "读链接"),
     config_keys=("LINKREADER_ENABLED",), guide=USAGE,
+    previews=(PreviewSpec("read_link", "阅读网页链接", preview,
+                          (PreviewField("query", "网页链接", required=True),)),),
 )

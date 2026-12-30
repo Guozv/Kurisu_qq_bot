@@ -2,6 +2,8 @@ import importlib
 import pkgutil
 from dataclasses import dataclass
 
+from packages.core.plugin_queries import PreviewSpec
+
 
 @dataclass(frozen=True)
 class BackgroundTaskSpec:
@@ -24,7 +26,7 @@ class PluginSpec:
     background_tasks: tuple[BackgroundTaskSpec, ...] = ()
     guide: str = ""
     manage_when_disabled: bool = False
-    previews: tuple[tuple[str, object], ...] = ()
+    previews: tuple[PreviewSpec, ...] = ()
     agent_tools: tuple = ()
     group_direct: tuple[str, ...] = ()
 
@@ -46,10 +48,10 @@ def load_plugins():
                 if command in seen:
                     raise ValueError("Duplicate plugin command")
                 seen.add(command)
-            for kind, callback in spec.previews:
-                if kind in previews or not callable(callback):
-                    raise ValueError("Invalid plugin preview")
-                previews.add(kind)
+            for preview in spec.previews:
+                if not isinstance(preview, PreviewSpec) or preview.kind in previews:
+                    raise ValueError("Invalid or duplicate plugin preview")
+                previews.add(preview.kind)
             for tool in spec.agent_tools:
                 if tool.name in tools or tool.write or not tool.public:
                     raise ValueError("Plugin tools must be distinct, public read-only queries")

@@ -19,6 +19,7 @@ from packages.core.chat_backend import ChatBackendStore
 from packages.core.group_profiles import GroupProfileStore
 from packages.core.hybrid_state import HybridStore, validate_changes
 from packages.core.profile_memory import ProfileError, number, packed, state
+from packages.core.plugin_queries import PREVIEW_FIELDS
 from packages.core.sticker_notes import StickerNotes
 from packages.core.url_auto_summary import (
     UrlAutoSummaryStore,
@@ -73,11 +74,7 @@ OPERATIONS = {
     "ui.private.reset": (set(), set(), True),
     "ui.blacklist.remove": ({"group", "user"}, set(), False),
     "ui.blacklist.add": ({"group", "user"}, set(), True),
-    "ui.query": (
-        {"kind"},
-        {"group", "query", "budget", "language", "players", "genre", "year", "limit"},
-        False,
-    ),
+    "ui.query": ({"kind"}, PREVIEW_FIELDS, False),
     "ui.artifact.send": ({"artifact", "group"}, set(), True),
     "ui.sticker.upload": ({"asset", "name", "group", "shared"}, {"mood"}, False),
     "ui.sticker.delete": ({"sticker", "group"}, set(), True),
@@ -671,6 +668,9 @@ def task_scope(app, store, gid):
 
 async def execute(app, action, params, operation_id):
     """Trusted owner jobs call services directly and return resource state, not command prose."""
+    if action == "ui.query":
+        return await query(app, params, operation_id)
+
     from apps.qqbot.router import Request
     from packages.core.chat import ConversationScope
 
@@ -1025,9 +1025,9 @@ async def execute(app, action, params, operation_id):
             },
         }
     elif action == "ui.daily.resend":
-        from apps.qqbot.plugins.aidaily import _digest
+        from packages.core.ai_daily_delivery import DailyDigest
 
-        if not _digest(app).request_detail("admin:" + operation_id):
+        if not DailyDigest(app.settings, app.db, app.llm).request_detail("admin:" + operation_id):
             raise ProfileError("日报尚未生成或功能已关闭。", 409)
         return {"message": "详细日报已排队发送给主人。", "data": {}}
     elif action == "ui.tibo.check":
@@ -1097,8 +1097,6 @@ async def execute(app, action, params, operation_id):
                 (app.settings.bot_qq, artifact, packed(payload).encode(), time.time()),
             )
         return await send_artifact(app, {"artifact": artifact, "group": str(gid)}, operation_id)
-    elif action == "ui.query":
-        return await query(app, params, operation_id)
     elif action == "ui.artifact.send":
         return await send_artifact(app, params, operation_id)
     else:
@@ -1106,37 +1104,40 @@ async def execute(app, action, params, operation_id):
     return {"message": message, "data": {"group_id": str(gid), "workspace": store.group(gid), **data}}
 
 
+def _preview_access(conn, settings, plugin, spec, values, gid):
+    owner = settings.bot_qq, settings.owner_qq
+    if not all(owner) or owner[0] == owner[1]:
+        raise ProfileError("管理账号不可用。", 403)
+    if gid and (plugin.private_only or gid not in state(conn, "access", "groups", settings.group_ids)):
+        raise ProfileError("该群未获准使用此查询。", 403)
+    if not spec.enabled(conn, settings, plugin):
+        raise ProfileError(f"{spec.label}功能已关闭。", 409)
+    return owner, spec.guard(conn, values) if spec.guard else None
+
+
 async def query(app, params, operation_id):
-    """A query returns a web preview. Sending it is a separate explicit operation."""
+    """Execute only declared read operations, outside the artifact transaction."""
     import base64
     import uuid
     from packages.core.outbound_media import MediaReply
 
-    store = workspace(app)
-    kind = params["kind"]
+    workspace(app)
     gid = number(params.get("group", 0), zero=True)
-    if gid:
-        store.require_group(gid)
-    value = params.get("query", "")
-    if not isinstance(value, str) or len(value) > 2000 or "\x00" in value:
-        raise ProfileError("查询内容无效。")
-    plugin_read = next(((plugin, callback) for plugin in app.plugins
-                        for key, callback in getattr(plugin, "previews", ()) if kind == key), None)
-    if plugin_read is not None:
-        plugin, callback = plugin_read
-        if not store.flags().get(plugin.name, False):
-            raise ProfileError(f"{plugin.description}功能已关闭。", 409)
-        try:
-            answer = await callback(app, params)
-        except ValueError as exc:
-            raise ProfileError(str(exc)) from None
-        if not store.flags().get(plugin.name, False):
-            raise ProfileError("该功能已关闭。", 409)
-        if gid:
-            store.require_group(gid)
-    else:
-        answer = await _legacy_preview(app, params, operation_id, store, kind, value, gid)
-    if answer is None:
+    match = next(((plugin, spec) for plugin in app.plugins for spec in plugin.previews
+                  if spec.kind == params["kind"]), None)
+    if match is None:
+        raise ProfileError("查询类型无效。")
+    plugin, spec = match
+    values = spec.parse(params)
+    with closing(app.db.connect()) as conn:
+        initial = _preview_access(conn, app.settings, plugin, spec, values, gid)
+    try:
+        answer = await spec.callback(app, values)
+    except ProfileError:
+        raise
+    except ValueError as exc:
+        raise ProfileError(str(exc)) from None
+    if not isinstance(answer, (str, MediaReply)):
         raise ProfileError("没有可展示的结果。", 409)
     content = {
         "text": answer.text if isinstance(answer, MediaReply) else str(answer),
@@ -1144,8 +1145,13 @@ async def query(app, params, operation_id):
         if isinstance(answer, MediaReply) and answer.image
         else "",
     }
-    identifier = uuid.uuid4().hex
     with app.db.transaction() as conn:
+        if _preview_access(conn, app.settings, plugin, spec, values, gid) != initial:
+            raise ProfileError("查询权限或订阅已变化，请重新查询。", 409)
+        if plugin.private_only or plugin.owner_only:
+            # An owner-only result must never become a transferable QQ artifact.
+            return {"message": "查询完成，仅供主人查看。", "data": {"text": content["text"], "has_image": False}}
+        identifier = uuid.uuid4().hex
         conn.execute(
             "DELETE FROM admin_artifacts WHERE bot=? AND created_at<?",
             (app.settings.bot_qq, time.time() - 3600),
@@ -1221,73 +1227,3 @@ async def send_artifact(app, params, operation_id):
         "outcome": outcome,
         "data": {"group_id": str(gid)},
     }
-
-
-async def _legacy_preview(app, params, operation_id, store, kind, value, gid):
-    from apps.qqbot.router import Context, Request
-    req = Request(
-        app.settings.bot_qq,
-        app.settings.owner_qq,
-        "private",
-        app.settings.owner_qq,
-        value,
-        message_id="admin-query:" + operation_id,
-    )
-    ctx = Context(app, req)
-    if kind.startswith("hltv_") and kind != "hltv_top20":
-        from apps.qqbot.plugins.hltv import handle
-
-        modes = {
-            "hltv_news": "新闻",
-            "hltv_ranking": "排名",
-            "hltv_player": "选手",
-            "hltv_schedule": "赛程",
-            "hltv_results": "赛果",
-            "hltv_stats": "数据",
-            "hltv_veto": "BP",
-        }
-        if kind not in modes:
-            raise ProfileError("查询类型无效。")
-        if not store.flags()["hltv"]:
-            raise ProfileError("HLTV 查询已关闭。", 409)
-        mode = modes[kind]
-        if kind in {"hltv_schedule", "hltv_results", "hltv_stats", "hltv_veto"}:
-            if not gid:
-                raise ProfileError("请先选择目标群。")
-            if not store.subscriptions(gid)["cs"]:
-                raise ProfileError("本群尚未关注赛事或战队，请在订阅页添加。", 409)
-            argument = f"{mode} {gid} {value}"
-        elif kind == "hltv_ranking":
-            limit = params.get("limit", 10)
-            if type(limit) is not int or not 1 <= limit <= 30:
-                raise ProfileError("排名条数无效。")
-            argument = f"{mode} {limit}"
-        else:
-            argument = mode + " " + value
-        answer = await handle(ctx, "hltv", argument.strip())
-    elif kind == "hltv_top20":
-        from apps.qqbot.plugins.cs import handle
-
-        year = params.get("year", "")
-        if year and (not isinstance(year, str) or not year.isdecimal() or len(year) != 4):
-            raise ProfileError("年份无效。")
-        answer = await handle(ctx, "cs", "top20 " + year)
-    elif kind == "read_link":
-        from packages.core.link_intent import extract_link_request
-        from apps.qqbot.plugins.linkreader import reply
-
-        if not store.flags()["linkreader"]:
-            raise ProfileError("链接阅读已关闭。", 409)
-        intent = extract_link_request(checked_text(value), explicit=True)
-        answer = await reply(ctx, intent)
-    elif kind == "image_search":
-        from packages.core.chat import ConversationScope
-
-        if not store.flags()["imagesearch"]:
-            raise ProfileError("搜图功能已关闭。", 409)
-        answer = await app.image_search.reply(
-            ConversationScope(app.settings.bot_qq, "private", app.settings.owner_qq), checked_text(value, 300)
-        )
-    else:
-        raise ProfileError("查询类型无效。")
-    return answer

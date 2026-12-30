@@ -4,11 +4,13 @@ import asyncio
 import re
 
 from apps.qqbot.registry import PluginSpec
+from packages.core.plugin_queries import PreviewField, PreviewSpec
 from packages.core.chat import ConversationScope
 from packages.core.cs_hltv import _source_link
 from packages.core.hltv_live import RANKING_CACHE, LiveHltv, LiveUnavailable
 from packages.core.hltv_news import HltvNews
 from packages.core.hltv_skill import query_hltv
+from packages.core.profile_memory import ProfileError
 
 HLTV = "https://www.hltv.org"
 MAX_TARGET_LENGTH = 330
@@ -66,22 +68,23 @@ def _target(argument):
     return argument
 
 
-def _live(ctx):
-    live = getattr(ctx.router, "_hltv_live", None)
+def _live(router):
+    live = getattr(router, "_hltv_live", None)
     if live is None:
-        live = ctx.router._hltv_live = LiveHltv(ctx.settings)
+        live = router._hltv_live = LiveHltv(router.settings)
     return live
 
 
-async def _ranking(ctx, target):
-    limit = 10
-    if target:
-        value = target.strip()
-        if not re.fullmatch(r"[0-9]{1,2}", value):
-            return "用法：#hltv 排名 [条数，1-30]"
-        limit = max(1, min(30, int(value)))
+async def _news(router):
+    news = getattr(router, "_hltv_news_feed", None)
+    if news is None:
+        news = router._hltv_news_feed = HltvNews(timezone=router.settings.timezone)
+    return await news.reply()
+
+
+async def _ranking(router, limit):
     try:
-        rows = await _live(ctx).ranking(limit)
+        rows = await _live(router).ranking(limit)
     except LiveUnavailable:
         return f"HLTV 世界排名暂时无法获取，请稍后再试。\n{HLTV}/ranking/teams"
     if not rows:
@@ -93,9 +96,9 @@ async def _ranking(ctx, target):
     return "\n".join(lines)
 
 
-async def _player_lookup(ctx, target):
+async def _player_lookup(router, target):
     try:
-        hits = await _live(ctx).players(target)
+        hits = await _live(router).players(target)
     except LiveUnavailable:
         return f"HLTV 选手搜索暂时不可用，请稍后再试。\n{HLTV}/stats/players"
     if not hits:
@@ -121,16 +124,15 @@ async def handle(ctx, command, argument):
     if key in {"新闻", "资讯"}:
         if target:
             return "用法 #hltv 新闻"
-        news = getattr(ctx.router, "_hltv_news_feed", None)
-        if news is None:
-            news = ctx.router._hltv_news_feed = HltvNews(timezone=ctx.settings.timezone)
-        return await news.reply()
+        return await _news(ctx.router)
 
     key = NAV_ALIASES.get(key, key)
     if key == "排名":
-        return await _ranking(ctx, target)
+        if target and not re.fullmatch(r"[0-9]{1,2}", target):
+            return "用法：#hltv 排名 [条数，1-30]"
+        return await _ranking(ctx.router, max(1, min(30, int(target or 10))))
     if key in {"选手", "player"} and target:
-        return await _player_lookup(ctx, target)
+        return await _player_lookup(ctx.router, target)
     if key in NAV_MODES and not target:
         label, path = NAV_MODES[key]
         return f"{label}\n{HLTV}{path}"
@@ -155,5 +157,49 @@ async def handle(ctx, command, argument):
     return answer if scope.target_id in ctx.allowed_groups else None
 
 
+_GROUP_MODES = {
+    "hltv_schedule": ("赛程", "群关注赛程"),
+    "hltv_results": ("赛果", "群关注赛果"),
+    "hltv_stats": ("数据", "群关注比赛数据"),
+    "hltv_veto": ("BP", "群关注比赛 BP"),
+}
+
+
+def _subscriptions(conn, params):
+    # Recheck the exact subscriptions, including replacement while a read runs.
+    rules = tuple(tuple(row) for row in conn.execute(
+        "SELECT kind,source_id,created_at FROM cs_subscriptions WHERE group_id=? ORDER BY kind,source_id",
+        (params["group"],)))
+    if not rules:
+        raise ProfileError("本群尚未关注赛事或战队，请在订阅页添加。", 409)
+    return rules
+
+
+async def preview(app, params):
+    kind = params["kind"]
+    if kind == "hltv_news":
+        return await _news(app)
+    if kind == "hltv_ranking":
+        return await _ranking(app, params["limit"])
+    if kind == "hltv_player":
+        return await _player_lookup(app, params["query"])
+    scope = ConversationScope(app.settings.bot_qq, "group", params["group"])
+    return await asyncio.to_thread(query_hltv, app.cs, scope, _GROUP_MODES[kind][0], _target(params["query"]))
+
+
+_GROUP_FIELDS = (
+    PreviewField("group", "使用哪个群的关注列表", "group", required=True),
+    PreviewField("query", "筛选条件（可选）", maximum=MAX_TARGET_LENGTH),
+)
+PREVIEWS = (
+    PreviewSpec("hltv_news", "电竞新闻", preview),
+    PreviewSpec("hltv_ranking", "战队排名", preview,
+                (PreviewField("limit", "显示数量", "integer", default=10, minimum=1, maximum=30),)),
+    PreviewSpec("hltv_player", "选手资料", preview, (PreviewField("query", "选手名称", required=True),)),
+    *(PreviewSpec(kind, label, preview, _GROUP_FIELDS, guard=_subscriptions, requires=("cs",))
+      for kind, (_, label) in _GROUP_MODES.items()),
+)
+
+
 PLUGIN = PluginSpec("hltv", "查看 HLTV 新闻与本群订阅的赛程、赛果和战绩", {"hltv": "HLTV 数据助手"},
-                    handle, group_direct=("hltv",), guide=USAGE)
+                    handle, group_direct=("hltv",), guide=USAGE, previews=PREVIEWS)

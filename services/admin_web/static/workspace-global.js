@@ -16,6 +16,7 @@ window.KurisuGlobalWorkspace = (() => {
       catch (e) { if (error) error.textContent = e.message; else U.notice(e.message, true); }
       finally { button.disabled = false; }
     };
+    return button;
   }
   async function render(data, route, token) {
     const root = U.el('workspace-content'); root.replaceChildren();
@@ -43,7 +44,7 @@ window.KurisuGlobalWorkspace = (() => {
       case 'models': models(data, root, token); break;
       case 'reminders': await reminders(root, token); break;
       case 'tasks': await tasks('0', root, token); break;
-      case 'tools': toolsPage(root); break;
+      case 'tools': await toolsPage(root, token); break;
       case 'daily': daily(data, root); break;
       case 'stickers': await stickers(null, root, token); break;
       case 'blacklist': blacklist(data, root); break;
@@ -192,24 +193,68 @@ window.KurisuGlobalWorkspace = (() => {
       await U.job('ui.reminder.save', params, {label: '保存提醒', refresh: false}); d.element.close(); await U.reload();
     }, d.error); d.body.append(form);
   }
-  const queryKinds = [['steam_price', 'Steam 游戏价格'], ['steam_deals', 'Steam 优惠推荐'], ['steam_new', 'Steam 新游'], ['hltv_news', '电竞新闻'], ['hltv_ranking', '战队排名'], ['hltv_player', '选手资料'], ['hltv_top20', '年度 Top 20'], ['hltv_schedule', '群关注赛程'], ['hltv_results', '群关注赛果'], ['hltv_stats', '群关注比赛数据'], ['hltv_veto', '群关注比赛 BP'], ['read_link', '阅读网页链接'], ['image_search', '搜索图片']];
-  function toolsPage(root) {
-    const c = U.card('查询工具', '查询结果先在网页展示。查看后可以选择是否发给主人或某个群。'), form = U.node('form', undefined, 'workspace-form');
-    const kind = U.select(form, '要查询的内容', 'kind', queryKinds), fields = U.node('div', undefined, 'workspace-form'); form.append(fields); let inputs = {};
-    function fill() {
-      fields.replaceChildren(); inputs = {};
-      if (['hltv_schedule', 'hltv_results', 'hltv_stats', 'hltv_veto'].includes(kind.value)) inputs.group = U.select(fields, '使用哪个群的关注列表', 'group', targets().filter(([id]) => id !== '0'), U.state.lastGroup);
-      if (['steam_price', 'hltv_player', 'read_link', 'image_search'].includes(kind.value)) { inputs.query = U.field(fields, kind.value === 'read_link' ? '网页链接' : kind.value === 'hltv_player' ? '选手名称' : kind.value === 'steam_price' ? '游戏名称或商店链接' : '图片关键词', 'query'); inputs.query.required = true; }
-      if (kind.value === 'steam_deals') {
-        inputs.budget = U.field(fields, '预算上限（元，0 表示不限）', 'budget', '0', 'number'); inputs.budget.min = '0';
-        inputs.language = U.select(fields, '语言', 'language', [['', '不限'], ['zh', '支持中文']]);
-        inputs.players = U.select(fields, '玩法', 'players', [['', '不限'], ['单人', '单人'], ['联机', '联机']]);
-        inputs.genre = U.select(fields, '类型', 'genre', [['', '不限'], ...['动作', '冒险', '角色扮演', '策略', '模拟', '休闲'].map(x => [x, x])]);
-      }
-      if (kind.value === 'hltv_top20') { const year = Number(new Intl.DateTimeFormat('en', {timeZone: 'Asia/Shanghai', year: 'numeric'}).format(new Date())); inputs.year = U.select(fields, '年份', 'year', Array.from({length: 12}, (_, i) => [String(year - i), String(year - i)])); }
-      if (kind.value === 'hltv_ranking') inputs.limit = U.select(fields, '显示数量', 'limit', [['10', '前 10'], ['20', '前 20'], ['30', '前 30']]);
+  function queryField(form, field) {
+    const {name, label, type, required, minimum, maximum} = field;
+    let input;
+    if (type === 'group') {
+      const groups = targets().filter(([id]) => id !== '0');
+      input = U.select(form, label, name, groups, U.state.lastGroup);
+      if (!groups.length) form.append(U.node('p', '请先在群聊设置中授权一个群。', 'scope-notice'));
+    } else if (type === 'select') {
+      input = U.select(form, label, name, field.options, field.default);
+    } else if (type === 'year') {
+      const year = Number(new Intl.DateTimeFormat('en', {timeZone: 'Asia/Shanghai', year: 'numeric'}).format(new Date()));
+      const years = Array.from({length: 12}, (_, i) => [String(year - i), String(year - i)]);
+      input = U.select(form, label, name, years);
+    } else if (type === 'integer') {
+      input = U.field(form, label, name, field.default, 'number');
+      input.step = '1';
+      if (minimum != null) input.min = minimum;
+      if (maximum != null) input.max = maximum;
+    } else {
+      input = U.field(form, label, name, field.default);
+      input.maxLength = maximum || 2000;
     }
-    kind.onchange = fill; fill(); submitForm(form, '在网页查询', async () => { const params = {kind: kind.value}; for (const [key, input] of Object.entries(inputs)) params[key] = ['budget', 'limit'].includes(key) ? Number(input.value) : input.value.trim(); await queryResult(params, c); }); c.append(form); root.append(c);
+    input.required = required;
+    return input;
+  }
+  async function toolsPage(root, token) {
+    const {items} = await U.api('queries');
+    if (!U.live(token)) return;
+    const c = U.card('查询工具', '结果先在网页展示。可分享的结果需要另行选择目标并确认发送。');
+    root.append(c);
+    if (!items.length) { c.append(U.node('p', '当前没有可用的查询工具。')); return; }
+    const form = U.node('form', undefined, 'workspace-form');
+    const choices = items.map(item => [item.kind, item.enabled ? item.label : item.label + '（已关闭）']);
+    const kind = U.select(form, '要查询的内容', 'kind', choices, items.find(item => item.enabled)?.kind);
+    const fields = U.node('div', undefined, 'workspace-form');
+    form.append(fields);
+    let inputs = [];
+    function fill() {
+      fields.replaceChildren();
+      c.querySelector('.workspace-preview')?.remove();
+      const spec = items.find(item => item.kind === kind.value);
+      inputs = spec.fields.map(field => [field, queryField(fields, field)]);
+      submit.disabled = !spec.enabled || inputs.some(([field, input]) => field.type === 'group' && !input.value);
+      if (!spec.enabled) fields.append(U.link('前往全局功能开启', '#global/settings'));
+      if (spec.private) fields.append(U.node('p', '仅供主人查看，无法转发到 QQ。', 'scope-notice'));
+    }
+    kind.onchange = fill;
+    fields.oninput = () => c.querySelector('.workspace-preview')?.remove();
+    const submit = submitForm(form, '在网页查询', async () => {
+      c.querySelector('.workspace-preview')?.remove();
+      const params = {kind: kind.value};
+      for (const [field, input] of inputs) {
+        if (!input.value && !field.required) continue;
+        params[field.name] = field.type === 'integer' ? Number(input.value) : input.value.trim();
+      }
+      const controls = [kind, ...inputs.map(([, input]) => input)];
+      for (const control of controls) control.disabled = true;
+      try { await queryResult(params, c); }
+      finally { for (const control of controls) control.disabled = false; }
+    });
+    fill();
+    c.append(form);
   }
   async function queryResult(params, parent) {
     const result = await U.job('ui.query', params, {label: '查询', refresh: false});

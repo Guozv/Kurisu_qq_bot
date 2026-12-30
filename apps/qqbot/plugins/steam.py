@@ -1,4 +1,5 @@
 from apps.qqbot.registry import PluginSpec
+from packages.core.plugin_queries import PreviewField, PreviewSpec
 import hashlib
 import json
 import uuid
@@ -9,7 +10,7 @@ from packages.core.outbound_media import MediaReply
 from services.steam_notifier.operations import preview_query, read
 from services.steam_notifier.lookup import cold_lookup
 from services.steam_notifier.catalog import SteamDataError
-from services.steam_notifier.queries import USAGE, parse_query
+from services.steam_notifier.queries import GENRES, USAGE, parse_query
 
 
 async def handle(ctx, command, argument):
@@ -90,8 +91,24 @@ DEALS = Tool(
 )
 
 
+_FILTERS = (
+    PreviewField("budget", "预算上限（元，0 表示不限）", "integer", default=0, minimum=0, maximum=100000),
+    PreviewField("language", "语言", "select", options=(("", "不限"), ("zh", "支持中文"))),
+    PreviewField("players", "玩法", "select", options=(("", "不限"), ("单人", "单人"), ("联机", "联机"))),
+    PreviewField("genre", "类型", "select",
+                 options=(("", "不限"), *((g, g) for g in GENRES if not g.isascii())),
+                 aliases=tuple(g for g in GENRES if g.isascii())),
+)
+PREVIEWS = (
+    PreviewSpec("steam_price", "Steam 游戏价格", preview,
+                (PreviewField("query", "游戏名称或商店链接", required=True, maximum=500),)),
+    PreviewSpec("steam_deals", "Steam 优惠推荐", preview, _FILTERS),
+    PreviewSpec("steam_new", "Steam 新游", preview, _FILTERS),
+)
+
+
 PLUGIN = PluginSpec("steam", "Steam史低与推荐", {"steam": "史低 游戏名/AppID/链接，优惠，新游；支持预算/类型/单人/联机/中文/页码"}, handle, group_direct=("steam",),
-                    previews=tuple((key, preview) for key in ("steam_price", "steam_deals", "steam_new")),
+                    previews=PREVIEWS,
                     agent_tools=(DEALS,),
                     config_keys=("ITAD_API_KEY", "STEAM_MIN_DISCOUNT", "STEAM_AUTO_PUSH", "STEAM_DIGEST_HOUR",
                                  "STEAM_NEW_DAYS", "STEAM_RECOMMEND_MIN_POSITIVE", "STEAM_RECOMMEND_MIN_REVIEWS"))

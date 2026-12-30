@@ -1,5 +1,6 @@
 """AI reports for the configured owner's private conversation only."""
 from apps.qqbot.registry import BackgroundTaskSpec, PluginSpec
+from packages.core.plugin_queries import PreviewSpec
 from packages.core.ai_daily_delivery import DailyDigest, FEATURE
 from packages.core.ai_daily_research import ResearchCollector
 
@@ -36,13 +37,29 @@ def _digest(app):
                        fallback_llm=app.llm, llm_getter=lambda: _daily_llm(app))
 
 
+def _read(digest, kind):
+    if kind == "aidaily_status":
+        return digest.status()
+    issue = digest.latest()
+    if kind == "aidaily_detail":
+        forward = issue.get("forward", {})
+        if nodes := forward.get("nodes"):
+            return "\n\n".join([forward.get("title", "AI 日报"), *nodes])
+        return "还没有可用的 AI 日报。"
+    return issue.get("brief", "还没有可用的 AI 日报。")
+
+
+async def preview(app, params):
+    return _read(_digest(app), params["kind"])
+
+
 async def handle(ctx, command, argument):
     if ctx.kind != "private" or ctx.user_id != ctx.settings.owner_qq or ctx.request.target_id != ctx.user_id:
         return None
     digest = _digest(ctx.router)
     action = argument.strip()
     if action == "状态":
-        return digest.status()
+        return _read(digest, "aidaily_status")
     if not ctx.db.get_state("features", FEATURE, ctx.settings.aidaily_enabled):
         return "AI 日报已关闭。发送 #feature aidaily on 可开启。"
     if action == "详细":
@@ -50,7 +67,7 @@ async def handle(ctx, command, argument):
             return None  # The forward is the reply.
         return "还没有可用的 AI 日报。"
     if not action:
-        return digest.latest().get("brief", "还没有可用的 AI 日报。")
+        return _read(digest, "aidaily_brief")
     return GUIDE
 
 
@@ -84,5 +101,8 @@ async def _collect(app):
 
 PLUGIN = PluginSpec(FEATURE, "AI 日报", {"AI日报": "查看速览、详细版和状态"}, handle,
                     owner_only=True, private_only=True, manage_when_disabled=True, guide=GUIDE,
+                    previews=(PreviewSpec("aidaily_brief", "AI 日报速览", preview),
+                              PreviewSpec("aidaily_detail", "AI 日报详细版", preview),
+                              PreviewSpec("aidaily_status", "AI 日报状态", preview)),
                     config_keys=("AIDAILY_ENABLED","AIDAILY_RESEARCH_ENABLED"),
                     background_tasks=(BackgroundTaskSpec("digest", 120, collect),))

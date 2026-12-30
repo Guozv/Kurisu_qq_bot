@@ -4,6 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from apps.qqbot.registry import BackgroundTaskSpec, PluginSpec
+from packages.core.plugin_queries import PreviewField, PreviewSpec
 from packages.core.cs_hltv import HltvError, parse_hltv_subscription_url
 
 
@@ -395,6 +396,16 @@ async def _schedule(ctx, parts):
     return _format_schedule(matches, ctx.settings.timezone)
 
 
+def _top20_year(year):
+    if year and (not re.fullmatch(r"20[0-9]{2}", year) or not 2013 <= int(year) <= 2099):
+        raise ValueError("年份无效。")
+    return int(year) if year else None
+
+
+async def preview(app, params):
+    return await app.cs.top20.board(_top20_year(params.get("year", "")))
+
+
 async def handle(ctx, command, argument):
     service = ctx.router.cs
     parts = argument.split()
@@ -403,11 +414,10 @@ async def handle(ctx, command, argument):
     if parts and parts[0].casefold() == "top20":
         if len(parts) > 2:
             return "用法：#cs top20 [年份，如 2025]"
-        year = None
-        if len(parts) == 2:
-            if not re.fullmatch(r"20[0-9]{2}", parts[1]) or not 2013 <= int(parts[1]) <= 2099:
-                return "用法：#cs top20 [年份，如 2025]"
-            year = int(parts[1])
+        try:
+            year = _top20_year(parts[1] if len(parts) == 2 else "")
+        except ValueError:
+            return "用法：#cs top20 [年份，如 2025]"
         return await service.top20.board(year)
     if parts and parts[0] in SCHEDULE_WORDS:
         if len(parts) > 2:
@@ -524,6 +534,7 @@ async def collect_top20(router):
 PLUGIN = PluginSpec(
     "cs", "CS2 赛果订阅、Top 20 追踪与今日赛程", {"cs": "查看今日赛程、Top 20 榜单，或管理 HLTV 订阅"}, handle, group_direct=("cs",),
     owner_only=False, private_only=False, config_keys=("CS_ENABLED",),
+    previews=(PreviewSpec("hltv_top20", "年度 Top 20", preview, (PreviewField("year", "年份", "year"),)),),
     background_tasks=(BackgroundTaskSpec("hltv", 5, collect, run_when_disabled=True),
                       BackgroundTaskSpec("posters", 10, collect_posters),
                       BackgroundTaskSpec("stages", 60, refresh_stages),

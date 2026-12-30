@@ -34,7 +34,7 @@ def instructions(stage, extract, retry):
     return prompt
 
 
-def parse(raw, stage, extract, ids, max_segment, max_rolling):
+def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=()):
     data = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
     json.dumps(data, ensure_ascii=False).encode("utf-8")
     if not isinstance(data, dict):
@@ -70,6 +70,12 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling):
     for item in entries:
         if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ("topic", "summary")):
             raise ValueError("invalid_ltm_entry")
+        if "kind" in data:
+            seqs = item.get("evidence_seqs")
+            if not isinstance(seqs, list) or not seqs or not all(
+                type(seq) is int and seq in human_seqs for seq in seqs
+            ):
+                raise ValueError("invalid_ltm_entry")
         for k in ("topic", "summary"):
             if item[k] and suspect_summary(item[k]):
                 raise ValueError("suspect_ltm_entry")

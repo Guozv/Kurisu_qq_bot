@@ -102,3 +102,15 @@ async def test_quiet_exhaustion_keeps_window_without_double_counting_expiry(env)
     await env.archive.tick()
     assert metrics(env)["lifecycle"]["expired_unprocessed"] == 0
     assert metrics(env)["lifecycle"]["exhausted"] == 1
+
+
+@pytest.mark.parametrize("seqs", [None, [], [True], [2], [1, 2]])
+async def test_new_contract_requires_human_evidence_before_acknowledging_batch(env, seqs):
+    add(env, 100, 41, "你好")
+    claim = dict(category="event", topic="无依据", summary="周五聚会", evidence_seqs=seqs)
+    env.llm.complete.return_value = json.dumps(dict(
+        kind="segment", segment_summary="周五聚会", long_term_memories=[claim]))
+    await env.archive.tick()
+    assert not env.store.has_memories(101)
+    assert env.archive.status(101)["buffered_count"] == 41
+    assert env.archive.status(101)["error"] == "invalid_ltm_entry"

@@ -131,7 +131,8 @@ class GroupContextArchive:
 
         def parse(raw):
             return compaction_protocol.parse(
-                raw, stage, extract, known_ids, MAX_SEGMENT_LEN, self.short_max_chars
+                raw, stage, extract, known_ids, MAX_SEGMENT_LEN, self.short_max_chars,
+                {r["seq"] for r in payload["messages"] if r["text"] and speaker_aliases[r["seq"]] != "机器人"},
             )
 
         async def original():

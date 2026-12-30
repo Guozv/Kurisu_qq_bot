@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import group_memory_policy
+from . import group_memory_policy, memory_topics
 from .group_memory_store import CATEGORY_SET
 from .memory_privacy import redact_list, redact_privacy, safe_display_name
 
@@ -110,6 +110,10 @@ class Source:
                     cat = "discussion"
                 if quiet and cat not in {"fact", "event", "decision"}:
                     continue
+                seq_refs = item.get("evidence_seqs")
+                if isinstance(seq_refs, list) and all(type(n) is int and 1<=n<=len(transcript) for n in seq_refs):
+                    item = {**item,"participants":memory_topics.related_participants(
+                        transcript,seq_to_uid,seq_refs,label_to_uid,item.get("participants"))}
                 relations = group_memory_policy.extracted_fields(
                     item,
                     transcript=transcript,

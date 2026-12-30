@@ -6,7 +6,7 @@ import json
 import uuid
 from contextlib import closing
 
-from . import chat_runtime, compaction_protocol, compaction_queue, memory_candidates
+from . import chat_runtime, compaction_protocol, compaction_queue, memory_candidates, memory_topics
 from .compaction_source import Source
 
 
@@ -110,7 +110,8 @@ async def repair(archive, gid):
         first = jobs[0]
         batch = first["batch"]
         rows = conn.execute(
-            "SELECT b.* FROM group_context_buffer b JOIN group_memory_processing p USING(bot,gid,message_id) "
+            "SELECT b.*,t.parent AS topic_parent FROM group_context_buffer b JOIN group_memory_processing p USING(bot,gid,message_id) "
+            "LEFT JOIN group_topic_edges t USING(bot,gid,message_id) "
             "WHERE b.bot=? AND b.gid=? AND p.batch=? AND b.epoch=? AND b.at>? ORDER BY b.at,b.message_id",
             (*scope, batch, row["epoch"], now - min(86400, archive.short_ttl_seconds)),
         ).fetchall()
@@ -159,13 +160,15 @@ async def repair(archive, gid):
                 raise ValueError("retry_budget")
             _reserve(conn, jobs, archive.clock())
 
-    source = Source(archive, gid, rows, [{"speakers": json.loads(first["speakers"])}])
+    source = Source(archive, gid, [dict(r) for r in rows], [{"speakers": json.loads(first["speakers"])}])
     payload = {"messages": source.transcript, "recent_segments": [], "extract_long_term": True}
     if len(jobs) == 1:
         payload["repair_topic"] = first["topic"]
     else:
         payload["repair_topics"] = list(dict.fromkeys(j["topic"] for j in jobs))
     try:
+        if chat_runtime.controls(archive.db,bot,gid)["topics"]:
+            await memory_topics.cluster(source)
         _, _, items, _ = await archive._invoke_compaction_llm(
             payload,
             gid=gid,

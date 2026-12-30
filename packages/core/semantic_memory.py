@@ -337,6 +337,19 @@ class SemanticMemory:
                 pass
         return None
 
+    async def topic_vectors(self,texts):
+        """Small background chunks leave the single local encoder available between batches."""
+        if not self.ready or not texts:
+            return None
+        result=[]
+        for index in range(0,len(texts),BATCH):
+            vectors=await self._encode([redact_privacy(t,limit=96) for t in texts[index:index+BATCH]],.12)
+            if vectors is None:
+                return None
+            result.extend(vectors)
+            await asyncio.sleep(0)
+        return result
+
     async def similarities(self, query, candidates):
         """Transient topic comparisons, never written to the memory index."""
         texts = [redact_privacy(t, limit=96) for t in (query, *candidates)]

@@ -9,7 +9,7 @@ import time
 from weakref import WeakValueDictionary
 from dataclasses import dataclass, field, replace
 
-from packages.core import chat_runtime
+from packages.core import chat_runtime, memory_topics
 from packages.core.group_history import GroupContext
 from packages.core.memory_privacy import redact_private_links
 from packages.core.semantic_memory import SemanticMemory
@@ -32,6 +32,8 @@ class GroupTurns:
     def __init__(self, chat):
         self.chat = chat
         self.semantic = SemanticMemory(chat.group_memory)
+        if getattr(chat,"group_archive",None) is not None:
+            chat.group_archive.semantic = self.semantic
         self.topics = TopicTracker(self.semantic)
         self.generations = {}
         self.watching = WeakValueDictionary()
@@ -121,6 +123,8 @@ class GroupTurns:
                 reply_id=req.reply_message_id,
             )
             topic = turn.focus.topic
+            if not topic and context and not req.reply_message_id:
+                topic=memory_topics.continuation(text,context.earlier_summary)
             # Keep the complete image index and the full timeline for explicit look-backs.
             if (
                 turn.focus.related

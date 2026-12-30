@@ -13,7 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from packages.core import chat_runtime, compaction_protocol, compaction_queue, compaction_repair, compaction_schedule, memory_candidates
-from packages.core import memory_events, memory_evidence
+from packages.core import memory_events, memory_evidence, memory_topics
 from packages.core.compaction_source import Source
 from packages.core.group_context import normalize_group_reply, suspect_summary
 from packages.core.group_memory_store import CATEGORY_SET, GroupMemoryStore
@@ -106,7 +106,7 @@ class GroupContextArchive:
         self._model_failures = 0
         self._retry_after = 0.0
         self._deferred_since = None
-        db.execute_script(SCHEMA + compaction_queue.SCHEMA + chat_runtime.SCHEMA)
+        db.execute_script(SCHEMA + compaction_queue.SCHEMA + chat_runtime.SCHEMA + memory_topics.SCHEMA)
         with self.db.transaction() as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(group_context_archives)").fetchall()}
             if "version" not in cols:
@@ -144,6 +144,9 @@ class GroupContextArchive:
         human_seqs = {r["seq"] for r in payload["messages"] if r["text"] and speaker_aliases[r["seq"]] != "机器人"}
         prompt = compaction_protocol.instructions(stage, extract, retry_reason, human_seqs)
 
+        if any("thread" in row for row in payload["messages"]):
+            prompt += "\nthread 仅为本批话题线索。reply_to 表示引用，优先看原文。不得跨话题移用人物、时间或证据。related_threads 为历史摘要可能关联的本批话题。"
+
         if segment_only:
             prompt += "\n本阶段只生成独立短摘要，extract_long_term 仅为整批权限，不在本阶段提取或输出长期记忆。"
 
@@ -155,6 +158,8 @@ class GroupContextArchive:
             )
 
         async def original():
+            if not allowed():
+                raise ValueError("revoked")
             if self._retry_after > self.clock():
                 raise TimeoutError("primary_provider_paused")
             begin = time.monotonic()
@@ -186,6 +191,7 @@ class GroupContextArchive:
             privacy.add(None, *speaker_names.values())
             messages = [
                 {"seq": row["seq"], "id": row["id"], "speaker": speaker_aliases[row["seq"]],
+                 **{k:row[k] for k in ("thread","reply_to") if k in row},
                  "text": privacy.text(row["text"], 500)}
                 for row in payload["messages"]
             ]
@@ -195,7 +201,8 @@ class GroupContextArchive:
                 "messages": messages,
                 "extract_long_term": extract,
                 "recent_segments": [
-                    {"summary": privacy.text(seg["summary"], MAX_SEGMENT_LEN)}
+                    {"summary": privacy.text(seg["summary"], MAX_SEGMENT_LEN),
+                     **({"related_threads":seg["related_threads"]} if "related_threads" in seg else {})}
                     for seg in payload["recent_segments"]
                 ],
             }
@@ -395,7 +402,7 @@ class GroupContextArchive:
             if memory_candidates.seen(conn, self.bot, gid, req.message_id, now):
                 return
             archive = self._archive_row(conn, gid)
-            conn.execute(
+            inserted = conn.execute(
                 "INSERT OR IGNORE INTO group_context_buffer"
                 "(bot,gid,message_id,speaker_id,speaker_name,role,text,at,epoch) VALUES(?,?,?,?,?,?,?,?,?)",
                 (
@@ -410,6 +417,10 @@ class GroupContextArchive:
                     int(archive["epoch"]),
                 ),
             )
+            parent = getattr(req,"reply_message_id",None)
+            if inserted.rowcount and parent and chat_runtime.controls(self.db,self.bot,gid)["topics"]:
+                conn.execute("INSERT OR IGNORE INTO group_topic_edges VALUES(?,?,?,?)",
+                             (self.bot,gid,str(req.message_id),memory_topics.fingerprint(parent)))
             self._trim_buffer(conn, gid, now)
 
     def offer_bot_reply(self, scope, message_id, text: str, *, at: float | None = None) -> None:
@@ -522,7 +533,7 @@ class GroupContextArchive:
         summary = redact_privacy(summary, known_ids=self._base_known_ids(gid, all_speakers), limit=self.short_max_chars)
         return {
             "summary": summary if summary and not suspect_summary(summary) else "",
-            "segments": valid,
+            "segments": [{k:v for k,v in s.items() if k!="topic_refs"} for s in valid],
             "cutoff_at": float(row["cutoff_at"] or 0),
             "updated_at": float(row["updated_at"] or 0),
             "buffered_count": int(buffered),
@@ -624,9 +635,10 @@ class GroupContextArchive:
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT b.*,r.chunk,r.depth,r.attempts,r.retry_at,r.reason,q.message_id IS NOT NULL AS extracted "
+                    "SELECT b.*,r.chunk,r.depth,r.attempts,r.retry_at,r.reason,t.parent AS topic_parent,q.message_id IS NOT NULL AS extracted "
                     "FROM group_context_buffer b LEFT JOIN group_quiet_extracted q USING(bot,gid,message_id) "
                     "LEFT JOIN group_compaction_retry r USING(bot,gid,message_id) "
+                    "LEFT JOIN group_topic_edges t USING(bot,gid,message_id) "
                     "LEFT JOIN group_memory_processing p USING(bot,gid,message_id) "
                     "WHERE b.bot=? AND b.gid=? AND coalesce(p.held,0)=0 ORDER BY b.at ASC,b.message_id ASC",
                     (self.bot, gid),
@@ -747,7 +759,11 @@ class GroupContextArchive:
         started = time.monotonic()
         checkpoint = None
         is_retry = bool(batch[0]["chunk"])
+        threads = []
         try:
+            if chat_runtime.controls(self.db,self.bot,gid)["topics"]:
+                semantic = None if self.foreground() else getattr(self,"semantic",None)
+                threads = await memory_topics.cluster(source, semantic)
             if not any(row["text"] for row in transcript):
                 segment_summary, rolling_summary, raw_ltm = "", "", []
             elif not surviving_old:
@@ -830,6 +846,7 @@ class GroupContextArchive:
                             {
                                 "time": datetime.fromtimestamp(float(seg.get("end_at") or seg.get("start_at") or 0), tz=zone).strftime("%m-%d %H:%M"),
                                 "summary": redact_privacy(seg.get("text", ""), known_ids=known_ids, limit=MAX_SEGMENT_LEN),
+                                **memory_topics.annotate(source,threads,seg),
                             }
                             for seg in synthesis_old
                         ]
@@ -969,6 +986,7 @@ class GroupContextArchive:
                         "start_at": start_at,
                         "end_at": end_at,
                         "text": segment_summary, "last_id": cutoff_mid,
+                        **memory_topics.metadata(source,threads,ltm_raw),
                         **({"quiet_extracted": True} if batch[0]["extracted"] else {}),
                         "speakers": list(batch_speakers),
                         "speaker_names": batch_names[:10],

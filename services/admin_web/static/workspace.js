@@ -3,7 +3,7 @@ window.KurisuUI=(()=>{
   const el=id=>document.getElementById(id);
   const node=(tag,value,cls)=>{const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n;};
   const state={generation:0,route:null,directory:null,group:null,global:null,oldHash:'',lastGroup:'',timers:new Set(),busy:new Set(),refreshing:new Set()};
-  const globalTabs=[['connections','账号连接'],['devices','登录设备'],['agent','个人助手'],['projects','项目工作区'],['reasoning','推理分级'],['quality','质量与反馈'],['private-memory','私人记忆'],['documents','私人知识库'],['briefing','个人早报'],['mail','邮件中心'],['gemini','Gemini 邮件转发'],['settings','全局功能'],['runtime','运行分析'],['models','模型与私聊'],['reminders','私人提醒'],['tasks','主人下载任务'],['tools','查询工具'],['daily','日报与公告'],['stickers','共享表情库'],['accounts','校园跑账户'],['blacklist','全局黑名单'],['activity','操作记录'],['status','运行状态']];
+  const globalTabs=[['connections','账号连接'],['devices','登录设备'],['agent','个人助手'],['projects','项目工作区'],['reasoning','推理分级'],['quality','质量与反馈'],['private-memory','私人记忆'],['documents','私人知识库'],['briefing','个人早报'],['mail','邮件中心'],['gemini','Gemini 邮件转发'],['settings','全局功能'],['runtime','运行分析'],['vision','图片理解'],['models','模型与私聊'],['reminders','私人提醒'],['tasks','主人下载任务'],['tools','查询工具'],['daily','日报与公告'],['stickers','共享表情库'],['accounts','校园跑账户'],['blacklist','全局黑名单'],['activity','操作记录'],['status','运行状态']];
   const groupTabs=[['settings','聊天与配图'],['reasoning','推理分级'],['members','成员与画像'],['memories','三层记忆'],['interaction','互动与反馈'],['quiz','竞猜中心'],['runtime','运行分析'],['subscriptions','订阅与推送'],['tasks','本群任务'],['stickers','本群表情']];
   const stamp=value=>value?new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'尚未读取';
   const api=async(path,body)=>(await request('/api/workspace/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
@@ -94,7 +94,7 @@ window.KurisuUI=(()=>{
         const title=globalTabs.find(t=>t[0]===route.tab)[1];
         const page=route.tab==='agent'?(Object.hasOwn(window.KurisuAgent.links,route.page)?window.KurisuAgent.links[route.page]:window.KurisuAgent.links.home):title;
         heading(page,'');
-        if(['tasks','stickers','tools','daily','blacklist','activity'].includes(route.tab)&&!state.directory){
+        if(['tasks','stickers','tools','daily','blacklist','activity','vision'].includes(route.tab)&&!state.directory){
           const groups=await api('groups');
           if(!live(token))return;
           state.directory=groups;

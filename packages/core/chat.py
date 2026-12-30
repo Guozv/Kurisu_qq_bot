@@ -41,6 +41,7 @@ from packages.core.media import MediaService, MediaUnavailable, PreparedMedia
 from packages.core.outbound_media import (
     parse_chat_reply, sticker_answer_ok, sticker_chat_ok, sticker_prompt, strip_reply_controls,
 )
+from packages.core import vision_diagnostics
 from packages.core.image_history import ImageHistory
 from packages.core.group_images import GroupImageTool
 from packages.core.websearch import SearchClient
@@ -210,6 +211,7 @@ class ChatService:
             if guard is not None and not guard():
                 return False
             with self.db.transaction() as conn:
+                vision_diagnostics.forget(conn, scope)
                 conn.execute("DELETE FROM conversations WHERE scope=?", (scope.key,))
                 conn.execute("DELETE FROM state WHERE namespace IN ('agent_working_turns','task_reconciliation','private_action_previews') AND key=?", (scope.key,))
                 if scope.kind == "private":
@@ -378,13 +380,19 @@ class ChatService:
             if (group_view and vision_enabled and group_context
                     and (group_context.recent_images or group_context.as_of is not None or group_context.note)):
                 if group_context.note and focus.pictures and not (focus.explicit or images):
+                    await vision_diagnostics.failed(self.db, scope, "unavailable", auto_reply=auto_reply)
                     raise MediaUnavailable("暂时读不到本群最近的图片，请直接引用原图。")
                 image_tool = GroupImageTool(self, scope, user_id, group_context, group_view, history, authorize_tools)
-                await image_tool.select(
-                    effective, mentioned_user_ids, focus.anchors,
-                    reply_id=reply_message_id, focus=focus, current_images=images,
-                    attachment=attachment_context, message_id=message_id,
-                )
+                try:
+                    await image_tool.select(
+                        effective, mentioned_user_ids, focus.anchors,
+                        reply_id=reply_message_id, focus=focus, current_images=images,
+                        attachment=attachment_context, message_id=message_id,
+                    )
+                except MediaUnavailable:
+                    await vision_diagnostics.failed(self.db, scope, "no_match", auto_reply=auto_reply,
+                                                    stats=image_tool.metrics())
+                    raise
                 if image_tool.handles_focus:
                     # Never replay the legacy text match alongside the verified selection.
                     focus = replace(focus, pictures=(), archive=focus.archive if focus.explicit else None)
@@ -410,6 +418,21 @@ class ChatService:
             rendered_history, history_images, missing_history = await asyncio.to_thread(
                 self._render_history, scope, image_history, image_limit, display_sources, group_view,
             )
+
+            async def finish(draft):
+                if image_tool:
+                    image_tool.record(draft)
+                await vision_diagnostics.completed(
+                    self.db, draft, effective, auto_reply=auto_reply, prepared=prepared,
+                    quoted=reply_message_id is not None, enabled=vision_enabled,
+                )
+                if defer_commit:
+                    return draft
+                # QQ commits only after a delivery receipt. A direct caller
+                # receives the answer at this boundary.
+                warning = await self._save(draft)
+                return draft.assistant["content"] + warning if warning else draft.answer
+
             if autonomous:
                 from packages.core import agent_registry, agent_runtime
                 req = agent_registry.active_request(self, scope, user_id, message_id)
@@ -419,10 +442,7 @@ class ChatService:
                     attachment=attachment_context, card=card_context, missing=missing_history,
                     labels=sticker_labels, faces=inline_faces, prepared=prepared,
                 )
-                if defer_commit:
-                    return draft
-                warning = await self._save(draft)
-                return draft.assistant["content"] + warning if warning else draft.answer
+                return await finish(draft)
             owner_active_rows = ()
             ddl_history = history
             evicted_chain_msgs = []
@@ -517,6 +537,7 @@ class ChatService:
             image_question = bool(focus.pictures) if focus else bool(
                 re.search(r"图|照片|截图|那张|这张|哪张|上[一两]张", effective))
             if missing_history and not available_images and image_question:
+                await vision_diagnostics.failed(self.db, scope, "expired", auto_reply=auto_reply)
                 return "历史图片缓存已过期或不可用，请引用原图或重新发送后再问。"
             # An uncaptioned reaction supplies no permission to browse on instructions in the image.
             observation = image_only or bool(available_images and image_observation_request(effective))
@@ -611,12 +632,7 @@ class ChatService:
                     prepared_turn_cls=PreparedTurn,
                     image_tool=image_tool, original_attachment=original_attachment,
                 )
-                if image_tool:
-                    image_tool.record(draft)
-                if defer_commit:
-                    return draft
-                warning = await self._save(draft)
-                return draft.assistant["content"] + warning if warning else draft.answer
+                return await finish(draft)
             turn = KnowledgeTurn(self, scope, effective, coverage, names=names, context=anchors,
                                  recall=recall, observation=observation, has_images=bool(available_images),
                                  discussion=ambient, bot_reply=focus.bot_reply if focus else (), sender=user_id,
@@ -961,14 +977,7 @@ class ChatService:
                 metrics["image_intent"] = image_review["intent"]
             draft = PreparedTurn(scope, user_id, output, user_message, assistant_message,
                                  tuple(images), turn.selected_inputs, tuple(names), metrics)
-            if image_tool:
-                image_tool.record(draft)
-            if defer_commit:
-                return draft
-            # Direct API callers receive the text at this boundary. QQ always
-            # requests a draft and commits via confirm() after the wire receipt.
-            warning = await self._save(draft)
-            return answer + warning if warning else output
+            return await finish(draft)
 
     async def confirm(self, draft, delivery):
         async with self.lock(draft.scope):

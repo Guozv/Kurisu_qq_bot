@@ -56,7 +56,7 @@ from apps.qqbot.memory import GroupResets
 from apps.qqbot.transport import send_reply
 from apps.qqbot.response_tasks import ReplyTasks
 from apps.qqbot.group_turn import GroupTurns
-from packages.core import chat_runtime, reasoning_turn
+from packages.core import chat_runtime, reasoning_turn, vision_diagnostics
 from packages.core.agent_metrics import BudgetExceeded, span
 from packages.core.reasoning_policy import NS as TIER_NS, tiering
 from apps.qqbot.plugins.gpt import _active_model, _gpt_status, parse_gpt_oneshot
@@ -238,6 +238,7 @@ class Router:
             from packages.core.personal_delivery import put
             with self.db.transaction() as c:
                 put(c, "access", "groups", groups)
+                vision_diagnostics.forget(c, ConversationScope(self.settings.bot_qq, "group", group))
                 xhs_reader.forget_group(c,self.settings,group)
                 self.quiz.revoke(c, group)
                 self.relay.revoke(c, group)
@@ -1083,6 +1084,7 @@ class Router:
             if (not text or any(ref.kind == "image" for ref in req.attachments)) and not (prepared and prepared.images):
                 return None
         elif req.attachments or req.reply_message_id is not None or req.forward_ids:
+            media_started = time.monotonic()
             try:
                 if forced_backend:
                     prepared, attachment_context = await self.prepare_request_media(
@@ -1091,6 +1093,12 @@ class Router:
                 else:
                     prepared, attachment_context = await self.prepare_request_media(req, scope)
             except MediaUnavailable as exc:
+                if req.reply_message_id or any(ref.kind == "image" for ref in req.attachments):
+                    await vision_diagnostics.failed(
+                        self.db, scope, getattr(exc, "reason", "unavailable"),
+                        mode="quote" if req.reply_message_id else "current",
+                        elapsed_ms=round(1000 * (time.monotonic() - media_started)),
+                    )
                 return str(exc)
             if prepared.transcript:
                 intent_text = (text + "\n\n语音转写：" + prepared.transcript) if text else prepared.transcript
@@ -1222,6 +1230,7 @@ class Router:
                 notes=base.notes + extra.notes,
                 text_quote_only=False,
                 sticker_positions=base.sticker_positions + tuple(pos + offset for pos in extra.sticker_positions),
+                image_ms=getattr(base, "image_ms", 0) + getattr(extra, "image_ms", 0),
             )
 
         if prefetched is not None:
@@ -1346,14 +1355,14 @@ class Router:
             if not (enabled and self.settings.vision_enabled):
                 return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""
         if not enabled:
-            raise MediaUnavailable("图片和语音聊天功能已关闭。")
+            raise MediaUnavailable("图片和语音聊天功能已关闭。", reason="disabled")
         if web_private and not text_quote:
             raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。")
         refs, context, notes = req.attachments, "", ()
         text_quote_only = False
         if req.reply_message_id is not None or req.forward_ids:
             if not self.settings.vision_enabled:
-                raise MediaUnavailable("图片理解功能已关闭。")
+                raise MediaUnavailable("图片理解功能已关闭。", reason="disabled")
             resolved = await self.message_images.resolve(scope, req.user_id,
                 reply_message_id=req.reply_message_id, forward_ids=req.forward_ids)
             if resolved.notes and not resolved.refs and not req.attachments:
@@ -1371,7 +1380,7 @@ class Router:
                 raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。")
             context, notes = resolved.context, resolved.notes
             if not self._quote_allowed(scope, context):
-                raise MediaUnavailable("引用图片已不可用，请重新发图。")
+                raise MediaUnavailable("引用图片已不可用，请重新发图。", reason="blocked")
             extra = tuple(ref for ref in resolved.refs if ref not in refs)
             room = max(0, self.settings.media_max_images - sum(ref.kind == "image" for ref in refs))
             refs += extra[:room]
@@ -1387,7 +1396,7 @@ class Router:
                 notes += ("本轮图片较多，先读取其中四张；其余图片可分次引用询问。",)
         prepared = await self.chat.media.prepare(scope, refs) if refs else PreparedMedia()
         if not self._quote_allowed(scope, context):
-            raise MediaUnavailable("引用图片已不可用，请重新发图。")
+            raise MediaUnavailable("引用图片已不可用，请重新发图。", reason="blocked")
         return replace(prepared, notes=prepared.notes + notes, text_quote_only=text_quote_only), context
 
     async def optional_health(self):

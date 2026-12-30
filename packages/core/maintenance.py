@@ -5,6 +5,7 @@ import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from packages.core import vision_diagnostics
 from packages.core.config import Settings
 from packages.core.worker import serve
 
@@ -27,7 +28,7 @@ def backup(db, directory, day):
                 removed = target.execute(
                     "DELETE FROM state WHERE namespace IN ('private_file_focus','private_action_previews')"
                 ).rowcount
-            for table in ("mail_reads", "owner_artifacts", "workflow_inputs", "patrol_requests", "patrol_pending_events"):
+            for table in ("mail_reads", "owner_artifacts", "workflow_inputs", "patrol_requests", "patrol_pending_events", "vision_diagnostics"):
                 if table in tables:
                     removed += target.execute(f"DELETE FROM {table}").rowcount
             if "private_documents" in tables:
@@ -51,6 +52,7 @@ def task(settings, db):
         local = datetime.now(ZoneInfo(settings.timezone))
         day = local.date().isoformat()
         with db.transaction() as c:
+            vision_diagnostics.purge(c, local.timestamp())
             c.execute(
                 """DELETE FROM state WHERE namespace='private_action_previews'
                    AND NOT EXISTS (SELECT 1 FROM json_each(state.value)

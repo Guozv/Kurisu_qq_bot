@@ -1,0 +1,35 @@
+.vision-filters,.vision-reasons{display:flex;align-items:end;gap:12px;flex-wrap:wrap}
+.vision-filters label,.vision-filters .setting-row{display:grid;gap:6px;font-size:13px;color:var(--muted);min-width:0}
+.vision-filters label{flex:1 1 145px;max-width:340px}
+.vision-filters .setting-row{border:0;padding:0;margin:0}
+.vision-filters .segmented{margin:0}
+.vision-filters .segmented button{flex:auto}
+.vision-filters .workspace-select{width:100%;min-width:0;height:44px;text-overflow:ellipsis}
+.vision-controls p.muted{margin:14px 0 0;font-size:13px}
+.vision-trace,.vision-metrics{font-variant-numeric:tabular-nums}
+.vision-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin:18px 0 0}
+.workspace-card>.vision-metrics:first-of-type{grid-template-columns:repeat(4,minmax(0,1fr))}
+.workspace-card>.vision-metrics:first-of-type div{padding:14px;background:var(--raised);border-radius:10px}
+.vision-metrics :is(dt,small),.vision-trace small{display:block;color:var(--muted);font-size:13px}
+.vision-metrics dd{margin:4px 0;font-size:16px;font-weight:650;overflow-wrap:anywhere}
+.workspace-card>.vision-metrics:first-of-type dd{font-size:22px}
+.vision-reasons,.vision-trace{padding-top:14px;margin-top:14px;border-top:1px solid var(--hairline)}
+.vision-reasons{align-items:center}
+.vision-trace summary{display:grid;grid-template-columns:auto minmax(130px,2fr) 1fr 1fr 82px;gap:10px;align-items:center}
+.vision-trace summary span{overflow-wrap:anywhere}
+.vision-trace summary span:last-child{text-align:right}
+.vision-trace summary::before{content:'›';color:var(--accent);font-size:20px}
+.vision-trace[open] summary::before{transform:rotate(90deg)}
+.vision-trace .vision-metrics{background:var(--input);border-radius:10px;padding:14px}
+@media(max-width:1160px){
+  .vision-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:760px){
+  .vision-filters>div{width:100%}
+  .vision-metrics,.workspace-card>.vision-metrics:first-of-type{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .workspace-card>.vision-metrics:first-of-type div{padding:10px}
+  .workspace-card>.vision-metrics:first-of-type dd{font-size:18px}
+  .vision-trace summary{grid-template-columns:auto 1fr auto;gap:6px 10px}
+  .vision-trace summary::before{grid-row:span 2}
+  .vision-trace summary span:nth-child(even){text-align:right}
+}

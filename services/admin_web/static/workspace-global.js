@@ -38,6 +38,7 @@ window.KurisuGlobalWorkspace = (() => {
       case 'mail':
       case 'briefing': await window.KurisuDigest.render(root,data,route,token); break;
       case 'reasoning': await window.KurisuReasoning.render(root,data,route,token); break;
+      case 'vision': await window.KurisuVision.render(root, token); break;
       case 'runtime': await window.KurisuRuntime.render(root, data, route, token); break;
       case 'models': models(data, root, token); break;
       case 'reminders': await reminders(root, token); break;

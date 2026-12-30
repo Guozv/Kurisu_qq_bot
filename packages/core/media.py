@@ -7,6 +7,7 @@ import binascii
 import ipaddress
 import re
 import socket
+import time
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -18,6 +19,11 @@ from packages.core.network import destination_allowed
 
 class MediaUnavailable(Exception):
     """A fixed, user-facing attachment error without source URLs or response bodies."""
+
+
+    def __init__(self, *args, reason="unavailable"):
+        super().__init__(*args)
+        self.reason = reason
 
 
 class MediaDownloadUnavailable(MediaUnavailable):
@@ -39,6 +45,7 @@ class PreparedMedia:
     transcript: str = field(default="", repr=False)
     notes: tuple[str, ...] = ()
     text_quote_only: bool = False
+    image_ms: int = field(default=0, compare=False, repr=False, kw_only=True)
     sticker_positions: tuple[int, ...] = field(default=(), repr=False)
 
 
@@ -365,7 +372,7 @@ class MediaService:
         refs = tuple(refs)
         count = sum(ref.kind == "image" for ref in refs)
         if count > getattr(self.settings, "media_max_images", 4):
-            raise MediaUnavailable("一次图片过多，请分批发送。")
+            raise MediaUnavailable("一次图片过多，请分批发送。", reason="limit")
         if sum(ref.kind == "audio" for ref in refs) > 1:
             raise MediaUnavailable("一次请只发送一条语音。")
         if count and not getattr(self.settings, "vision_enabled", True):
@@ -374,10 +381,13 @@ class MediaService:
             raise MediaUnavailable("语音识别功能已关闭。")
         images, notes, transcript = [], [], ""
         sticker_positions = []
+        elapsed = 0.0
         for ref in refs:
             try:
                 if ref.kind == "image":
+                    started = time.monotonic()
                     images.append(await self._image(ref))
+                    elapsed += time.monotonic() - started
                     if ref.sticker_hint and scope.kind == "group":
                         sticker_positions.append(len(images))
                 elif ref.kind == "audio":
@@ -389,4 +399,5 @@ class MediaService:
             except Exception:
                 message = "语音暂时无法读取或识别，请稍后重试。" if ref.kind == "audio" else "图片暂时无法读取，请重新发送原图。"
                 raise MediaUnavailable(message) from None
-        return PreparedMedia(tuple(images), transcript, tuple(notes), sticker_positions=tuple(sticker_positions))
+        return PreparedMedia(tuple(images), transcript, tuple(notes), sticker_positions=tuple(sticker_positions),
+                             image_ms=round(elapsed * 1000))

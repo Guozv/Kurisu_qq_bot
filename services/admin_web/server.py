@@ -362,6 +362,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     from .chat_runtime import install as install_runtime
     install_interaction(app, settings, shared_db, authenticated)
     install_runtime(app, settings, shared_db, authenticated)
+    from .vision import install as install_vision
+    install_vision(app, settings, shared_db, authenticated)
     from .reasoning import install as install_reasoning
     install_reasoning(app, settings, shared_db, authenticated)
     from .private_memory import install as install_private_memory

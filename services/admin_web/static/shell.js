@@ -5,10 +5,10 @@ window.KurisuShell=(()=>{
   const sections={
     agent:['projects','documents','private-memory','reminders','briefing','mail','gemini','quality'],
     connections:['connections','accounts'],
-    system:['settings','models','reasoning','tools','daily','tasks','stickers','blacklist','status','runtime','activity','devices']
+    system:['settings','models','reasoning','tools','daily','tasks','stickers','blacklist','status','runtime','vision','activity','devices']
   };
   const aliases={
-    stickers:'表情包 贴图',settings:'全局开关',models:'GPT Qwen 千问 DeepSeek 混合 分流',
+    vision:'看图 视觉 图片诊断 缓存',stickers:'表情包 贴图',settings:'全局开关',models:'GPT Qwen 千问 DeepSeek 混合 分流',
     sites:'HUB 华中大 教务 成绩 课表',mail:'Gmail 邮箱',subscriptions:'推送 Steam HLTV Tibo 日报',
     reminders:'DDL 日程',connections:'账号登录 微信 Pixiv ChatGPT',patrol:'定时 监控 预演 巡检',goals:'长期目标 动态巡查 截止时间',events:'证据 核验 提醒草稿',
     notifications:'投递 回执 重发',network:'网络状态 专线',groups:'消息 管理 群友'

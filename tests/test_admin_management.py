@@ -327,3 +327,20 @@ async def test_sticker_gallery_paginates_and_diagnostics_hide_other_scopes(env):
         assert first["total"] == 45 and len(first["items"]) == 40 and len(second["items"]) == 5
         assert not {item["id"] for item in first["items"]} & {item["id"] for item in second["items"]}
         assert len((await c.get("/api/management/stickers/diagnostics")).json()["items"]) == 1
+
+
+def test_owner_change_cannot_reopen_prior_results_or_reuse_operation(env):
+    key = "private-op-0001"
+    args = {"feature": "chat", "enabled": True}
+    env.store.submit(key, "feature", args)
+    with env.db.transaction() as db:
+        db.execute("UPDATE admin_jobs SET state='done',result='先前主人的资料' WHERE id=?", (key,))
+    next_owner = ManagementStore(env.s.model_copy(update={"owner_qq": 901}), env.db)
+    assert next_owner.recent() == []
+    with pytest.raises(ProfileError) as exc:
+        next_owner.job(key)
+    assert exc.value.status == 404
+    with pytest.raises(ProfileError) as exc:
+        next_owner.submit(key, "feature", args)
+    assert exc.value.status == 409
+    assert env.store.job(key)["result"] == "先前主人的资料"

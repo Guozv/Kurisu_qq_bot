@@ -49,9 +49,9 @@ class ManagementStore:
                 raise ProfileError("请先确认这项操作及其影响。",409)
         fingerprint=hashlib.sha256(packed([action,params]).encode()).hexdigest()
         with self.db.transaction() as conn:
-            existing=conn.execute("SELECT fingerprint FROM admin_jobs WHERE bot=? AND id=?",(self.settings.bot_qq,identifier)).fetchone()
+            existing=conn.execute("SELECT fingerprint,owner FROM admin_jobs WHERE bot=? AND id=?",(self.settings.bot_qq,identifier)).fetchone()
             if existing:
-                if existing[0]!=fingerprint:
+                if existing["owner"] != self.settings.owner_qq or existing["fingerprint"] != fingerprint:
                     raise ProfileError("操作编号已被使用。",409)
             else:
                 count=conn.execute("SELECT count(*) FROM admin_jobs WHERE bot=? AND state IN ('queued','running')",(self.settings.bot_qq,)).fetchone()[0]
@@ -63,16 +63,16 @@ class ManagementStore:
 
     def job(self,identifier):
         with closing(self.db.connect()) as conn:
-            row=conn.execute("SELECT id,action,state,created_at,started_at,finished_at,result,result_data FROM admin_jobs WHERE bot=? AND id=?",
-                             (self.settings.bot_qq,identifier)).fetchone()
+            row=conn.execute("SELECT id,action,state,created_at,started_at,finished_at,result,result_data FROM admin_jobs WHERE bot=? AND owner=? AND id=?",
+                             (self.settings.bot_qq,self.settings.owner_qq,identifier)).fetchone()
             if not row:
                 raise ProfileError("操作不存在。",404)
             return {**dict(row),"data":json.loads(row["result_data"])}
 
     def recent(self):
         with closing(self.db.connect()) as conn:
-            return [{**dict(r),"data":json.loads(r["result_data"])} for r in conn.execute("SELECT id,action,state,created_at,started_at,finished_at,result,result_data FROM admin_jobs WHERE bot=? ORDER BY created_at DESC LIMIT 30",
-                                                   (self.settings.bot_qq,))]
+            return [{**dict(r),"data":json.loads(r["result_data"])} for r in conn.execute("SELECT id,action,state,created_at,started_at,finished_at,result,result_data FROM admin_jobs WHERE bot=? AND owner=? ORDER BY created_at DESC LIMIT 30",
+                                                   (self.settings.bot_qq,self.settings.owner_qq))]
 
 
 async def process(app):

@@ -152,6 +152,12 @@ async def _resolve(turn, ids, *, reading=False, save=False):
         direct = {only["id"]: only}
     if save and not direct and not req.reply_message_id:
         raise ProfileError("请引用要长期保存的原件或明确给出文件编号。")
+    if reading and "work_files" in turn.refs and not direct and not req.reply_message_id:
+        live = turn.refs["work_files"]
+        if not ids and len(live) == 1:
+            ids = live
+        if not ids or not set(ids).issubset(live):
+            raise ProfileError("任务原文件已失效或有多份，请指定原文件编号，或重新提供对应文件。")
     if ids:
         if any(type(i) is not int or i not in direct and i not in refs for i in ids):
             raise ProfileError("请先用 list_files 核对文件编号，或引用原消息。")

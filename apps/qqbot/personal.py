@@ -7,7 +7,7 @@ import logging
 import time
 from contextlib import closing, nullcontext
 from apps.qqbot.question_retry import QuestionRetry
-from packages.agent import entry
+from packages.agent import entry, work
 from packages.chat.routing import select
 from packages.core.agent_metrics import GUARD, RUN, Metrics, BudgetExceeded, RunLimitExceeded, span
 from packages.core.agent_research import Research, decode_object
@@ -276,6 +276,7 @@ class PersonalAgent:
                 goal_dialogue.confirm(self, req, result)
                 patrol_dialogue.confirm(self, req, result)
                 self.dialogue.confirm(req, result)
+                work.confirm(self, req, result)
             except Exception as exc:
                 log.warning("Skipped private receipt (%s)", type(exc).__name__)
             try:
@@ -572,6 +573,7 @@ class PersonalAgent:
             from packages.core import file_context
             file_context.purge(c, self.memory.scope, now)
             self.dialogue.purge(c)
+            work.purge(c, self)
             c.execute("DELETE FROM patrol_requests WHERE expires<=?", (now,))
             c.execute("DELETE FROM patrol_history WHERE at<?", (now-30*86400,))
             c.execute("DELETE FROM state WHERE namespace='patrol_reference' AND json_extract(value,'$.at')<?", (now-1800,))

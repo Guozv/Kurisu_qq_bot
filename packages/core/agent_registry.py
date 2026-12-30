@@ -58,9 +58,17 @@ class Tool:
 
 
 def tools():
+    from packages.agent import acceptance, work
     from . import agent_actions, agent_sources, agent_web, private_images
 
-    return [*agent_sources.TOOLS, *agent_actions.TOOLS, *agent_web.TOOLS, *private_images.TOOLS]
+    return [
+        *agent_sources.TOOLS,
+        *agent_actions.TOOLS,
+        *agent_web.TOOLS,
+        *private_images.TOOLS,
+        *work.TOOLS,
+        acceptance.TOOL,
+    ]
 
 
 def error(message):
@@ -119,6 +127,9 @@ class Turn:
         self.loaded_names = set()
         self.cache = {}
         self.calls = 0
+        self.work = None
+        self.verified = {}
+        self.evidence = {}
         self.private = self.written = False
         self.success = set()
         self.media = None
@@ -188,6 +199,10 @@ class Turn:
         )
 
     def enabled(self, t):
+        if t.name == "verify_work" and not self.work:
+            return False
+        if self.work and t.name in {"plan_work", "resume_work"}:
+            return False
         if self.read_only and (t.write or t.name not in {"discover_tools", "read_private_context"}):
             return False
         if t.name in {"list_images", "view_images", "get_reply_context"}:
@@ -213,7 +228,12 @@ class Turn:
         for t in self.catalog.values():
             if not self.enabled(t):
                 continue
-            if t.common or t.category in self.loaded or t.name in self.loaded_names or (t == self.read_page and self.pages):
+            if (
+                t.common
+                or t.category in self.loaded
+                or t.name in self.loaded_names
+                or (t == self.read_page and self.pages)
+            ):
                 offered.append(t.spec())
             else:
                 directory.setdefault(t.category, []).append(t.name)
@@ -307,7 +327,7 @@ class Turn:
             if result["ok"]:
                 self.success.add(t.name)
                 # A second view may restore a picture evicted from the model input.
-                if t.name != "view_images":
+                if t.name not in {"view_images", "verify_work"}:
                     self.cache[key] = result
             if result.get("pending"):
                 status = "pending"

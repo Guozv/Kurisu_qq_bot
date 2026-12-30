@@ -8,6 +8,8 @@ import json
 import re
 from types import SimpleNamespace
 
+from packages.agent import tasks as task_tools
+
 from . import agent_action_admin as admin, agent_action_review as review
 from . import agent_mode, agent_web, bot_management_planner, ddl_tool
 from . import (
@@ -165,7 +167,13 @@ async def _task(turn, args):
 
 async def _reconcile(turn, args):
     app, req = turn.app, turn.req
+    if bool(args.get("plans")) == bool(args.get("topics")):
+        raise ValueError("请只提供 plans 或旧版回执主题。")
+    if args.get("plans"):
+        return await task_tools.prepare(turn, args)
     keys = args["topics"]
+    if keys == ["previous"] and (plans := task_tools.previous(turn)):
+        return await task_tools.prepare(turn, dict(plans=plans, add_missing=args["add_missing"]))
     if args["add_missing"] and offline(req.text):
         raise ValueError("本次要求离线，未创建公开追踪。")
     if keys == ["previous"]:
@@ -375,6 +383,7 @@ def _tool(category, name, description, properties, required, handler, *, write=F
                 return error("本条含否定、假设或引用，未执行写操作。请仅处理只读部分。")
             if (req.quoted_text or req.reply_message_id) and not (
                 name == "reconcile_tasks"
+                and not args.get("plans")
                 and args.get("topics") == ["previous"]
                 and req.reply_message_id
                 or name == "record_feedback"
@@ -434,7 +443,60 @@ _SCHEDULE = dict(
     ),
 )
 
+_GOAL_RULE = dict(
+    type="object",
+    additionalProperties=False,
+    properties=dict(
+        objective=_STRING,
+        condition=_STRING,
+        starts=_DATE,
+        ends=_DATE,
+        normal_minutes=_NUMBER,
+        fast_minutes=_NUMBER,
+        sources=_array(_SOURCE, 8),
+    ),
+    required=["objective", "sources"],
+)
+_PATROL_RULE = dict(
+    type="object",
+    additionalProperties=False,
+    properties=dict(
+        title=_STRING,
+        mode=_enum("remind", "watch", "report"),
+        condition=_STRING,
+        immediate=_BOOL,
+        sources=_array(_SOURCE, 5, 0),
+        schedule=_SCHEDULE,
+    ),
+    required=["title", "mode", "schedule"],
+)
+_PLAN = dict(
+    type="object",
+    properties=dict(goal=_GOAL_RULE, patrol=_PATROL_RULE),
+    minProperties=1,
+    maxProperties=1,
+    additionalProperties=False,
+)
+_PLANS = _array(_PLAN, 6)
+
 TOOLS = [
+    _tool(
+        "schedule",
+        "compare_tasks",
+        "核对任意主题的周期计划。每项给一个 goal 或 patrol 完整规则。existing 已有，conflict 同名待核对，missing 缺项。先列出现有任务判断语义重复。",
+        dict(plans=_PLANS),
+        ["plans"],
+        task_tools.compare,
+    ),
+    _tool(
+        "schedule",
+        "revise_agent_task",
+        "按刚查询的编号和版本，预览替换为同类完整周期规则。旧基线将重建，须确认后修改，再确认启动。",
+        dict(id=_TASK_ID, version=_NUMBER, plan=_PLAN),
+        ["id", "version", "plan"],
+        task_tools.revise,
+        write=True,
+    ),
     _tool(
         "memory",
         "list_projects",
@@ -467,9 +529,9 @@ TOOLS = [
     _tool(
         "goal",
         "reconcile_tasks",
-        "先查并核对奖金比赛与华科强基转段。‘把这两个补上’用 ['previous']，从已送达回执恢复主题。仅主人明确要求补建时 add_missing=true；只为缺项生成待确认计划。",
-        dict(topics=_array(_enum(*_TOPICS, "previous"), 2), add_missing=_BOOL),
-        ["topics", "add_missing"],
+        "任意主题用 plans 核对并补建缺失的周期计划，每项一个 goal 或 patrol，最多六项。只生成待确认计划，不启动。刚核对过的原清单用 topics=[previous]，也兼容旧版回执。两个字段只给一个。",
+        dict(plans=_PLANS, topics=_array(_enum(*_TOPICS, "previous"), 2), add_missing=_BOOL),
+        ["add_missing"],
         _reconcile,
         write=True,
     ),
@@ -477,16 +539,8 @@ TOOLS = [
         "goal",
         "create_goal",
         "新建有期限的只读长期追踪预览，默认 30 天。常规与临期检查间隔单位分钟。禁止代办报名、发送、提交。",
-        dict(
-            objective=_STRING,
-            condition=_STRING,
-            starts=_DATE,
-            ends=_DATE,
-            normal_minutes=_NUMBER,
-            fast_minutes=_NUMBER,
-            sources=_array(_SOURCE, 8),
-        ),
-        ["objective", "sources"],
+        _GOAL_RULE["properties"],
+        _GOAL_RULE["required"],
         _goal,
         write=True,
     ),
@@ -494,15 +548,8 @@ TOOLS = [
         "schedule",
         "create_patrol",
         "单次或周期提醒、定时汇总、变化巡查。once、minutes、times 三选一，周一为 0。remind 无来源。周期必须确认。",
-        dict(
-            title=_STRING,
-            mode=_enum("remind", "watch", "report"),
-            condition=_STRING,
-            immediate=_BOOL,
-            sources=_array(_SOURCE, 5, 0),
-            schedule=_SCHEDULE,
-        ),
-        ["title", "mode", "schedule"],
+        _PATROL_RULE["properties"],
+        _PATROL_RULE["required"],
         _patrol,
         write=True,
     ),
@@ -522,8 +569,11 @@ TOOLS = [
         dict(
             query=_STRING,
             urls=_array(_STRING, 5),
-            depth=dict(type="string", enum=["standard", "team"],
-                       description="根据实际难度选择。standard 常规核查，team 逐条核对原文并独立复审。指定多份原文仍需独立复核。"),
+            depth=dict(
+                type="string",
+                enum=["standard", "team"],
+                description="根据实际难度选择。standard 常规核查，team 逐条核对原文并独立复审。指定多份原文仍需独立复核。",
+            ),
         ),
         [],
         _research,

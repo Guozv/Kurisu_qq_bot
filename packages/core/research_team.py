@@ -108,7 +108,11 @@ def allowance(team, *, optional=False):
     config = {}
     if cap is None or optional:
         config = team.store.db.get_state("agent_limits", team.app.metrics.key, {})
-        cap = run_limit(config) if cap is None else min(cap, run_limit(config))
+        if cap is None:
+            cap = run_limit(config)
+        else:
+            policy = team.store.db.get_state("agent_team", team.app.metrics.key, {})
+            cap = min(cap, run_limit(config, policy))
     with closing(team.store.db.connect()) as c:
         row = c.execute(
             "SELECT requests FROM agent_run_usage WHERE bot=? AND owner=? AND job=? AND run=?",

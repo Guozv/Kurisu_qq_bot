@@ -166,3 +166,32 @@ async def test_page_is_evidence_only_for_an_authorized_read(live):
     assert (await acceptance.verify(t, args))["ok"]
     other = await t.page(dict(ref=t.paginate("主人旧对话")["ref"], page=1))
     assert "evidence_ref" not in json.loads(acceptance.observe(t, "read_private_context", other))
+
+
+@pytest.mark.parametrize("constraint", ["deadline", "calls"])
+async def test_independent_review_cannot_extend_foreground_limits(live, monkeypatch, constraint):
+    messages = [
+        reply(call("plan_work", 1, title="今日安排", checks=["课程", "地点", "任务"])),
+        reply(call("read_hub", 2, target="timetable", date=DAY), call("list_agent_tasks", 3)),
+        reply(
+            call(
+                "verify_work",
+                4,
+                matches=[
+                    dict(step=1, ref="E1", quote="数学分析"),
+                    dict(step=2, ref="E1", quote="东九"),
+                    dict(step=3, ref="E2", quote="当前列表为空"),
+                ],
+            )
+        ),
+    ]
+    if constraint == "calls":
+        messages.extend(reply(call("list_agent_tasks", i)) for i in range(5, 13))
+    client = fake(live, *messages, {"content": "未经复审的结论"})
+    if constraint == "deadline":
+        monkeypatch.setattr(agent_runtime, "remaining", lambda cap: 19 if client.await_count >= 3 else cap)
+    answer = await live.router.handle(q("今日安排，核对课程、地点和任务", 31))
+    assert "尚未完成独立复核" in answer and "未经复审" not in answer
+    assert client.await_count == (4 if constraint == "deadline" else 12)
+    assert 0 < client.await_args.kwargs["timeout_seconds"] <= (19 if constraint == "deadline" else 300)
+    assert client.await_args.kwargs["tools"] == []

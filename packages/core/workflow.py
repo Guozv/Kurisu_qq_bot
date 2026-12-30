@@ -580,7 +580,7 @@ class Workflow(Research):
         # A document search is replaceable. Never expose mail access, file generation,
         # or any action with side effects during this evidence-only pass.
         documents = [key for key, grant in self.tools.items() if grant.key == "document"]
-        if retry >= 2 or (documents and allowance(self, optional=True) < 3):
+        if retry >= 2 or (documents and not self.can_replan(requests=3, steps=len(documents) + 2)):
             documents = []
         instruction = (
             INSTRUCTION

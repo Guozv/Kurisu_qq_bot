@@ -374,9 +374,21 @@ class Research:
             raise LinkReadUnavailable("未取得可核验的来源")
         return sources
 
+    def can_replan(self, requests, steps):
+        # Re-check the persisted counters after each draft, including resumed jobs.
+        current = self.store.get(self.job["id"])
+        return (
+            current["replans"] < 3
+            and current["tools"] + steps <= 20
+            and allowance(self, optional=True) >= requests
+        )
+
     async def draft_request(self, instruction, content):
-        # Reserve this draft, another discovery and draft, and the independent review.
-        offer = self._expand is not None and allowance(self, optional=True) >= 3 + int(self.parallel)
+        # A search can add five reads plus a new report. Team reports also
+        # charge separate draft and independent review steps.
+        offer = self._expand is not None and self.can_replan(
+            requests=3 + int(self.parallel), steps=7 + 2 * int(self.parallel)
+        )
         if not offer:
             return await self.gpt(instruction, content)
         reply = await self.gpt(

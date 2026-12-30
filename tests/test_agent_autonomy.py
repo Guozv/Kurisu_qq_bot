@@ -190,3 +190,23 @@ async def test_unauthorized_or_duplicate_document_read_never_runs(agent, monkeyp
     await agent.run(job)
     assert agent.store.get(job["id"])["state"] == "done"
     assert [a.args[1]["id"] for a in read.await_args_list] == [1, 2]
+
+
+@pytest.mark.parametrize("limit", ["steps", "replans", "team"])
+async def test_optional_search_leaves_room_for_independent_review(agent, limit):
+    agent.store.create(dict(kind="research", title="交叉核验芯片", query="芯片性能"), epoch=0, mid="team")
+    job = agent.store.claim()
+    work = Research(agent, job)
+    if limit == "team":
+        agent.db.set_state("agent_team", agent.metrics.key, {"enabled": True, "limit": 3})
+    else:
+        with agent.db.transaction() as c:
+            c.execute(
+                "UPDATE agent_jobs SET tools=?,replans=? WHERE id=?",
+                (15 if limit == "steps" else 0, 3 if limit == "replans" else 0, job["id"]),
+            )
+    work._expand = 0
+    client = agent.router.chat.gpt_llm.complete_message
+    client.return_value = {"content": "summary"}
+    await work.draft_request("test", "existing evidence")
+    assert "tools" not in client.await_args.kwargs

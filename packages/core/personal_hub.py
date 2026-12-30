@@ -1,11 +1,12 @@
-"""Read one owner's HUB timetable, using only dates evidenced by the authorized view."""
+"""Owner-only HUB reads with account-bound, dated local fallback."""
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import date, datetime
 import re
 
-from . import site_reader
+from . import hub_archive as archive, site_reader
 from .agent_metrics import ZONE
 from .agent_store import offline
 from .private_hybrid import clean, owner
@@ -16,6 +17,7 @@ _WEEKS = re.compile(
     r"(?:^| · )(?:教学周|上课周次|周次)\s+第?(\d{1,2})(?:[-—~至](\d{1,2}))?周?"
     r"(?:[（(]([单双])周?[）)])?(?=$| · )"
 )
+SUFFIX = re.compile(r"(?:使用|用)?(?:HUB)?尾号\s*([0-9a-f]{5})(?![0-9a-zA-Z])")
 _EXPIRED = "个人课表登录已失效，请在管理页「账号与连接 → HUB」重新扫码。"
 _CHANGED = "本次请求的课表授权已变更。"
 _RESTRICTED = re.compile(
@@ -125,7 +127,138 @@ def _courses(settings, rows, day):
     return _result(day, "ok", message, courses=courses, complete=complete)
 
 
-async def timetable(app, req, *, allowed, day: date):
+class HubError(ValueError):
+    """An owner-facing message, never a browser or database exception."""
+
+
+def _select(app, req, target, suffix, bound):
+    s, db = app.settings, app.db
+    grants = [g for g in site_reader.accounts(s, db) if target in g["targets"]]
+    active = [g["account"] for g in grants if g["status"] == "active"]
+    expired = [g["account"] for g in grants if g["status"] == "expired"]
+    if target in archive.TARGETS and (requested := SUFFIX.search(req.text)):
+        if suffix and suffix != requested[1]:
+            raise HubError("请核对主人指定的 HUB 授权尾号。")
+        suffix = requested[1]
+    if bound:
+        if suffix and (suffix != bound[-5:] or suffix not in req.text):
+            raise HubError("本轮已选定 HUB 账号，切换账号请另发一条查询。")
+        if bound not in active and bound not in expired:
+            raise HubError("本轮教务授权已变更。")
+        return bound, bound in active
+    choices = active
+    if target in archive.TARGETS and (suffix or not active):
+        with closing(db.connect()) as c:
+            # Different days must never silently select different owners.
+            choices = active + [a for a in expired if archive.listing(c, s, a, target)]
+    if not choices:
+        if expired:
+            raise HubError(_EXPIRED if target == "timetable" else "HUB 登录已失效，请在管理页重新扫码。")
+        raise HubError("请在管理页「账号与连接 → HUB」授权" + site_reader.TARGETS[target] + "。")
+    if suffix or len(choices) > 1:
+        selected = [a for a in choices if suffix and a[-5:] == suffix and suffix in req.text]
+        if len(selected) != 1:
+            raise HubError(
+                "请主人明确指定唯一的 HUB 授权尾号，当前可选 " + "、".join(a[-5:] for a in choices)
+            )
+        choices = selected
+    return choices[0], choices[0] in active
+
+
+def archive_note(source):
+    if not source or source["kind"] != "hub_archive":
+        return ""
+    stamp = datetime.fromtimestamp(source["at"], ZONE)
+    label = site_reader.TARGETS[source["target"]]
+    if source["day"]:
+        label += " " + source["day"]
+    return f"{label} · 本地留档（{stamp:%Y-%m-%d %H:%M:%S} 北京时间，非实时）"
+
+
+def annotate(data, source):
+    if note := archive_note(source):
+        stamp = datetime.fromtimestamp(source["at"], ZONE).isoformat(timespec="seconds")
+        data.update(source=note, realtime=False, archived_at=stamp)
+    return data
+
+
+def _other_dates(s, rows, day):
+    # Unknown can mean contradictory evidence, not merely a different day.
+    # Only independently verified rows from other dates allow a dated fallback.
+    for row in rows:
+        dates = _dates(row) if isinstance(row, dict) else None
+        if not dates or len(dates) != 1 or day in dates:
+            return False
+        if _courses(s, [row], dates.pop())["status"] == "unknown":
+            return False
+    return bool(rows)
+
+
+async def read(app, req, target, *, allowed, day=None, suffix=None, binding=None):
+    """Return a validated source and filtered daily courses or a column's list."""
+    s, db = app.settings, app.db
+    key = day.isoformat() if day else ""
+    changed = _CHANGED if day else "本轮教务授权已变更。"
+    if not allowed():
+        raise HubError(changed)
+    if binding is None:
+        binding = {}
+    account, active = _select(app, req, target, suffix, binding.get("account"))
+    if target in archive.TARGETS:
+        binding["account"] = account
+    source = dict(kind="site", account=account, target=target)
+    failure = _EXPIRED if day else "HUB 登录已失效，请在管理页重新扫码。"
+    unknown = None
+    if active:
+        reader = site_reader.local_scores if target in {"grade", "credit"} else site_reader.collect
+        try:
+            # A successful timetable read covers the entire authorized view.
+            # Dates are local filters. Reuse its rows within this turn only.
+            if "rows" in binding:
+                rows = binding["rows"]
+            else:
+                rows = await reader(s, db, source, allowed=allowed)
+        except site_reader.SiteExpired:
+            if not any(
+                g["account"] == account and g["status"] == "expired" and target in g["targets"]
+                for g in site_reader.accounts(s, db)
+            ):
+                raise HubError(changed) from None
+        except site_reader.SiteUnavailable:
+            failure = "HUB 栏目暂时无法读取，请稍后重试。"
+        else:
+            if not allowed() or not site_reader.valid(s, db, source):
+                raise HubError(changed)
+            if not day:
+                return source, rows
+            binding["rows"] = rows
+            courses = _courses(s, rows, day)
+            if courses["status"] != "unknown" or not _other_dates(s, rows, day):
+                return source, courses
+            unknown = courses
+    if not allowed():
+        raise HubError(changed)
+    if target not in archive.TARGETS:
+        raise HubError(failure)
+    with closing(db.connect()) as c:
+        snapshot = archive.load(c, s, account, target, key)
+    if not snapshot:
+        if day:
+            # The archive inventory is permission-bound too. Keep its dates
+            # in the authenticated management view rather than an unbound error.
+            hint = f"未能核实 {key}，不能据此判断没有课。可在管理页「账号与连接 → HUB」查看已留档日期。"
+            if unknown:
+                unknown["message"] = hint
+                return source, unknown
+            failure += hint
+        raise HubError(failure)
+    source = archive.source(account, target, snapshot)
+    if not allowed() or not site_reader.valid(s, db, source):
+        raise HubError(changed)
+    return source, archive.courses(snapshot, day) if day else snapshot["rows"]
+
+
+async def timetable(app, req, *, allowed, day: date, account=None):
     """Filter the existing grant locally. A date never authorizes a new HUB request URL."""
 
     def current():
@@ -145,29 +278,15 @@ async def timetable(app, req, *, allowed, day: date):
 
     if not current():
         return _result(day, "unavailable", "本次请求没有读取个人课表的权限。")
-    grants = [g for g in site_reader.accounts(app.settings, app.db) if "timetable" in g["targets"]]
-    active = [g for g in grants if g["status"] == "active"]
-    if not active and any(g["status"] == "expired" for g in grants):
-        return _result(day, "unavailable", _EXPIRED)
-    if len(active) != 1:
-        return _result(day, "unavailable", "请在管理页「账号与连接 → HUB」确认唯一有效的个人课表授权。")
-    source = dict(kind="site", account=active[0]["account"], target="timetable")
     try:
-        rows = await site_reader.collect(app.settings, app.db, source, allowed=current)
-    except site_reader.SiteExpired:
-        expired = current() and any(
-            g["account"] == source["account"] and g["status"] == "expired"
-            for g in site_reader.accounts(app.settings, app.db)
+        source, result = await read(
+            app, req, "timetable", allowed=current, day=day, binding={"account": account}
         )
-        return _result(day, "unavailable", _EXPIRED if expired else _CHANGED)
-    except site_reader.SiteUnavailable:
-        return _result(day, "unavailable", "暂时无法读取 HUB 个人课表，请稍后重试。")
-    if not current() or not site_reader.valid(app.settings, app.db, source):
-        return _result(day, "unavailable", _CHANGED)
-    result = _courses(app.settings, rows, day)
+    except HubError as exc:
+        return _result(day, "unavailable", str(exc))
     if result["status"] in {"ok", "empty"}:
         req._site_grant = source
-    return result
+    return annotate(result, source)
 
 
 async def today(app, req, *, allowed):

@@ -6,7 +6,7 @@ from contextlib import closing
 import json
 import re
 import time
-from packages.core import site_reader
+from packages.core import hub_archive, site_reader
 from packages.core.memory_privacy import redact_private_links
 from packages.core.agent_schedule import cadence, CALENDAR
 from packages.core.agent_store import offline
@@ -181,6 +181,16 @@ def private_search(text, settings):
         return None
 
 
+def _available_reference(c, s, ref):
+    # The history contains only the question and a tool reference. A login
+    # expiring mid-turn need not invalidate it when a local grant still exists.
+    return site_reader._valid(c, s, ref) or (
+        isinstance(ref, dict)
+        and ref.get("kind") in ("site", "hub_archive")
+        and bool(hub_archive.listing(c, s, ref.get("account"), ref.get("target")))
+    )
+
+
 class Dialogue:
     def __init__(self, app):
         self.app = app
@@ -194,7 +204,7 @@ class Dialogue:
     def _available(self, c, ctx, item):
         return (
             ctx["project_id"] == item.get("project")
-            and ("site" not in item or site_reader._valid(c, self.s, item["site"]))
+            and ("site" not in item or _available_reference(c, self.s, item["site"]))
             and self.app.memory._valid(
                 c,
                 {
@@ -429,7 +439,7 @@ class Dialogue:
         if not ctx or not (ctx.get("report") or ctx.get("history_grants") or ctx.get("history_hits")):
             return True
         with closing(self.db.connect()) as c:
-            if any(not site_reader._valid(c, self.s, g) for g in ctx.get("history_grants", ())):
+            if any(not _available_reference(c, self.s, g) for g in ctx.get("history_grants", ())):
                 return False
             if ctx.get("history_hits") and not self.app.memory._valid(
                 c, {**ctx, "hits": ctx["history_hits"]}

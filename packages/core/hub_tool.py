@@ -8,8 +8,7 @@ from datetime import date, datetime, timedelta
 import re
 from zoneinfo import ZoneInfo
 
-from . import agent_mode, site_reader
-from .personal_hub import denied
+from . import agent_mode, personal_hub, site_reader
 from .private_hybrid import clean, owner
 
 NAME = "read_hub"
@@ -83,7 +82,8 @@ def _last_timetable(app, req):
             "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (app.memory.scope, req.user_id),
         ).fetchone()
-        return bool(last and last[0] == item.get("incoming"))
+        if last and last[0] == item.get("incoming"):
+            return item["site"].get("account")
 
 
 @dataclass(frozen=True)
@@ -91,6 +91,7 @@ class Query:
     target: str
     day: date
     direct: bool = True
+    account: str | None = None
 
 
 def bind(app, req):
@@ -108,14 +109,26 @@ def bind(app, req):
     ):
         return None
     text = re.sub(r"\s+", "", req.text).strip("。？?！!，,")
-    if not text or len(text) > 120 or _SKIP.search(text) or denied(req.text):
+    if not text or len(text) > 120 or _SKIP.search(text) or personal_hub.denied(req.text):
         return None
+    # Owner can disambiguate an archived column without the planner.
+    if not re.search("成绩|通知", text):
+        text = personal_hub.SUFFIX.sub("", text, count=1)
     dates = _DATE.findall(text)
+    absolute = re.findall(r"(?<!\d)20\d\d-\d\d-\d\d(?!\d)", text)
     if len(set(dates)) > 1 or not app.enabled() or not agent_mode.enabled(app.settings, app.db):
         return None
     day = datetime.fromtimestamp(app.store.clock(), ZONE).date() + timedelta(
         days=_OFFSET.get(next(iter(dates), ""), 0)
     )
+    if absolute:
+        if dates or len(absolute) != 1 or not re.search("课|早八", text):
+            return None
+        try:
+            day = date.fromisoformat(absolute[0])
+        except ValueError:
+            return None
+        text = text.replace(absolute[0], "")
     rest = _PREFIX.sub("", _DATE.sub("", text)).lstrip("的").replace("课程表", "课表")
     rest = re.sub(r"^第[一二三四五六七八九十0-9]{1,2}[节堂门]", "", rest)
     rest = re.sub(r"[,，]?(?:都)?(?:在哪|在哪里)(?:上课|上)$", "在哪上", rest).replace("几点下课", "几点上课")
@@ -129,9 +142,9 @@ def bind(app, req):
         dates
         and not req.reply_message_id
         and re.fullmatch("那?(?:呢|怎么样|的呢)?", rest)
-        and _last_timetable(app, req)
+        and (account := _last_timetable(app, req))
     ):
-        return Query("timetable", day)
+        return Query("timetable", day, account=account)
     for key, pattern in _COLUMNS.items():
         if asking and pattern.fullmatch(rest):
             return Query(key, day)
@@ -161,12 +174,11 @@ def _lines(rows):
 
 
 async def _read(app, req, query, allowed):
-    from . import personal_hub
     from .patrol_dialogue import target_site
 
     key = query.target
     if key == "timetable":
-        data = await personal_hub.timetable(app, req, allowed=allowed, day=query.day)
+        data = await personal_hub.timetable(app, req, allowed=allowed, day=query.day, account=query.account)
         if data["status"] == "empty":
             return True, "教务查询 · 个人课表\n" + data["message"]
         if data["status"] != "ok":
@@ -176,15 +188,25 @@ async def _read(app, req, query, allowed):
             return False, "未能核实个人课表，不能判断是否有课。"
         note = "" if data.get("complete") else "\n只列出已核实的课程，可能不完整。"
         return True, f"教务查询 · 个人课表（HUB，{query.day:%Y-%m-%d}，北京时间）\n{body}{note}"
-    src = target_site(app, key)
-    read = site_reader.local_scores if key in LOCAL else site_reader.collect
-    rows = await read(app.settings, app.db, src, allowed=allowed)
+    if key in {"credit", "exam"}:
+        src, rows = await personal_hub.read(app, req, key, allowed=allowed)
+    else:
+        src = target_site(app, key)
+        read = site_reader.local_scores if key in LOCAL else site_reader.collect
+        rows = await read(app.settings, app.db, src, allowed=allowed)
     req._site_grant = src
     body = _lines(rows)
     if not body:
+        if (
+            src["kind"] == "hub_archive"
+            and len(rows) == 1
+            and isinstance(rows[0], dict)
+            and rows[0].get("empty")
+        ):
+            return True, "教务查询 · 考试安排\n留档时考试安排列表为空。"
         return False, "当前栏目没有可核对的记录。"
-    # These columns represent the current visible list, not an arbitrary date range.
-    return True, f"教务查询 · {site_reader.TARGETS[key]}（当前列表）\n{body}"
+    label = "" if src["kind"] == "hub_archive" else "（当前列表）"
+    return True, f"教务查询 · {site_reader.TARGETS[key]}{label}\n{body}"
 
 
 async def invoke(app, req, query, *, allowed=None):
@@ -204,6 +226,8 @@ async def invoke(app, req, query, *, allowed=None):
     req._hub_query = True
     try:
         ok, body = await _read(app, req, query, current)
+    except personal_hub.HubError as exc:
+        ok, body = False, str(exc)
     except ValueError as exc:
         if isinstance(exc, site_reader.SiteExpired):
             body = "教务登录已失效，请在管理页「账号与连接 → HUB」重新扫码。"
@@ -216,14 +240,19 @@ async def invoke(app, req, query, *, allowed=None):
         (grant := getattr(req, "_site_grant", None)) and not site_reader.valid(app.settings, app.db, grant)
     ):
         return {"ok": False, "error": "本轮教务授权已变更。"}
+    note = personal_hub.archive_note(grant)
+    if note and ok:
+        body = body.partition("\n")[2]
     if len(body) > 2800:
         body = body[:2800].rsplit("\n", 1)[0] + "\n内容较长，以上仅为部分记录。"
-    if query.direct or query.target in LOCAL or not ok:
-        return {"ok": ok, "receipt": body}
-    evidence = clean(body, app.settings, limit=2800)
-    if not evidence:
-        return {"ok": False, "receipt": "教务记录含有不宜送模的内容，未交给模型。"}
-    return {"ok": True, "data": evidence}
+    receipt = query.direct or query.target in LOCAL or not ok
+    if not receipt:
+        body = clean(body, app.settings, limit=2800)
+        if not body:
+            return {"ok": False, "receipt": "教务记录含有不宜送模的内容，未交给模型。"}
+    if note:
+        body = f"教务查询 · {site_reader.TARGETS[query.target]}\n{note}\n{body}"
+    return {"ok": ok, "receipt" if receipt else "data": body}
 
 
 async def direct(app, req):

@@ -65,12 +65,17 @@ def _valid(c, s, source):
 
 
 def valid(s, db, source):
+    """Delivery guard only. Local references can never authorize an online read."""
     with closing(db.connect()) as c:
+        if isinstance(source, dict) and source.get("kind") == "hub_archive":
+            from . import hub_archive
+
+            return hub_archive.valid(c, s, source)
         return _valid(c, s, source)
 
 
 def validate(s, db, source):
-    if not valid(s, db, source):
+    if not isinstance(source, dict) or source.get("kind") != "site" or not valid(s, db, source):
         raise SiteExpired("请在「账号与连接」重新扫码，检查对应教务栏目。")
     return {key: source[key] for key in ("kind", "account", "target")}
 
@@ -165,8 +170,13 @@ async def _read(s, db, source, *, allowed, local):
         if not current(c):
             raise SiteExpired("读取权限已变更。")
         data = state(c, NS, private_scope(s), {})
-        data[account]["last_read"] = time.time()
+        now = time.time()
+        data[account]["last_read"] = now
         put(c, NS, private_scope(s), data)
+        if grant["target"] in ("timetable", "exam") or (local and grant["target"] == "credit"):
+            from . import hub_archive
+
+            hub_archive.save(c, s, account, grant["target"], rows, now)
     return rows
 
 

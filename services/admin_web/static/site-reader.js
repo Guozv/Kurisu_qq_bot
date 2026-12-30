@@ -4,12 +4,53 @@ window.KurisuSites=(()=>{
   const labels={notice:'教务通知',timetable:'个人课表',exam:'考试安排',grade:'成绩',credit:'学分'};
   const allTargets=Object.keys(labels);
   const names={active:'已授权',expired:'需要重新扫码',revoked:'已停止读取，待删除会话'};
+  const retention='仅在本地留档已核验范围内的个人课表、考试安排和学分。课表只能查看已保存的日期。成绩和教务通知不留档。';
+  const savedNotice=result=>result.archived===true?'已更新本地留档。':result.archived===false?'本次未能更新留档，已有留档不受影响。':'';
   const api=async body=>body ? (await request('/api/workspace/agent/sites',{
     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),timeoutMs:50000
   })).json() : U.api('agent/sites');
 
   async function render(root,live){
     let revision=0;
+    function details(title){
+      const d=U.dialog(title);
+      const close=()=>d.element.close();
+      const timer=setTimeout(close,60000);
+      window.addEventListener('pagehide',close);
+      d.element.addEventListener('close',()=>{
+        clearTimeout(timer);
+        window.removeEventListener('pagehide',close);
+        d.body.replaceChildren();
+      },{once:true});
+      return d;
+    }
+    function viewArchive(a,title){
+      const d=details(title+' · 本地留档');
+      const note=a.status==='expired'?'HUB 登录已过期，留档可能已过时。请重新扫码核对最新信息。':'留档反映读取时的内容。可通过只读检查核对最新信息。';
+      d.body.append(U.node('p',note+'详情将在 60 秒后关闭。','muted'));
+      if(a.targets[0]==='timetable'){
+        const dates=U.select(d.body,'课表日期','day',a.archive.map(item=>[item.day,item.day]));
+        dates.onchange=()=>load(dates.value);
+      }
+      const content=U.node('div');
+      content.setAttribute('role','status');
+      d.body.append(content);
+      let requestId=0;
+      async function load(day){
+        const id=++requestId;
+        const current=()=>live()&&d.element.open&&id===requestId;
+        content.textContent='正在读取本地留档…';
+        try{
+          const saved=await api({action:'archive',account:a.account,day});
+          if(!current())return;
+          content.replaceChildren(U.node('p','留档时间 '+U.stamp(saved.at),'muted'));
+          for(const line of saved.rows)content.append(U.node('p',line));
+        }catch(e){
+          if(current())content.textContent=e.message;
+        }
+      }
+      load(a.archive[0].day);
+    }
     async function refresh(){
       const seq=++revision;
       const info=await api();
@@ -24,26 +65,31 @@ window.KurisuSites=(()=>{
       if(!info.available)U.empty(head,'教务读取服务尚未连接，请稍后刷新。');
       head.append(U.node('p','仅查询，不提交修改。主人私聊按需查询时，GPT 可读取已授权栏目的必要脱敏内容，包括成绩与学分明细。不会向模型提供登录凭据。','muted'));
       const list=U.card('已授权栏目','可逐项检查和撤销。同一账号、相同栏目与范围验证通过后，恢复因登录过期暂停的周期巡查。');
+      list.append(U.node('p',retention+'HUB 登录过期后仍可查看留档，内容可能已过时。撤销授权时删除对应留档。','muted'));
       if(!info.accounts.length)U.empty(list,'暂无授权。扫码后可在巡查中心添加规则。');
       for(const a of info.accounts){
         const title=labels[a.targets[0]]+' · '+a.account.slice(-5);
         const row=U.row(title,names[a.status]+' · 最近读取 '+U.stamp(a.last_read));
+        if(a.archive){
+          const latest=a.archive[0];
+          const summary=latest?'最新留档 '+U.stamp(latest.at)+' · '+latest.count+' 条'+(latest.day?' · 课表日期 '+latest.day:''):'暂无本地留档';
+          row.main.append(U.node('p',summary));
+          if(latest)row.actions.append(U.button('查看留档',()=>viewArchive(a,title)));
+        }
         if(a.status==='active'){
           row.actions.append(U.button('只读检查',async()=>{
             let result;
             try{result=await api({action:'check',account:a.account});}
             finally{await refresh();}
             if(!live())return;
-            const d=U.dialog(title);
-            d.body.append(U.node('p','本次读取 '+result.count+' 条。关闭后清除当前显示。'));
+            const d=details(title);
+            d.body.append(U.node('p','本次读取 '+result.count+' 条。'+savedNotice(result)+'关闭后清除当前显示。'));
             for(const line of result.rows)d.body.append(U.node('p',line));
-            const close=setTimeout(()=>d.element.close(),60000);
-            d.element.addEventListener('close',()=>{clearTimeout(close);d.body.replaceChildren();});
           },{disabled:!info.available}));
         }
         if(a.status!=='revoked')row.actions.append(U.button('重新扫码',()=>start(a.account),{disabled:!info.available}));
         row.actions.append(U.button('撤销并删除',async()=>{
-          if(!confirm('停止「'+title+'」的读取并删除对应会话？关联任务将不能继续读取。'))return;
+          if(!confirm('停止「'+title+'」的读取并删除对应会话'+(a.archive?.length?'和本地留档':'')+'？关联任务将不能继续读取。'))return;
           try{await api({action:'revoke',account:a.account});}finally{await refresh();}
         },{danger:true}));
         list.append(row.element);
@@ -65,7 +111,7 @@ window.KurisuSites=(()=>{
         lines[target]=U.node('div','尚未验证','muted');
         line.append(lines[target]); items.append(line);
       }
-      d.body.append(note,phase,box,items,U.node('p',
+      d.body.append(note,U.node('p',targets.length===1?'本次仅在本地留档已核验的考试安排。':retention,'muted'),phase,box,items,U.node('p',
         '仅使用学校统一认证（pass.hust.edu.cn）。无需在管理页输入密码或验证码。授权后，主人私聊按需查询时，已授权栏目的必要脱敏内容（含成绩和学分明细）可交给 GPT，不交给其他模型。登录窗口最长开放 10 分钟。','muted'));
       let flow='',timer,deadline,checking=false,closed=false,attempt=0;
       const ready=new Set();
@@ -185,6 +231,7 @@ window.KurisuSites=(()=>{
               const outcome=r.renewed?'已续期':'已授权';
               const msg=outcome+' · '+r.count+' 条'+(r.resumed?' · 已恢复 '+r.resumed+' 条巡查':'');
               lines[target].replaceChildren(U.badge(msg,true));
+              if(savedNotice(r))lines[target].append(U.node('p',savedNotice(r),'muted'));
               if(r.needs_review)lines[target].append(U.node('p','账号或范围无法与旧授权对应，原巡查需手动核对。','muted'));
               ready.add(target);
             }catch(e){

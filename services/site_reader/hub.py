@@ -264,7 +264,7 @@ def table_data(target, tables, salt, local=False, *, proof=None):
     return results
 
 
-async def inspect_page(page, target, salt, local):
+async def inspect_page(page, target, salt, local, *, credit_rows=None):
     if address(page.url).netloc not in APP or LOGIN.search(urlsplit(page.url).path):
         raise Rejected("expired")
     if target == "exam" and academic.view(page.url, target):
@@ -342,7 +342,11 @@ async def inspect_page(page, target, salt, local):
     )
     if target == "credit" and academic.view(page.url, target):
         tables = academic.project_credit(tables)
-    return table_data(target, tables, salt, local, proof=proof)
+    rows = table_data(target, tables, salt, local, proof=proof)
+    if target == "credit" and credit_rows is not None:
+        # Use the same projected cells as the fingerprints, never a second DOM read.
+        credit_rows.extend(table_data(target, tables, salt, True, proof=proof))
+    return rows
 
 
 async def resolve():

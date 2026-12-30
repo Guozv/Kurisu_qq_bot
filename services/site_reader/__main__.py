@@ -16,7 +16,7 @@ from packages.core.site_reader import KEY, TARGETS
 from . import academic, qr
 from .callback import ReturnToHub
 from .portal import Shape
-from .hub import Rejected, address, browser, inspect_page, replay
+from .hub import SCHEDULE, Rejected, address, browser, inspect_page, replay
 
 
 class Vault:
@@ -223,15 +223,27 @@ class Service:
             host=host,
             allowed=sorted(u for u in self.observed if address(u).netloc == host),
         )
+        archive = d.get("archive") is True
+        archive_rows = [] if archive and target == "credit" else None
         try:
             self.shape.targets[target] = "fields"
-            before = await inspect_page(page, target, bytes.fromhex(record["salt"]), False)
+            before = await inspect_page(
+                page, target, bytes.fromhex(record["salt"]), False, credit_rows=archive_rows
+            )
             if page.url != url or await qr.filters(page) != selected:
                 raise Rejected("changed")
             # Async data reads may only have completed while inspecting the live table.
             record["allowed"] = sorted(u for u in self.observed if address(u).netloc == host)
             self.shape.targets[target] = "replay"
-            after = await replay(self.pw, record)
+            if archive and target in SCHEDULE:
+                archive_rows = await replay(self.pw, record, include_day=True)
+                # Only replay can attest the daily request. Compare the original
+                # table evidence exactly, before adding that separate date.
+                after = (
+                    [dict(row, date="") for row in archive_rows] if target == "timetable" else archive_rows
+                )
+            else:
+                after = await replay(self.pw, record)
             self.shape.targets[target] = "compare"
             if before != after:
                 raise Rejected("changed")
@@ -242,7 +254,10 @@ class Service:
         self.vault.save(record)
         self.shape.targets[target] = "ok"
         self.finished.add(target)
-        return {"count": len(before), "renew": same["account"] if same else ""}
+        result = {"count": len(before), "renew": same["account"] if same else ""}
+        if archive_rows is not None:
+            result["archive_rows"] = archive_rows
+        return result
 
     async def handle(self, d, admin):
         if admin and d == {"action": "layout"}:
@@ -270,8 +285,17 @@ class Service:
             self.vault.revoke(scope, d["account"])
             return {}
         if act == "check":
-            rows = await replay(self.pw, self.vault.get(scope, d["account"]), local=True)
-            return dict(at=time.time(), count=len(rows), rows=rows)
+            record = self.vault.get(scope, d["account"])
+            target = record["target"]
+            if target in SCHEDULE:
+                data = await replay(self.pw, record, include_day=True)
+                rows = [row["title"] + (" · " + row["text"] if row["text"] else "") for row in data]
+            else:
+                rows = data = await replay(self.pw, record, local=True)
+            result = dict(at=time.time(), count=len(rows), rows=rows)
+            if d.get("archive") is True and (target in SCHEDULE or target == "credit"):
+                result["archive_rows"] = data
+            return result
         if self.login and time.monotonic() >= self.until:
             await self.close()
         if act == "start":

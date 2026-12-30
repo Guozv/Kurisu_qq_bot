@@ -31,6 +31,7 @@ async def read_hub(turn, args):
     target = args["target"]
     if not owner(s, req) or not turn.allowed() or target not in site_reader.TARGETS:
         return error("本次请求没有对应的教务权限。")
+    day = None
     if target == "timetable":
         try:
             day = (
@@ -42,41 +43,24 @@ async def read_hub(turn, args):
                 raise ValueError
         except (TypeError, ValueError):
             return error("请用北京时间的有效日期 YYYY-MM-DD。")
-    grants = [g for g in site_reader.accounts(s, db) if target in g["targets"]]
-    active = [g["account"] for g in grants if g["status"] == "active"]
-    suffix = args.get("account")
-    if not active:
-        if any(g["status"] == "expired" for g in grants):
-            return error("HUB 登录已失效，请在管理页「账号与连接 → HUB」重新扫码。")
-        return error("请在管理页「账号与连接 → HUB」授权" + site_reader.TARGETS[target] + "。")
-    if len(active) > 1 or suffix:
-        # The public label is the same five-character suffix as the admin UI.
-        # A model cannot authorize itself by copying a label from a previous result.
-        selected = [a for a in active if a[-5:] == suffix and suffix in req.text]
-        if len(selected) != 1:
-            return error("请主人明确指定唯一的 HUB 授权尾号，当前可选 " + "、".join(a[-5:] for a in active))
-        active = selected
-    source = dict(kind="site", target=target, account=active[0])
-
-    def current():
-        return site_reader.valid(s, db, source)
-
-    # Only this on-demand path gets readable score lines. The patrol API still gets fingerprints.
-    scores = target in {"grade", "credit"}
-    read = site_reader.local_scores if scores else site_reader.collect
     try:
-        rows = await read(s, db, source, allowed=turn.allowed)
-    except site_reader.SiteExpired:
-        return error("HUB 登录或授权已失效，请在管理页核对并重新扫码。")
-    except site_reader.SiteUnavailable:
-        return error("HUB 栏目暂时无法读取，请稍后重试。")
-    if not current() or not turn.allowed():
-        return error("本轮教务授权已变更。")
-    turn.guard(current)
+        source, rows = await personal_hub.read(
+            app,
+            req,
+            target,
+            day=day,
+            suffix=args.get("account"),
+            allowed=turn.allowed,
+            binding=turn.refs.setdefault(("hub", target), {}),
+        )
+    except personal_hub.HubError as exc:
+        return error(str(exc))
+    turn.guard(lambda: site_reader.valid(s, db, source))
     req._site_grant = source
     req._hub_query = True
     if target == "timetable":
-        return _data(turn, personal_hub._courses(s, rows, day))
+        return _data(turn, personal_hub.annotate(rows, source))
+    scores = target in {"grade", "credit"}
     offset = args.get("offset", 0)
     page = rows[offset : offset + 30]
     lines = []
@@ -100,20 +84,19 @@ async def read_hub(turn, args):
     )
     if not lines and not empty:
         return error("该页没有可安全核实的教务记录，不能判断整个栏目为空。")
-    return _data(
-        turn,
-        {
-            "source": "HUB " + site_reader.TARGETS[target] + "（当前可见列表）",
-            "rows": lines,
-            "empty": empty,
-            "complete": empty
-            or (
-                len(rows) == len(lines)
-                and all(isinstance(r, dict) and r.get("complete") is True for r in rows)
-            ),
-            "next_offset": offset + len(page) if offset + len(page) < len(rows) else None,
-        },
-    )
+    data = {
+        "source": "HUB " + site_reader.TARGETS[target] + "（当前可见列表）",
+        "rows": lines,
+        "empty": empty,
+        "complete": empty
+        or (len(rows) == len(lines) and all(isinstance(r, dict) and r.get("complete") is True for r in rows)),
+        "next_offset": offset + len(page) if offset + len(page) < len(rows) else None,
+    }
+    if empty and target == "exam":
+        data["message"] = (
+            "留档时考试安排列表为空。" if source["kind"] == "hub_archive" else "考试安排列表为空。"
+        )
+    return _data(turn, personal_hub.annotate(data, source))
 
 
 async def search_memory(turn, args):
@@ -412,7 +395,7 @@ TOOLS = [
     Tool(
         "academic",
         "read_hub",
-        "按主人要求实时查一个已授权 HUB 栏目。课表传北京日期，每天分别查。其他栏目返回当前列表。只凭核实记录作答，缺失或不完整不能推断无课。",
+        "查询一个已授权 HUB 栏目。课表按北京日期逐日查，其他栏目返回列表。实时读取失败可返回课表、考试安排或学分的本地留档，须说明留档时间及非实时性。缺失或不完整不能推断无课。",
         {
             "target": {"type": "string", "enum": list(site_reader.TARGETS)},
             "date": {"type": "string", "description": "课表日期 YYYY-MM-DD，默认今天", "maxLength": 10},

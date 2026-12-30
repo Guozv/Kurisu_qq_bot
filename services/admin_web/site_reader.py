@@ -9,6 +9,7 @@ import secrets
 import time
 
 from fastapi import Depends, HTTPException, Request
+from packages.core import hub_archive as archive
 from packages.core import site_reader as site
 from packages.core.personal_delivery import put, route, state
 from packages.core.private_hybrid import configured, private_scope
@@ -23,6 +24,7 @@ FIELDS = {
     "close": {"flow"},
     "revoke": {"account"},
     "check": {"account"},
+    "archive": {"account", "day"},
 }
 
 
@@ -45,6 +47,20 @@ def _phase(result, flow):
 
 def _credential(record):
     return record.get("credential", record["account"])
+
+
+def _archive_target(record):
+    targets = record.get("targets", [])
+    if record.get("status") in ("active", "expired") and len(targets) == 1 and targets[0] in archive.TARGETS:
+        return targets[0]
+    return None
+
+
+def _archive_line(row):
+    if isinstance(row, str):
+        return row
+    # Only return display fields, never source URLs or internal course identifiers.
+    return " · ".join(dict.fromkeys(v for v in (row.get("date"), row["title"], row["text"]) if v))
 
 
 def install(app, settings, db, authenticated):
@@ -90,7 +106,11 @@ def install(app, settings, db, authenticated):
     async def overview():
         with closing(db.connect()) as c:
             require(c, True)
-        return {"accounts": site.accounts(settings, db), "available": SOCKET.is_socket()}
+            accounts = site.accounts(settings, db)
+            for row in accounts:
+                if target := _archive_target(row):
+                    row["archive"] = archive.listing(c, settings, row["account"], target)
+        return {"accounts": accounts, "available": SOCKET.is_socket()}
 
     async def discard(credential, key):
         """Make a failed cleanup recoverable even when the socket is temporarily unavailable."""
@@ -166,6 +186,7 @@ def install(app, settings, db, authenticated):
                     candidates=list(earlier),
                     flow=data["flow"],
                     target=target,
+                    **({"archive": True} if target in archive.TARGETS else {}),
                 ),
             )
             authenticated(request)
@@ -207,6 +228,9 @@ def install(app, settings, db, authenticated):
                     credential=fresh,
                 )
                 put(c, site.NS, scope, rows)
+                saved = None
+                if target in archive.TARGETS:
+                    saved = archive.save(c, settings, aid, target, result.get("archive_rows"), now)
                 resumed = site.restore(c, settings, db, aid, now) if old else 0
         except BaseException:
             await remove_orphan(fresh, key)
@@ -221,7 +245,10 @@ def install(app, settings, db, authenticated):
                     account=cleanup, credential=old, status="revoked", targets=[target], last_read=0
                 )
                 put(c, site.NS, scope, rows)
-        return dict(count=count, renewed=bool(old), resumed=resumed, needs_review=bool(earlier and not old))
+        response = dict(count=count, renewed=bool(old), resumed=resumed, needs_review=bool(earlier and not old))
+        if saved is not None:
+            response["archived"] = saved
+        return response
 
     session_auth = Depends(authenticated)
 
@@ -245,9 +272,22 @@ def install(app, settings, db, authenticated):
         ):
             raise HTTPException(422, "请确认本次扫码的只读栏目。")
         key = sha256(session.csrf_token.encode()).hexdigest()
+        aid = data.get("account")
         with closing(db.connect()) as c:
             require(c, act in ("close", "revoke"))
-        aid = data.get("account")
+            if act == "archive":
+                target = _archive_target(state(c, site.NS, scope, {}).get(aid, {}))
+                if not target:
+                    raise HTTPException(404, "没有可查看的留档。")
+                day = data["day"]
+                if not isinstance(day, str) or (
+                    day and (target != "timetable" or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day))
+                ):
+                    raise HTTPException(422, "请选择已留档的课表日期。")
+                saved = archive.load(c, settings, aid, target, day)
+                if not saved:
+                    raise HTTPException(404, "没有可查看的留档。")
+                return dict(day=saved["day"], at=saved["at"], rows=[_archive_line(r) for r in saved["rows"]])
         try:
             if act == "verify":
                 return await verify(request, key, data)
@@ -262,8 +302,13 @@ def install(app, settings, db, authenticated):
                     if act == "revoke":
                         rows[aid]["status"] = "revoked"
                         put(c, site.NS, scope, rows)
+                        archive.remove(c, settings, aid)
                     elif rows[aid]["status"] != "active":
                         raise HTTPException(409, "请重新授权。")
+                    else:
+                        target = _archive_target(rows[aid])
+                        if target:
+                            data["archive"] = True
             if act == "start":
                 data["flow"] = secrets.token_hex(16)
             elif act == "refresh":
@@ -312,8 +357,13 @@ def install(app, settings, db, authenticated):
             if act == "revoke":
                 rows.pop(aid)
             else:
-                if rows[aid]["status"] != "active":
+                if rows[aid]["status"] != "active" or _archive_target(rows[aid]) != target:
                     raise HTTPException(409, "授权已变化。")
                 rows[aid]["last_read"] = result["at"]
             put(c, site.NS, scope, rows)
-        return {k: result[k] for k in ("count", "at", "rows") if k in result}
+            response = {k: result[k] for k in ("count", "at", "rows") if k in result}
+            if act == "check" and target:
+                response["archived"] = archive.save(
+                    c, settings, aid, target, result.get("archive_rows"), result["at"]
+                )
+        return response

@@ -183,7 +183,7 @@ def rule_config(raw, cfg, valid_targets, now):
         ("threshold", 1, 100, 75),
         ("repeats", 0, 999, 0),
         ("delay", 60, 3600, 60),
-        ("hourly", 1, 6, 6),
+        ("hourly", 1, 30, 6),
     ]:
         value = raw.get(key, default)
         require(type(value) is int and low <= value <= high, "请检查分数、次数或延迟范围。")

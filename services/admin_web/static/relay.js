@@ -650,7 +650,7 @@ window.KurisuRelay = (() => {
     field(times,'开始时间','start',r.start || '00:00','time').required = true;
     field(times,'结束时间','end',r.end || '00:00','time').required = true;
     number(limits,'发送延迟（秒）','delay',60,60,3600);
-    number(limits,'每个目标群每小时最多批次','hourly',6,1,6);
+    number(limits,'每个目标群每小时最多批次','hourly',6,1,30);
     const enabled = check(form,'保存后启用自动转发',r.enabled);
     const gate = () => {
       enabled.disabled = !available(data) || model.value!==data.blind.model || (r.id && lane.value!==(r.lane || 'fun'));

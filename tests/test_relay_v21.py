@@ -1419,3 +1419,28 @@ async def test_v21_r3_p1_scene_b_capture_policy_read_before_resume_and_save(lab,
     assert not lab.outbox()
 
 
+def test_relay_rule_hourly_limit_relaxed_to_30_with_default_6(lab):
+    lab.add_source("101")
+    lab.enable_v2()
+    # Default hourly limit remains 6 when omitted.
+    cfg = lab.db.get_state("relay", lab.rt.key)
+    cfg["blind"] = dict(model="qwen")
+    lab.db.set_state("relay", lab.rt.key, cfg)
+    lab.act("rule", rule=dict(
+        name="默认规则", sources=["101"], targets=["202"], model="qwen", lane="fun",
+        rev=0, threshold=75, delay=60, enabled=True, gpt_images=False,
+    ))
+    default_rule = lab.rt.view()["rules"][-1]
+    assert default_rule["hourly"] == 6
+
+    # Relaxed ceiling accepts up to 30 batches/hour.
+    lab.act("rule", rule={**default_rule, "hourly": 30})
+    updated = [r for r in lab.rt.view()["rules"] if r["id"] == default_rule["id"]][0]
+    assert updated["hourly"] == 30
+
+    # Values above 30 are still rejected cleanly.
+    from packages.core.profile_memory import ProfileError
+    with pytest.raises(ProfileError):
+        lab.act("rule", rule={**updated, "hourly": 31})
+
+

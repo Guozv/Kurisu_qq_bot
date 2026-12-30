@@ -70,6 +70,8 @@ async def test_qwen_keeps_retrying_after_restart_without_switch_or_zero(lab, sta
         rec = job(lab, iid, stage)
         assert rec["attempts"] == n and rec["model"] == "qwen" and rec["qwen_retry"]
         assert rec["next_attempt_at"] == lab.now + seconds
+        if stage == "intake":
+            assert lab.rt.queue_view()["workers"]["intake"]["retry_waiting"] == 1
         result = lab.rt.cache.latest_assessment(iid, stage)
         assert result["status"] == "invalid_output" and result["score"] is None
         assert not lab.outbox()
@@ -146,7 +148,7 @@ async def test_fairness_sticks_across_restart_and_skips_not_due(lab):
         assert await lab.rt.v2.step_intake(seed=False)
     calls = [call["ids"][0] for call in lab.ai.intake_calls]
     assert calls[0] == manual and set(calls[1:4]) <= live
-    assert set(calls[4:6]) == {retry, history}
+    assert calls[4:6] == [retry, history]
     assert later not in calls
 
 
@@ -164,6 +166,7 @@ async def test_lease_rollover_pause_cancel_and_immediate_retry(lab):
     lab.act("queue_action", id=old["id"], op="pause")
     lab.restart()
     assert lab.rt.queue_view(status="paused")["items"][0]["attempts"] == 1
+    assert lab.rt.queue_view()["counts"] == {"paused": 1}
     assert lab.act("queue_control", op="retry_failed")["retried"] == 0
     with pytest.raises(ProfileError):
         lab.act("queue_action", id=old["id"], op="retry")
@@ -178,6 +181,20 @@ async def test_lease_rollover_pause_cancel_and_immediate_retry(lab):
     lab.now += 3600
     assert not await lab.rt.v2.step_intake()
     assert job(lab, iid)["status"] == "cancelled"
+
+
+async def test_revoking_a_paused_job_is_final(lab):
+    iid = lab.add_item("先暂停后撤权")
+    jid = job(lab, iid)["id"]
+    lab.act("queue_action", id=jid, op="pause")
+    lab.add_source(models=False, images=False)
+    lab.restart()
+    assert not lab.rt.queue_view(status="paused")["items"]
+    assert job(lab, iid)["status"] == "revoked"
+    for op in ("retry", "resume"):
+        with pytest.raises(ProfileError):
+            lab.act("queue_action", id=jid, op=op)
+    assert not await lab.rt.v2.step_intake()
 
 
 @pytest.mark.parametrize("action", ["pause", "exclude", "cancel", "revoke"])
@@ -399,3 +416,39 @@ async def test_rule_change_or_expiry_blocks_approved_delivery_before_qq(lab):
     assert not await lab.rt.v2.step_delivery()
     assert len(lab.outbox()) == 1
     assert second != first
+
+
+async def test_cached_work_obeys_leases_and_manual_pause(lab):
+    current_rule(lab, outbound_model="qwen")
+    first = lab.add_item("重复条目需要单独的入库凭证")
+    assert await lab.rt.v2.step_intake()
+    cache = lab.rt.cache
+    source = cache.latest_assessment(first)
+    copy = lab.add_item("重复条目需要单独的入库凭证")
+    key = source["cache_key"]
+    assert cache.lookup_assessment_cache(key, gid="101")
+    old = cache.lease_jobs("intake", INTAKE_ACTIVE_STATUSES, lease_seconds=10)[0]
+    lab.now += 11
+    assert not cache.reuse_assessment(old, key, 1)
+    current = cache.lease_jobs("intake", INTAKE_ACTIVE_STATUSES)[0]
+    assert not cache.reuse_assessment(old, key, 1)
+    lab.act("queue_action", id=current["id"], op="pause")
+    assert not cache.reuse_assessment(current, key, 1)
+    assert cache.latest_assessment(copy) is None
+    lab.act("queue_action", id=current["id"], op="resume")
+    assert await lab.rt.v2.step_intake()
+    assert cache.latest_assessment(copy)["cached_from"] == source["id"]
+    assert len(lab.ai.intake_calls) == 1
+    assert not lab.outbox()
+
+
+async def test_historical_score_does_not_replace_new_intake(lab):
+    current_rule(lab, outbound_model="qwen")
+    old = lab.add_item("同内容跨历史与实时", historical=True)
+    assert await lab.rt.v2.step_intake()
+    fresh = lab.add_item("同内容跨历史与实时")
+    assert await lab.rt.v2.step_intake()
+    assert len(lab.ai.intake_calls) == 2
+    assert lab.rt.cache.latest_assessment(old)["origin"] == "history"
+    assert lab.rt.cache.latest_assessment(fresh)["origin"] == "live"
+    assert not lab.outbox()

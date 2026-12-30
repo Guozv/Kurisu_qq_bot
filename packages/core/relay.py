@@ -577,7 +577,7 @@ class RelayStore:
                 "current_batch_images": int(pub_iw.get("current_batch_images") or 0),
                 "elapsed_seconds": float(pub_iw.get("elapsed_seconds") or 0.0),
                 "live_waiting": tiers[0] + tiers[1],
-                "retry_waiting": tiers[2],
+                "retry_waiting": sum(r["retry_waiting"] for r in by_source),
                 "history_waiting": tiers[3],
                 "rate_per_min": metrics["intake_per_min"],
                 "eta_seconds": metrics["eta_seconds"],
@@ -731,6 +731,8 @@ class RelayStore:
                     "任务已暂停或正在处理。", 409)
             stage, iid, rid = row["stage"], row["item_id"], row["rule_id"]
             require(stage in ("intake", "outbound", "context", "delivery"), "当前任务不可重试。", 409)
+            if stage == "delivery":
+                require(rid and not rid.startswith("manual:"), "投递缺少有效规则。", 409)
             item = rc.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
             require(item and not item["excluded"] and item["at"] > now - 72 * 3600,
                     "素材已失效或已排除。", 409)
@@ -1232,7 +1234,7 @@ class RelayStore:
                             (ts_json, now, self.cache.owner, item_id, rule_id),
                         )
                         cc.execute(
-                            "UPDATE relay_evaluation_jobs SET status='excluded', cancel_generation=cancel_generation+1, "
+                            "UPDATE relay_evaluation_jobs SET status='excluded', paused=0, cancel_generation=cancel_generation+1, "
                             "lease_owner='', lease_until=0, skip_reason='人工拒绝本规则', updated_at=? "
                             "WHERE owner=? AND item_id=? AND rule_id=? AND status NOT IN ('sent','delivery_uncertain')",
                             (now, self.cache.owner, item_id, rule_id),
@@ -1273,7 +1275,7 @@ class RelayStore:
                                 (ts_json, now, crow["id"]),
                             )
                         cc.execute(
-                            "UPDATE relay_evaluation_jobs SET status='excluded', cancel_generation=cancel_generation+1, "
+                            "UPDATE relay_evaluation_jobs SET status='excluded', paused=0, cancel_generation=cancel_generation+1, "
                             "lease_owner='', lease_until=0, skip_reason='人工全局排除', updated_at=? "
                             "WHERE owner=? AND item_id=? AND status NOT IN ('sent','delivery_uncertain')",
                             (now, self.cache.owner, item_id),

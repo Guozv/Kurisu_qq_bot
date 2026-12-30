@@ -15,7 +15,7 @@ from packages.core.quiz import acknowledge
 @pytest.fixture
 def router(tmp_path):
     settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=8, owner_qq=9,
-                        allowed_groups="10,11", chatgpt_web_enabled=False)
+                        allowed_groups="10,11")
     app = Router(settings, Database(settings.database_path))
     app.chat.reply = AsyncMock(side_effect=AssertionError("quiz reached chat"))
     app.turns.observe = Mock(side_effect=AssertionError("quiz reached chat context"))

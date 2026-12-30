@@ -19,8 +19,6 @@ GUIDED = {
     "hustrun.登录": "请本人使用校园跑个人管理入口。",
     "hustrun.invite": "请本人在校园跑账户中生成一次性邀请。",
     "hustrun.revoke": "请本人在校园跑账户中核对用户后撤销。",
-    "web.bind": "请到模型与私聊页面关联网页会话。",
-    "web.result": "请到个人助手中核对该会话的私密结果。",
 }
 # Only these owner-private catalog operations can be dispatched through the old
 # queue. Group actions always use the explicitly scoped service adapters below.
@@ -52,10 +50,6 @@ QUEUED = {
     "tibo.最近",
     "tibo.检查",
     "tibo.补发今天",
-    "web.status",
-    "web.on",
-    "web.off",
-    "web.new",
     "blacklist.list",
     "sticker.list",
     "sticker.collection",

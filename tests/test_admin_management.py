@@ -175,7 +175,6 @@ def test_catalog_covers_existing_plugins_and_rejects_command_injection(env):
         "group_profiles": "profiles",
         "autoreply": "autoreply",
         "gpt": "gpt",
-        "web": "web",
         "tibo": "tibo",
         "aidaily": "aidaily",
         "steam": "steam",

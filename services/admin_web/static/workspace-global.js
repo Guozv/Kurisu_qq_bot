@@ -64,7 +64,7 @@ window.KurisuGlobalWorkspace = (() => {
     }
     root.append(U.node('p', '总开关影响全部群。单群接话、画像和订阅请到对应群里设置。', 'scope-notice'));
     const sections = [
-      ['聊天与理解', ['chat', 'gpt', 'web', 'autoreply', 'refine', 'websearch', 'linkreader', 'imagesearch', 'multimodal']],
+      ['聊天与理解', ['chat', 'gpt', 'autoreply', 'refine', 'websearch', 'linkreader', 'imagesearch', 'multimodal']],
       ['画像与表情', ['group_profiles', 'group_profile_learning', 'sticker', 'blacklist']],
       ['订阅与个人助手', ['aidaily', 'tibo', 'steam', 'cs', 'hltv', 'gmail', 'ddl']],
       ['下载与其他服务', ['bili', 'pixiv', 'hustrun', 'gptlang', 'example']],
@@ -103,30 +103,7 @@ window.KurisuGlobalWorkspace = (() => {
     if (!catalog.models?.length) U.empty(gpt, '尚无可用模型列表。连接 ChatGPT 账号后刷新目录。');
     root.append(gpt);
     if (data.models.stale && Date.now() / 1000 - (data.models.attempted_at || 0) > 30) U.quietRefresh('models', null, token);
-    if (data.web.items?.blocked) {
-      const blocked = U.card('ChatGPT 网页桥接', '使用 GPT 专用线路期间，网页桥接不可用。');
-      blocked.append(U.link('查看网络健康', '#global/agent/network'));
-      root.append(blocked);
-      return;
-    }
-    const web = U.card('ChatGPT 网页桥接', '管理独立的网页会话，查看已有请求结果。启用后，主人私聊仍由个人助手处理，消息不会转发到网页。');
-    const webState = data.web.items || {};
-    web.append(U.toggle('启用网页桥接', Boolean(webState.enabled), enabled => U.job('ui.web.enabled', {enabled}, {label: '更新网页桥接'})));
-    web.append(U.node('p', data.web.error || webStatus(webState.status), 'directory-state'));
-    if (/^https:\/\/chatgpt\.com\//.test(webState.conversation_url || '')) { const a = U.node('a', '打开当前会话'); a.href = webState.conversation_url; a.target = '_blank'; a.rel = 'noopener noreferrer'; web.append(a); }
-    const controls = U.node('div', undefined, 'control-actions');
-    controls.append(U.button('刷新桥接状态', () => U.job('ui.web.status', {}, {label: '查询网页桥接状态'})), U.button('新建网页会话', () => U.job('ui.web.new', {}, {label: '新建网页会话', confirm: '新建独立的 ChatGPT 网页会话？个人助手的私聊记录会保留。'})), U.button('绑定现有会话', () => {
-      const d = U.dialog('绑定 ChatGPT 会话'), form = U.node('form', undefined, 'workspace-form');
-      const url = U.field(form, 'ChatGPT 会话链接', 'url', '', 'url'); url.required = true;
-      submitForm(form, '绑定此会话', async () => { await U.job('ui.web.bind', {url: url.value.trim()}, {label: '绑定网页会话', refresh: false}); d.element.close(); await U.reload(); }, d.error); d.body.append(form);
-    })); web.append(controls);
-    for (const item of data.web_requests || []) {
-      const row = U.row('网页请求 · ' + U.stamp(item.at), webStatus(item.status));
-      row.actions.append(U.button('查看结果', async () => { const result = await U.job('ui.web.result', {request: item.id}, {label: '查询网页结果', refresh: false}); if (result) preview(result.data, web); })); web.append(row.element);
-    }
-    root.append(web);
   }
-  function webStatus(value) { return ({ready: '桥接就绪', bound: '已绑定会话', new: '已建立新会话', completed: '已完成', uncertain: '结果待确认', busy: '正在处理上一条消息', error: '请求未完成', login_required: '请在服务器浏览器登录 ChatGPT', verification_required: '请在服务器浏览器完成人工验证', queued: '等待处理', running: '正在生成', unavailable: '桥接暂不可用', disabled: '已关闭'})[value] || '点击刷新，读取当前桥接状态。'; }
   async function tasks(group, root, token) {
     const c = U.card(group === '0' ? '主人的下载任务' : '当前群的下载任务', '任务完成后发往所属会话。取消、重发只操作这一行的任务。');
     const toolbar = U.node('div', undefined, 'workspace-toolbar'), search = U.node('input', undefined, 'workspace-input');

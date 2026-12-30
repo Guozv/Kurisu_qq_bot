@@ -126,22 +126,16 @@ def prepare():
     os.chmod(env, 0o600)
     values = dotenv_values(env)
     _prepare_gmail_secrets(env, values)
-    for key in ("ONEBOT_ACCESS_TOKEN", "NAPCAT_WEBUI_TOKEN", "CHATGPT_WEB_TOKEN", "SPEECH_ACCESS_TOKEN", "PIXIV_SERVICE_TOKEN"):
+    for key in ("ONEBOT_ACCESS_TOKEN", "NAPCAT_WEBUI_TOKEN", "SPEECH_ACCESS_TOKEN", "PIXIV_SERVICE_TOKEN"):
         if not values.get(key):
             set_key(env, key, secrets.token_urlsafe(36), quote_mode="always")
-    if not values.get("CHATGPT_WEB_VNC_PASSWORD"):
-        set_key(env, "CHATGPT_WEB_VNC_PASSWORD", secrets.token_urlsafe(6), quote_mode="always")
-    for key, default in {"CHATGPT_WEB_ENABLED": "false", "CHATGPT_WEB_URL": "http://chatgpt-web:8090",
-                         "CHATGPT_WEB_TIMEOUT_SECONDS": "180"}.items():
-        if key not in values:
-            set_key(env, key, default, quote_mode="never")
     uid, gid = runtime_ids()
     set_key(env, "HOST_UID", str(uid), quote_mode="never")
     set_key(env, "HOST_GID", str(gid), quote_mode="never")
     settings = Settings()
     if not settings.bot_qq or not settings.owner_qq:
         raise SystemExit("Fill BOT_QQ and OWNER_QQ first")
-    for name in ("data", "secrets", "secrets/gmail", "data/napcat/qq", "data/napcat/config", "data/napcat/plugins", "data/chatgpt-web", "data/speech-model"):
+    for name in ("data", "secrets", "secrets/gmail", "data/napcat/qq", "data/napcat/config", "data/napcat/plugins", "data/speech-model"):
         path = ROOT / name
         path.mkdir(parents=True, exist_ok=True)
         path.chmod(0o700)
@@ -183,21 +177,15 @@ def check():
                       "gmail_credentials": "managed by the gmail service",
                       "itad_key_present": bool(s.itad_api_key.get_secret_value()),
                       "onebot_token_present": bool(s.onebot_access_token.get_secret_value()),
-                      "chatgpt_web_default_enabled": s.chatgpt_web_enabled,
-                      "chatgpt_web_token_present": bool(s.chatgpt_web_token.get_secret_value()),
                       "groups": s.group_ids}, ensure_ascii=False, indent=2))
 
 
 async def doctor():
     from packages.core.llm import LLMClient
     from packages.core.napcat import NapCatClient
-    from packages.core.webchat import WebChatClient
     settings = Settings()
-    db = Database(settings.database_path)
     async with NapCatClient(settings) as napcat:
         print("QQ login:", "ready" if await napcat.ready() else "waiting")
-    if settings.chatgpt_web_token.get_secret_value():
-        print("ChatGPT browser:", (await WebChatClient(settings, db).status())["status"])
     llm = LLMClient(settings)
     if llm.configured:
         try:

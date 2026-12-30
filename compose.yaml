@@ -5,8 +5,8 @@ x-kurisu-role-env:
     [AIDAILY_ENABLED, AIDAILY_RESEARCH_ENABLED, ALLOWED_GROUPS, BILI_CACHE_MAX_BYTES, BILI_CACHE_TTL, BILI_DOWNLOAD_CONCURRENCY,
      BILI_DOWNLOAD_TIMEOUT, BILI_ENABLED, BILI_INTERNAL_URL, BILI_JOB_TTL, BILI_MAX_FILE_BYTES,
      BILI_MAX_HEIGHT, BILI_MAX_PENDING, BILI_MEDIA_TIMEOUT, BILI_USER_MAX_PENDING,
-     BILI_VIDEO_MAX_BYTES, BOT_BIND_HOST, BOT_PORT, BOT_QQ, BRAVE_IMAGE_API_KEY, CHATGPT_WEB_ENABLED,
-     CHATGPT_WEB_TIMEOUT_SECONDS, CHATGPT_WEB_TOKEN, CHATGPT_WEB_URL, CHAT_ENABLED, CHAT_KEEP_TURNS,
+     BILI_VIDEO_MAX_BYTES, BOT_BIND_HOST, BOT_PORT, BOT_QQ, BRAVE_IMAGE_API_KEY,
+     CHAT_ENABLED, CHAT_KEEP_TURNS,
      CHAT_SYSTEM_PROMPT, CS_ENABLED, DATA_DIR, DDL_ENABLED, FLARESOLVERR_IDLE_SECONDS,
      FLARESOLVERR_URL, GPTLANG_ENABLED, GROUP_CHAT_PERSONA, GROUP_CHAT_ROLE_REMINDER, GROUP_CHAT_TEMPERATURE,
      GROUP_CHAT_THINKING, GROUP_REVIEW_MODE, GROUP_CONTEXT_ENABLED, GROUP_PROFILES_ENABLED, GROUP_PROFILE_LEARNING_ENABLED,
@@ -83,6 +83,7 @@ x-runtime: &runtime
   tmpfs: &private-archive-masks
     - /app/data/releases:ro,noexec,nosuid,nodev,size=4k
     - /app/data/config-updates:ro,noexec,nosuid,nodev,size=4k
+    # Keep archived browser profiles inaccessible on upgraded installations.
     - /app/data/chatgpt-web:ro,noexec,nosuid,nodev,size=4k
     - /app/data/napcat:ro,noexec,nosuid,nodev,size=4k
   logging: &logging
@@ -359,41 +360,6 @@ services:
       interval: 30s
       timeout: 8s
       start_period: 60s
-      retries: 3
-
-  chatgpt-web:
-    profiles: [webchat]
-    image: kurisu-chatgpt-web:${RELEASE_TAG:-local}
-    build:
-      context: .
-      dockerfile: Dockerfile.browser
-      args:
-        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
-    user: "${HOST_UID:-1001}:${HOST_GID:-100}"
-    restart: unless-stopped
-    init: true
-    shm_size: 1gb
-    security_opt:
-      - no-new-privileges:true
-    environment:
-      OWNER_QQ: ${OWNER_QQ}
-      DATA_DIR: data
-      CHATGPT_WEB_TOKEN: ${CHATGPT_WEB_TOKEN:?Run prepare first}
-      CHATGPT_WEB_VNC_PASSWORD: ${CHATGPT_WEB_VNC_PASSWORD:?Run prepare first}
-      CHATGPT_WEB_PROFILE_DIR: data/profile
-      CHATGPT_WEB_TIMEOUT_SECONDS: ${CHATGPT_WEB_TIMEOUT_SECONDS:-180}
-      CHATGPT_WEB_HEADLESS: "false"
-    volumes:
-      - ./data/chatgpt-web:/app/data
-    ports:
-      - 127.0.0.1:16380:6080
-    logging: *logging
-    stop_grace_period: 30s
-    healthcheck:
-      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=5)"]
-      interval: 30s
-      timeout: 10s
-      start_period: 90s
       retries: 3
 
   hustrun:

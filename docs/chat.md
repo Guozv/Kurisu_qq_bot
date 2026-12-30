@@ -141,7 +141,7 @@ QQ 新闻分享卡片、带公开网址的小程序卡片和 XML 网页卡片也
 
 ### ChatGPT 官方授权补查
 
-允许主人本人的群聊和私聊在公开检索仍有缺口时，使用[官方应用授权](https://developers.openai.com/siwc/token-sharing-open-source)做一次补查。搜索前按 QQ 实际发送账号和会话权限核对。其他群友使用百炼，不会消耗主人套餐。不会共享洛谷或网页桥接的登录状态。授权需符合[套餐使用条款](https://openai.com/policies/sign-in-with-chatgpt-terms/)，仅在本人控制的自托管设备上使用。
+允许主人本人的群聊和私聊在公开检索仍有缺口时，使用[官方应用授权](https://developers.openai.com/siwc/token-sharing-open-source)做一次补查。搜索前按 QQ 实际发送账号和会话权限核对。其他群友使用百炼，不会消耗主人套餐。不会共享洛谷的登录状态。授权需符合[套餐使用条款](https://openai.com/policies/sign-in-with-chatgpt-terms/)，仅在本人控制的自托管设备上使用。
 
 1. 在服务器项目目录下执行 `mkdir -p -m 700 secrets/kurisu-search`。保持目录私有，授权文件只挂载给 qqbot。启用 `CHATGPT_SEARCH_ENABLED=true`，按上文开启相应会话的思考模式、搜索和读页。使用固定发布版本时将参数加入 qqbot 的受保护环境文件并重新发布。
 2. 从自己的电脑启动临时登录入口。以下命令适用于本项目的自托管服务器。
@@ -186,7 +186,7 @@ ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:16456:127.0.0.1:16456 user@serve
 
 历史原图按会话缓存在 `data/images`，默认有效七天，随最近二十轮上下文一起清理。默认单会话八十张、全局 256 MiB，达到容量限制后淘汰旧缓存。过期文件在后续缓存读写时清理；重启后仍可读取有效缓存。个人清理仅移除本人问答独占的原图，确认整群重置才清空该群的聊天图片。会话数据库只保存图片索引与文字，QQ 临时下载地址用于当次下载。升级前的图片可通过引用或转发原图重新读取。
 
-语音原文件只用于本地识别，转写文字按原会话和发言者归属保存；各群与主人私聊保持隔离。主人私聊的图片和语音由个人助手处理，无需切换网页桥接开关。
+语音原文件只用于本地识别，转写文字按原会话和发言者归属保存；各群与主人私聊保持隔离。主人私聊的图片和语音由个人助手处理。
 
 语音识别默认关闭。要启用它，先把 `.env` 的 `SPEECH_ENABLED` 改为 `true`，准备校验过的本地模型，然后只部署语音及聊天服务：
 
@@ -211,45 +211,6 @@ bash deploy/release.sh qqbot speech
 - 查证、看图、复杂说明和较长聊天回复最多增加一次复核，超时保留初稿。主人可在私聊中使用 `#feature sticker|imagesearch|refine on|off`，或 `-help 表情`、`-help 搜图`、`-help 润色` 查看说明。
 
 ## 扩展功能
-
-### ChatGPT 网页桥接
-
-只有主人可以在私聊中通过 `#web` 管理独立浏览器里的 ChatGPT 会话、查看已有请求结果。**开启桥接后，QQ 私聊仍由个人助手处理。** 文字、图片、语音和文件都不会自动转发给网页，群聊继续使用各群配置的模型。
-
-首页的快速开始不会启动 `chatgpt-web`。按[按需服务说明](../deploy/README.md)启动后，浏览器会话保存在 `data/chatgpt-web`，登录界面只监听服务器本机。
-
-首次登录时，在自己的电脑上运行以下命令并保持终端打开。将 `user@server.example` 换成 SSH 登录账号和服务器地址。
-
-```bash
-ssh -N -L 16380:127.0.0.1:16380 user@server.example
-```
-
-然后打开 `http://127.0.0.1:16380/vnc.html?autoconnect=true&resize=scale`。连接密码在服务器 `.env` 的 `CHATGPT_WEB_VNC_PASSWORD`。在远程浏览器内自行登录 ChatGPT，完成验证码或二次验证；这些步骤不会由桥接代办。浏览器状态保存在独立目录，重建容器会继续使用该目录。
-
-登录后，在 QQ 私聊中操作：
-
-| 命令 | 作用 |
-|---|---|
-| `#web status` | 检查浏览器、登录状态及已选择对话 |
-| `#web on` | 启用独立网页桥接 |
-| `#web new` | 选择一条新对话，原来的网页对话保留 |
-| `#web bind https://chatgpt.com/c/对话编号` | 绑定已有的普通 ChatGPT 对话 |
-| `#web result 请求编号` | 查询某次发送记录及已取回的完整回复 |
-| `#web off` | 关闭独立网页桥接 |
-
-新建和绑定命令只改变网页会话。绑定链接限 `https://chatgpt.com/c/…`，不接受共享链接、任意网站或自定义 GPT 路径。`#reset` 清空当前 QQ 私聊的会话记忆，网页会话保持不变。
-
-查询以前的网页请求时，若 `#web result` 显示结果未确定，请在网页核实是否已经收到，避免重复提交。网页改版可能需要更新页面选择器；登录失效或验证页面需要人工处理。
-
-如果 Google 显示 “This browser or app may not be secure”，说明登录被 Google 拒绝，桥接会暂停。可选择该 ChatGPT 账号已支持的其他正常登录方式；如果账号仅允许 Google 登录，需要采用官方授权/API 接入。桥接不包含反检测或绕过登录限制的功能。
-
-内部浏览器接口位于项目网络的 8090 端口，强制独立令牌、主人 QQ 和私聊范围校验。无浏览器调试端口对外开放。网页状态、Cookie 和发送记录不提交 GitHub。
-
-更新该功能时，构建 `qqbot` 和 `chatgpt-web` 两个镜像并重建对应服务；首次部署及整体发布可使用 `deploy/release.sh`。仅修改网页功能配置后，可以执行：
-
-```bash
-docker compose up -d --no-build --force-recreate qqbot chatgpt-web
-```
 
 ### 注册模块
 

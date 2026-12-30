@@ -50,11 +50,6 @@ for cmd,label,extra in (("开启","开启群自动接话",[]),("关闭","关闭�
                         ("间隔","接话判断间隔",[field("value","间隔秒数","integer")]),
                         ("频率","接话积极度",[field("value","频率","select",["低","标准","高"])])):
     add("autoreply."+cmd,"聊天与模型",label,"#自动回复 "+cmd+" {group}"+(" {value}" if extra else ""),[GROUP,*extra])
-for cmd,label in (("status","网页会话状态"),("on","启用网页桥接"),("off","关闭网页桥接"),("new","新建网页会话")):
-    effect = {"status": "仅查询", "new": "新建独立网页会话"}.get(cmd, "仅改变网页桥接开关，私聊仍由个人助手处理")
-    add("web."+cmd,"聊天与模型",label,"#web "+cmd,danger=cmd=="new",effect=effect)
-add("web.bind","聊天与模型","绑定网页会话","#web bind {url}",[field("url","ChatGPT 会话链接","url")])
-add("web.result","聊天与模型","查询网页请求结果","#web result {request}",[field("request","请求编号")],effect="仅查询")
 for cmd,label in (("状态","Tibo 监控状态"),("最近","最近公告"),("检查","立即检查公告"),("补发今天","补发今天公告")):
     add("tibo."+cmd,"日报与公告",label,"#tibo "+cmd,danger=cmd in {"检查","补发今天"},
         effect="可能向订阅群发送公告" if cmd in {"检查","补发今天"} else "仅查询")

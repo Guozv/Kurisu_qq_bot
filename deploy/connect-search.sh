@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run over an SSH loopback tunnel. Keep the connection separate from browser chat.
+# Run over an SSH loopback tunnel.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077

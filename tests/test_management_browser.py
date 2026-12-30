@@ -101,7 +101,6 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             router, "models"
         )
     )
-    cache.cached("web", {"enabled": False, "status": "unavailable"})
     cache.cached(
         "events",
         [

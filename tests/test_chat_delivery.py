@@ -27,7 +27,7 @@ class Writer:
 @pytest.fixture
 def router(tmp_path):
     s = Settings(_env_file=None, bot_qq=8, owner_qq=9, allowed_groups="10,11", data_dir=tmp_path,
-                 websearch_enabled=False, chatgpt_web_enabled=False, refine_enabled=False,
+                 websearch_enabled=False, refine_enabled=False,
                  group_context_enabled=False, chat_keep_turns=1)
     return Router(s, Database(s.database_path), Writer())
 

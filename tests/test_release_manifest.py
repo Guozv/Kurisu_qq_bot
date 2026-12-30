@@ -57,3 +57,52 @@ def test_separate_search_credentials_bind_only_to_chat_runtime(tmp_path, monkeyp
                     dict(bind, source=str(tmp_path/"secrets/gmail")),dict(bind,target="/app/data")):
         with pytest.raises(ValueError, match="invalid"):
             manifest._search_mount("qqbot",dict(service,volumes=[invalid]))
+
+
+def test_archived_bridge_can_be_checked_but_never_started(tmp_path, monkeypatch):
+    import json
+
+    role = "chatgpt-web"
+    assert role not in manifest.ROLES and role not in manifest.POLICY
+    assert role + ":" not in (manifest.ROOT / "compose.yaml").read_text().split("services:\n", 1)[1]
+    with pytest.raises(ValueError, match="unsupported start"):
+        manifest.start(tmp_path, [role])
+    entries = {name: {"image": name, "id": name} for name in (*manifest.OLD_ROLES, role)}
+    profiles = {**manifest.OPTIONAL, role: "webchat"}
+    services = {name: {"image": name, "profiles": [profiles[name]] if name in profiles else []}
+                for name in entries}
+    monkeypatch.setattr(manifest, "compose", lambda *a, **kw: json.dumps({"services": services}))
+    monkeypatch.setattr(manifest, "docker_json", lambda *a: [{"Id": a[-1]}])
+    monkeypatch.setattr(manifest, "meta", lambda path: entries)
+    assert manifest.check(tmp_path) == services
+    services[role]["profiles"] = []
+    with pytest.raises(ValueError, match="profile mismatch"):
+        manifest.check(tmp_path)
+    del services[role]
+    with pytest.raises(ValueError, match="incomplete"):
+        manifest.check(tmp_path)
+    del entries[role]
+    assert manifest.check(tmp_path) == services
+
+
+def test_stage_drops_retired_role_without_copying_its_environment(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(manifest, "STORE", tmp_path)
+    monkeypatch.setattr(manifest, "ROOT", tmp_path)
+    old = tmp_path / "old"
+    old.mkdir()
+    bridge = "chatgpt-web"
+    entries = {r: {"image": r, "id": r, "env_file": r + ".env"} for r in (*manifest.OLD_ROLES, bridge)}
+    (old / "images.yaml").write_text("x-kurisu-release: " + json.dumps(entries))
+    base = tmp_path / "base.yaml"
+    base.write_text("services: {}\n")
+    model = {"services": {r: {} for r in entries}}
+    monkeypatch.setattr(manifest, "command", lambda *a: json.dumps(model))
+    monkeypatch.setattr(manifest, "check", lambda path: {})
+    with pytest.raises(ValueError, match="retired"):
+        manifest.stage("invalid", base, "old", [])
+    del model["services"][bridge]
+    manifest.stage("new", base, "old", [])
+    assert set(manifest.meta(tmp_path / "new")) == set(manifest.OLD_ROLES)
+    assert manifest.meta(old) == entries

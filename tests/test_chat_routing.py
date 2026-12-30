@@ -20,18 +20,15 @@ from test_gpt_chat_backend import _completed_sse, _setup_router
 CARD = ShareCard("https://example.org/article", "测试文章", "摘要")
 
 
-async def test_card_only_oneshot_has_gpt_deadline_and_bypasses_browser(tmp_path):
+async def test_card_only_oneshot_has_gpt_deadline(tmp_path):
     env = _setup_router(tmp_path, gpt_sse=[_completed_sse("已读卡片")])
     router = env.router
-    router.web.set_enabled(True)
-    router.web.reply = AsyncMock()
     save(env.settings, env.db, {"direct": "max", "automatic": "high", "seconds": 300})
     req = Request(800, 201, "private", 201, "#gpt", message_id=22, share_cards=(CARD,))
     assert router._direct_gpt(req) and router._turn_timeout(req) == 300
     assert await router.handle(req) == "已读卡片"
     assert len(env.gpt_requests) == 1 and "测试文章" in str(env.gpt_requests[0])
     assert not env.ds_requests
-    router.web.reply.assert_not_awaited()
     req.text = "#gpt status"
     assert not select(req).oneshot
     assert not select(req).api_turn(router.plugins)
@@ -82,7 +79,6 @@ async def test_revoked_autonomous_grant_during_media_never_calls_another_model(a
     agent.db.set_state(agent_mode.AUTONOMOUS_NS, agent.memory.scope, {"enabled": True, "revision": 1})
     agent.execute = AsyncMock()
     router.llm.complete = AsyncMock()
-    router.web.reply = AsyncMock()
 
     async def switch(*args, **kwargs):
         router.chat.backends.set_private("deepseek")
@@ -96,7 +92,6 @@ async def test_revoked_autonomous_grant_during_media_never_calls_another_model(a
     agent.execute.assert_not_awaited()
     router.chat.gpt_llm.complete_message.assert_not_awaited()
     router.llm.complete.assert_not_awaited()
-    router.web.reply.assert_not_awaited()
 
 
 @pytest.mark.parametrize("backend", ["gpt", "deepseek"])

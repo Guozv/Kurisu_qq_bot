@@ -1,6 +1,5 @@
 """Structured console operations: real stores, synthetic accounts, no QQ messages."""
 
-import json
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -277,31 +276,19 @@ def test_subscription_names_come_from_saved_match_data(env):
     assert len(store.cs_directory()["teams"]) == 2
 
 
-async def test_bridge_toggle_preserves_owner_model_and_explains_private_routing(env):
+async def test_private_model_and_search_controls_remain_independent(env):
     store = directory(env)
-    env.router.chat.backends.set_private("gpt")
+    env.db.set_state("ai_egress", "policy", {"verified": True, "paused": False})
+    result = await run(env, "ui.model.backend", {"scope": "private", "backend": "gpt"})
+    assert result["state"] == "done"
     before = store.global_view()["backend"]
-    for enabled in (True, False):
-        result = await run(env, "ui.web.enabled", {"enabled": enabled}, f"toggle-bridge-{enabled}")
+    assert before["private_effective"] == "gpt"
+    for feature in ("websearch", "linkreader"):
+        result = await run(env, "feature", {"feature": feature, "enabled": True}, f"enable-{feature}")
         assert result["state"] == "done"
-        assert "网页桥接" in result["result"] and "个人助手" in result["result"]
-        assert store.global_view()["web"]["items"]["enabled"] is enabled
-        assert store.global_view()["backend"] == before
-
-
-async def test_web_requests_keep_metadata_only_and_require_owned_selection(env):
-    directory(env)
-    env.router.web._request = AsyncMock(return_value={"status": "completed", "reply": "synthetic-reply"})
-    await env.router.web.send("synthetic-private-prompt", "synthetic-request")
-    items = workspace(env.router).global_view()["web_requests"]
-    assert items[0]["id"] == "synthetic-request"
-    assert "private-prompt" not in json.dumps(items) and "synthetic-reply" not in json.dumps(items)
-    assert (await run(env, "ui.web.result", {"request": "synthetic-request"}))["data"][
-        "text"
-    ] == "synthetic-reply"
-    assert (await run(env, "ui.web.result", {"request": "not-owned"}, "missing-web-result"))[
-        "state"
-    ] == "failed"
+    view = store.global_view()
+    assert view["backend"] == before
+    assert {"websearch", "linkreader"} <= {item["id"] for item in view["features"] if item["enabled"]}
 
 
 @pytest.mark.parametrize(
@@ -317,15 +304,9 @@ def test_malformed_mutations_rejected_before_queue(env, params):
         env.store.submit("malformed-job", "ui.group.subscription", params)
 
 
-async def test_dedicated_egress_blocks_bridge_actions_even_if_cached_enabled(env):
-    store = directory(env)
-    store.cached("web", {"enabled": True, "status": "ready"})
-    env.db.set_state("ai_egress", "policy", {"verified": True, "paused": False})
-    assert store.global_view()["web"]["items"] == {"blocked": True, "enabled": False}
-    env.router.web._request = AsyncMock()
-    for index, (action, params) in enumerate(
-        [("ui.web.enabled", {"enabled": True}), ("ui.web.new", {}), ("ui.web.status", {})]
-    ):
-        result = await run(env, action, params, f"blocked-web-{index}", confirmed=action == "ui.web.new")
-        assert result["state"] == "failed" and "专用线路" in result["result"]
-    env.router.web._request.assert_not_awaited()
+async def test_unknown_directory_rejected_before_queue_and_on_refresh(env):
+    with pytest.raises(ProfileError, match="目录类型无效"):
+        env.store.submit("unknown-directory", "ui.refresh", {"kind": "removed"})
+    assert not env.store.recent()
+    with pytest.raises(ProfileError, match="目录类型无效"):
+        await refresh_directory(env.router, "removed")

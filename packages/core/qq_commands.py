@@ -8,7 +8,7 @@ def split_command(text):
     return words[0][1:], words[1] if len(words) == 2 else ""
 
 
-_RETIRED_SEARCH = {prefix + name for prefix in ("#", "/") for name in ("search", "搜", "websearch")}
+_RETIRED_SEARCH = {prefix + name for prefix in ("#", "/") for name in ("search", "搜", "websearch", "web")}
 
 
 def retired_search_command(text):

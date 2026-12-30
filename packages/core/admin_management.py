@@ -9,7 +9,7 @@ from packages.core.admin_catalog import ACTIONS, INDEX, render
 from packages.platform import usage
 from packages.core.profile_memory import ProfileError, packed
 
-FEATURES={"chat":"聊天","gpt":"GPT 聊天","web":"网页桥接","autoreply":"自动接话",
+FEATURES={"chat":"聊天","gpt":"GPT 聊天","autoreply":"自动接话",
           "group_profiles":"群友画像","group_profile_learning":"画像自动学习","refine":"回复复核",
           "websearch":"联网搜索","linkreader":"链接阅读","url_auto_summary":"链接自动概括","imagesearch":"图片搜索","multimodal":"多模态",
           "sticker":"表情库","gmail":"邮件通知","ddl":"私人提醒","aidaily":"AI 日报",

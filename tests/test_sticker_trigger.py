@@ -15,7 +15,6 @@ from packages.core.db import Database
 from packages.core.media import MediaRef, PreparedMedia
 from packages.core.outbound_media import sticker_answer_ok, sticker_chat_ok
 from packages.core.stickers import AUTO_COOLDOWN, REPEAT_WINDOW
-from packages.core.webchat import WebChatClient
 from test_sticker_notes import description
 
 
@@ -53,13 +52,12 @@ def test_bounded_multiline_short_chat():
     assert not sticker_answer_ok("？？")
 
 
-def setup(tmp_path: Path, *, group=False, web=False):
+def setup(tmp_path: Path, *, group=False):
     cfg = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900,
-                   allowed_groups="300", chatgpt_web_enabled=web, group_context_enabled=False,
+                   allowed_groups="300", group_context_enabled=False,
                    hltv_mcp_enabled=False, websearch_enabled=False, refine_enabled=False)
     db = Database(cfg.database_path)
     router = Router(cfg, db)
-    router.web = WebChatClient(cfg, db)
     req = Request(bot_id=800, user_id=900, kind="group" if group else "private",
                   target_id=300 if group else 900, text="你怎么还没睡？")
     with db.transaction() as conn:
@@ -89,26 +87,21 @@ class Quoted:
                 "message":self.segments}
 
 
-@pytest.mark.parametrize(("group","web"),[(True,False),(False,False),(False,True)])
-async def test_verified_text_quotation_keeps_context_and_selects_image_after_text(tmp_path, monkeypatch, group, web):
-    _, db, router, req = setup(tmp_path, group=group, web=web)
+@pytest.mark.parametrize("group", [True, False])
+async def test_verified_text_quotation_keeps_context_and_selects_image_after_text(tmp_path, monkeypatch, group):
+    _, db, router, req = setup(tmp_path, group=group)
     req.reply_message_id = 21
     quot = Quoted(group, [{"type":"text","data":{"text":"刚回来。"}},{"type":"face","data":{"id":"14"}}])
     router.message_images.napcat = quot
     synthetic = "我就在等你这句[[qq:偷笑]]。\n[[表情包:后:吐槽]]"
     policy = []
-    if web:
-        async def fake_send(text, request_id):
-            assert "刚回来" not in text
-            policy.append(text)
-            return {"status":"completed","reply":synthetic}
-        monkeypatch.setattr(router.web, "send", fake_send)
-    else:
-        async def fake_answer(messages, scope, generation, *, role_reminder):
-            assert any("刚回来" in m["content"] for m in messages if m["role"] == "user")
-            policy.append("\n".join(m["content"] for m in messages if m["role"] == "system"))
-            return synthetic
-        monkeypatch.setattr(router.chat, "_answer", fake_answer)
+
+    async def fake_answer(messages, scope, generation, *, role_reminder):
+        assert any("刚回来" in m["content"] for m in messages if m["role"] == "user")
+        policy.append("\n".join(m["content"] for m in messages if m["role"] == "system"))
+        return synthetic
+    monkeypatch.setattr(router.chat, "_answer", fake_answer)
+
     wire=[]
     async def send(message,**kwargs):
         wire.append(message)
@@ -118,10 +111,9 @@ async def test_verified_text_quotation_keeps_context_and_selects_image_after_tex
     assert "[[qq:" not in policy[0]
     assert answer.text == "我就在等你这句。" and answer.optional_state=="sent"
     assert [[s.type for s in message] for message in wire]==[["text"],["image"]]
-    if not web:
-        with sqlite3.connect(db.path) as c:
-            history = json.loads(c.execute("SELECT messages FROM conversations").fetchone()[0])
-        assert history[-1]["content"] == "我就在等你这句。"
+    with sqlite3.connect(db.path) as c:
+        history = json.loads(c.execute("SELECT messages FROM conversations").fetchone()[0])
+    assert history[-1]["content"] == "我就在等你这句。"
 
 
 @pytest.mark.parametrize("mode", ("quote_file","quote_image","quote_technical","forward","file_segment","audio"))

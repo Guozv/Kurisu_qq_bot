@@ -28,7 +28,7 @@ if [ "${#targets[@]}" -eq 0 ]; then
 fi
 for service in "${targets[@]}"; do
     case "$service" in
-        qqbot|gmail|ddl|steam|maintenance|chatgpt-web|speech|bilibili|pixiv|hustrun) ;;
+        qqbot|gmail|ddl|steam|maintenance|speech|bilibili|pixiv|hustrun) ;;
         *) echo "Unsupported application service: $service" >&2; exit 2 ;;
     esac
 done
@@ -41,9 +41,7 @@ if [[ " ${targets[*]} " == *" qqbot "* ]]; then
 fi
 docker image inspect "myllm-qqbot:$release_tag" >/dev/null
 for service in "${targets[@]}"; do
-    if [ "$service" = chatgpt-web ]; then
-        docker image inspect "kurisu-chatgpt-web:$release_tag" >/dev/null
-    elif [ "$service" = bilibili ] || [ "$service" = pixiv ] || [ "$service" = hustrun ]; then
+    if [ "$service" = bilibili ] || [ "$service" = pixiv ] || [ "$service" = hustrun ]; then
         docker image inspect "kurisu-$service:$release_tag" >/dev/null
     fi
 done

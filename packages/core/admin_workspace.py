@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS admin_artifacts (
 """
 
 # Internal identifiers are populated from selected objects, never typed as command syntax.
+DIRECTORIES = ("groups", "members", "models", "events")
 OPERATIONS = {
     "ui.refresh": ({"kind"}, {"group", "force"}, False),
     "ui.group.access": ({"group", "enabled"}, set(), True),
@@ -64,11 +65,6 @@ OPERATIONS = {
     "ui.model.backend": ({"scope", "backend"}, set(), False),
     "ui.model.reasoning": ({"direct", "automatic", "seconds"}, set(), False),
     "ui.model.select": ({"model"}, set(), False),
-    "ui.web.enabled": ({"enabled"}, set(), False),
-    "ui.web.new": (set(), set(), True),
-    "ui.web.bind": ({"url"}, set(), False),
-    "ui.web.status": (set(), set(), False),
-    "ui.web.result": ({"request"}, set(), False),
     "ui.daily.resend": (set(), set(), True),
     "ui.tibo.check": (set(), set(), True),
     "ui.private.reset": (set(), set(), True),
@@ -89,6 +85,8 @@ def validate_operation(action, params, confirmed=False):
     required, optional, danger = OPERATIONS[action]
     if not required <= params.keys() or params.keys() - (required | optional):
         raise ProfileError("操作参数不完整或含未知字段。")
+    if action == "ui.refresh" and params["kind"] not in DIRECTORIES:
+        raise ProfileError("目录类型无效。")
     if action == "ui.group.access" and params.get("enabled") is True:
         danger = False
     if action == "ui.group.hybrid":
@@ -118,12 +116,10 @@ def validate_operation(action, params, confirmed=False):
         "provider",
         "level",
         "model",
-        "request",
         "artifact",
         "asset",
         "name",
         "mood",
-        "url",
         "query",
         "language",
         "players",
@@ -480,13 +476,6 @@ class WorkspaceStore:
                 if exists(conn, "tibo_deliveries")
                 else []
             )
-        from packages.core.webchat import bridge_blocked
-
-        web = self.cache("web")
-        web["items"] = {"blocked": True, "enabled": False} if bridge_blocked(self.settings, self.db) else {
-            **(web["items"] if isinstance(web["items"], dict) else {}),
-            "enabled": bool(self.db.get_state("chatgpt_web", "enabled", self.settings.chatgpt_web_enabled)),
-        }
         member_names = {}
         for gid in self.allowed():
             for uid, profile in self.profiles.get_group(gid)["members"].items():
@@ -499,9 +488,6 @@ class WorkspaceStore:
             "reasoning": policy(self.settings, self.db),
             "owner_id": str(self.settings.owner_qq),
             "sticker_collection": bool(self.db.get_state("sticker_collect_global", str(self.bot), "default")),
-            "web_requests": self.db.get_state(
-                "admin_workspace", f"{self.bot}:web_requests:{self.settings.owner_qq}", []
-            ),
             "features": [
                 {"id": key, "name": FEATURES[key], "enabled": value} for key, value in flags.items()
             ],
@@ -512,7 +498,6 @@ class WorkspaceStore:
             },
             "hybrid": self.hybrid.view(),
             "models": self.cache("models"),
-            "web": web,
             "blacklist": blocks,
             "daily": {
                 "day": issue.get("day"),
@@ -538,7 +523,7 @@ def workspace(app):
 async def refresh_directory(app, kind, group=None, force=False):
     store = workspace(app)
     key = f"members:{number(group)}" if kind == "members" else kind
-    if kind not in {"groups", "members", "models", "events", "web"}:
+    if kind not in DIRECTORIES:
         raise ProfileError("目录类型无效。")
     try:
         async with asyncio.timeout(12):
@@ -622,13 +607,6 @@ async def refresh_directory(app, kind, group=None, force=False):
                             "end_at": value.get("end_at"),
                         }
                     )
-            else:
-                status = await app.web.status()
-                items = {
-                    "enabled": app.web.enabled,
-                    "status": status.get("status"),
-                    "conversation_url": status.get("conversation_url", ""),
-                }
             store.cached(key, items)
             return {"message": "目录已更新。", "data": store.cache(key)}
     except Exception as exc:
@@ -962,68 +940,6 @@ async def execute(app, action, params, operation_id):
         client.model = ""
         await refresh_directory(app, "models")
         return {"message": "全局 GPT 模型已切换。", "data": {"model": selected}}
-    elif action.startswith("ui.web.") and app.web.blocked and not (
-        action == "ui.web.enabled" and params["enabled"] is False
-    ):
-        from packages.core.webchat import BRIDGE_BLOCKED
-
-        raise ProfileError(BRIDGE_BLOCKED, 409)
-    elif action == "ui.web.enabled":
-        if app.web.set_enabled(params["enabled"]) is False:
-            raise ProfileError("专用线路启用期间不可打开网页桥接。", 409)
-        store.cached("web", {**(store.cache("web")["items"] or {}), "enabled": app.web.enabled})
-        return {"message": "网页桥接设置已更新。主人私聊仍由个人助手处理。", "data": {"enabled": app.web.enabled}}
-    elif action in {"ui.web.new", "ui.web.bind", "ui.web.status"}:
-        result = (
-            await app.web.new()
-            if action.endswith("new")
-            else await app.web.bind(checked_text(params["url"], 1000))
-            if action.endswith("bind")
-            else await app.web.status()
-        )
-        expected = {
-            "ui.web.new": {"new"},
-            "ui.web.bind": {"bound"},
-            "ui.web.status": {
-                "ready",
-                "bound",
-                "new",
-                "busy",
-                "login_required",
-                "verification_required",
-                "unavailable",
-            },
-        }
-        if result.get("status") not in expected[action]:
-            raise ProfileError("网页会话操作未完成，请刷新桥接状态后重试。", 409)
-        store.cached(
-            "web",
-            {
-                "enabled": app.web.enabled,
-                "status": result.get("status"),
-                "conversation_url": result.get("conversation_url", ""),
-            },
-        )
-        return {"message": "网页会话状态已更新。", "data": store.cache("web")["items"]}
-    elif action == "ui.web.result":
-        identifier = checked_text(params["request"], 128)
-        records = store.global_view()["web_requests"]
-        if not any(item["id"] == identifier for item in records):
-            raise ProfileError("当前主人没有这条网页请求。", 404)
-        result = await app.web.result(identifier)
-        app.web.remember_request(identifier, result["status"])
-        return {
-            "message": "网页请求结果已读取。",
-            "data": {
-                "text": result.get("reply")
-                or {
-                    "busy": "请求仍在处理中。",
-                    "uncertain": "结果尚未确认，请稍后再查看。",
-                    "unavailable": "通道暂时不可用。",
-                }.get(result["status"], "尚无完整回复。"),
-                "status": result["status"],
-            },
-        }
     elif action == "ui.daily.resend":
         from packages.core.ai_daily_delivery import DailyDigest
 

@@ -1,4 +1,4 @@
-"""Offline owner routing with fake models, QQ delivery, and a previously enabled browser bridge."""
+"""Offline owner routing with fake models and QQ delivery."""
 
 from base64 import b64encode
 from unittest.mock import AsyncMock, Mock
@@ -23,8 +23,6 @@ from test_gpt_chat_backend import PNG_1X1
 def active(agent):
     router = agent.router
     router.chat.backends.set_private("gpt")
-    router.web.set_enabled(True)
-    router.web.reply = AsyncMock(return_value="网页回答")
     router._chat_turn = AsyncMock(return_value="旧私聊")
     router.chat.gpt_llm.complete_message.return_value = {"content": "助手回答"}
     return agent
@@ -60,15 +58,21 @@ async def test_owner_text_and_image_share_agent_context(active, monkeypatch, tex
     if not text:
         assert "data:image/png" in str(call.args)
     router._chat_turn.assert_not_awaited()
-    router.web.reply.assert_not_awaited()
 
 
-async def test_explicit_web_and_gpt_commands_keep_agent_in_charge(active):
+async def test_retired_command_never_sends_a_binding_link_to_the_agent(active):
     router = active.router
-    assert "个人助手" in await router.handle(q("#web on"))
-    assert router.web.enabled
+    active.execute = AsyncMock()
+    assert await router.handle(q("#web bind https://example.org/private-thread")) is None
+    active.execute.assert_not_awaited()
+    router._chat_turn.assert_not_awaited()
+    router.chat.gpt_llm.complete_message.assert_not_awaited()
+
+
+async def test_explicit_gpt_commands_keep_agent_in_charge(active):
+    router = active.router
     assert "#reset" in await router.handle(q("#help chat"))
-    assert "接管" not in await router.handle(q("#gpt status"))
+    assert "主人私聊：GPT（独立覆盖）" in await router.handle(q("#gpt status"))
     assert "私聊通道：个人助手" in router.status()
     assert "已清空" in await router.handle(q("#reset"))
     assert "DeepSeek" in await router.handle(q("#gpt private deepseek"))
@@ -80,7 +84,6 @@ async def test_explicit_web_and_gpt_commands_keep_agent_in_charge(active):
     assert await router.handle(q("你好", 39)) == "使用已选模型"
     assert "个人 Agent" in router.llm.complete.await_args.args[0][0]["content"]
     router.chat.gpt_llm.complete_message.assert_awaited_once()
-    router.web.reply.assert_not_awaited()
     router._chat_turn.assert_not_awaited()
 
 
@@ -117,14 +120,11 @@ async def test_disabled_or_failed_agent_never_falls_back(active, condition, expe
     assert "Kurisu" in await router.handle(q("#help", 34))
     assert not active.questions.pending and CURRENT.get() is None
     router._chat_turn.assert_not_awaited()
-    router.web.reply.assert_not_awaited()
     router.chat.gpt_llm.complete_message.assert_not_awaited()
 
 
 async def test_startup_failure_rejects_owner_prompts_but_keeps_commands_and_group_chat(env, monkeypatch):
     router = env.router
-    router.web.set_enabled(True)
-    router.web.reply = AsyncMock()
     router.chat.reply = AsyncMock()
     router._chat_turn = AsyncMock(return_value="群聊回答")
     monkeypatch.setattr(personal, "PersonalAgent", Mock(side_effect=RuntimeError("startup failure")))
@@ -137,7 +137,6 @@ async def test_startup_failure_rejects_owner_prompts_but_keeps_commands_and_grou
     other = q("你好")
     other.target_id = 202
     assert await router.handle(other) is None
-    router.web.reply.assert_not_awaited()
     router.chat.reply.assert_not_awaited()
     router._chat_turn.assert_not_awaited()
     assert await router.handle(q("你好", user=202, kind="group")) == "群聊回答"
@@ -153,12 +152,11 @@ async def test_public_search_and_owner_reminders_remain_available(active):
     assert await router.handle(q("我还有哪些 DDL？", 34)) == "助手回答"
     assert not client.await_args.kwargs["web_search"]
     assert "manage_ddl" in {t["function"]["name"] for t in client.await_args.kwargs["tools"]}
-    router.web.reply.assert_not_awaited()
     router._chat_turn.assert_not_awaited()
 
 
 @pytest.mark.parametrize("detached", [False, True])
-async def test_safe_retry_ignores_browser_switch_but_requires_same_agent(active, detached):
+async def test_safe_retry_requires_same_agent(active, detached):
     router = active.router
     active.questions.clock = lambda: 0
     send = AsyncMock(side_effect=[{"message_id": 41}, {"message_id": 42}])
@@ -176,4 +174,3 @@ async def test_safe_retry_ignores_browser_switch_but_requires_same_agent(active,
         assert not client.await_args.kwargs["web_search"]
         assert send.await_args.args[0].extract_plain_text() == "安全续答"
     router._chat_turn.assert_not_awaited()
-    router.web.reply.assert_not_awaited()

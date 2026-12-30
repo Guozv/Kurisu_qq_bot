@@ -9,6 +9,8 @@ import re
 from contextlib import closing
 from datetime import datetime, timedelta
 
+from packages.agent.evidence import consult
+
 from . import patrol, patrol_public, patrol_schedule as timing, transfer_watch
 from .agent_metrics import MAX_REQUESTS, BudgetExceeded, GUARD, RunLimitExceeded, ZONE
 from .agent_research import decode_object
@@ -25,8 +27,10 @@ def digest(text):
 def model(app, allowed):
     count = 0
 
-    async def ask(instruction, content, *, web=False):
+    async def ask(instruction, content, *, web=False, tools=None, history=()):
         nonlocal count
+        if web and (tools or history):
+            raise ValueError("公开检索不得携带巡查上下文。")
         s = app.settings
 
         def check():
@@ -44,7 +48,8 @@ def model(app, allowed):
         token = GUARD.set(check)
         try:
             result = await app.router.chat.gpt_llm.complete_message(
-                [{"role": "system", "content": instruction}, {"role": "user", "content": content}],
+                [{"role": "system", "content": instruction}, {"role": "user", "content": content}, *history],
+                **({"tools": tools, "tool_choice": "auto"} if tools else {}),
                 web_search=web,
                 include_web_sources=web,
                 reasoning_effort="medium",
@@ -146,7 +151,10 @@ async def read(app, src, allowed, ask, nonce):
     return rows
 
 
-async def summarize(app, spec, items, ask, trial, *, offset=0, unreviewed=None, filtered=None):
+async def summarize(
+    app, spec, items, ask, trial, *, offset=0, unreviewed=None, filtered=None,
+    context=None, allowed=lambda: True,
+):
     s = app.settings
     refs = []
     local = []
@@ -206,15 +214,16 @@ async def summarize(app, spec, items, ask, trial, *, offset=0, unreviewed=None, 
             )
             if watch:
                 policy += "只有确认所有变化与条件无关或全为页面噪声时，才返回 matched=false，此时 answer 必须为空字符串，ignored 必须逐一列出所有材料编号。"
-            request = packed(
-                dict(
-                    beijing_time=timing.stamp(app.store.clock()),
-                    goal=clean(mask_mail(spec.get("title", "")), s),
-                    condition=clean(condition, s),
-                    materials=evidence,
-                )
+            request = dict(
+                beijing_time=timing.stamp(app.store.clock()),
+                goal=clean(mask_mail(spec.get("title", "")), s),
+                condition=clean(condition, s),
+                materials=evidence,
             )
-            reply = decode_object((await ask(policy, request))["content"])
+            if context:
+                policy += "按主人条件综合判断是否相关。补查内容是对应网页当前原文，只为理解变化提供背景，不能把旧内容当成新变化。"
+            response, _ = await consult(app, ask, allowed, policy, request, context or {})
+            reply = decode_object(response["content"])
             ignored = reply.get("ignored", [])
             if (
                 type(reply.get("matched")) is not bool
@@ -488,6 +497,8 @@ async def inspect_sources(
     cursors = {}
     stats = {}
     shared = {}
+    # Current, authorized source text lives only for this run. Never serialize it into backlog.
+    context = {}
     skipped = []
     labels = {}
     watch = spec["mode"] == "watch" and not trial
@@ -527,6 +538,7 @@ async def inspect_sources(
                 kind = transfer_watch.TEMPLATE if transfer else src["kind"]
                 diff, candidate = compare(before.get(key), rows, kind)
             events = diff if watch else rows
+            pages = {r["key"]: r["text"] for r in rows} if watch and src["kind"] == "web" and not transfer else {}
             info.update(items=len(rows), changes=len(diff))
             if watch and initial:
                 info["state"] = "首次建档"
@@ -554,7 +566,11 @@ async def inspect_sources(
                     continue
                 event = _event(app, src, row, now)
                 event["commit"] = candidate.get(event["identity"])
-                entries.setdefault(event["id"], event)
+                queued_event = entries.setdefault(event["id"], event)
+                original = pages.get(row["key"])
+                if original and original != row["text"] and queued_event.get("commit") == event["commit"]:
+                    if safe := clean(original, app.settings, limit=60000):
+                        context[key, event["id"]] = safe
         except (Stale, SiteExpired):
             raise
         except IncompleteSchedule:
@@ -628,8 +644,14 @@ async def inspect_sources(
         items = [(spec["sources"][int(key)], event["row"]) for key, event, _ in batch]
         unreviewed, filtered = set(), set()
         try:
+            evidence = {
+                n: context[key, event["id"]]
+                for n, (key, event, local) in enumerate(batch, 1)
+                if not local and (key, event["id"]) in context
+            }
             answer, sources = await summarize(
-                app, spec, items, ask, False, offset=len(refs), unreviewed=unreviewed, filtered=filtered
+                app, spec, items, ask, False, offset=len(refs), unreviewed=unreviewed, filtered=filtered,
+                context=evidence, allowed=allowed,
             )
         except (SiteExpired, Stale):
             raise

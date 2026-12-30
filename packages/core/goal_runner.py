@@ -123,6 +123,9 @@ async def _collect(app, g):
         now = _require(c, app, g)
         # A morning review must not advance or consume a source's next slot.
         pending = {} if g.get("review_only") else _pending(c, g, now)
+        has_stage = bool(c.execute(
+            "SELECT 1 FROM agent_goal_stage WHERE goal=? AND run=? LIMIT 1", (g["id"], g["run"])
+        ).fetchone())
         try:
             order = [i for i in goal_graph.sequence(c, g) if i in pending]
         except ValueError as exc:
@@ -146,8 +149,9 @@ async def _collect(app, g):
         or len(set(indexes)) != len(indexes)
     ):
         raise PermissionError("来源不在本轮授权范围。")
+    preferred = []
     if not g.get("review_only"):
-        indexes = await goal_planner.arrange(app, g, indexes, propose)
+        indexes = await goal_planner.arrange(app, g, indexes, propose, resume=has_stage)
         if (
             not isinstance(indexes, list)
             or any(type(i) is not int for i in indexes)
@@ -159,7 +163,18 @@ async def _collect(app, g):
             now = _require(c, app, g)
             preferred = goal_followups.priorities(c, g, now, blocked=blocked_events(c, app.settings, g))
         indexes = [i for i in preferred if i in pending] + [i for i in indexes if i not in preferred]
-    for i in indexes:
+    remaining = list(indexes)
+    while remaining:
+        # Keep deadline-driven follow-ups first. The rest can be reordered from
+        # actual observations, including those staged by a previous lease.
+        if (len(remaining) >= 2 and remaining[0] not in preferred
+                and (len(remaining) < len(indexes) or has_stage)):
+            planned = await goal_planner.arrange(app, g, remaining, propose, midway=True)
+            if (not isinstance(planned, list) or any(type(i) is not int for i in planned)
+                    or sorted(planned) != sorted(remaining)):
+                raise PermissionError("调整计划超出本轮未完成的来源。")
+            remaining = list(planned)
+        i = remaining.pop(0)
         await _read(app, g, i, pending[i], ask)
 
 

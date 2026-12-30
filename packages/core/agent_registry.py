@@ -58,9 +58,17 @@ class Tool:
 
 
 def tools():
+    from packages.agent import acceptance, work
     from . import agent_actions, agent_sources, agent_web, private_images
 
-    return [*agent_sources.TOOLS, *agent_actions.TOOLS, *agent_web.TOOLS, *private_images.TOOLS]
+    return [
+        *agent_sources.TOOLS,
+        *agent_actions.TOOLS,
+        *agent_web.TOOLS,
+        *private_images.TOOLS,
+        *work.TOOLS,
+        acceptance.TOOL,
+    ]
 
 
 def error(message):
@@ -116,8 +124,12 @@ class Turn:
         self.refs = {}
         self.pages = {}
         self.loaded = set()
+        self.loaded_names = set()
         self.cache = {}
         self.calls = 0
+        self.work = None
+        self.verified = {}
+        self.evidence = {}
         self.private = self.written = False
         self.success = set()
         self.media = None
@@ -139,7 +151,7 @@ class Turn:
         self.discovery = Tool(
             "catalog",
             "discover_tools",
-            "按类别加载工具，下一轮用返回的函数操作。可同时加载多个类别。",
+            "按 names 精确加载工具或按 categories 加载类别，可组合。下一轮才能调用。",
             {
                 "categories": {
                     "type": "array",
@@ -147,9 +159,16 @@ class Turn:
                     "minItems": 1,
                     "maxItems": len(self.categories),
                     "uniqueItems": True,
-                }
+                },
+                "names": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "uniqueItems": True,
+                },
             },
-            ["categories"],
+            [],
             Turn.discover,
             common=True,
         )
@@ -180,6 +199,10 @@ class Turn:
         )
 
     def enabled(self, t):
+        if t.name == "verify_work" and not self.work:
+            return False
+        if self.work and t.name in {"plan_work", "resume_work"}:
+            return False
         if self.read_only and (t.write or t.name not in {"discover_tools", "read_private_context"}):
             return False
         if t.name in {"list_images", "view_images", "get_reply_context"}:
@@ -199,21 +222,40 @@ class Turn:
         return True
 
     def specs(self):
-        return [
-            t.spec()
-            for t in self.catalog.values()
-            if self.enabled(t)
-            and (t.common or t.category in self.loaded or (t == self.read_page and self.pages))
-        ]
+        # Generate the index from the active catalog, including optional plugins.
+        # Never mutate a Tool's cached schema, which can be shared across turns.
+        offered, directory = [], {}
+        for t in self.catalog.values():
+            if not self.enabled(t):
+                continue
+            if (
+                t.common
+                or t.category in self.loaded
+                or t.name in self.loaded_names
+                or (t == self.read_page and self.pages)
+            ):
+                offered.append(t.spec())
+            else:
+                directory.setdefault(t.category, []).append(t.name)
+        if directory:
+            listing = "；".join(f"{k}：{', '.join(v)}" for k, v in directory.items())
+            for spec in offered:
+                if spec["function"]["name"] == self.discovery.name:
+                    spec["function"]["description"] += " 尚未加载的工具：" + listing
+        return offered
 
     async def discover(self, args):
-        self.loaded.update(args["categories"])
-        return {
-            "ok": True,
-            "tools": [
-                t.name for t in self.catalog.values() if t.category in args["categories"] and self.enabled(t)
-            ],
-        }
+        categories = set(args.get("categories", ()))
+        names = set(args.get("names", ()))
+        if not (categories or names):
+            return error("请选择工具名或类别。")
+        visible = [t for t in self.catalog.values() if t != self.discovery and self.enabled(t)]
+        if names - {t.name for t in visible}:
+            return error("指定的工具不在本轮可用目录中，未加载。")
+        selected = [t.name for t in visible if t.category in categories or t.name in names]
+        self.loaded.update(categories)
+        self.loaded_names.update(names)
+        return {"ok": True, "tools": selected}
 
     def paginate(self, text):
         ref = f"R{len(self.pages) + 1}"
@@ -285,7 +327,7 @@ class Turn:
             if result["ok"]:
                 self.success.add(t.name)
                 # A second view may restore a picture evicted from the model input.
-                if t.name != "view_images":
+                if t.name not in {"view_images", "verify_work"}:
                     self.cache[key] = result
             if result.get("pending"):
                 status = "pending"

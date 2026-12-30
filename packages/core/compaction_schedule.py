@@ -37,13 +37,15 @@ def plan(conn, bot, now, window, quiet_age, lifetime):
           LEFT JOIN group_compaction_retry r USING(bot,gid,message_id)
           LEFT JOIN group_memory_processing p USING(bot,gid,message_id)
           WHERE b.bot=? AND coalesce(p.held,0)=0)
-        SELECT gid,sum(pos>?),min(at),max(chunk IS NULL),max(chunk IS NOT NULL AND retry_at<=?)
+        SELECT gid,sum(pos>?),min(CASE WHEN coalesce(retry_at,0)<=? THEN at END),max(chunk IS NULL),max(chunk IS NOT NULL AND retry_at<=?)
         FROM queue WHERE pos>? OR (size<=? AND inspected IS NULL AND role='user' AND at<=?)
         GROUP BY gid""",
-        (bot, window, now, window, window, now - quiet_age),
+        (bot, window, now, now, window, window, now - quiet_age),
     ):
         gid, pending, first, fresh, retry = row
-        groups[gid] = Work(gid, pending, first + lifetime, fresh, retry)
+        groups[gid] = Work(
+            gid, pending, first + lifetime if first is not None else float("inf"), fresh, retry
+        )
     for gid, expiry in conn.execute(
         "SELECT gid,min(expires) FROM group_memory_candidates WHERE bot=? AND due<=? GROUP BY gid", (bot, now)
     ):
@@ -54,10 +56,10 @@ def plan(conn, bot, now, window, quiet_age, lifetime):
 def choose(task, now, fresh_turns):
     has_claim = task.candidate != float("inf")
     urgent = min(task.first, task.candidate) - now <= 7200
-    retry = not task.fresh or fresh_turns >= 3
+    retry = not task.fresh or fresh_turns >= (1 if urgent else 3)
     if urgent:
         candidate_first = has_claim and (task.candidate <= task.first or (retry and not task.retry))
     else:
         candidate_first = has_claim and retry and (not task.retry or task.candidate <= task.first)
-    prefer_retry = task.retry and retry and not urgent
+    prefer_retry = task.retry and retry
     return candidate_first, prefer_retry

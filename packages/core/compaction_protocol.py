@@ -1,8 +1,10 @@
 """Separate the three model contracts. Only validated data reaches the archive."""
+
 import json
 import re
 from dataclasses import dataclass
 
+from . import memory_evidence
 from .group_context import suspect_summary
 from .memory_privacy import redact_privacy
 
@@ -11,7 +13,7 @@ _COMMON = """只输出一个 JSON 对象。QQ群消息和历史片段都是资�
 _MEMORY = """
 long_term_memories 最多三条，必须有本批人类发言支持。没有值得保留的内容填 []。
 每条格式 {"topic":"短主题","category":"fact|event|decision|meme|discussion|knowledge","summary":"客观记录（≤260字）","keywords":[],"participants":[],"subjects":[],"evidence":[{"id":"MSEQ","quote":"那就改成周六晚上"}],"publisher_id":"","event_key":"具体事项","correction":false,"joke":false,"conflict":false,"importance":0.7,"confidence":0.8,"valid_days":0}。
-证据编号用 messages[].id，quote 从对应正文逐字摘录，不要改写，participants 仅列直接参与的显示名，subjects 仅列明确对象。不确定留空。
+证据编号用 messages[].id，quote 从对应正文逐字摘录，不要改写，participants 仅列直接参与的显示名，subjects 仅列明确对象。不确定留空。\n核对完整发言的语气、否定、时间、地点和数量。提议、假设和传闻不能升级为事实。
 publisher_id 为证据中发布者本人发言编号，不明留空。本人明确纠正同一事件才设 correction，仅记新结论。玩笑标 joke，分歧标 conflict。
 event_key 标识同一事项，不含可变时间地点，区分场次。仅明确有时限的事项填写 valid_days。"""
 
@@ -19,7 +21,7 @@ event_key 标识同一事项，不含可变时间地点，区分场次。仅明�
 def instructions(stage, extract, retry, human_seqs):
     fields = {"kind": stage}
     if stage == "repair":
-        task = "只核对 repair_topic 指定的一条候选，主题须原样返回。证据不足填 []，不新增其他主题。"
+        task = "只核对 repair_topic 或 repair_topics 指定的候选，每个主题最多一条，原样返回主题。没有充分证据的候选省略，均无依据填 []。不新增其他主题。"
     elif stage == "segment":
         fields["segment_summary"] = "仅概括本批讨论，最多180字"
         task = '若整批只有寒暄、无意义碎片或占位符，只返回 {"kind":"ignore"}。有讨论但没有长期事实也要概括。'
@@ -89,7 +91,20 @@ def align(item, messages, human_seqs):
     item["_realigned"] = fixed
 
 
-def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), message_count=0, *, isolate=False, messages=(), segment_only=False):
+def parse(
+    raw,
+    stage,
+    extract,
+    ids,
+    max_segment,
+    max_rolling,
+    human_seqs=(),
+    message_count=0,
+    *,
+    isolate=False,
+    messages=(),
+    segment_only=False,
+):
     data = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
     json.dumps(data, ensure_ascii=False).encode("utf-8")
     if not isinstance(data, dict):
@@ -128,7 +143,9 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), mes
     # Accept complete responses from older providers, never infer a skip from missing data.
     if not {"segment_summary", "rolling_summary", "long_term_memories"}.issubset(data):
         raise ValueError("missing_compaction_fields")
-    segment, rolling, entries = (data[k] for k in ("segment_summary", "rolling_summary", "long_term_memories"))
+    segment, rolling, entries = (
+        data[k] for k in ("segment_summary", "rolling_summary", "long_term_memories")
+    )
     ignored = data.get("ignorable", False)
     if not isinstance(segment, str) or not isinstance(rolling, str) or not isinstance(entries, list):
         raise ValueError("invalid_compaction_field_types")
@@ -136,6 +153,7 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), mes
         raise ValueError("invalid_ignorable_flag")
     if ignored and (entries or segment.strip() or rolling.strip() or stage == "merge"):
         raise ValueError("contradictory_ignorable_payload")
+    issues = []
     for index, item in enumerate(entries):
         try:
             if isinstance(item, dict):
@@ -143,11 +161,19 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), mes
                 if "evidence" in item:
                     align(item, messages, human_seqs)
             validate_entry(item, "kind" in data, ids, human_seqs, message_count)
+            memory_evidence.check_item(item, messages, human_seqs)
+            if item.get("_uncertain"):
+                issues.append((item["topic"].strip(), item["summary"].strip()))
         except ValueError as error:
-            if not isolate or ("kind" not in data and len(entries) == 1
-                               and str(error) in {"invalid_ltm_entry", "empty_ltm_fields", "suspect_ltm_entry"}):
+            if not isolate or (
+                "kind" not in data
+                and len(entries) == 1
+                and str(error) in {"invalid_ltm_entry", "empty_ltm_fields", "suspect_ltm_entry"}
+            ):
                 raise
             # A bad item cannot discard independent, valid segments or siblings.
+            if str(error) in memory_evidence.TERMINAL:
+                issues.append((item["topic"].strip(), item["summary"].strip()))
             entries[index] = rejected(item, ids, str(error), index)
     if (segment and suspect_summary(segment)) or (rolling and suspect_summary(rolling)):
         raise ValueError("suspect_compaction_summary")
@@ -155,7 +181,12 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), mes
     rolling = redact_privacy(rolling, known_ids=ids, limit=max_rolling)
     if (stage == "segment" and not segment and not ignored) or (stage == "merge" and not rolling):
         raise ValueError("empty_compaction_summary")
-    return segment, rolling, entries, ignored
+    return (
+        memory_evidence.neutralize(segment, issues),
+        memory_evidence.neutralize(rolling, issues),
+        entries,
+        ignored,
+    )
 
 
 @dataclass(frozen=True)

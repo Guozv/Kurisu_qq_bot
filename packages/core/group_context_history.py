@@ -135,7 +135,7 @@ class GroupContextArchive:
         before_fallback=None,
     ) -> tuple[str, str, list, bool]:
         stage = "quiet" if payload.get("quiet_memory") else ("segment" if require_segment_summary else "merge")
-        if "repair_topic" in payload:
+        if "repair_topic" in payload or "repair_topics" in payload:
             stage = "repair"
         segment_only = payload.get("segment_only", False)
         extract = payload["extract_long_term"] and not segment_only
@@ -153,6 +153,8 @@ class GroupContextArchive:
             )
 
         async def original():
+            if self._retry_after > self.clock():
+                raise TimeoutError("primary_provider_paused")
             begin = time.monotonic()
             outcome = "failed"
             with capture_usage() as usage:
@@ -168,6 +170,10 @@ class GroupContextArchive:
                         thinking="disabled",
                     )
                     outcome = "success"
+                    self._provider_result("")
+                except Exception as exc:
+                    self._provider_result(compaction_queue.reason(exc))
+                    raise
                 finally:
                     chat_runtime.event(self.db, self.bot, gid, "memory_call", outcome, now=self.clock(),
                                        ms=(time.monotonic()-begin)*1000, usage=usage[0] if usage else None)
@@ -192,7 +198,9 @@ class GroupContextArchive:
                 ],
             }
 
-            if stage == "repair":
+            if "repair_topics" in payload:
+                projected["repair_topics"] = [privacy.required(t,60) for t in payload["repair_topics"]]
+            elif stage == "repair":
                 projected["repair_topic"] = privacy.text(payload["repair_topic"], 60)
 
             def decode(raw):
@@ -231,7 +239,13 @@ class GroupContextArchive:
                         entries[slot] = compaction_protocol.rejected(item, known_ids, "invalid_ltm_entry", slot)
                 return segment, rolling, entries, ignorable
 
-            return LocalCall(prompt, projected, 1200, decode, .2, before_fallback=before_fallback)
+            return LocalCall(prompt, projected, 1200, decode, .2, before_fallback=fallback)
+
+        def fallback():
+            if self._retry_after > self.clock():
+                raise TimeoutError("primary_provider_paused")
+            if before_fallback:
+                before_fallback()
 
         async with asyncio.timeout(30):
             return await auxiliary(getattr(self, "hybrid", None), gid, "memory", original, prepare, allowed)
@@ -561,7 +575,13 @@ class GroupContextArchive:
                     # Give priority to interactive work but avoid permanent starvation in busy groups.
                     yielding = self.foreground() and (
                         self._deferred_since is None or self.clock() - self._deferred_since < 120)
-                    if yielding or self._retry_after > self.clock():
+                    # Qwen already maintains a separate task circuit. A primary outage must
+                    # not suspend a healthy, explicitly authorized auxiliary route.
+                    hybrid = getattr(self,"hybrid",None)
+                    paused = self._retry_after > self.clock()
+                    if paused and hybrid and getattr(hybrid.settings,"hybrid_enabled",False):
+                        paused = not hybrid.store.ticket(work.gid,"memory") or bool(hybrid._bypass("memory"))
+                    if yielding or paused:
                         self.next_delay = 15
                         return
                     if self._deferred_since is not None:
@@ -827,10 +847,8 @@ class GroupContextArchive:
                         if synth_ignorable:
                             raise ValueError("contradictory_ignorable_payload")
             ltm_raw = raw_ltm if extract_ltm else []
-            self._provider_result("")
         except Exception as exc:
             error = compaction_queue.reason(exc)
-            self._provider_result(error)
             logger.warning("Group context compaction failed: %s", error)
             with self.db.transaction() as conn:
                 if conn.execute(

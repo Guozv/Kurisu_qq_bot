@@ -4,6 +4,7 @@ import json
 import uuid
 
 from packages.core.chat_runtime import record
+from .memory_evidence import TERMINAL
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS group_compaction_retry (
@@ -17,7 +18,7 @@ BEGIN
  DELETE FROM group_compaction_stages WHERE bot=OLD.bot AND gid=OLD.gid AND chunk=OLD.chunk;
 END;
 """
-ERRORS = frozenset({
+ERRORS = TERMINAL | frozenset({
     "invalid_compaction_payload", "missing_compaction_fields", "invalid_compaction_field_types",
     "missing_human_evidence", "invalid_evidence_index", "nonhuman_evidence",
     "ambiguous_quote", "unmatched_quote",
@@ -52,7 +53,7 @@ def pick(rows, now, *, maximum, span, lifetime, last_failed=False, prefer_retry=
     def priority(row):
         remaining = row["at"] + lifetime - now
         attempts = row["attempts"] or 0
-        if remaining <= 600:
+        if remaining <= 600 or (prefer_retry and remaining <= 7200):
             return (0, remaining, attempts)
         return (2 if attempts >= 2 else 1, remaining > 7200, attempts, row["at"])
     first = min(ready, key=priority)

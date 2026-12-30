@@ -61,6 +61,11 @@ def main():
     dispatcher = Dispatcher(settings, db, NapCatClient(settings), cs_results=router.cs)
     tasks = []
 
+    async def flush_stats():
+        await asyncio.to_thread(usage.flush, db)
+        if agent := getattr(router, "personal", None):
+            await asyncio.to_thread(agent.metrics.timings.flush)
+
     @driver.on_startup
     async def startup():
         personal.start(router,tasks)
@@ -103,7 +108,7 @@ def main():
         async def flush_model_stats():
             while True:
                 await asyncio.sleep(15)
-                await asyncio.to_thread(usage.flush, db)
+                await flush_stats()
                 try:
                     router.hybrid.flush()
                     await router.hybrid.maintain()
@@ -180,7 +185,7 @@ def main():
                     except Exception as exc:
                         logger.warning("NapCat client close error: {}", type(exc).__name__)
         finally:
-            await asyncio.to_thread(usage.flush, db)
+            await flush_stats()
             try:
                 await router.hybrid.close()
             except Exception as exc:

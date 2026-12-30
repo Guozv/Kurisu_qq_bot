@@ -73,3 +73,12 @@
 .agent-switches{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:12px;margin-top:14px}
 .agent-switches .setting-row{padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--input)}
 .agent-switches .switch-button:disabled{cursor:not-allowed}
+
+.agent-timings{padding-block:16px;margin-bottom:16px;border-block:1px solid var(--line)}
+.agent-timings .workspace-toolbar{margin-bottom:0}
+.agent-timing{display:grid;grid-template-columns:1fr auto;gap:4px 12px;margin:14px 0;font-variant-numeric:tabular-nums}
+.agent-timing progress,.agent-timing small{grid-column:1/-1}
+.agent-timing progress{height:9px;width:100%;accent-color:var(--accent);border-radius:6px;border:0;background:var(--raised);overflow:hidden}
+.agent-timing progress::-webkit-progress-bar{background:var(--raised)}
+.agent-timing progress::-webkit-progress-value{background:var(--accent);border-radius:6px}
+.agent-timings p.muted{line-height:1.6;margin:6px 0}

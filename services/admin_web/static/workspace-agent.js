@@ -3,7 +3,7 @@ window.KurisuAgent = (() => {
   const U=window.KurisuUI, stamp=U.stamp;
   const labels={research:'深度研究',read:'网页与 PDF',watch:'变化监控',github:'GitHub 项目',schedule:'定时研究'};
   const links=window.KurisuSections.links;
-  const sourceLabels={private:'主人私聊',direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
+  const sourceLabels={legacy:'历史记录',private:'主人私聊',direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
   const stages={turn:'收信至处理结束',send:'QQ 投递',judge:'接话判断',gpt:'GPT 传输尝试',gpt_call:'GPT 模型调用',gpt_attempt:'GPT 请求预留',
     deepseek:'DeepSeek',qwen:'Qwen',prepare:'准备上下文',query:'候选读取与脱敏',encode:'向量编码',rank:'结果排序',recall:'记忆召回',
     connect_retry:'握手重连',planner:'GPT 规划',tool:'工具执行',fetch:'获取原文',queue:'会话排队',event_loop:'事件循环延迟（每 15 秒取峰值）',sqlite_wait:'数据库写锁',sqlite_tx:'写事务',route:'路由',memory:'记忆处理'};
@@ -38,7 +38,53 @@ window.KurisuAgent = (() => {
     for(const entry of health.by_source){
       parent.append(U.row(sourceLabels[entry.source]||'其他来源','请求 '+entry.requests+' 次 · 成功 '+entry.successes+' 次 · 失败 '+entry.failures+' 次').element);
     }
-    parent.append(node('h3','各环节计时'));
+  }
+  function timingChart(parent,samples){
+    const categories=[
+      ['模型调用',['gpt_call','gpt','qwen','deepseek']],['会话排队',['queue']],
+      ['数据库写锁等待',['sqlite_wait']],['数据库写事务',['sqlite_tx']],
+      ['工具执行',['tool']],['QQ 投递',['send']]
+    ];
+    const box=node('section',undefined,'agent-timings'),controls=node('div',undefined,'workspace-toolbar');
+    const chart=node('div');
+    chart.setAttribute('aria-live','polite');
+    const available=samples.filter(x=>categories.some(([,keys])=>keys.includes(x.stage)));
+    const sources=[...new Set(available.map(x=>x.source))];
+    const source=U.select(controls,'对比来源','timing-source',[['','全部来源'],...sources.map(id=>[id,sourceLabels[id]||'其他来源'])]);
+    const metric=U.select(controls,'耗时分位','timing-rank',[['p50','P50 · 中位数'],['p95','P95'],['p99','P99']],'p95');
+    box.append(node('h3','关键环节耗时对比'),controls,chart);
+    txt(box,'每行展示所选分位耗时最高的一组，并标注来源和样本数。各环节可能重叠，耗时不能直接相加。');
+    txt(box,'成功且不足 100 毫秒的数据库操作按分钟汇总，通常每 15 秒更新。慢请求和失败保留明细。');
+    function draw(){
+      const key=metric.value;
+      const rows=available.filter(x=>(!source.value||x.source===source.value)&&x[key]!=null);
+      const series=categories.map(([label,keys])=>{
+        const entries=rows.filter(x=>keys.includes(x.stage));
+        // GPT calls include retries. Use transport attempts only for older producers.
+        const candidates=entries.filter(x=>x.stage!=='gpt'||!entries.some(y=>y.source===x.source&&y.stage==='gpt_call'));
+        return [label,candidates.sort((a,b)=>b[key]-a[key]||b.count-a.count)[0]];
+      });
+      const peak=Math.max(0.1,...series.map(([,x])=>x?.[key]??0));
+      chart.replaceChildren();
+      txt(chart,key.toUpperCase()+' 表示 '+key.slice(1)+'% 的样本耗时不超过所示值。横条长度相对于本次对比的最大值。');
+      for(const [label,x] of series){
+        const line=node('div',undefined,'agent-timing');
+        const ms=x?.[key];
+        line.append(node('strong',label),node('strong',ms==null?'—':ms+' ms'));
+        if(x){
+          const bar=node('progress');
+          bar.max=peak;bar.value=ms;
+          bar.setAttribute('aria-label',label+' '+key.toUpperCase());
+          const detail=[sourceLabels[x.source]||'其他来源'];
+          if(label==='模型调用')detail.push(stages[x.stage]);
+          detail.push(x.count+' 次','失败 '+x.failures+' 次');
+          if(x.slow!=null)detail.push('≥100 ms '+x.slow+' 次');
+          line.append(bar,node('small',detail.join(' · '),'muted'));
+        }
+        chart.append(line);
+      }
+    }
+    source.onchange=metric.onchange=draw;draw();parent.append(box);
   }
   function feedback(d,kind,ref){
     const area=U.card('这次执行符合要求吗？','只记录评价类别，不保存问题和文件正文。');
@@ -451,6 +497,7 @@ window.KurisuAgent = (() => {
       const range=group();
       for(const n of [1,7,30])range.append(U.button(n+' 天',async()=>{days=n;await refresh();},{primary:n===days}));
       top.append(range);
+      if(page==='perf')timingChart(top,info.samples);
       if(info.execution){
         const x=info.execution,b=info.batches;
         const grid=node('div',undefined,'agent-grid');
@@ -480,13 +527,13 @@ window.KurisuAgent = (() => {
         const rt=info.runtime;
         connectionHealth(top,info.gpt_health);
         txt(top,'运行模式 '+(rt.engine||'Python')+' · CPU '+(rt.cpu??'—')+'% · 常驻内存 '+(rt.rss??'—')+' MiB');
-        top.append(U.link('群聊记忆与分流数据','#global/runtime'));
+        top.append(U.link('群聊记忆与分流数据','#global/runtime'),node('h3','各环节计时'));
       }
       const rows=info.samples.filter(x=>page==='perf'||['gpt','gpt_attempt','qwen','deepseek'].includes(x.stage));
       if(!rows.length)U.empty(top,'暂时没有可用样本。');
       for(const x of rows){
         const item=U.row((sourceLabels[x.source]||x.source)+' · '+(stages[x.stage]||x.stage),x.count+' 次，失败 '+x.failures+' 次');
-        if(page==='perf')txt(item.main,'耗时 P50 / P95 / P99 · '+[x.p50,x.p95,x.p99].join(' / ')+' ms');
+        if(page==='perf')txt(item.main,'耗时 P50 / P95 / P99 · '+[x.p50,x.p95,x.p99].map(v=>v??'—').join(' / ')+' ms');
         else if(x.stage!=='gpt_attempt')txt(item.main,'输入 / 输出 Token · '+(x.input??'—')+' / '+(x.output??'—')+'，首包 P95 '+(x.first??'—')+' ms');
         top.append(item.element);
       }

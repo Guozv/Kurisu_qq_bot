@@ -45,11 +45,17 @@ def _group_summaries(c):
     c.execute("CREATE INDEX IF NOT EXISTS group_summary_scope ON group_summary_pending(scope,sender)")
 
 
+def _timing_minutes(c):
+    from .timings import SCHEMA
+    c.execute(SCHEMA)
+
+
 MIGRATIONS = (
     (1, "owner_operations", _owner_operations),
     (2, "usage_daily", _usage),
     (3, "group_compaction_stages", _compaction),
     (4, "group_summaries", _group_summaries),
+    (5, "agent_timing_minutes", _timing_minutes),
 )
 
 

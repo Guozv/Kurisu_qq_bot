@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from packages.core.llm_errors import LLMUnavailable
 from packages.core import gpt_recovery
+from packages.platform import timings
 
 MAX_REQUESTS = 12
 FOREGROUND = ContextVar("agent_foreground_budget", default=None)
@@ -41,6 +42,8 @@ CREATE TABLE IF NOT EXISTS agent_usage(
  bot INTEGER,owner INTEGER,day TEXT,requests INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(bot,owner,day));
 """
+SOURCES = frozenset({"agent", "briefing", "mail", "monitor", "maintenance", "direct", "auto", "runtime"})
+_REPORT_SOURCES = SOURCES | {"private"}
 STAGES = {
     "turn",
     "gpt",
@@ -55,8 +58,7 @@ STAGES = {
     "send",
     "judge",
     "prepare",
-    "sqlite_wait",
-    "sqlite_tx",
+    *timings.STAGES,
     "index",
     "recall",
     "query",
@@ -83,7 +85,7 @@ class _Samples(list):
         self.job_key = None
         self.requests = 0
 
-    def record_terminal(self, c, bot, owner, source, tid):
+    def terminal(self, bot, owner, source, tid):
         if self.recovery:
             if self.recovery.deferred:
                 return
@@ -102,13 +104,13 @@ class _Samples(list):
         last = calls[-1]
         err = last[-1]
         outcome = "ok" if err in ("success", "ok") else err if err in gpt_recovery.KINDS else "provider"
-        c.execute(
+        return (
             """INSERT INTO agent_samples(bot,owner,at,turn,source,stage,ms,first_ms,outcome)
             VALUES(?,?,?,?,?,'gpt_request',?,?,?)
             ON CONFLICT(bot,owner,source,turn) WHERE stage='gpt_request'
             DO UPDATE SET at=excluded.at,ms=excluded.ms,first_ms=excluded.first_ms,outcome=excluded.outcome
             WHERE agent_samples.outcome!='ok' AND excluded.outcome='ok'""",
-            (bot, owner, last[0], tid, source, sum(r[2] or 0 for r in calls), last[3], outcome),
+            [(bot, owner, last[0], tid, source, sum(r[2] or 0 for r in calls), last[3], outcome)],
         )
 
 
@@ -129,13 +131,27 @@ def measure(
         def metric(value):
             return value if type(value) in (int, float) and 0 <= value <= 1e10 else None
 
+        stamp = time.time()
+        ms = metric(elapsed_ms)
+        if (
+            kind in timings.STAGES
+            and ms is not None
+            and ms < timings.SLOW_MS
+            and outcome in ("ok", "success")
+            and first_ms is input_tokens is output_tokens is None
+        ):
+            try:
+                ctx[0].timings.record(stamp, ctx[1], kind, ms)
+            except Exception:
+                pass
+            return
         if kind == "gpt_call" and (job := RUN.get()) and "id" in job and "run" in job:
             ctx[3].job_key = gpt_recovery.request_key(f"job:{job['id']}:{job['run']}")
         ctx[3].append(
             (
-                time.time(),
+                stamp,
                 kind,
-                metric(elapsed_ms),
+                ms,
                 metric(first_ms),
                 metric(input_tokens),
                 metric(output_tokens),
@@ -286,12 +302,13 @@ class Metrics:
         self.owner = settings.owner_qq
         self.key = f"{self.bot}:{self.owner}"
         db.execute_script(SQL)
+        self.timings = timings.Buffer(db, self.bot, self.owner)
         self.foreground = 0
         self.bg_slots = asyncio.Semaphore(2)
 
     @contextmanager
     def track(self, source):
-        assert source in {"agent", "briefing", "mail", "monitor", "maintenance", "direct", "auto", "runtime"}
+        assert source in SOURCES
         tid = secrets.token_hex(10)
         samples = _Samples()
         token = TRACE.set((self, source, tid, samples))
@@ -308,35 +325,28 @@ class Metrics:
             TRACE.reset(token)
             if samples:
                 try:
-                    with self.db.transaction() as conn:
-                        conn.executemany(
-                            "INSERT INTO agent_samples VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                            [
-                                (self.bot, self.owner, stamp, tid, source, *values)
-                                for stamp, *values in samples
-                            ],
-                        )
-                        samples.record_terminal(conn, self.bot, self.owner, source, tid)
+                    rows = [(self.bot, self.owner, stamp, tid, source, *values) for stamp, *values in samples]
+                    statements = [("INSERT INTO agent_samples VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)]
+                    if terminal := samples.terminal(self.bot, self.owner, source, tid):
+                        statements.append(terminal)
+                    self.timings.write(*statements)
                 except Exception:
                     pass
 
     def record_foreground(self, budget):
         try:
-            with self.db.transaction() as c:
-                c.execute(
+            now = time.time()
+            steps = json.dumps(sorted(budget.steps, key=lambda s: s["seq"]))
+            self.timings.write(
+                (
                     "INSERT INTO agent_foreground VALUES(?,?,?,?,?)",
-                    (
-                        self.bot,
-                        self.owner,
-                        time.time(),
-                        budget.used,
-                        json.dumps(sorted(budget.steps, key=lambda s: s["seq"])),
-                    ),
-                )
-                c.execute(
+                    [(self.bot, self.owner, now, budget.used, steps)],
+                ),
+                (
                     "DELETE FROM agent_foreground WHERE bot=? AND owner=? AND at<?",
-                    (self.bot, self.owner, time.time() - 30 * 86400),
-                )
+                    [(self.bot, self.owner, now - 30 * 86400)],
+                ),
+            )
         except Exception:
             # Diagnostics must never affect delivery.
             pass
@@ -441,36 +451,59 @@ class Metrics:
 
                 cpu = time.process_time()
                 rss = int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
-                self.db.set_state(
-                    "agent_performance",
-                    self.key,
-                    dict(
-                        cpu=round(100 * (cpu - previous) / (loop.time() - start), 2),
-                        rss=round(rss / 1048576, 1),
-                        at=time.time(),
-                        engine=engine(),
+                stats = dict(
+                    cpu=round(100 * (cpu - previous) / (loop.time() - start), 2),
+                    rss=round(rss / 1048576, 1),
+                    at=time.time(),
+                    engine=engine(),
+                )
+                self.timings.write(
+                    (
+                        "INSERT INTO state VALUES('agent_performance',?,?) "
+                        "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                        [(self.key, json.dumps(stats))],
                     ),
+                    retry=False,
                 )
                 previous, start = cpu, loop.time()
             except (OSError, ValueError, IndexError):
                 pass
 
     def summary(self, days=7):
-        import math
-
         samples = {}
         source_counts = {}
         latest = (0, None)
+        scope = (self.bot, self.owner, time.time() - days * 86400)
 
-        def quantile(values, q):
-            ordered = sorted(v for v in values if v is not None)
-            return round(ordered[math.ceil(len(ordered) * q) - 1], 1) if ordered else None
+        def group(source, stage):
+            key = (source, stage)
+            if key not in samples:
+                samples[key] = dict(source=source, stage=stage, count=0, failures=0, input=None, output=None)
+                if stage in timings.STAGES:
+                    samples[key]["slow"] = 0
+            return samples[key]
 
         with closing(self.db.connect()) as c:
+            # Keep a single WAL snapshot across both generations of timings.
+            # The default connection uses MEMORY even for unbounded temp sorts.
+            c.execute("PRAGMA temp_store=FILE")
+            c.execute("BEGIN")
+            ranks = timings.Percentiles(c)
+            for source, stage, count, bins in timings.minutes(c, scope):
+                if stage not in timings.STAGES:
+                    continue
+                if source not in _REPORT_SOURCES:
+                    source = "legacy"
+                group(source, stage)["count"] += count
+                for tick, weight in bins.items():
+                    ranks.add((source, stage), int(tick) / 10, weight)
             for source, stage, ms, first, inp, out, error, stamp in c.execute(
                 "SELECT source,stage,ms,first_ms,input_tokens,output_tokens,outcome,at FROM agent_samples WHERE bot=? AND owner=? AND at>=?",
-                (self.bot, self.owner, time.time() - days * 86400),
+                scope,
             ):
+                # Keep historical untagged samples while bounding group cardinality.
+                if source not in _REPORT_SOURCES:
+                    source = "legacy"
                 if stage in ("gpt_call", "gpt_request") and error in gpt_recovery.KINDS and stamp > latest[0]:
                     latest = (stamp, error)
                 if stage == "gpt_request":
@@ -482,12 +515,25 @@ class Metrics:
                     continue
                 if stage not in STAGES:
                     continue
-                samples.setdefault((source, stage), []).append((ms, first, inp, out, error))
+                row = group(source, stage)
+                row["count"] += 1
+                row["failures"] += error in {"failed", "error", "timeout"} or error in gpt_recovery.KINDS
+                if stage in timings.STAGES and ms is not None and ms >= timings.SLOW_MS:
+                    row["slow"] += 1
+                if inp is not None:
+                    row["input"] = (row["input"] or 0) + inp
+                if out is not None:
+                    row["output"] = (row["output"] or 0) + out
+                ranks.add((source, stage), ms)
+                if first is not None:
+                    ranks.add((source, stage, "first"), first)
+                    if stage == "gpt":
+                        ranks.add("gpt_first", first)
+            quantiles = ranks.resolve()
             usage = c.execute(
                 "SELECT requests FROM agent_usage WHERE bot=? AND owner=? AND day=?",
                 (self.bot, self.owner, today()),
             ).fetchone()
-            scope = (self.bot, self.owner, time.time() - days * 86400)
             turns, attempts = c.execute(
                 "SELECT count(*),coalesce(sum(requests),0) FROM agent_foreground "
                 "WHERE bot=? AND owner=? AND at>=?",
@@ -501,25 +547,10 @@ class Metrics:
                     scope,
                 )
             ]
-        groups = []
-        for (source, stage), rows in sorted(samples.items()):
-            ms, first, inp, out, error = zip(*rows, strict=True)
-            groups.append(
-                dict(
-                    source=source,
-                    stage=stage,
-                    count=len(rows),
-                    p50=quantile(ms, 0.5),
-                    p95=quantile(ms, 0.95),
-                    p99=quantile(ms, 0.99),
-                    first=quantile(first, 0.95),
-                    input=sum(v or 0 for v in inp) if any(v is not None for v in inp) else None,
-                    output=sum(v or 0 for v in out) if any(v is not None for v in out) else None,
-                    failures=sum(
-                        v in {"failed", "error", "timeout"} or v in gpt_recovery.KINDS for v in error
-                    ),
-                )
-            )
+        empty = (None, None, None)
+        for key, row in samples.items():
+            row["p50"], row["p95"], row["p99"] = quantiles.get(key, empty)
+            row["first"] = quantiles.get((*key, "first"), empty)[1]
         requests = sum(s["requests"] for s in source_counts.values())
         successes = sum(s["successes"] for s in source_counts.values())
         return dict(
@@ -528,16 +559,16 @@ class Metrics:
                 successes=successes,
                 failures=requests - successes,
                 success_rate=round(100 * successes / requests, 1) if requests else None,
-                connect_retries=sum(len(v) for (_, stage), v in samples.items() if stage == "connect_retry"),
-                first_ms_p95=quantile(
-                    [v[1] for (_, stage), rows in samples.items() if stage == "gpt" for v in rows], 0.95
+                connect_retries=sum(
+                    v["count"] for (_, stage), v in samples.items() if stage == "connect_retry"
                 ),
+                first_ms_p95=quantiles.get("gpt_first", empty)[1],
                 latest_error=latest[1],
                 latest_error_at=latest[0] or None,
                 by_source=list(source_counts.values()),
             ),
             foreground=dict(turns=turns, requests=attempts, recent=recent),
-            samples=groups,
+            samples=[samples[key] for key in sorted(samples)],
             requests=usage[0] if usage else 0,
             limits={"warn": 40, "limit": 0, **self.db.get_state("agent_limits", self.key, {})},
         )

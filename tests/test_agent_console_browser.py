@@ -43,10 +43,17 @@ def _seed(env):
         measure("gpt", 170, first_ms=74, input_tokens=420, output_tokens=55)
     with metrics.track("direct"):
         measure("queue", 12.3)
+        measure("sqlite_wait", 0.2)
+        measure("sqlite_tx", 0.5)
+        measure("sqlite_tx", 110.6)
+        measure("tool", 23)
+        measure("send", 18.5)
         req = SimpleNamespace(kind="private", bot_id=800, user_id=900, target_id=900)
         with foreground_budget() as budget:
             budget.used = 3
             record_tool(SimpleNamespace(metrics=metrics, settings=env.s), req, "discover_tools", 1, 7, "pending")
+
+    metrics.timings.flush()
 
 
 @pytest.mark.parametrize("width", [375, 1360])
@@ -206,6 +213,19 @@ def test_agent_owner_dashboard(env, width, monkeypatch):
         tab("性能分析")
         pw.expect(app).to_contain_text("会话排队")
         pw.expect(app).to_contain_text("12.3 / 12.3 / 12.3 ms")
+        chart = app.locator(".agent-timings")
+        pw.expect(chart.locator("progress")).to_have_count(6)
+        pw.expect(chart).to_contain_text("170 ms")
+        pw.expect(chart).to_contain_text("≥100 ms 1 次")
+        transaction = chart.locator(".agent-timing").filter(has_text="数据库写事务")
+        pw.expect(transaction).to_contain_text("110.6 ms")
+        chart.get_by_label("耗时分位").select_option("p50")
+        pw.expect(transaction).to_contain_text("0.5 ms")
+        chart.get_by_label("对比来源").select_option("direct")
+        pw.expect(chart.locator("progress")).to_have_count(5)
+        pw.expect(chart).not_to_contain_text("170 ms")
+        button("30 天", app).click()
+        pw.expect(chart.locator("progress")).to_have_count(6)
         fits()
         tab("通知中心")
         pw.expect(app).to_contain_text("QQ 投递与核对")

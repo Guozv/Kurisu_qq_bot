@@ -1,11 +1,11 @@
 """Local usage guides, filtered by the same user/session permissions as commands."""
 
-import re
 import sys
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-HELP_PATTERN = re.compile(r"^(?:#(?:help|帮助)|-help)(?:\s+(.*))?$", re.I | re.S)
+from packages.chat.routing import HELP_PATTERN as HELP_PATTERN, parse_help as parse_help
+
 ALIASES = {
     "校园": "hustrun",
     "校园跑": "hustrun",
@@ -46,11 +46,6 @@ ALIASES = {
     "管理": "admin",
     "邮件": "gmail",
 }
-
-
-def parse_help(text):
-    match = HELP_PATTERN.fullmatch(text.strip())
-    return (match.group(1) or "").strip() if match else None
 
 
 def visible(plugin, req, owner):

@@ -151,3 +151,32 @@ async def test_mail_idle_skips_writes_and_rechecks_claim(tmp_path):
     assert await mail.tick(process) == "idle"
     assert len(attempts) == 1
     process.assert_not_awaited()
+
+
+async def test_relay_restart_clears_stop_signal(tmp_path, monkeypatch):
+    from apps.qqbot.router import Router
+
+    settings = _settings(tmp_path)
+    runtime = Router(settings, Database(settings.database_path)).relay
+    v2 = runtime.v2
+    stop = v2.stop_event
+    v2.request_stop()
+    assert stop.is_set()
+    started = asyncio.Event()
+
+    async def wait():
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(v2, "startup_sync", lambda **_: None)
+    for name in ("intake_worker", "outbound_worker", "delivery_worker"):
+        monkeypatch.setattr(v2, name, wait)
+    monkeypatch.setattr(runtime, "_run_housekeeping", wait)
+    task = asyncio.create_task(runtime.run())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert not v2.stopping and not v2.stop_event.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert v2.stop_event.is_set()

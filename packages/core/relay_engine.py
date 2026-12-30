@@ -891,6 +891,7 @@ class RelayRuntime(RelayStore):
                 (self.key,),
             )
         self.v2.stopping = False
+        self.v2.stop_event.clear()
         try:
             await asyncio.to_thread(self.v2.startup_sync, max_batches=1)
         except Exception as exc:

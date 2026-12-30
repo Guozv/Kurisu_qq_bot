@@ -4,11 +4,12 @@ from apps.qqbot.registry import PluginSpec
 from packages.core.chat import ConversationScope
 from packages.core.chat_backend import VALID_BACKENDS, label
 from packages.core.chatgpt_login import LoginError
-from packages.core.qq_commands import split_command
-
-MANAGEMENT_SUBCOMMANDS = frozenset(
-    {"", "help", "status", "on", "off", "default", "private", "group", "model", "models"}
+from packages.chat.routing import (
+    MANAGEMENT_SUBCOMMANDS as MANAGEMENT_SUBCOMMANDS,
+    parse_gpt_oneshot as parse_gpt_oneshot,
+    select,
 )
+
 GROUP_USAGE = (
     "GPT 单次提问：\n"
     "#gpt 你的问题 — 本轮使用 GPT 回复（群内可直接发送，支持附图片或引用消息），不改变当前默认模型。"
@@ -26,19 +27,6 @@ HELP = (
     "#gpt models — 查看可用 GPT 模型\n"
     "#gpt model 模型名 — 切换当前使用的 GPT 模型"
 )
-
-
-def parse_gpt_oneshot(text, *, has_media=False):
-    command, argument = split_command(text)
-    if command != "gpt":
-        return False, ""
-    stripped = argument.strip()
-    if not stripped:
-        return bool(has_media), ""
-    head = stripped.split(None, 1)[0].lower()
-    if head in MANAGEMENT_SUBCOMMANDS:
-        return False, ""
-    return True, stripped
 
 
 def _gpt_status(gpt_llm):
@@ -69,17 +57,12 @@ def _active_model(gpt_llm, status):
 
 async def handle(ctx, command, argument):
     req = ctx.request
-    has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
-    oneshot, oneshot_text = parse_gpt_oneshot(req.text, has_media=has_media)
-    if oneshot:
+    selection = select(req)
+    if selection.oneshot:
         if not ctx.db.get_state("features", "gpt", ctx.settings.chatgpt_chat_enabled):
             return "GPT 聊天功能已关闭。"
-        if req.kind == "private" and ctx.router.agent_private:
-            return await ctx.router._agent_answer(
-                req, text=oneshot_text, forced_backend="gpt", defer_commit=ctx.defer_commit
-            )
-        return await ctx.router._chat_turn(
-            req, text=oneshot_text, forced_backend="gpt", defer_commit=ctx.defer_commit
+        return await ctx.router._route_chat(
+            req, text=selection.prompt, forced_backend="gpt", defer_commit=ctx.defer_commit
         )
     owner_private = ctx.kind == "private" and ctx.user_id == ctx.settings.owner_qq
     parts = argument.strip().split()

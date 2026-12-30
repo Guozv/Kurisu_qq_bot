@@ -7,6 +7,8 @@ import logging
 import time
 from contextlib import closing, nullcontext
 from apps.qqbot.question_retry import QuestionRetry
+from packages.agent import entry
+from packages.chat.routing import select
 from packages.core.agent_metrics import GUARD, RUN, Metrics, BudgetExceeded, RunLimitExceeded, span
 from packages.core.agent_research import Research, decode_object
 from packages.core.agent_store import JobStore, LABELS, Stale
@@ -17,7 +19,7 @@ from packages.core.agent_schedule import cadence
 from packages.core.personal_tools import CONTROL, CURRENT, proposal
 from packages.core.personal_delivery import delivery_token, install
 from packages.core.mail_queue import MailQueue, can_process
-from packages.core import agent_mode, patrol_dialogue, patrol_run, agent_quality, workflow, workflow_mail, workflow_private, gpt_recovery, private_reliability
+from packages.core import agent_mode, patrol_dialogue, patrol_run, agent_quality, workflow, workflow_mail, gpt_recovery, private_reliability
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.profile_memory import ProfileError
 from packages.core.reasoning_policy import NS, key_for
@@ -85,16 +87,14 @@ class PersonalAgent:
     async def execute(self, req):
         if not self.enabled() or not owner(self.settings, req) or not req.message_id:
             return None
-        if not getattr(req, "goal_checked", False):
-            from packages.core import goal_dialogue
-            result = await goal_dialogue.handle(self, req)
-            if result is not None:
-                return result
-        if not getattr(req, "management_checked", False) and getattr(self.router,"personal",None) is self:
-            from apps.qqbot import bot_management
-            managed = await bot_management.handle(self.router, req)
-            if managed is not None:
-                return managed
+        from apps.qqbot import bot_management, document_chat
+
+        result = await entry.controls(self, req, bot_management.handle)
+        if result is not None:
+            return result
+        result = await entry.workflow_and_documents(self, req, document_chat.answer)
+        if result is not None:
+            return result
         if req.has_nonchat_segments or req.share_cards or req.forward_ids:
             return None
         mid = "qq:" + str(req.message_id)
@@ -104,18 +104,6 @@ class PersonalAgent:
         try:
             if answer := agent_quality.feedback(self, req):
                 return answer
-            from packages.core import workflow_dialogue
-
-            routed = workflow_dialogue.route(self, req)
-            if routed is workflow_dialogue.SCHEDULED:
-                return (
-                    await patrol_dialogue.safe_handle(self, req, mid)
-                    or "未能确定定时任务范围，没有立即执行。"
-                )
-            if routed:
-                return routed
-            if result := workflow_private.route(self, req):
-                return result
             if not req.reply_message_id and not req.attachments:
                 from packages.core.mail_reader import command as read_mail
 
@@ -219,27 +207,21 @@ class PersonalAgent:
 
         if not owner(self.settings, req):
             return None
+        if not forced_backend and not select(req).command and self.router._direct_gpt(req):
+            req._autonomous_revision = agent_mode.autonomous_revision(self.settings, self.db)
+        autonomous = getattr(req, "_autonomous_revision", None) is not None
         if disabled := self.answer_disabled():
-            return disabled
-        if getattr(req, "_autonomous_revision", None) is not None:
-            from packages.core import agent_actions, agent_sources, file_context
-
-            if not req.message_id:
-                return "无法核对本条消息编号，未执行操作。"
-            if not self.db.get_state("features", "gpt", self.settings.chatgpt_chat_enabled):
-                return "GPT 聊天功能已关闭。"
-            if prior := self.store.receipt("qq:" + str(req.message_id)):
-                return prior
-            confirmed = await agent_actions.confirm(self, req)
-            if confirmed is not None:
-                return confirmed
-            file_context.begin(self, req)
-            if req.document_files or getattr(req, "_file_wait_image", False) or getattr(req, "_file_notice", None):
-                result = await agent_sources.ingest(self, req)
+            # Owner controls can report why the feature is disabled.
+            if not autonomous and not forced_backend:
+                from apps.qqbot import bot_management
+                result = await entry.controls(self, req, bot_management.handle)
                 if result is not None:
                     return result
-            req.personal = {**await self.memory.prepare(req), **(req.personal or {})}
-            self.dialogue.enrich(req)
+            return disabled
+        if autonomous:
+            result = await entry.autonomous_context(self, req)
+            if result is not None:
+                return result
         elif forced_backend:
             # A one-shot model command does not grant new private actions.
             req.personal = {}

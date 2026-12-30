@@ -59,10 +59,11 @@ from apps.qqbot.group_turn import GroupTurns
 from packages.core import chat_runtime, reasoning_turn, vision_diagnostics
 from packages.core.agent_metrics import BudgetExceeded, span
 from packages.core.reasoning_policy import NS as TIER_NS, tiering
-from apps.qqbot.plugins.gpt import _active_model, _gpt_status, parse_gpt_oneshot
+from apps.qqbot.plugins.gpt import _active_model, _gpt_status
+from packages.chat.routing import Selection, TurnBudget, select, timeout_seconds
 from packages.core.chat_backend import label as backend_label
-from packages.core.qq_commands import retired_search_command, split_command
-from apps.qqbot.help import parse_help, guide as usage_guide
+from packages.core.qq_commands import retired_search_command
+from apps.qqbot.help import guide as usage_guide
 from apps.qqbot.plugins.linkreader import reply as read_webpage
 from packages.core.hustrun import HustStore
 
@@ -101,8 +102,7 @@ class Request:
     post_refs: tuple = field(default=(),repr=False)
     post_valid: object = field(default=None,init=False,repr=False)
     agent_turn: bool = field(default=False, init=False, repr=False)
-    goal_checked: bool = field(default=False, init=False, repr=False)
-    management_checked: bool = field(default=False, init=False, repr=False)
+    _selection: Selection | None = field(default=None, init=False, repr=False, compare=False)
     management_receipt: str = field(default="", init=False, repr=False)
 
 
@@ -276,8 +276,9 @@ class Router:
         if req.bot_id != self.settings.bot_qq or req.user_id == req.bot_id:
             return False
         owner = req.user_id == self.settings.owner_qq
-        command, _ = split_command(req.text)
-        help_requested = parse_help(req.text) is not None
+        selection = select(req)
+        command = selection.command
+        help_requested = selection.help_topic is not None
         if req.kind == "private":
             return req.target_id == req.user_id and (owner or command in {"hustrun", "校园跑"} or help_requested)
         explicit_command = help_requested or command in {
@@ -317,7 +318,8 @@ class Router:
                 and self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
             )
             return has_image and vision_on
-        if split_command(stripped)[0] or stripped.startswith("/") or parse_help(stripped) is not None or retired_search_command(stripped):
+        selection = select(req)
+        if selection.command or stripped.startswith("/") or selection.help_topic is not None or retired_search_command(stripped):
             return False
         return True
 
@@ -364,13 +366,10 @@ class Router:
         return self._permitted(req) or self._url_auto_eligible(req) or self._auto_reply_eligible(req)
 
     def _research_budget(self, req):
-        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
-        oneshot, _ = parse_gpt_oneshot(req.text, has_media=has_media)
-        backends = getattr(self.chat, "backends", None)
-        resolved = backends.resolve(ConversationScope(req.bot_id, req.kind, req.target_id)) if backends else "deepseek"
-        if oneshot or resolved == "gpt":
-            if req.kind == "private" and self.web_private and not oneshot:
-                return 0
+        selection = select(req)
+        if selection.uses_web(req, self.web_private):
+            return 0
+        if self._direct_gpt(req):
             if self.settings.websearch_auto or self.settings.cs_enabled or self.settings.linkreader_enabled:
                 return (
                     self.settings.group_research_seconds
@@ -388,9 +387,11 @@ class Router:
         return 0
 
     def _direct_gpt(self, req):
-        oneshot, _ = parse_gpt_oneshot(req.text, has_media=bool(req.attachments or req.reply_message_id or req.forward_ids))
-        selected = self.chat.backends.resolve(ConversationScope(req.bot_id, req.kind, req.target_id))
-        return (oneshot or selected == "gpt") and not (req.kind == "private" and self.web_private and not oneshot)
+        selection = select(req)
+        if selection.uses_web(req, self.web_private):
+            return False
+        backends = getattr(self.chat, "backends", None)
+        return selection.oneshot or bool(backends and backends.resolve(req) == "gpt")
 
     def _turn_timeout(self, req, *, automatic=False):
         if not automatic and self._direct_gpt(req):
@@ -401,19 +402,8 @@ class Router:
             from packages.core.shared_posts import wants
             if wants(req, req.text.strip()):
                 return tiering(self.settings, self.db, req.kind, req.target_id)["seconds"]
-        research = self._research_budget(req)
-        budget = research + 25 if research else 0
-        if not (req.attachments or req.reply_message_id is not None or req.forward_ids or COMPLEX.search(req.text)):
-            return max(35.0, budget)
-        # Downloads and speech recognition precede generation and can run sequentially.
-        media = sum(ref.kind in {"image", "audio"} for ref in req.attachments)
-        audio = any(ref.kind == "audio" for ref in req.attachments)
-        if req.reply_message_id is not None or req.forward_ids:
-            media = max(self.settings.media_max_images, media)
-        preparation = media * self.settings.media_timeout_seconds
-        if audio:
-            preparation += self.settings.speech_timeout_seconds
-        return max(60.0, preparation + max(20.0, budget))
+        return timeout_seconds(req, self.settings, self._research_budget(req),
+                               complex_question=COMPLEX.search(req.text))
 
     async def _handle_auto_reply(self, req: Request, scope: ConversationScope, lock: asyncio.Lock, *, send=None):
         async with lock:
@@ -666,8 +656,6 @@ class Router:
         req.retry_notice = False
         req.agent_turn = False
         req.post_valid = None
-        req.goal_checked = False
-        req.management_checked = False
         req.management_receipt = ""
         req._autonomous_revision = None
         req._agent_check = None
@@ -711,25 +699,19 @@ class Router:
         text = req.text.lstrip()
         if retired_search_command(text):
             return None
-        command, _ = split_command(text)
-        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
-        gpt_oneshot, _ = parse_gpt_oneshot(text, has_media=has_media)
-        api_turn = (parse_help(text) is None
-                    and command not in {"status", "状态", "feature", "group", "reset", "清空记忆", "memory"}
-                    and (gpt_oneshot or not any(command in plugin.commands for plugin in self.plugins)))
-        timed = api_turn and (gpt_oneshot or not (req.kind == "private" and self.web_private))
-        seconds = self._turn_timeout(req) if timed else None
+        selection = select(req)
+        timed = selection.api_turn(self.plugins) and not selection.uses_web(req, self.web_private)
+        direct_gpt = timed and self._direct_gpt(req)
+        budget = TurnBudget(
+            received, self._turn_timeout(req) if timed else None, direct_gpt,
+            timed and not direct_gpt and bool(self._research_budget(req)),
+        )
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         lock = self.request_locks.setdefault(scope.key, asyncio.Lock())
         started = received
-        direct_gpt = timed and self._direct_gpt(req)
-        research = timed and not direct_gpt and bool(self._research_budget(req))
         try:
             with span("queue"):
-                queue_budget = seconds * 2 if research else seconds
-                if direct_gpt:
-                    queue_budget = max(.001, seconds - (time.monotonic()-started))
-                async with asyncio.timeout(queue_budget):
+                async with asyncio.timeout(budget.queue(time.monotonic())):
                     await lock.acquire()
         except TimeoutError:
             # Do not initiate a new send while an earlier delivery owns the scope.
@@ -738,102 +720,89 @@ class Router:
             observe("queue", time.monotonic() - started)
             if not self._permitted(req) or (send and self.chat.deliveries.seen(scope, req)):
                 return None
-            # Short-circuit redelivery of a message that already committed DDL writes
-            # before a send failure/cancellation, without re-matching or re-invoking the LLM.
-            if (
-                req.kind == "private"
-                and req.user_id == self.settings.owner_qq
-                and req.message_id is not None
-                and str(req.message_id) != ""
-                and getattr(self, "reminders", None) is not None
-                and hasattr(self.reminders, "get_turn_results")
-            ):
-                prior_saved = self.reminders.get_turn_results(scope.key, req.user_id, req.message_id)
-                if any(r.get("ok") and r.get("action") != "list" for r in prior_saved):
-                    from packages.core.ddl_tool import format_ddl_receipt
-
-                    req.sticker_context = {}
-                    replayed_answer = format_ddl_receipt(prior_saved)
-                    if not send:
-                        return replayed_answer if self._permitted(req) else None
-                    return await send_reply(
-                        self.chat.deliveries, scope, req, replayed_answer, send,
-                        lambda: self._permitted(req), metrics={"ddl_replayed": True},
-                        after_text=self._after_text_sticker(req),
-                    )
+            # A redelivery after a failed send must not repeat committed writes.
+            if req.message_id is not None and str(req.message_id) and (receipt := self._ddl_receipt(req, scope)):
+                req.sticker_context = {}
+                if not send:
+                    return receipt if self._permitted(req) else None
+                return await send_reply(
+                    self.chat.deliveries, scope, req, receipt, send, lambda: self._permitted(req),
+                    metrics={"ddl_replayed": True}, after_text=self._after_text_sticker(req),
+                )
             if timed and req.kind == "group":
                 self.turns.start(scope, req)
                 self.reply_tasks.advance(scope.key)
-            kwargs = {"defer_commit": True} if send else {}
             queue_ms = round((time.monotonic() - started) * 1000)
-            progress = None
-            if timed:
-                # An independent speaker gets a full research window after queueing.
-                budget = seconds if research else max(.001, seconds - (time.monotonic() - started))
-                try:
-                    with turn_deadline(budget), reasoning_turn.track(self.settings, self.db, scope, started=started) as turn:
-                        if send:
-                            needed = turn.confirmed if direct_gpt and turn.config["mode"] == "smart" else None
-                            progress = asyncio.create_task(self.reply_tasks.progress(req, scope, send, started, needed=needed))
-                        async with asyncio.timeout(budget):
-                            answer = await self._dispatch(req, **kwargs)
-                except TimeoutError:
-                    answer = "这次没能在时限内完成，请稍后再试。"
-                    if (
-                        req.kind == "private"
-                        and req.user_id == self.settings.owner_qq
-                        and getattr(self, "reminders", None) is not None
-                        and hasattr(self.reminders, "get_turn_results")
-                    ):
-                        saved = self.reminders.get_turn_results(scope.key, req.user_id, req.message_id)
-                        if any(r.get("ok") and r.get("action") != "list" for r in saved):
-                            from packages.core.ddl_tool import format_ddl_receipt
-
-                            answer = format_ddl_receipt(saved)
-                    req.sticker_context = {}
-                finally:
-                    if progress:
-                        progress.cancel()
-                        await asyncio.gather(progress, return_exceptions=True)
-                    observe("turn", time.monotonic() - started)
-            else:
-                answer = await self._dispatch(req, **kwargs)
+            answer = await self._dispatch_budgeted(req, scope, send, budget)
             if not self._personal_current(req):
                 return None
             if not send:
                 return answer if self._permitted(req) else None
             if not answer:
                 return None
-            draft = answer if isinstance(answer, PreparedTurn) else None
-            if draft:
-                answer = draft.answer
-                draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
-                draft.metrics["queue_ms"] = queue_ms
-            delivery = await send_reply(self.chat.deliveries, scope, req, answer, send,
-                                    lambda: self._permitted(req) and self.turns.valid(req) and self._personal_current(req),
-                                    metrics=draft.metrics if draft else None,
-                                    retry_text=bool(draft and not split_command(req.text)[0]),
-                                    retry_current=lambda: self.db.get_state("features", "chat_preflight_retry", True)
-                                    and (req.kind == "group" or (getattr(self.personal, "questions", None) is not None
-                                         and self.personal.questions.is_current(req))),
-                                    schedule=self.reply_tasks.scheduler(scope, req),
-                                    on_confirm=partial(self.chat.confirm, draft) if draft else None,
-                                    after_text=self._after_text_sticker(req))
-            if req.management_receipt and getattr(delivery, "state", "") == "sent" and delivery.receipts:
-                from packages.core import bot_management
-                bot_management.delivered(self, req.management_receipt, delivery.receipts[0])
-            if (req.kind == "private" and req.user_id == self.settings.owner_qq
-                    and getattr(delivery, "state", "") == "sent" and getattr(delivery,"receipts",None)
-                    and getattr(self.personal, "memory", None) and self.personal.enabled()):
-                try:
-                    from packages.core import file_context
-                    file_context.confirm(self.personal, req, delivery)
-                except Exception as exc:
-                    import logging
-                    logging.getLogger(__name__).warning("Skipped private file receipt (%s)", type(exc).__name__)
-            return delivery
+            return await self._deliver(req, scope, send, answer, started, queue_ms)
         finally:
             lock.release()
+
+    def _ddl_receipt(self, req, scope):
+        if (req.kind != "private" or req.user_id != self.settings.owner_qq
+                or not hasattr(getattr(self, "reminders", None), "get_turn_results")):
+            return None
+        saved = self.reminders.get_turn_results(scope.key, req.user_id, req.message_id)
+        if any(item.get("ok") and item.get("action") != "list" for item in saved):
+            from packages.core.ddl_tool import format_ddl_receipt
+            return format_ddl_receipt(saved)
+
+    async def _dispatch_budgeted(self, req, scope, send, budget):
+        kwargs = {"defer_commit": True} if send else {}
+        if budget.seconds is None:
+            return await self._dispatch(req, **kwargs)
+        progress = None
+        seconds = budget.generation(time.monotonic())
+        try:
+            with turn_deadline(seconds), reasoning_turn.track(self.settings, self.db, scope, started=budget.started) as turn:
+                if send:
+                    needed = turn.confirmed if budget.direct_gpt and turn.config["mode"] == "smart" else None
+                    progress = asyncio.create_task(self.reply_tasks.progress(req, scope, send, budget.started, needed=needed))
+                async with asyncio.timeout(seconds):
+                    return await self._dispatch(req, **kwargs)
+        except TimeoutError:
+            req.sticker_context = {}
+            return self._ddl_receipt(req, scope) or "这次没能在时限内完成，请稍后再试。"
+        finally:
+            if progress:
+                progress.cancel()
+                await asyncio.gather(progress, return_exceptions=True)
+            observe("turn", time.monotonic() - budget.started)
+
+    async def _deliver(self, req, scope, send, answer, started, queue_ms):
+        draft = answer if isinstance(answer, PreparedTurn) else None
+        if draft:
+            answer = draft.answer
+            draft.metrics["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+            draft.metrics["queue_ms"] = queue_ms
+        delivery = await send_reply(self.chat.deliveries, scope, req, answer, send,
+                                lambda: self._permitted(req) and self.turns.valid(req) and self._personal_current(req),
+                                metrics=draft.metrics if draft else None,
+                                retry_text=bool(draft and not select(req).command),
+                                retry_current=lambda: self.db.get_state("features", "chat_preflight_retry", True)
+                                and (req.kind == "group" or (getattr(self.personal, "questions", None) is not None
+                                     and self.personal.questions.is_current(req))),
+                                schedule=self.reply_tasks.scheduler(scope, req),
+                                on_confirm=partial(self.chat.confirm, draft) if draft else None,
+                                after_text=self._after_text_sticker(req))
+        if req.management_receipt and getattr(delivery, "state", "") == "sent" and delivery.receipts:
+            from packages.core import bot_management
+            bot_management.delivered(self, req.management_receipt, delivery.receipts[0])
+        if (req.kind == "private" and req.user_id == self.settings.owner_qq
+                and getattr(delivery, "state", "") == "sent" and getattr(delivery,"receipts",None)
+                and getattr(self.personal, "memory", None) and self.personal.enabled()):
+            try:
+                from packages.core import file_context
+                file_context.confirm(self.personal, req, delivery)
+            except Exception as exc:
+                log.warning("Skipped private file receipt (%s)", type(exc).__name__)
+        return delivery
 
     async def _dispatch(self, req, **kwargs):
         try:
@@ -854,61 +823,28 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         text = req.text.strip()
         private_owner = owner and req.kind == "private"
-        # Route owner GPT text before the legacy admin, goal and document classifiers.
-        if private_owner and self.personal and not split_command(text)[0] and self._direct_gpt(req):
-            from packages.core.agent_mode import autonomous_revision
-            revision = autonomous_revision(self.settings, self.db)
-            if revision is not None:
-                if len(text) > 6000:
-                    return "消息过长，请控制在 6,000 字符以内。"
-                if req.attachments and not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
-                    return "图片和语音聊天功能已关闭。"
-                req._autonomous_revision = revision
-                return await self._agent_answer(req, text=text, defer_commit=defer_commit)
-        if private_owner and getattr(self.personal, "goals", None):
-            from packages.core import goal_dialogue
-            req.goal_checked = True
-            proposal = await goal_dialogue.handle(self.personal, req)
-            if proposal is not None:
-                return proposal
-        if owner and self.personal and not split_command(text)[0]:
+        selection = select(req)
+        command, argument = selection.command, selection.argument
+        natural = not command and selection.help_topic is None
+        if owner and req.kind == "group" and self.personal and natural:
             from apps.qqbot import bot_management
-            req.management_checked = True
             managed = await bot_management.handle(self, req)
             if managed is not None:
                 return managed
-        if private_owner and self.agent_private and not split_command(text)[0] and parse_help(text) is None:
-            if self.personal is None:
-                return AGENT_UNAVAILABLE
-            if getattr(self.personal, "answer_disabled", None) and (reason := self.personal.answer_disabled()):
-                return reason
-        if private_owner and (req.document_files or getattr(self.personal,"memory",None)):
-            if getattr(self.personal, "memory", None) and not split_command(text)[0]:
-                from packages.core import workflow_dialogue, patrol_dialogue
-                if len(text) > 6000:
-                    return "消息过长，请控制在 6,000 字符以内。"
-                routed = workflow_dialogue.route(self.personal, req)
-                if routed is workflow_dialogue.SCHEDULED:
-                    try:
-                        response = await patrol_dialogue.safe_handle(self.personal, req, "qq:" + str(req.message_id))
-                    except ValueError as exc:
-                        from packages.core.profile_memory import ProfileError
-                        return str(exc)[:160] if isinstance(exc, ProfileError) or type(exc) is ValueError else "请核对时间和任务范围。"
-                    return response or "未能确定定时任务范围，没有立即执行。"
-                if routed is not None:
-                    return routed
-            if getattr(self.personal, "memory", None):
-                from packages.core import file_context
-                file_context.begin(self.personal, req)
-            if getattr(self.personal, "memory", None):
-                from packages.core.workflow_private import route as private_workflow
-                if response:=private_workflow(self.personal, req):
-                    return response
+        if private_owner and self.agent_private and natural:
+            if error := self._input_error(req, selection):
+                return error
+            return await self._agent_answer(req, text=text, defer_commit=defer_commit)
+        if private_owner and not natural and getattr(self.personal, "memory", None):
+            # Explicit commands also consume the single-turn file reference.
+            from packages.core import file_context
+            file_context.begin(self.personal, req)
+        if private_owner and req.document_files:
             from apps.qqbot.document_chat import answer as document_answer
-            document_response=await document_answer(self,req)
-            if document_response is not None:
-                return document_response
-        if not text and not req.attachments and req.reply_message_id is None and not req.forward_ids and not req.share_cards:
+            response = await document_answer(self, req)
+            if response is not None:
+                return response
+        if not text and not selection.has_media:
             if req.kind == "group" and req.addressed and self.group_history.configured and not req.has_nonchat_segments:
                 return await self._chat_turn(req, text="", defer_commit=defer_commit)
             return "请发送文字、图片或语音。"
@@ -916,17 +852,13 @@ class Router:
             return "消息过长，请控制在 6,000 字符以内。"
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         ctx = Context(self, req, defer_commit=defer_commit)
-        command, argument = split_command(text)
-        command = {"帮助": "help", "状态": "status", "清空记忆": "reset"}.get(command, command)
-        has_media = bool(req.attachments or req.reply_message_id is not None or req.forward_ids or req.share_cards)
-        gpt_oneshot, _ = parse_gpt_oneshot(text, has_media=has_media)
-        web_private = private_owner and self.web_private and not gpt_oneshot
-        help_topic = parse_help(text)
-        if help_topic is not None:
-            return usage_guide(self, req, help_topic)
+        gpt_oneshot = selection.oneshot
+        web_private = private_owner and selection.uses_web(req, self.web_private)
+        if selection.help_topic is not None:
+            return usage_guide(self, req, selection.help_topic)
         sticker_command = command in {"表情", "sticker"}
-        if req.attachments and not sticker_command and not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
-            return "图片和语音聊天功能已关闭。"
+        if error := self._input_error(req, selection):
+            return error
         if req.attachments and not sticker_command and web_private:
             return "图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。"
         if command in {"reset", "memory"}:
@@ -992,9 +924,19 @@ class Router:
                 return "参数不正确，请查看 #help。"
             except LLMUnavailable as exc:
                 return str(exc)
-        if private_owner and self.agent_private:
-            return await self._agent_answer(req, text=text, defer_commit=defer_commit)
-        return await self._chat_turn(req, text=text, defer_commit=defer_commit)
+        return await self._route_chat(req, text=text, defer_commit=defer_commit)
+
+    def _input_error(self, req, selection):
+        if len(req.text.strip()) > 6000:
+            return "消息过长，请控制在 6,000 字符以内。"
+        if (req.attachments and selection.command not in {"表情", "sticker"}
+                and not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)):
+            return "图片和语音聊天功能已关闭。"
+
+    async def _route_chat(self, req, **kwargs):
+        if req.kind == "private" and self.agent_private:
+            return await self._agent_answer(req, **kwargs)
+        return await self._chat_turn(req, **kwargs)
 
     async def _agent_answer(self, req, *, text, defer_commit=False, forced_backend=None):
         app = self.personal
@@ -1020,6 +962,42 @@ class Router:
             return await self._agent_answer(req, **kwargs)
         return await self._model_turn(req, **kwargs)
 
+    async def _chat_shortcut(self, req, scope, text, gpt_turn, defer_commit):
+        forbidden = network_forbidden(text)
+        literal_chat = text.startswith(("/", "#"))
+        from packages.core.profile_dialogue import handle_profile_request
+        profile_reply = await handle_profile_request(self,req)
+        if profile_reply is not None:
+            return True, profile_reply
+        if req.kind == "group":
+            from packages.core import shared_posts
+            handled, result = await shared_posts.handle(
+                self, req, scope, text, "gpt" if gpt_turn else "deepseek",
+                defer_commit=defer_commit, forbidden=forbidden)
+            if handled:
+                return True, result
+        if req.share_cards and not gpt_turn and not literal_chat and not forbidden:
+            urls = tuple(dict.fromkeys(card.url for card in req.share_cards if card.url))
+            if len(urls) == 1:
+                try:
+                    webpage = extract_link_request(urls[0] + "\n" + text, explicit=True)
+                except LinkIntentError as exc:
+                    return True, str(exc)
+                return True, await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
+        image_query = None if literal_chat else extract_image_query(text)
+        if image_query is not None and not forbidden:
+            if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
+                return True, "搜图功能已关闭。"
+            return True, await self.image_search.reply(scope, image_query)
+        if not gpt_turn and not literal_chat and not forbidden and not req.attachments:
+            try:
+                webpage = extract_link_request(text)
+            except LinkIntentError as exc:
+                return True, str(exc)
+            if webpage is not None:
+                return True, await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
+        return False, None
+
     async def _model_turn(
         self,
         req,
@@ -1038,41 +1016,11 @@ class Router:
         gpt_turn = not web_private and (forced_backend or self.chat.backends.resolve(scope)) == "gpt"
         if req.share_cards and not text.strip():
             text = "看看这条分享卡片。"
-        forbidden = network_forbidden(text)
-        literal_chat = text.startswith(("/", "#"))
         check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
         if not auto_reply and getattr(req, "_autonomous_revision", None) is None:
-            from packages.core.profile_dialogue import handle_profile_request
-            profile_reply = await handle_profile_request(self,req)
-            if profile_reply is not None:
-                return profile_reply
-            if req.kind == "group":
-                from packages.core import shared_posts
-                handled, result = await shared_posts.handle(
-                    self, req, scope, text, "gpt" if gpt_turn else "deepseek",
-                    defer_commit=defer_commit, forbidden=forbidden)
-                if handled:
-                    return result
-            if req.share_cards and not gpt_turn and not literal_chat and not forbidden:
-                urls = tuple(dict.fromkeys(card.url for card in req.share_cards if card.url))
-                if len(urls) == 1:
-                    try:
-                        webpage = extract_link_request(urls[0] + "\n" + text, explicit=True)
-                    except LinkIntentError as exc:
-                        return str(exc)
-                    return await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
-            image_query = None if literal_chat else extract_image_query(text)
-            if image_query is not None and not forbidden:
-                if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
-                    return "搜图功能已关闭。"
-                return await self.image_search.reply(scope, image_query)
-            if not gpt_turn and not literal_chat and not forbidden and not req.attachments:
-                try:
-                    webpage = extract_link_request(text)
-                except LinkIntentError as exc:
-                    return str(exc)
-                if webpage is not None:
-                    return await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
+            handled, result = await self._chat_shortcut(req, scope, text, gpt_turn, defer_commit)
+            if handled:
+                return result
         prepared, attachment_context = None, ""
         intent_text = text
         if auto_reply:
@@ -1150,7 +1098,9 @@ class Router:
                 kwargs["mentioned_user_ids"] = req.mentioned_user_ids
             if defer_commit:
                 kwargs["defer_commit"] = True
-            if forced_backend:
+            if getattr(req, "_autonomous_revision", None) is not None:
+                kwargs["backend"] = "gpt"
+            elif forced_backend:
                 kwargs["backend"] = forced_backend
             if auto_reply:
                 kwargs["auto_reply"] = True

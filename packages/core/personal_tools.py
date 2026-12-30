@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 from contextlib import closing
-from contextvars import ContextVar
+from packages.agent.context import CURRENT
 from packages.core import hub_tool
 from packages.core.agent_store import offline
 from packages.core.agent_schedule import CALENDAR, cadence
@@ -13,7 +13,6 @@ from packages.core.link_intent import normalize_link_url
 
 CONTEXT_TOOL = "read_private_context"
 PAGE_CHARS = 2400
-CURRENT = ContextVar("personal_request", default=None)
 CONTROL = re.compile(
     r"(?:请|帮我|请帮我)?(暂停|恢复|继续|取消|确认|查看|补充)(?:后台)?任务\s*#?([a-f0-9]{10})(?:\s+(.{1,600}))?",
     re.S,

@@ -1,7 +1,6 @@
 """Owner-only private-chat LLM tool for managing personal DDL reminders."""
 from __future__ import annotations
 
-import json
 import re
 import time
 import unicodedata
@@ -11,6 +10,17 @@ from datetime import datetime, timedelta
 from typing import Any, Sequence
 from urllib.parse import unquote, unquote_plus
 
+from packages.chat.ddl_receipts import (
+    _LEAD_ASK_RE as _LEAD_ASK_RE,
+    _format_row as _format_row,
+    _format_scheduled as _format_scheduled,
+    _parse_offsets_json as _parse_offsets_json,
+    _format_local as _format_local,
+    _collapse_write_entries as _collapse_write_entries,
+    _strip_adjectival_ddl_state as _strip_adjectival_ddl_state,
+    format_ddl_receipt as format_ddl_receipt,
+    ensure_ddl_receipt as ensure_ddl_receipt,
+)
 MAX_CALLS = 5
 MAX_WRITES = 3
 MAX_LIST_ITEMS = 50
@@ -22,7 +32,6 @@ _ACTION_KEYS: dict[str, frozenset[str]] = {
     "complete": frozenset({"action", "reminder_id"}),
     "delete": frozenset({"action", "reminder_id"}),
 }
-_WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
 _EDIT_VERB_BODY = (
     r"修改|重命名|改名为|改名成|改名叫|改名做|改名|改称为|改称|"
@@ -194,9 +203,6 @@ _SCHEDULE_EDIT_HINT_RE = re.compile(
 _NON_DDL_EDIT_OBJECT_RE = re.compile(r"第.{0,3}[段句行页列字]|代码|文本|段落|句子|文件|表格|图片|注释|字段")
 _LEADING_TITLE_VERB_RE = re.compile(r"^(?:准备|提交|完成|交|写|做|看|买|发|开|去|填|改|审|复)")
 
-_LEAD_ASK_RE = re.compile(
-    r"提前(?:多久|多长时间|多少时间)|多久前|提前提醒|提前量|提前时间|提前(?:几|多少)(?:分钟|小时|天)|提醒时间|什么时候提醒"
-)
 _CLARIFY_TOPIC_RE = re.compile(r"ddl|提醒|截止|待办|任务", re.I)
 _CLARIFY_ASK_RE = re.compile(
     r"确认|几点|钟点|上午|下午|晚上|哪天|具体时间|哪个|编号|几号|哪一项|哪条|" + _LEAD_ASK_RE.pattern
@@ -456,19 +462,6 @@ _LEAD_FORBID_RE = re.compile(
     r"|仅(?:把|将)?.{0,16}(?:时间|截止)(?:改|调)"
     r"|只改(?:时间|截止|标题|名称|名字)"
 )
-_ADJECTIVAL_DDL_STATE_RE = re.compile(
-    r"(?:(?:已(?:经)?|之前|原先|原本|先前|以前|现有|目前|当前)?(?:为你|帮你|替你|给你)?"
-    r"(?:新增|新建|创建|添加|设置|设定|设|保存|记录|录入|写入|修改|更改|更新|完成|删除|取消|移除|加入清单)"
-    r"(?:好|完|掉|了)?(?:过)?的)"
-)
-_OBJ_BRIDGE = r"(?:(?:把|将)[^，,。！？!?\n]{1,80})?"
-_WRITE_CLAIM_RE = re.compile(
-    r"(?:(?<!未)(?<!没)(?<!没有)(?<!尚未)已(?:经)?(?:为你|帮你|替你|给你)?(?:成功|顺利)?" + _OBJ_BRIDGE + r"(?:新增|新建|创建|添加|设置好?|设定|设好|设|保存好?|记好|记录好|录入|写入|加入(?:提醒|待办|ddl)?(?:清单|列表)|列入(?:提醒|待办|ddl)?(?:清单|列表)|修改|更改|更新|完成|删除|删掉|删了|删去|取消|移除)"
-    r"|(?<!没)(?<!未)(?:提醒|待办|任务|ddl)[ \t]*已(?:经)?(?:为你|帮你|替你|给你)?(?:成功|顺利)?" + _OBJ_BRIDGE + r"(?:新增|新建|创建|添加|设置好?|设定|设好|设|保存好?|记好|记录好|录入|写入|加入(?:提醒|待办|ddl)?(?:清单|列表)|列入(?:提醒|待办|ddl)?(?:清单|列表)|修改|更改|更新|完成|删除|删掉|删了|删去|取消|移除)"
-    r"|(?<!没)(?<!未)(?:设好|设置好|建好|改好|删好|保存好|记好|搞定)了?"
-    r"|(?<!未)(?<!没)(?<!没有)(?:设置|设定|新增|创建|添加|保存|修改|更新|删除|完成)成功)",
-    re.I,
-)
 _RELATIVE_SHIFT_RE = re.compile(
     r"(?:推迟|延后|延期|顺延|提前|往后|往前)\s*(?:\d+|[一二两三四五六七八九十半]+)\s*(?:分钟|分|小时|钟头|天|周)"
     r"|(?:\d+|[一二两三四五六七八九十半]+)\s*(?:分钟|分|小时|钟头)\s*后"
@@ -482,11 +475,6 @@ _LEAD_PHRASE_STRIP_RE = re.compile(
     r"(?:只|仅)提前[^，,。；;！？!?\n]*"
     r"|提前(?:提醒|量|时间)?\s*(?:设为|设置为|设定为|改为|改成|调整为|调成|定为|为|是)?\s*(?:\d+|[一二两三四五六七八九十半]+)\s*(?:个)?\s*(?:分钟|分|小时|钟头|天|周)\s*(?:提醒|通知|叫|我|一次|前)+"
 )
-
-
-def _strip_adjectival_ddl_state(text: str) -> str:
-    """Remove adjectival phrases like '已设置的' / '已设置好的' / '之前设置好的' before checking write claims or contradictions."""
-    return _ADJECTIVAL_DDL_STATE_RE.sub(" ", text or "")
 
 
 def _strip_title_content_for_time(text: str) -> str:
@@ -2123,176 +2111,6 @@ def contains_private_ddl_title(value: Any, titles: Sequence[str]) -> bool:
     return _walk(value)
 
 
-def _format_local(timestamp: float, tz) -> str:
-    dt = datetime.fromtimestamp(timestamp, tz)
-    return f"{dt.strftime('%Y-%m-%d %H:%M %Z')}（{_WEEKDAYS[dt.weekday()]}）"
-
-
-def _parse_offsets_json(raw: Any) -> list[int]:
-    if isinstance(raw, list):
-        return [int(v) for v in raw if isinstance(v, int) and not isinstance(v, bool)]
-    if isinstance(raw, str):
-        try:
-            data = json.loads(raw)
-        except (TypeError, ValueError):
-            return []
-        if isinstance(data, list):
-            return [int(v) for v in data if isinstance(v, int) and not isinstance(v, bool)]
-    return []
-
-
-def _format_row(row: dict[str, Any], tz, now: float) -> dict[str, Any]:
-    due_at = float(row["due_at"])
-    offsets = _parse_offsets_json(row.get("remind_minutes"))
-    dt = datetime.fromtimestamp(due_at, tz)
-    return {
-        "id": int(row["id"]),
-        "title": str(row["title"]),
-        "due_at_local": _format_local(due_at, tz),
-        "weekday": _WEEKDAYS[dt.weekday()],
-        "remind_minutes": offsets,
-        "overdue": due_at <= now,
-    }
-
-
-def _format_scheduled(due_at: float, offsets: list[int], tz, now: float) -> list[str]:
-    result = []
-    for offset in sorted(set(offsets), reverse=True):
-        scheduled_at = due_at - offset * 60
-        if scheduled_at >= now:
-            result.append(_format_local(scheduled_at, tz))
-    return result
-
-
-def _collapse_write_entries(history: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep only the latest successful write result per reminder id in final write order."""
-    ordered: list[tuple[Any, dict[str, Any]]] = []
-    pos_by_id: dict[Any, int] = {}
-    for entry in history:
-        if not isinstance(entry, dict) or not entry.get("ok"):
-            continue
-        action = entry.get("action")
-        if action not in ("create", "edit", "complete", "delete"):
-            continue
-        rid = entry.get("id")
-        if rid is not None and rid in pos_by_id:
-            # Remove earlier state so the final write order reflects true current state.
-            old_idx = pos_by_id.pop(rid)
-            ordered[old_idx] = (None, {})
-        pos_by_id[rid] = len(ordered)
-        ordered.append((rid, entry))
-    return [entry for rid, entry in ordered if rid is not None or entry]
-
-
-def format_ddl_receipt(history: Sequence[dict[str, Any]]) -> str:
-    """Deterministic plain-text receipt fallback when the model fails or returns empty after DDL calls."""
-    lines: list[str] = []
-    collapsed_writes = _collapse_write_entries(history)
-    if collapsed_writes:
-        for entry in collapsed_writes:
-            action = entry.get("action")
-            rid = entry.get("id")
-            title = str(entry.get("title") or "").strip()
-            due_local = str(entry.get("due_at_local") or "").strip()
-            offsets = entry.get("remind_minutes")
-            offsets_text = (
-                "、".join(str(v) for v in offsets)
-                if isinstance(offsets, list) and offsets
-                else ""
-            )
-            if action in ("create", "edit"):
-                verb = "已新增" if action == "create" else "已修改"
-                parts = [f"{verb} DDL #{rid}" + (f"：{title}" if title else "")]
-                if due_local:
-                    parts.append(f"截止 {due_local}")
-                if offsets_text:
-                    parts.append(f"提前提醒 {offsets_text} 分钟")
-                lines.append("，".join(parts) + "。")
-            elif action in ("complete", "delete"):
-                verb = "已完成" if action == "complete" else "已删除"
-                parts = [f"{verb} DDL #{rid}" + (f"：{title}" if title else "")]
-                if due_local:
-                    parts.append(f"原截止 {due_local}")
-                if offsets_text:
-                    parts.append(f"原提前提醒 {offsets_text} 分钟")
-                lines.append("，".join(parts) + "。")
-        return "\n".join(lines)
-    for entry in history:
-        if not isinstance(entry, dict) or not entry.get("ok"):
-            continue
-        if entry.get("action") == "list":
-            items = entry.get("items") or []
-            if not items:
-                lines.append("当前没有未完成的 DDL。")
-            else:
-                listed = [
-                    f"#{item.get('id')} {item.get('title', '')}（截止 {item.get('due_at_local', '')}"
-                    + ("，提前提醒 " + "、".join(map(str, item["remind_minutes"])) + " 分钟" if item.get("remind_minutes") else "")
-                    + "）"
-                    for item in items[:10]
-                    if isinstance(item, dict)
-                ]
-                suffix = f" 等共 {entry.get('total', len(items))} 项。" if entry.get("total", len(items)) > 10 else "。"
-                lines.append("当前未完成的 DDL：" + "；".join(listed) + suffix)
-    if lines:
-        return "\n".join(lines)
-    for entry in reversed(history):
-        if isinstance(entry, dict) and not entry.get("ok") and entry.get("error"):
-            return f"提醒操作未完成：{entry['error']}"
-    return "提醒操作未完成，请稍后重试或使用 #ddl 命令。"
-
-
-def ensure_ddl_receipt(answer: str, history: Sequence[dict[str, Any]]) -> str:
-    """Render writes from committed rows, never a model-supplied id/title/date/action."""
-    writes = _collapse_write_entries(history)
-    text = (answer or "").strip()
-    if writes:
-        # Allow the existing compact single-reminder acknowledgement only
-        # when it matches independently rendered values in every character.
-        if len(writes) == 1 and writes[0].get("action") == "create":
-            row = writes[0]
-            due = str(row.get("due_at_local") or "")[:16]
-            minutes = row.get("remind_minutes") or []
-            if due and len(minutes) == 1:
-                compact = f"已设 #{row.get('id')}，截止 {due}，提前{minutes[0]}分钟。"
-                if re.sub(r"\s+", "", text) == re.sub(r"\s+", "", compact):
-                    return answer
-        return format_ddl_receipt(history)
-
-    # The tool returns a complete list snapshot including total/truncation.
-    # Render that snapshot directly instead of letting the model invent rows.
-    listing = next((e for e in reversed(history) if e.get("ok") and e.get("action") == "list" and "total" in e), None)
-    if listing is not None:
-        rendered = format_ddl_receipt([listing])
-        text = text.removeprefix(rendered).strip()
-        if history and not history[-1].get("ok"):
-            return format_ddl_receipt([history[-1]]) + "\n" + rendered
-        if re.search(r"哪个|哪一|几号|编号|几点|哪天|请确认", text) and re.search(r"[？?]", text):
-            if _LEAD_ASK_RE.search(text):
-                return rendered + "\n请确认要提前多久提醒？"
-            if re.search(r"哪条|哪个|哪一|编号|几号", text):
-                return rendered + "\n请确认要操作哪条提醒，编号是多少？"
-            return rendered + "\n请确认这条提醒的截止日期是哪天、几点？"
-        return rendered
-
-    claim = _strip_adjectival_ddl_state(text)
-    has_list = any(isinstance(e, dict) and e.get("ok") and e.get("action") == "list" for e in history)
-    unverified_id = not has_list and re.search(r"(?:#\s*\d+|第\s*\d+\s*号)", claim) and not re.search(r"[？?]|请确认|未执行|没有找到", claim)
-    if unverified_id or _WRITE_CLAIM_RE.search(claim) or re.search(
-        r"(?:我|到时(?:候)?|届时|准时|一定|到点|到期|按时)(?:会|将|一定|记得|准时|按时|再|去|帮你)*(?:提醒你|通知你|叫你|发提醒)|"
-        r"(?:加到|放进|放入|加进)(?:提醒|待办)?(?:清单|列表)|(?:已|已经)(?:帮你)?记住|会在[^。！？\n]{0,40}(?:发送通知|提醒你)|"
-        r"(?:我(?:刚|已经)?(?:把|将)|提醒\s*#\d+|#\s*\d+)[^。！？!?\n]{0,80}"
-        r"(?:加入(?:提醒|待办)?(?:清单|列表)|删了|删掉|删除成功|完成了|改好了|修改成功|添加好了|安排好了)"
-        r"|(?:已|已经|刚刚|成功)(?:为你|帮你|替你)?(?:加上|安排|建好|记下|搞定|存下|设定|设好|加好)"
-        r"|(?:加入清单|更新|移除|删掉|标记完成|加入列表)(?:成功|好了)",
-        claim,
-    ):
-        if any(isinstance(e, dict) and not e.get("ok") for e in history):
-            return format_ddl_receipt(history)
-        return "本次未执行提醒写入操作。请确认任务、日期和具体几点，修改已有提醒时请同时说明编号和操作。"
-    return answer
-
-
 class DdlTool:
     def __init__(
         self,
@@ -2525,6 +2343,10 @@ class DdlTool:
             }
 
         try:
+            if action == "create":
+                return self._create(reminders, owner_qq, now, tz, title, due_at, remind_minutes, call_id, _fmt_write)
+            if action == "edit":
+                return self._edit(reminders, owner_qq, now, tz, reminder_id, title, due_at, remind_minutes, call_id, _fmt_write)
             if action == "list":
                 rows = reminders.list(owner_qq, scope="private")
                 self.tainted = True
@@ -2540,267 +2362,6 @@ class DdlTool:
                     "truncated": len(rows) > MAX_LIST_ITEMS,
                     "items": items,
                 })
-
-            def _chain_context(active_rows: Sequence[dict[str, Any]] = ()) -> tuple[list[str], str, str]:
-                """Return (owner_turns, effective_owner_text, effective_untrusted_context) across the active chain."""
-                cleaned = _URL_RE.sub(" ", self.owner_text or "").strip()
-                chain = _clarification_chain(cleaned, self._history, active_rows=active_rows)
-                if chain is None:
-                    turns = [self.owner_text] if self.owner_text else []
-                    return turns, self.owner_text, self.untrusted_context
-                chain_users, chain_untrusted = chain
-                turns = [p for p in (*chain_users, self.owner_text) if p]
-                eff_owner = "\n".join(turns)
-                eff_untrusted = "\n".join(p for p in (chain_untrusted, self.untrusted_context) if p)
-                return turns, eff_owner, eff_untrusted
-
-            if action == "create":
-                owner_turns, _, eff_untrusted = _chain_context()
-                clean_title = title.strip()
-                validated = reminders._validate(clean_title, due_at.strip(), remind_minutes, now)
-                if not self._has_future_window(validated["due_at"], validated["remind_minutes"], now):
-                    return self._record({
-                        "ok": False,
-                        "error": "所选截止时间与提前量没有未来的提醒时间点，请调整提前量或截止时间。",
-                    })
-                due_dt = datetime.fromtimestamp(validated["due_at"], tz)
-                effective_leads = set(validated["remind_minutes"])
-                scoped_owner = _scope_owner_text_for_item(owner_turns, title=clean_title, due_dt=due_dt)
-                if (
-                    eff_untrusted
-                    and _text_contains_normalized(eff_untrusted, clean_title)
-                    and not _text_contains_normalized(scoped_owner, clean_title)
-                ):
-                    return self._record({"ok": False, "error": "提醒标题来源自外部引用或卡片且未经主人确认，未执行新增。"})
-                if not _matches_create_title(scoped_owner, clean_title) and (
-                    call_id is not None or _find_create_anchor(_mask_quoted_spans(scoped_owner)[0])
-                ):
-                    return self._record({"ok": False, "error": "标题与主人指定的任务不一致，请确认标题。"})
-                time_owner = _strip_title_content_for_time(scoped_owner)
-                now_dt = datetime.fromtimestamp(now, tz)
-                owner_dates = _extract_explicit_dates(time_owner)
-                rel_dates = _extract_relative_dates(time_owner, now_dt) if not owner_dates else set()
-                effective_owner_dates = owner_dates or rel_dates
-                owner_clocks = _extract_explicit_clock_times(time_owner)
-                from_now_shifts = _extract_from_now_shifts(time_owner)
-                prop_clock = (due_dt.hour, due_dt.minute)
-                if not effective_owner_dates and not from_now_shifts:
-                    return self._record({"ok": False, "error": "新增提醒缺少明确日期，请先向主人确认哪一天。"})
-                if not owner_clocks and not from_now_shifts:
-                    return self._record({"ok": False, "error": "新增提醒缺少明确钟点，请先向主人确认具体几点。"})
-                if effective_owner_dates and not _date_matches(due_dt, effective_owner_dates):
-                    return self._record({"ok": False, "error": "截止日期与主人明确要求不一致，未执行新增。"})
-                if owner_clocks and prop_clock not in owner_clocks:
-                    return self._record({"ok": False, "error": "截止钟点与主人明确要求不一致，未执行新增。"})
-                if from_now_shifts and not owner_clocks:
-                    if not any(abs(validated["due_at"] - (now + d.total_seconds())) <= 120.0 for d in from_now_shifts):
-                        return self._record({"ok": False, "error": "截止钟点与主人明确要求不一致，未执行新增。"})
-                if eff_untrusted:
-                    untrusted_dates = _extract_explicit_dates(eff_untrusted)
-                    if (
-                        untrusted_dates
-                        and _date_matches(due_dt, untrusted_dates)
-                        and not _date_matches(due_dt, effective_owner_dates)
-                    ):
-                        return self._record({"ok": False, "error": "截止日期来源自外部引用或卡片且未经主人确认，未执行新增。"})
-                    untrusted_clocks = _extract_explicit_clock_times(eff_untrusted)
-                    if untrusted_clocks and prop_clock in untrusted_clocks and prop_clock not in owner_clocks:
-                        return self._record({"ok": False, "error": "截止钟点来源自外部引用或卡片且未经主人确认，未执行新增。"})
-                strict_followup_leads = _extract_strict_followup_leads(self.owner_text, self._history)
-                if strict_followup_leads and effective_leads != strict_followup_leads:
-                    return self._record({"ok": False, "error": "提醒提前量与主人确认的数值不一致，未执行新增。"})
-                owner_leads = _extract_lead_minutes_from_text(scoped_owner) | strict_followup_leads
-                untrusted_leads = _extract_lead_minutes_from_text(eff_untrusted)
-                excluded_leads = set()
-                for denied in re.finditer(r"(?:不要|不用|别|无需|取消|不必)(?:再)?((?:提前|到点|准时|到期|截止时)[^。；;，,\n]*)", time_owner):
-                    excluded_leads.update(_extract_lead_minutes_from_text(denied[1]))
-                if excluded_leads & effective_leads or (owner_leads and effective_leads != owner_leads):
-                    return self._record({"ok": False, "error": "提醒提前量与主人明确要求不一致，未执行新增。"})
-                if remind_minutes is not None:
-                    # If the model omitted some of the defaults, apply the
-                    # complete application default, never an arbitrary subset.
-                    defaults = reminders._offsets(None)
-                    if call_id is not None and not eff_untrusted and not owner_leads and effective_leads <= set(defaults):
-                        validated["remind_minutes"] = defaults
-                        effective_leads = set(defaults)
-                    if any(m in untrusted_leads and m not in owner_leads for m in effective_leads):
-                        return self._record({"ok": False, "error": "提醒提前量来源自外部引用或卡片且未经主人确认，未执行新增。"})
-                    if (
-                        (eff_untrusted or call_id is not None)
-                        and not owner_leads
-                        and effective_leads != set(reminders._offsets(None))
-                    ):
-                        return self._record({"ok": False, "error": "未获主人明确授权修改默认提前量，未执行新增。"})
-                op_key = f"create:{validated['title']}:{round(validated['due_at'], 3)}:{','.join(map(str, validated['remind_minutes']))}"
-                res, deduplicated = reminders.create_with_snapshot(
-                    owner_qq,
-                    validated["title"],
-                    validated["due_at"],
-                    validated["remind_minutes"],
-                    scope="private",
-                    now=now,
-                    require_feature=True,
-                    idempotency=self._idem_tuple(op_key),
-                    format_result=lambda snap: _fmt_write("create", snap),
-                )
-                self.tainted = True
-                self._expose_title(str(res.get("title") or validated["title"]))
-                if not deduplicated:
-                    self.writes += 1
-                    self._auth_revisions[int(res["id"])] = int(res["revision"])
-                    self._seen_revisions[int(res["id"])] = int(res["revision"])
-                else:
-                    self.replayed_writes += 1
-                    res = {**res, "deduplicated": True}
-                return self._record(res)
-
-            if action == "edit":
-                existing = reminders.get_active(owner_qq, reminder_id, scope="private")
-                if existing is None:
-                    return self._record({"ok": False, "error": "没有找到这个未完成的 DDL。"})
-                expected_rev = self._auth_revisions.get(reminder_id)
-                if expected_rev is None:
-                    return self._record({"ok": False, "error": "该任务在授权时不存在或已被外部变更，请先重新查看列表后再确认操作。"})
-                owner_turns, _, eff_untrusted = _chain_context(active_rows=(existing,))
-                new_title = title.strip() if title is not None else str(existing["title"])
-                existing_offsets = _parse_offsets_json(existing.get("remind_minutes"))
-                new_due = due_at.strip() if due_at is not None else float(existing["due_at"])
-                new_offsets = remind_minutes if remind_minutes is not None else existing_offsets
-                validated = reminders._validate(new_title, new_due, new_offsets, now)
-                if not self._has_future_window(validated["due_at"], validated["remind_minutes"], now):
-                    return self._record({
-                        "ok": False,
-                        "error": "所选截止时间与提前量没有未来的提醒时间点，请调整提前量或截止时间。",
-                    })
-                due_dt = datetime.fromtimestamp(validated["due_at"], tz)
-                scoped_owner = _scope_owner_text_for_item(
-                    owner_turns,
-                    title=new_title,
-                    existing_title=str(existing["title"]),
-                    reminder_id=reminder_id,
-                    due_dt=due_dt,
-                )
-                if title is not None and new_title != str(existing["title"]).strip():
-                    rename = _RENAME_TARGET_RE.search(scoped_owner)
-                    # Model proposals have a validated call ID. An explicit rename
-                    # must authorize the supplied value, not just mention the old one.
-                    bare_patch = (call_id is None and due_at is None and remind_minutes is None
-                                  and re.search(r"(?:修改|编辑)\s*(?:第\s*\d+\s*号|#\s*\d+)", scoped_owner)
-                                  and not rename and not eff_untrusted)
-                    if not bare_patch and not _matches_rename(scoped_owner, new_title):
-                        return self._record({"ok": False, "error": "没有明确的新标题，未修改。"})
-                    if _TITLE_FORBID_RE.search(scoped_owner):
-                        return self._record({"ok": False, "error": "当前消息要求保持原标题不变，未修改标题。"})
-                    if (
-                        _SCHEDULE_ONLY_VERB_RE.search(scoped_owner)
-                        and not _RENAME_OR_GENERIC_VERB_RE.search(scoped_owner)
-                    ):
-                        return self._record({"ok": False, "error": "当前消息仅要求调整时间，未修改标题。"})
-                    if (
-                        eff_untrusted
-                        and _text_contains_normalized(eff_untrusted, new_title)
-                        and not _text_contains_normalized(scoped_owner, new_title)
-                    ):
-                        return self._record({"ok": False, "error": "新标题来源自外部引用或卡片且未经主人确认，未修改标题。"})
-                    if (
-                        eff_untrusted
-                        and re.search(r"截止时间|时间", scoped_owner)
-                        and not _RENAME_TARGET_RE.search(scoped_owner)
-                        and not re.search(r"标题|名字|名称|改名|重命名", scoped_owner)
-                    ):
-                        return self._record({"ok": False, "error": "未获主人明确授权修改标题，未修改标题。"})
-                if due_at is not None and abs(validated["due_at"] - float(existing["due_at"])) > 1.0:
-                    if _DUE_FORBID_RE.search(scoped_owner):
-                        return self._record({"ok": False, "error": "当前消息要求保持原截止时间不变，未修改截止时间。"})
-                if due_at is not None:
-                    time_owner = _schedule_target(scoped_owner)
-                    now_dt = datetime.fromtimestamp(now, tz)
-                    owner_dates = _extract_explicit_dates(time_owner)
-                    rel_dates = _extract_relative_dates(time_owner, now_dt) if not owner_dates else set()
-                    effective_owner_dates = owner_dates or rel_dates
-                    owner_clocks = _extract_explicit_clock_times(time_owner)
-                    due_shifts = _extract_due_relative_shifts(time_owner)
-                    prop_clock = (due_dt.hour, due_dt.minute)
-                    if not effective_owner_dates and not due_shifts and due_dt.date() != datetime.fromtimestamp(float(existing["due_at"]), tz).date():
-                        return self._record({"ok": False, "error": "没有指定新日期，不能改变原提醒的日期。"})
-                    if effective_owner_dates and not _date_matches(due_dt, effective_owner_dates):
-                        return self._record({"ok": False, "error": "截止日期与主人明确要求不一致，未修改截止时间。"})
-                    if owner_clocks and prop_clock not in owner_clocks:
-                        return self._record({"ok": False, "error": "截止钟点与主人明确要求不一致，未修改截止时间。"})
-                    if abs(validated["due_at"] - float(existing["due_at"])) > 1.0:
-                        if not owner_clocks and not due_shifts:
-                            return self._record({"ok": False, "error": "修改截止时间缺少明确钟点，请先向主人确认具体几点。"})
-                        if due_shifts:
-                            if not all(abs(validated["due_at"] - (float(existing["due_at"]) + d.total_seconds())) < 60.0 for d in due_shifts):
-                                return self._record({"ok": False, "error": "截止时间平移结果与主人明确要求不一致，未修改截止时间。"})
-                    if eff_untrusted and abs(validated["due_at"] - float(existing["due_at"])) > 1.0:
-                        untrusted_dates = _extract_explicit_dates(eff_untrusted)
-                        if (
-                            untrusted_dates
-                            and _date_matches(due_dt, untrusted_dates)
-                            and not _date_matches(due_dt, effective_owner_dates)
-                        ):
-                            return self._record({"ok": False, "error": "截止日期来源自外部引用或卡片且未经主人确认，未修改截止时间。"})
-                        untrusted_clocks = _extract_explicit_clock_times(eff_untrusted)
-                        if untrusted_clocks and prop_clock in untrusted_clocks and prop_clock not in owner_clocks:
-                            return self._record({"ok": False, "error": "截止钟点来源自外部引用或卡片且未经主人确认，未修改截止时间。"})
-                        if not _SCHEDULE_EDIT_HINT_RE.search(scoped_owner) and not _TIME_STRIP_RE.search(scoped_owner):
-                            return self._record({"ok": False, "error": "未获主人明确授权修改截止时间，未修改截止时间。"})
-                strict_followup_leads = _extract_strict_followup_leads(self.owner_text, self._history)
-                lead_text = _schedule_target(scoped_owner)
-                lead_text = _ADVANCE_RE.sub(lambda m: " " if _is_deadline_shift(m) else m[0], lead_text)
-                owner_leads = _extract_lead_minutes_from_text(lead_text) | strict_followup_leads
-                cancelled = set()
-                for clause in _split_clauses(_strip_title_content_for_time(scoped_owner)):
-                    cancelled.update(_cancelled_offsets(clause))
-                if cancelled:
-                    remaining = set(existing_offsets) - cancelled
-                    if (not remaining or not cancelled.issubset(existing_offsets)
-                            or new_title != existing["title"] or validated["due_at"] != existing["due_at"]):
-                        return self._record({"ok": False, "error": "仅可取消现有的部分提醒时间，任务本身未改动。"})
-                    owner_leads = remaining
-                effective_edit_leads = set(validated["remind_minutes"])
-                if strict_followup_leads and effective_edit_leads != strict_followup_leads:
-                    return self._record({"ok": False, "error": "提醒提前量与主人确认的数值不一致，未修改提前量。"})
-                if owner_leads:
-                    additive_lead = bool(re.search(r"增加|加上|再加|额外|多加", scoped_owner))
-                    expected_leads = owner_leads | set(existing_offsets) if additive_lead else owner_leads
-                    if effective_edit_leads != expected_leads:
-                        return self._record({"ok": False, "error": "提醒提前量与主人明确要求不一致，未修改提前量。"})
-                if remind_minutes is not None and set(remind_minutes) != set(existing_offsets):
-                    untrusted_leads = _extract_lead_minutes_from_text(eff_untrusted)
-                    proposed_set = set(remind_minutes)
-                    if _LEAD_FORBID_RE.search(scoped_owner):
-                        return self._record({"ok": False, "error": "当前消息要求保持原提前提醒不变，未修改提前量。"})
-                    if any(m in untrusted_leads and m not in owner_leads and m not in set(existing_offsets) for m in proposed_set):
-                        return self._record({"ok": False, "error": "提醒提前量来源自外部引用或卡片且未经主人确认，未修改提前量。"})
-                    if not owner_leads:
-                        return self._record({"ok": False, "error": "未获主人明确授权修改提前量，未修改提前量。"})
-                op_key = f"edit:{reminder_id}:{validated['title']}:{round(validated['due_at'], 3)}:{','.join(map(str, validated['remind_minutes']))}"
-                res, deduplicated = reminders.edit_with_snapshot(
-                    owner_qq,
-                    reminder_id,
-                    validated["title"],
-                    validated["due_at"],
-                    validated["remind_minutes"],
-                    scope="private",
-                    now=now,
-                    expected_revision=expected_rev,
-                    require_feature=True,
-                    idempotency=self._idem_tuple(op_key),
-                    format_result=lambda snap: _fmt_write("edit", snap),
-                )
-                self.tainted = True
-                self._expose_title(str(existing["title"]))
-                self._expose_title(str(res.get("title") or validated["title"]))
-                if not deduplicated:
-                    self.writes += 1
-                    self._auth_revisions[int(res["id"])] = int(res["revision"])
-                    self._seen_revisions[int(res["id"])] = int(res["revision"])
-                else:
-                    self.replayed_writes += 1
-                    res = {**res, "deduplicated": True}
-                return self._record(res)
 
             op_key = f"{action}:{reminder_id}"
             existing = reminders.get_active(owner_qq, reminder_id, scope="private")
@@ -2835,3 +2396,265 @@ class DdlTool:
             return self._record(res)
         except (ValueError, PermissionError, OverflowError) as exc:
             return self._record({"ok": False, "error": str(exc)})
+
+    def _chain_context(self, active_rows: Sequence[dict[str, Any]] = ()) -> tuple[list[str], str, str]:
+        """Return (owner_turns, effective_owner_text, effective_untrusted_context) across the active chain."""
+        cleaned = _URL_RE.sub(" ", self.owner_text or "").strip()
+        chain = _clarification_chain(cleaned, self._history, active_rows=active_rows)
+        if chain is None:
+            turns = [self.owner_text] if self.owner_text else []
+            return turns, self.owner_text, self.untrusted_context
+        chain_users, chain_untrusted = chain
+        turns = [p for p in (*chain_users, self.owner_text) if p]
+        eff_owner = "\n".join(turns)
+        eff_untrusted = "\n".join(p for p in (chain_untrusted, self.untrusted_context) if p)
+        return turns, eff_owner, eff_untrusted
+
+    def _create(self, reminders, owner_qq, now, tz, title, due_at, remind_minutes, call_id, _fmt_write):
+        owner_turns, _, eff_untrusted = self._chain_context()
+        clean_title = title.strip()
+        validated = reminders._validate(clean_title, due_at.strip(), remind_minutes, now)
+        if not self._has_future_window(validated["due_at"], validated["remind_minutes"], now):
+            return self._record({
+                "ok": False,
+                "error": "所选截止时间与提前量没有未来的提醒时间点，请调整提前量或截止时间。",
+            })
+        due_dt = datetime.fromtimestamp(validated["due_at"], tz)
+        effective_leads = set(validated["remind_minutes"])
+        scoped_owner = _scope_owner_text_for_item(owner_turns, title=clean_title, due_dt=due_dt)
+        if (
+            eff_untrusted
+            and _text_contains_normalized(eff_untrusted, clean_title)
+            and not _text_contains_normalized(scoped_owner, clean_title)
+        ):
+            return self._record({"ok": False, "error": "提醒标题来源自外部引用或卡片且未经主人确认，未执行新增。"})
+        if not _matches_create_title(scoped_owner, clean_title) and (
+            call_id is not None or _find_create_anchor(_mask_quoted_spans(scoped_owner)[0])
+        ):
+            return self._record({"ok": False, "error": "标题与主人指定的任务不一致，请确认标题。"})
+        time_owner = _strip_title_content_for_time(scoped_owner)
+        now_dt = datetime.fromtimestamp(now, tz)
+        owner_dates = _extract_explicit_dates(time_owner)
+        rel_dates = _extract_relative_dates(time_owner, now_dt) if not owner_dates else set()
+        effective_owner_dates = owner_dates or rel_dates
+        owner_clocks = _extract_explicit_clock_times(time_owner)
+        from_now_shifts = _extract_from_now_shifts(time_owner)
+        prop_clock = (due_dt.hour, due_dt.minute)
+        if not effective_owner_dates and not from_now_shifts:
+            return self._record({"ok": False, "error": "新增提醒缺少明确日期，请先向主人确认哪一天。"})
+        if not owner_clocks and not from_now_shifts:
+            return self._record({"ok": False, "error": "新增提醒缺少明确钟点，请先向主人确认具体几点。"})
+        if effective_owner_dates and not _date_matches(due_dt, effective_owner_dates):
+            return self._record({"ok": False, "error": "截止日期与主人明确要求不一致，未执行新增。"})
+        if owner_clocks and prop_clock not in owner_clocks:
+            return self._record({"ok": False, "error": "截止钟点与主人明确要求不一致，未执行新增。"})
+        if from_now_shifts and not owner_clocks:
+            if not any(abs(validated["due_at"] - (now + d.total_seconds())) <= 120.0 for d in from_now_shifts):
+                return self._record({"ok": False, "error": "截止钟点与主人明确要求不一致，未执行新增。"})
+        if eff_untrusted:
+            untrusted_dates = _extract_explicit_dates(eff_untrusted)
+            if (
+                untrusted_dates
+                and _date_matches(due_dt, untrusted_dates)
+                and not _date_matches(due_dt, effective_owner_dates)
+            ):
+                return self._record({"ok": False, "error": "截止日期来源自外部引用或卡片且未经主人确认，未执行新增。"})
+            untrusted_clocks = _extract_explicit_clock_times(eff_untrusted)
+            if untrusted_clocks and prop_clock in untrusted_clocks and prop_clock not in owner_clocks:
+                return self._record({"ok": False, "error": "截止钟点来源自外部引用或卡片且未经主人确认，未执行新增。"})
+        strict_followup_leads = _extract_strict_followup_leads(self.owner_text, self._history)
+        if strict_followup_leads and effective_leads != strict_followup_leads:
+            return self._record({"ok": False, "error": "提醒提前量与主人确认的数值不一致，未执行新增。"})
+        owner_leads = _extract_lead_minutes_from_text(scoped_owner) | strict_followup_leads
+        untrusted_leads = _extract_lead_minutes_from_text(eff_untrusted)
+        excluded_leads = set()
+        for denied in re.finditer(r"(?:不要|不用|别|无需|取消|不必)(?:再)?((?:提前|到点|准时|到期|截止时)[^。；;，,\n]*)", time_owner):
+            excluded_leads.update(_extract_lead_minutes_from_text(denied[1]))
+        if excluded_leads & effective_leads or (owner_leads and effective_leads != owner_leads):
+            return self._record({"ok": False, "error": "提醒提前量与主人明确要求不一致，未执行新增。"})
+        if remind_minutes is not None:
+            # If the model omitted some of the defaults, apply the
+            # complete application default, never an arbitrary subset.
+            defaults = reminders._offsets(None)
+            if call_id is not None and not eff_untrusted and not owner_leads and effective_leads <= set(defaults):
+                validated["remind_minutes"] = defaults
+                effective_leads = set(defaults)
+            if any(m in untrusted_leads and m not in owner_leads for m in effective_leads):
+                return self._record({"ok": False, "error": "提醒提前量来源自外部引用或卡片且未经主人确认，未执行新增。"})
+            if (
+                (eff_untrusted or call_id is not None)
+                and not owner_leads
+                and effective_leads != set(reminders._offsets(None))
+            ):
+                return self._record({"ok": False, "error": "未获主人明确授权修改默认提前量，未执行新增。"})
+        op_key = f"create:{validated['title']}:{round(validated['due_at'], 3)}:{','.join(map(str, validated['remind_minutes']))}"
+        res, deduplicated = reminders.create_with_snapshot(
+            owner_qq,
+            validated["title"],
+            validated["due_at"],
+            validated["remind_minutes"],
+            scope="private",
+            now=now,
+            require_feature=True,
+            idempotency=self._idem_tuple(op_key),
+            format_result=lambda snap: _fmt_write("create", snap),
+        )
+        self.tainted = True
+        self._expose_title(str(res.get("title") or validated["title"]))
+        if not deduplicated:
+            self.writes += 1
+            self._auth_revisions[int(res["id"])] = int(res["revision"])
+            self._seen_revisions[int(res["id"])] = int(res["revision"])
+        else:
+            self.replayed_writes += 1
+            res = {**res, "deduplicated": True}
+        return self._record(res)
+
+
+    def _edit(self, reminders, owner_qq, now, tz, reminder_id, title, due_at, remind_minutes, call_id, _fmt_write):
+        existing = reminders.get_active(owner_qq, reminder_id, scope="private")
+        if existing is None:
+            return self._record({"ok": False, "error": "没有找到这个未完成的 DDL。"})
+        expected_rev = self._auth_revisions.get(reminder_id)
+        if expected_rev is None:
+            return self._record({"ok": False, "error": "该任务在授权时不存在或已被外部变更，请先重新查看列表后再确认操作。"})
+        owner_turns, _, eff_untrusted = self._chain_context(active_rows=(existing,))
+        new_title = title.strip() if title is not None else str(existing["title"])
+        existing_offsets = _parse_offsets_json(existing.get("remind_minutes"))
+        new_due = due_at.strip() if due_at is not None else float(existing["due_at"])
+        new_offsets = remind_minutes if remind_minutes is not None else existing_offsets
+        validated = reminders._validate(new_title, new_due, new_offsets, now)
+        if not self._has_future_window(validated["due_at"], validated["remind_minutes"], now):
+            return self._record({
+                "ok": False,
+                "error": "所选截止时间与提前量没有未来的提醒时间点，请调整提前量或截止时间。",
+            })
+        due_dt = datetime.fromtimestamp(validated["due_at"], tz)
+        scoped_owner = _scope_owner_text_for_item(
+            owner_turns,
+            title=new_title,
+            existing_title=str(existing["title"]),
+            reminder_id=reminder_id,
+            due_dt=due_dt,
+        )
+        if title is not None and new_title != str(existing["title"]).strip():
+            rename = _RENAME_TARGET_RE.search(scoped_owner)
+            # Model proposals have a validated call ID. An explicit rename
+            # must authorize the supplied value, not just mention the old one.
+            bare_patch = (call_id is None and due_at is None and remind_minutes is None
+                          and re.search(r"(?:修改|编辑)\s*(?:第\s*\d+\s*号|#\s*\d+)", scoped_owner)
+                          and not rename and not eff_untrusted)
+            if not bare_patch and not _matches_rename(scoped_owner, new_title):
+                return self._record({"ok": False, "error": "没有明确的新标题，未修改。"})
+            if _TITLE_FORBID_RE.search(scoped_owner):
+                return self._record({"ok": False, "error": "当前消息要求保持原标题不变，未修改标题。"})
+            if (
+                _SCHEDULE_ONLY_VERB_RE.search(scoped_owner)
+                and not _RENAME_OR_GENERIC_VERB_RE.search(scoped_owner)
+            ):
+                return self._record({"ok": False, "error": "当前消息仅要求调整时间，未修改标题。"})
+            if (
+                eff_untrusted
+                and _text_contains_normalized(eff_untrusted, new_title)
+                and not _text_contains_normalized(scoped_owner, new_title)
+            ):
+                return self._record({"ok": False, "error": "新标题来源自外部引用或卡片且未经主人确认，未修改标题。"})
+            if (
+                eff_untrusted
+                and re.search(r"截止时间|时间", scoped_owner)
+                and not _RENAME_TARGET_RE.search(scoped_owner)
+                and not re.search(r"标题|名字|名称|改名|重命名", scoped_owner)
+            ):
+                return self._record({"ok": False, "error": "未获主人明确授权修改标题，未修改标题。"})
+        if due_at is not None and abs(validated["due_at"] - float(existing["due_at"])) > 1.0:
+            if _DUE_FORBID_RE.search(scoped_owner):
+                return self._record({"ok": False, "error": "当前消息要求保持原截止时间不变，未修改截止时间。"})
+        if due_at is not None:
+            time_owner = _schedule_target(scoped_owner)
+            now_dt = datetime.fromtimestamp(now, tz)
+            owner_dates = _extract_explicit_dates(time_owner)
+            rel_dates = _extract_relative_dates(time_owner, now_dt) if not owner_dates else set()
+            effective_owner_dates = owner_dates or rel_dates
+            owner_clocks = _extract_explicit_clock_times(time_owner)
+            due_shifts = _extract_due_relative_shifts(time_owner)
+            prop_clock = (due_dt.hour, due_dt.minute)
+            if not effective_owner_dates and not due_shifts and due_dt.date() != datetime.fromtimestamp(float(existing["due_at"]), tz).date():
+                return self._record({"ok": False, "error": "没有指定新日期，不能改变原提醒的日期。"})
+            if effective_owner_dates and not _date_matches(due_dt, effective_owner_dates):
+                return self._record({"ok": False, "error": "截止日期与主人明确要求不一致，未修改截止时间。"})
+            if owner_clocks and prop_clock not in owner_clocks:
+                return self._record({"ok": False, "error": "截止钟点与主人明确要求不一致，未修改截止时间。"})
+            if abs(validated["due_at"] - float(existing["due_at"])) > 1.0:
+                if not owner_clocks and not due_shifts:
+                    return self._record({"ok": False, "error": "修改截止时间缺少明确钟点，请先向主人确认具体几点。"})
+                if due_shifts:
+                    if not all(abs(validated["due_at"] - (float(existing["due_at"]) + d.total_seconds())) < 60.0 for d in due_shifts):
+                        return self._record({"ok": False, "error": "截止时间平移结果与主人明确要求不一致，未修改截止时间。"})
+            if eff_untrusted and abs(validated["due_at"] - float(existing["due_at"])) > 1.0:
+                untrusted_dates = _extract_explicit_dates(eff_untrusted)
+                if (
+                    untrusted_dates
+                    and _date_matches(due_dt, untrusted_dates)
+                    and not _date_matches(due_dt, effective_owner_dates)
+                ):
+                    return self._record({"ok": False, "error": "截止日期来源自外部引用或卡片且未经主人确认，未修改截止时间。"})
+                untrusted_clocks = _extract_explicit_clock_times(eff_untrusted)
+                if untrusted_clocks and prop_clock in untrusted_clocks and prop_clock not in owner_clocks:
+                    return self._record({"ok": False, "error": "截止钟点来源自外部引用或卡片且未经主人确认，未修改截止时间。"})
+                if not _SCHEDULE_EDIT_HINT_RE.search(scoped_owner) and not _TIME_STRIP_RE.search(scoped_owner):
+                    return self._record({"ok": False, "error": "未获主人明确授权修改截止时间，未修改截止时间。"})
+        strict_followup_leads = _extract_strict_followup_leads(self.owner_text, self._history)
+        lead_text = _schedule_target(scoped_owner)
+        lead_text = _ADVANCE_RE.sub(lambda m: " " if _is_deadline_shift(m) else m[0], lead_text)
+        owner_leads = _extract_lead_minutes_from_text(lead_text) | strict_followup_leads
+        cancelled = set()
+        for clause in _split_clauses(_strip_title_content_for_time(scoped_owner)):
+            cancelled.update(_cancelled_offsets(clause))
+        if cancelled:
+            remaining = set(existing_offsets) - cancelled
+            if (not remaining or not cancelled.issubset(existing_offsets)
+                    or new_title != existing["title"] or validated["due_at"] != existing["due_at"]):
+                return self._record({"ok": False, "error": "仅可取消现有的部分提醒时间，任务本身未改动。"})
+            owner_leads = remaining
+        effective_edit_leads = set(validated["remind_minutes"])
+        if strict_followup_leads and effective_edit_leads != strict_followup_leads:
+            return self._record({"ok": False, "error": "提醒提前量与主人确认的数值不一致，未修改提前量。"})
+        if owner_leads:
+            additive_lead = bool(re.search(r"增加|加上|再加|额外|多加", scoped_owner))
+            expected_leads = owner_leads | set(existing_offsets) if additive_lead else owner_leads
+            if effective_edit_leads != expected_leads:
+                return self._record({"ok": False, "error": "提醒提前量与主人明确要求不一致，未修改提前量。"})
+        if remind_minutes is not None and set(remind_minutes) != set(existing_offsets):
+            untrusted_leads = _extract_lead_minutes_from_text(eff_untrusted)
+            proposed_set = set(remind_minutes)
+            if _LEAD_FORBID_RE.search(scoped_owner):
+                return self._record({"ok": False, "error": "当前消息要求保持原提前提醒不变，未修改提前量。"})
+            if any(m in untrusted_leads and m not in owner_leads and m not in set(existing_offsets) for m in proposed_set):
+                return self._record({"ok": False, "error": "提醒提前量来源自外部引用或卡片且未经主人确认，未修改提前量。"})
+            if not owner_leads:
+                return self._record({"ok": False, "error": "未获主人明确授权修改提前量，未修改提前量。"})
+        op_key = f"edit:{reminder_id}:{validated['title']}:{round(validated['due_at'], 3)}:{','.join(map(str, validated['remind_minutes']))}"
+        res, deduplicated = reminders.edit_with_snapshot(
+            owner_qq,
+            reminder_id,
+            validated["title"],
+            validated["due_at"],
+            validated["remind_minutes"],
+            scope="private",
+            now=now,
+            expected_revision=expected_rev,
+            require_feature=True,
+            idempotency=self._idem_tuple(op_key),
+            format_result=lambda snap: _fmt_write("edit", snap),
+        )
+        self.tainted = True
+        self._expose_title(str(existing["title"]))
+        self._expose_title(str(res.get("title") or validated["title"]))
+        if not deduplicated:
+            self.writes += 1
+            self._auth_revisions[int(res["id"])] = int(res["revision"])
+            self._seen_revisions[int(res["id"])] = int(res["revision"])
+        else:
+            self.replayed_writes += 1
+            res = {**res, "deduplicated": True}
+        return self._record(res)

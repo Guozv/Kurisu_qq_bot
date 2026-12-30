@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import secrets
 
+from .relay_v2 import CATEGORY_TO_PRIMARY, LEGACY_CATEGORY_MAP
+
 
 def origin(job, item):
     if str(job.get("rule_id", "")).startswith("manual:") or job.get("source_kind") == "manual":
@@ -42,6 +44,18 @@ def hydrate_feedback(conn, owner, item_id):
     ):
         ratings.setdefault(row["stage"], dict(row))
     first = ratings.get("intake") or ratings.get("legacy") or {}
+    if not first:
+        # A private V1 review can precede both its projection and the owner's
+        # feedback. Read it within this transaction without creating a V2 job.
+        prior = conn.execute(
+            "SELECT r.body,i.gid FROM reviews r JOIN items i ON i.id=r.item_id "
+            "WHERE r.owner=? AND r.item_id=? AND json_valid(r.body)", (owner, item_id),
+        ).fetchone()
+        body = json.loads(prior["body"]) if prior else {}
+        if isinstance(body, dict) and body.get("status") == "scored" and type(body.get("score")) is int and 0 <= body["score"] <= 100:
+            category = str(body.get("category") or "")
+            mapped = LEGACY_CATEGORY_MAP.get(category, category if category in CATEGORY_TO_PRIMARY else "无法分类")
+            first = {"score": body["score"], "category": mapped, "gid": prior["gid"]}
     last = ratings.get("outbound") or {}
     for fb in rows:
         if (first or last).get("gid") != fb["gid"]:
@@ -197,7 +211,7 @@ def _repair_missing(conn, owner, cutoff):
             )
 
 
-def migrate(conn, owner, cutoff):
+def ensure_columns(conn):
     fields = {r["name"] for r in conn.execute("PRAGMA table_info(relay_assessments)")}
     for name, ddl in (
         ("cached_from", "TEXT NOT NULL DEFAULT ''"),
@@ -206,6 +220,9 @@ def migrate(conn, owner, cutoff):
     ):
         if name not in fields:
             conn.execute(f"ALTER TABLE relay_assessments ADD COLUMN {name} {ddl}")
+
+
+def migrate(conn, owner, cutoff):
     conn.execute("CREATE TABLE IF NOT EXISTS relay_ratings_upgrade(owner TEXT PRIMARY KEY)")
     if (
         not owner

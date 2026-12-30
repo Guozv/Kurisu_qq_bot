@@ -223,3 +223,57 @@ async def test_manual_review_cannot_supply_an_automatic_credential(lab):
     assert not c.latest_assessment(item_id, "outbound", rule_id=rule["id"])
     assert lab.rt.v2._verify_delivery_credential(cand, c.get(item_id), rule, lab.rt.view()["v2"])
     assert not lab.outbox()
+
+
+@pytest.mark.parametrize("live_write", [False, True])
+def test_success_after_unavailable_legacy_rating_repairs_feedback_without_new_jobs(lab, live_write):
+    import json
+
+    lab.add_source()
+    lab.enable_v2()
+    iid = lab.advance_new_item("旧版补评结果应绑定同一件素材")
+    cache = lab.rt.cache
+    pending = dict(status="unavailable", category="未评分", reason="超时", score=None, views=0, at=lab.now)
+    assert cache.save_review(cache.get(iid), pending, lambda: True)
+    lab.restart()
+    cache = lab.rt.cache
+    lab.act("feedback", item_id=iid, signal="like")
+    with cache._db() as c:
+        jobs = list(map(tuple, c.execute("SELECT id,status FROM relay_evaluation_jobs")))
+    latest = dict(pending, status="scored", score=84, at=lab.now + 1, category="原生记录", reason="有反转")
+    if live_write:
+        assert cache.save_review(cache.get(iid), latest, lambda: True)
+    else:
+        with cache._db(write=True) as c:
+            c.execute("UPDATE reviews SET body=? WHERE item_id=?", (json.dumps(latest), iid))
+        lab.restart()
+    for _ in range(2):
+        c = lab.rt.cache
+        entry = c.review_items(["101"])[0][0]["intake"]
+        assert entry["score"] == 84 and entry["legacy"]
+        with c._db() as db:
+            vote = db.execute("SELECT category,intake_score FROM relay_feedback WHERE active=1").fetchone()
+            assert vote["category"] == entry["category"] and vote["intake_score"] == 84
+            assert db.execute("SELECT count(*) FROM relay_assessments WHERE legacy=1").fetchone()[0] == 1
+            assert list(map(tuple, db.execute("SELECT id,status FROM relay_evaluation_jobs"))) == jobs
+        assert not c.latest_assessment(iid, "intake", rule_id="")
+        assert not lab.outbox() and not lab.ai.intake_calls
+        lab.restart()
+
+
+@pytest.mark.parametrize("feedback_first", [True, False])
+def test_first_private_legacy_review_links_feedback_without_creating_an_automatic_score(lab, feedback_first):
+    lab.add_source()
+    iid = lab.advance_new_item("先评分或者先反馈")
+    cache = lab.rt.cache
+    if feedback_first:
+        lab.act("feedback", item_id=iid, signal="like")
+    body = dict(status="scored", category="原生记录", reason="精选", score=90, views=0, at=lab.now)
+    assert cache.save_review(cache.get(iid), body, lambda: True)
+    if not feedback_first:
+        lab.act("feedback", item_id=iid, signal="like")
+    with cache._db() as c:
+        vote = c.execute("SELECT category,intake_score FROM relay_feedback WHERE active=1").fetchone()
+        assert vote["intake_score"] == 90 and vote["category"]
+        assert not c.execute("SELECT * FROM relay_assessments WHERE item_id=?", (iid,)).fetchone()
+    assert not lab.outbox()

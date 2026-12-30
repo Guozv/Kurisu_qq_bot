@@ -317,6 +317,7 @@ class RelayCache:
                         # Workers and the admin API may open this file concurrently during an upgrade.
                         init_conn.execute("BEGIN IMMEDIATE")
                         self._migrate_v2_columns(init_conn)
+                        relay_ratings.ensure_columns(init_conn)
                         self._migrate_legacy_reviews(init_conn)
                         relay_ratings.migrate(init_conn, self.owner, self.clock() - TTL)
                         init_conn.commit()
@@ -446,20 +447,22 @@ class RelayCache:
                     states,
                 )
         conn.execute("CREATE INDEX IF NOT EXISTS items_archived ON items(archived, at DESC)")
+
     @staticmethod
-    def _migrate_legacy_reviews(conn):
-        """Idempotently mirror legacy V1 reviews into relay_assessments marked legacy=1."""
-        rows = conn.execute(
-            "SELECT r.item_id, r.owner, r.body, i.gid FROM reviews r JOIN items i ON i.id=r.item_id"
-        ).fetchall()
+    def _migrate_legacy_reviews(conn, item_id=None):
+        """Project a V1 result without granting automatic intake or outbound approval."""
+        sql = "SELECT r.item_id,r.owner,r.body,i.gid FROM reviews r JOIN items i ON i.id=r.item_id"
+        rows = conn.execute(sql + " WHERE i.id=?", (item_id,)) if item_id is not None else conn.execute(sql)
         for row in rows:
             try:
                 body = json.loads(row["body"])
             except (TypeError, ValueError):
                 continue
+            if not isinstance(body, dict):
+                continue
             status_map = {"scored": "legacy", "excluded": "excluded", "unavailable": "unavailable"}
-            st = status_map.get(body.get("status"), "legacy")
-            score = body.get("score")
+            st = status_map.get(body.get("status"), "unavailable")
+            score = body.get("score") if st == "legacy" else None
             if type(score) is not int or not 0 <= score <= 100:
                 score = None
             raw_cat = str(body.get("category") or "")
@@ -469,12 +472,23 @@ class RelayCache:
                 relay_ratings.require_context(conn, row["item_id"])
             humor = score if primary != "插画" else None
             art = score if primary == "插画" else None
-            conn.execute(
-                """INSERT OR IGNORE INTO relay_assessments(
+            # Early versions mirrored only the first review. An unavailable result
+            # could conceal a later successful retry indefinitely, even after restart.
+            updated = conn.execute(
+                """INSERT INTO relay_assessments(
                     id,item_id,owner,gid,stage,rule_id,model,model_version,prompt_version,
                     category,primary_category,humor_score,art_score,score,reason,status,
-                    views,legacy,created_at
-                ) VALUES (?,?,?,?,'legacy','','qwen','legacy-v1','relay-v1',?,?,?,?,?,?,?,?,1,?)""",
+                    views,legacy,created_at,origin
+                ) VALUES (?,?,?,?,'legacy','','qwen','legacy-v1','relay-v1',?,?,?,?,?,?,?,?,1,?,'history')
+                ON CONFLICT(id) DO UPDATE SET
+                    category=excluded.category, primary_category=excluded.primary_category,
+                    humor_score=excluded.humor_score, art_score=excluded.art_score,
+                    score=excluded.score, reason=excluded.reason, status=excluded.status,
+                    views=excluded.views, created_at=excluded.created_at, origin='history'
+                WHERE relay_assessments.stage='legacy' AND relay_assessments.legacy=1
+                  AND relay_assessments.owner=excluded.owner AND relay_assessments.gid=excluded.gid
+                  AND relay_assessments.item_id=excluded.item_id AND excluded.score IS NOT NULL
+                  AND (relay_assessments.score IS NULL OR excluded.created_at>relay_assessments.created_at)""",
                 (
                     f"legacy:{row['item_id']}",
                     row["item_id"],
@@ -491,6 +505,8 @@ class RelayCache:
                     float(body.get("at") or 0),
                 ),
             )
+            if updated.rowcount and score is not None:
+                relay_ratings.hydrate_feedback(conn, row["owner"], row["item_id"])
 
     def _prune(self, conn):
         now = self.clock()
@@ -2284,9 +2300,19 @@ class RelayCache:
                 "owner=excluded.owner,body=excluded.body",
                 (item["id"], self.owner, body),
             )
-            category = LEGACY_CATEGORY_MAP.get(review["category"], review["category"])
-            if status == "scored" and CATEGORY_TO_PRIMARY.get(category) in CONTEXT_PRIMARIES:
-                relay_ratings.require_context(conn, item["id"])
+            if status == "scored":
+                # First-time V1 reviews stay in the owner's private display. Only
+                # reconcile an existing migration row, never create a second label.
+                if conn.execute(
+                    "SELECT 1 FROM relay_assessments WHERE item_id=? AND owner=? AND stage='legacy'",
+                    (item["id"], self.owner),
+                ).fetchone():
+                    self._migrate_legacy_reviews(conn, item["id"])
+                else:
+                    category = LEGACY_CATEGORY_MAP.get(review["category"], review["category"])
+                    if CATEGORY_TO_PRIMARY.get(category) in CONTEXT_PRIMARIES:
+                        relay_ratings.require_context(conn, item["id"])
+                    relay_ratings.hydrate_feedback(conn, self.owner, item["id"])
             # Owner review must never evict material used by the bot.
             if (
                 conn.execute("SELECT bytes FROM usage WHERE id=1").fetchone()[0] > MAX_BYTES

@@ -129,15 +129,19 @@ class GroupContextArchive:
         stage = "quiet" if payload.get("quiet_memory") else ("segment" if require_segment_summary else "merge")
         if "repair_topic" in payload:
             stage = "repair"
-        extract = payload["extract_long_term"]
+        segment_only = payload.get("segment_only", False)
+        extract = payload["extract_long_term"] and not segment_only
         human_seqs = {r["seq"] for r in payload["messages"] if r["text"] and speaker_aliases[r["seq"]] != "机器人"}
         prompt = compaction_protocol.instructions(stage, extract, retry_reason, human_seqs)
+
+        if segment_only:
+            prompt += "\n本阶段只生成独立短摘要，extract_long_term 仅为整批权限，不在本阶段提取或输出长期记忆。"
 
         def parse(raw, messages):
             eligible = {r["seq"] for r in messages if r["text"] and r["seq"] in human_seqs}
             return compaction_protocol.parse(
                 raw, stage, extract, known_ids, MAX_SEGMENT_LEN, self.short_max_chars,
-                eligible, len(messages), isolate=True, messages=messages,
+                eligible, len(messages), isolate=True, messages=messages, segment_only=segment_only,
             )
 
         async def original():
@@ -165,7 +169,7 @@ class GroupContextArchive:
                 raise ValueError("empty redacted segment")
             projected = {
                 "messages": messages,
-                "extract_long_term": payload["extract_long_term"],
+                "extract_long_term": extract,
                 "recent_segments": [
                     {"summary": privacy.text(seg["summary"], MAX_SEGMENT_LEN)}
                     for seg in payload["recent_segments"]
@@ -178,7 +182,7 @@ class GroupContextArchive:
             def decode(raw):
                 parsed = parse(raw, messages)
                 segment, rolling, entries, ignorable = parsed
-                if (entries and not payload["extract_long_term"]) or len(entries) > 3:
+                if (entries and not extract) or len(entries) > 3:
                     raise ValueError("invalid memory count")
                 if not require_segment_summary and ignorable and not payload.get("quiet_memory"):
                     raise ValueError("invalid synthesis")
@@ -647,7 +651,9 @@ class GroupContextArchive:
         checkpoint = None
         is_retry = bool(batch[0]["chunk"])
         try:
-            if not surviving_old:
+            if not any(row["text"] for row in transcript):
+                segment_summary, rolling_summary, raw_ltm = "", "", []
+            elif not surviving_old:
                 payload = {
                     "extract_long_term": extract_ltm,
                     "recent_segments": [],
@@ -667,7 +673,12 @@ class GroupContextArchive:
                     "recent_segments": [],
                     "messages": transcript,
                 }
-                may_reuse = not any(seg.get("quiet_extracted") for seg in surviving_old)
+                # In the last model-timeout window a second pass might outlive every source.
+                # Extract now for that case, as for previously extracted quiet material.
+                stable_history = any(seg.get("start_at", seg["end_at"]) + lifetime > now + 60
+                                     for seg in surviving_old)
+                may_reuse = stable_history and not any(seg.get("quiet_extracted") for seg in surviving_old)
+                seg_payload["segment_only"] = may_reuse
                 if saved and may_reuse and not suspect_summary(saved[0]):
                     segment_summary = redact_privacy(saved[0], known_ids=known_ids, limit=MAX_SEGMENT_LEN)
                     if not segment_summary:
@@ -713,8 +724,8 @@ class GroupContextArchive:
                         gid=gid,
                     )
                     synthesis_old = list(still_valid_old)
-                    if not synthesis_old:
-                        # All prior segments expired or were cleared during Call 1; no synthesis needed.
+                    if not synthesis_old and not (may_reuse and extract_ltm):
+                        # The isolated pass already performed any necessary extraction.
                         rolling_summary = seg_rolling_summary
                         raw_ltm = seg_raw_ltm
                     else:
@@ -728,7 +739,7 @@ class GroupContextArchive:
                         # Previously inspected messages belong in the short summary only.
                         # Use the isolated result for long-term extraction if an old segment
                         # contains them, even when a provider ignores extract_long_term.
-                        previously_extracted = any(seg.get("quiet_extracted") for seg in synthesis_old)
+                        previously_extracted = not may_reuse
                         synth_payload = {
                             "extract_long_term": extract_ltm and not previously_extracted,
                             "recent_segments": synth_recent,
@@ -772,6 +783,8 @@ class GroupContextArchive:
             may_save = (self._ltm_enabled(conn) and extract_ltm and
                         self.memory_store.get_epoch(gid, conn=conn) == ltm_epoch)
             written = 0
+            if not any(row["text"] for row in transcript):
+                memory_candidates.count(conn, self.bot, gid, now, "placeholder_messages", len(usable))
             if may_save:
                 written = self.memory_store.upsert_memories(
                     gid, ltm_entries, epoch=group_epoch, expected_epoch=ltm_epoch, conn=conn)

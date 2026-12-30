@@ -1,10 +1,19 @@
 """Recreate the same message numbering and local attribution for extraction and repair."""
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from . import group_memory_policy
 from .group_memory_store import CATEGORY_SET
 from .memory_privacy import redact_list, redact_privacy, safe_display_name
+
+
+_EMPTY = re.compile(r"(?:\s*\[(?:图片|动画表情|语音|视频|文件|表情|分享卡片)\]\s*)+")
+
+
+def _body(text, known_ids):
+    clean = redact_privacy(text, known_ids=known_ids, limit=500)
+    return "" if _EMPTY.fullmatch(clean) else clean
 
 
 class Source:
@@ -56,7 +65,7 @@ class Source:
                     "seq": seq_idx, "id": f"M{seq_idx}",
                     "time": datetime.fromtimestamp(float(r["at"]), tz=zone).strftime("%m-%d %H:%M"),
                     "speaker": "机器人" if r["role"] == "assistant" else speaker_label_by_uid.get(uid, "群友"),
-                    "text": redact_privacy(r["text"], known_ids=known_ids, limit=500),
+                    "text": _body(r["text"], known_ids),
                 }
             )
         self.routing = {

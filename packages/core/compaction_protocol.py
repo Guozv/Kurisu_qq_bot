@@ -89,11 +89,21 @@ def align(item, messages, human_seqs):
     item["_realigned"] = fixed
 
 
-def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), message_count=0, *, isolate=False, messages=()):
+def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), message_count=0, *, isolate=False, messages=(), segment_only=False):
     data = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
     json.dumps(data, ensure_ascii=False).encode("utf-8")
     if not isinstance(data, dict):
         raise ValueError("invalid_compaction_payload")
+    if segment_only and stage == "segment" and data.get("kind", "segment") == "segment":
+        # Some older providers always emit all fields. Never consume their unused candidates.
+        if isinstance(data.get("long_term_memories"), list) and not data.get("ignorable"):
+            if "kind" in data:
+                del data["long_term_memories"]
+            else:
+                # A malformed legacy envelope must never create a reusable checkpoint.
+                for entry in data["long_term_memories"]:
+                    validate_entry(entry, False, ids, human_seqs, message_count)
+                data["long_term_memories"] = []
     if "kind" in data:
         if data["kind"] == "ignore":
             if stage != "segment" or len(data) != 1:

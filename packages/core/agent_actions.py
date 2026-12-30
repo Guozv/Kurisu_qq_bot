@@ -343,6 +343,8 @@ async def _research(turn, args):
         params = dict(kind="read", title=title, url=addresses[0], additional=addresses[1:])
     if not turn.allowed():
         raise ValueError("授权已变化。")
+    if "depth" in args:
+        params["depth"] = args["depth"]
     return review.receipt(
         app.store.create(params, epoch=app.memory.epoch(), mid=turn.mid, project=_project(turn))
     )
@@ -517,7 +519,12 @@ TOOLS = [
         "research",
         "start_research",
         "主人明确委托一次性后台深度调研、多来源对比或阅读公开网页时使用。query 为本条原文的公开检索词，或 urls 为本条公开链接。二选一，排队后通知。",
-        dict(query=_STRING, urls=_array(_STRING, 5)),
+        dict(
+            query=_STRING,
+            urls=_array(_STRING, 5),
+            depth=dict(type="string", enum=["standard", "team"],
+                       description="根据实际难度选择。standard 常规核查，team 逐条核对原文并独立复审。指定多份原文仍需独立复核。"),
+        ),
         [],
         _research,
         write=True,

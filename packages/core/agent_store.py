@@ -77,6 +77,7 @@ def definition(s, data):
         "weekdays",
         "minutes",
         "query",
+        "depth",
         "project_id",
         "parent_report",
     }
@@ -164,7 +165,10 @@ def definition(s, data):
         raise ValueError("阅读任务需要网址。")
     elif not url and not query:
         raise ValueError("请提供可公开搜索的关键词或网址。")
+    if "depth" in data and (kind not in ("research", "read") or data["depth"] not in ("standard", "team")):
+        raise ValueError("仅单次调研或阅读支持指定核验方式。")
     return {
+        **({"depth": data["depth"]} if "depth" in data else {}),
         "title": title,
         "kind": kind,
         "minutes": minutes,

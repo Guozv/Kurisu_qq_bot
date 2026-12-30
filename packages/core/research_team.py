@@ -25,9 +25,12 @@ VERIFY = (
 
 
 def complex_goal(spec):
-    return spec.get("kind") in ("research", "read", "schedule") and (
-        spec.get("depth") == "team" or bool(DEEP.search(spec["title"])) or bool(spec.get("additional"))
-    )
+    if spec.get("kind") not in ("research", "read", "schedule"):
+        return False
+    if spec.get("additional") or spec.get("depth") == "team":
+        return True
+    # Legacy tasks have no strategy field. Preserve their prior behavior.
+    return spec.get("depth") != "standard" and bool(DEEP.search(spec["title"]))
 
 
 async def parallel(*coros):
@@ -97,13 +100,28 @@ def final_report(claims, review, limited=False):
     return {"summary": " ".join(c["text"] for c in rows)[:190], "body": "\n\n".join(parts)}
 
 
-def allowance(team):
+def allowance(team, *, optional=False):
+    """Estimate room for optional reads. Actual reservations remain atomic in Metrics."""
+    from .agent_metrics import run_limit, today
+
+    cap = team.job.get("research_cap")
+    config = {}
+    if cap is None or optional:
+        config = team.store.db.get_state("agent_limits", team.app.metrics.key, {})
+        cap = run_limit(config) if cap is None else min(cap, run_limit(config))
     with closing(team.store.db.connect()) as c:
         row = c.execute(
             "SELECT requests FROM agent_run_usage WHERE bot=? AND owner=? AND job=? AND run=?",
             (*team.store.scope, team.job["id"], team.job["run"]),
         ).fetchone()
-    return team.job["research_cap"] - (row[0] if row else 0)
+        remaining = cap - (row[0] if row else 0)
+        if optional and config.get("limit"):
+            used = c.execute(
+                "SELECT requests FROM agent_usage WHERE bot=? AND owner=? AND day=?",
+                (*team.store.scope, today()),
+            ).fetchone()
+            remaining = min(remaining, config["limit"] - (used[0] if used else 0))
+    return remaining
 
 
 async def collaborate(team, evidence, request, *, hints=None):
@@ -116,7 +134,7 @@ async def collaborate(team, evidence, request, *, hints=None):
     async def draft():
         from packages.core.agent_quality import guidance
 
-        raw = await team.gpt(INSTRUCTION + guidance(team.store.db, team.s), packed(request))
+        raw = await team.draft_request(INSTRUCTION + guidance(team.store.db, team.s), packed(request))
         doc = decode_object(raw["content"])
         if "claims" not in doc and "summary" in doc and "body" in doc:
             return []

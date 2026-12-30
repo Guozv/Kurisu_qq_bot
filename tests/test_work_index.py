@@ -164,3 +164,84 @@ async def test_list_guard_and_preview_expiry_are_independent_of_history(live):
     assert (await work.listing(t, {}))["data"] and t.allowed()
     await live.router.handle(q("#reset", 100))
     assert not t.allowed()
+
+
+async def test_listing_handles_full_index_without_false_credential_alarm(live, monkeypatch):
+    import json
+
+    # Both a generated identifier and fractional seconds can contain six digits.
+    draws = iter(("abc123456def", "abcdefabcdef"))
+    live.store.clock = lambda: 1800000000.123456
+    with monkeypatch.context() as local:
+        local.setattr(work, "secrets", SimpleNamespace(token_hex=lambda _: next(draws)))
+        await first(live)
+    (row,) = saved(live)
+    t = Turn(live, q("列出进度", 25), None)
+    assert json.loads(t.output(await work.listing(t, {})))["ok"]
+    rows = [dict(row, id=f"abcdefabc{i:03x}") for i in range(work.CAP)]
+    live.db.set_state(work.NS, live.memory.scope, rows)
+    await first(live, 26)
+    assert len(saved(live)) == 32 and saved(live)[0]["id"] == rows[1]["id"]
+    assert json.loads(t.output(await work.listing(t, {})))["ok"]
+    assert not t.safe("123456")
+
+
+async def test_expired_work_file_cannot_be_replaced_via_table_job(live):
+    item = await document(live, "工作.txt", "原件数据".encode())
+    await first(live)
+    (row,) = saved(live)
+    ref = dict(id=item["id"], version=item["version"])
+    live.db.set_state(work.NS, live.memory.scope, [dict(row, files=[ref])])
+    with live.db.transaction() as c:
+        c.execute("UPDATE private_documents SET expires=1 WHERE id=?", (item["id"],))
+    replacement = await document(live, "工作.txt", "另一份数据".encode())
+    req = q("接着上次的任务做表格", 23)
+    t = Turn(live, req, None)
+    assert (await work.resume(t, dict(id=row["id"], version=1)))["data"]["unavailable_files"] == 1
+    assert (await agent_source_files.list_files(t, {}))["ok"]
+    result = await agent_source_files.run_document(
+        t, dict(operation="table", ids=[replacement["id"]], request=req.text)
+    )
+    assert not result["ok"] and "原文件" in result["error"]
+    assert not live.store.claim()
+
+
+async def test_partial_file_expiry_does_not_decide_which_original_to_read(live):
+    a = await document(live, "甲.txt", "甲的资料".encode())
+    b = await document(live, "乙.txt", "乙的资料".encode())
+    await first(live)
+    (row,) = saved(live)
+    refs = [dict(id=item["id"], version=item["version"]) for item in (a, b)]
+    live.db.set_state(work.NS, live.memory.scope, [dict(row, files=refs)])
+    with live.db.transaction() as c:
+        c.execute("UPDATE private_documents SET expires=1 WHERE id=?", (a["id"],))
+    t = Turn(live, q("接着上次的任务", 23), None)
+    assert (await work.resume(t, dict(id=row["id"], version=1)))["data"]["unavailable_files"] == 1
+    assert not (await agent_source_files.read_file(t, {}))["ok"]
+    assert (await agent_source_files.read_file(t, {"id": b["id"]}))["ok"]
+
+
+async def test_progress_is_invisible_to_groups_and_other_users(live):
+    await first(live)
+    (row,) = saved(live)
+    for req in (q("继续", 22, kind="group"), q("继续", 23, user=901)):
+        t = Turn(live, req, None)
+        assert not t.allowed()
+        assert not (await work.listing(t, {}))["data"]
+        assert not (await work.resume(t, dict(id=row["id"], version=1)))["ok"]
+
+
+async def test_resume_cannot_reuse_an_unrelated_read_from_the_current_turn(live):
+    import json
+
+    a = await document(live, "课程.txt", "课程原文".encode())
+    b = await document(live, "作业.txt", "作业原文".encode())
+    await first(live)
+    (row,) = saved(live)
+    original = dict(id=a["id"], version=a["version"])
+    live.db.set_state(work.NS, live.memory.scope, [dict(row, files=[original])])
+    t = Turn(live, q("继续做", 23), None)
+    assert (await agent_source_files.list_files(t, {}))["ok"]
+    assert (await t.call(t.catalog["read_file"], json.dumps({"id": b["id"]}), 1))["ok"]
+    assert not (await work.resume(t, dict(id=row["id"], version=1)))["ok"]
+    assert not t.work and "work_files" not in t.refs

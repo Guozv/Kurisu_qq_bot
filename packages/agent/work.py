@@ -87,9 +87,11 @@ async def plan(turn, args):
     project = _project(turn)
     with closing(turn.app.db.connect()) as c:
         grant = _stamp(c, turn.app, project)
-    turn.work = dict(
-        id=secrets.token_hex(6), title=title, checks=checks, grant=grant, version=0, previous=[], files=[]
-    )
+    # Avoid passcode-shaped identifiers without exempting any text from privacy screening.
+    identifier = secrets.token_hex(6)
+    while re.search(r"\d{6}", identifier):
+        identifier = secrets.token_hex(6)
+    turn.work = dict(id=identifier, title=title, checks=checks, grant=grant, version=0, previous=[], files=[])
     return dict(ok=True, data=dict(checks=checks, persistent=bool(grant)))
 
 
@@ -104,7 +106,7 @@ async def listing(turn, args):
             dict(
                 id=r["id"],
                 title=r["title"],
-                updated=r["at"],
+                updated=int(r["at"]),
                 version=r["version"],
                 checks=r["checks"],
                 verified=r["verified"],
@@ -135,8 +137,14 @@ async def resume(turn, args):
                 continue
             if doc["project"] in (0, row["grant"][0]):
                 docs.append(doc)
-    if row["files"]:
-        turn.refs["work_files"] = [d["id"] for d in docs]
+    if row["files"] or "read_file" in row["previous"]:
+        live = [d["id"] for d in docs]
+        # A previous read in this turn must not bypass the restored file scope
+        # through the tool cache, evidence references or the next saved outline.
+        for (name, _), result in turn.cache.items():
+            if name == "read_file" and result.get("data", {}).get("file", {}).get("id") not in live:
+                return error("本轮已读取其他资料，请另发一条消息继续原任务。")
+        turn.refs["work_files"] = live
     if docs:
         # Re-use only original document handles. A derived artifact never
         # yields access to its source files or to a different upload.

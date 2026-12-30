@@ -7,7 +7,7 @@ import secrets
 
 from .personal_delivery import put, state
 from .profile_memory import ProfileError, number, text
-from .relay_v2 import OUTBOUND_MODELS, normalize_v2_config
+from .relay_v2 import FUN_STANDARD, LEGACY_FUN_STANDARDS, OUTBOUND_MODELS, PROMPT_VERSION, normalize_v2_config
 
 BJ = timezone(timedelta(hours=8))
 KINDS = {"image", "forward"}
@@ -55,8 +55,29 @@ def scope(s):
     return f"{s.bot_qq}:{s.owner_qq}"
 
 
+def _upgrade_scoring(cfg):
+    """Only known defaults change. Keep source permissions, revisions and custom settings untouched."""
+    changed = False
+    for rule in cfg.get("rules", {}).values():
+        if rule.get("lane", "fun") == "fun" and rule.get("standard") in LEGACY_FUN_STANDARDS:
+            rule["standard"] = FUN_STANDARD
+            changed = True
+    v2 = cfg.get("v2")
+    if isinstance(v2, dict) and v2.get("prompt_version") in ("relay-v2.0", "relay-v2.1"):
+        v2["prompt_version"] = PROMPT_VERSION
+        changed = True
+    return changed
+
+
+def migrate_scoring(c, s):
+    cfg = state(c, "relay", scope(s), {})
+    if _upgrade_scoring(cfg):
+        save(c, s, cfg)
+
+
 def config(c, s):
     cfg = state(c, "relay", scope(s), {"sources": {}, "rules": {}, "probe": {}, "blind": {}, "revision": 0})
+    _upgrade_scoring(cfg)
     for rule in cfg["rules"].values():
         rule.setdefault("image_ocr", True)
         rule.setdefault("context_enabled", True)
@@ -140,7 +161,7 @@ def rule_config(raw, cfg, valid_targets, now):
         model=raw.get("model"),
         enabled=enabled,
         since=now,
-        standard=text(raw.get("standard", ""), 600),
+        standard=text(raw.get("standard", FUN_STANDARD if raw.get("lane", "fun") == "fun" else ""), 600),
         image_ocr=image_ocr,
         gpt_images=bool_field(raw, "gpt_images"),
     )
@@ -187,7 +208,7 @@ def rule_config(raw, cfg, valid_targets, now):
         all(re.fullmatch(r"[a-zA-Z0-9.-]+", d) for d in rule["domains"]), "请填写域名，不要包含网址路径。"
     )
     for key, low, high, default in [
-        ("threshold", 1, 100, 75),
+        ("threshold", 1, 100, 70 if rule["lane"] == "art" else 75),
         ("repeats", 0, 999, 0),
         ("delay", 60, 3600, 60),
         ("hourly", 1, 30, 6),

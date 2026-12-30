@@ -26,20 +26,22 @@ function ruleEditor(data,r={}) {
     input.min = min;
     if (max!=null) input.max = max;
     input.required = true;
+    return input;
   }
   const scoring = pair();
   const model = select(scoring,'筛选模型','model',Object.entries(models),r.model || data.blind.model);
   const outModel = select(scoring,'出库方式（V2）','outbound_model',Object.entries(outboundModels),r.outbound_model || data.v2?.default_outbound_model || 'gpt');
   const thrRow = pair();
   number(thrRow,'入库初筛门槛','intake_threshold',50,0,100);
-  number(thrRow,'最终发送门槛','threshold',75,1,100);
+  const threshold = number(thrRow,'最终发送门槛','threshold',lane.value==='art'?70:75,1,100);
+  const thresholdDrafts = {fun:75,art:70};
   const v2Opts = pair();
   number(v2Opts,'自动发送最大素材年龄（小时）','max_auto_age_hours',6,1,72);
   const ctxOn = check(form,'启用上下文补充（需关联讨论的截图）',r.context_enabled ?? true);
   const prefOn = check(form,'允许使用主人审美偏好样例',r.preferences_enabled ?? true);
   const ocr = check(form,'启用图片 OCR（本地识别图中文字）',r.image_ocr ?? true);
   const ocrNote = note('');
-  form.append(ocrNote,note('多图和动图每次最多向模型提供 5 张预览。入选后整组发送原素材，包括模型没有看到的图片和动图帧。'));
+  form.append(ocrNote,note('初评和复评互补抽样，每次最多向模型提供 5 张预览，长图切片和动图帧都计入上限。入选后整组发送原素材，包括模型没有看到的图片和动图帧。'));
   const fallback = check(form,'Qwen 仅支持文字时，允许将纯图发给 GPT',r.gpt_images);
   const updateImages = () => {
     ocrNote.textContent = ocr.checked
@@ -87,6 +89,8 @@ function ruleEditor(data,r={}) {
     gate();
   };
   lane.onchange = () => {
+    thresholdDrafts[current] = threshold.value;
+    threshold.value = thresholdDrafts[lane.value];
     drafts[current] = text.value;
     ocrDrafts[current] = ocr.checked;
     current = lane.value;
@@ -122,7 +126,7 @@ const imagesAllowed = (data,ids) => ids.every(id => data.sources.some(s => s.gid
 function rules(data) {
   const panel = card('');
   panel.append(head('转发规则',button('新建规则',() => ruleEditor(data),primary)),
-    note(available(data)?'试运行会调用选定模型，结果标记为试运行，不会投递。':'尚未选定模型。试运行只检查本地条件，不判断笑点、不评分、不投递。'));
+    note(available(data)?'试运行会调用选定模型，结果标记为试运行，不会投递。':'尚未选定模型。试运行只检查本地条件，不判断分享价值、不评分、不投递。'));
   const names = ids => ids.map(id => groupName(data,id)).join('、');
   for (const r of data.rules) {
     const ref = {id:r.id,rev:r.rev};
@@ -143,7 +147,7 @@ function rules(data) {
         d => data.act('remove',{...ref,confirmed:true},d),dangerous),dangerous)),
       box('relay-latest',recent,button('筛选记录',() => decisionHistory(data,r.id)))));
   }
-  if (!data.rules.length) empty(panel,'还没有规则。同一来源可分别新建搞笑精选和瑟图规则，为两类内容各自勾选目标群。');
+  if (!data.rules.length) empty(panel,'还没有规则。同一来源可分别新建好屎精选和瑟图规则，为两类内容各自勾选目标群。');
   return panel;
 }
 
@@ -179,7 +183,7 @@ function picks(data) {
       item.append(controls);
       list.append(item);
     }
-    if (!list.childElementCount) empty(list,lane==='art'?artScope:'暂无搞笑精选。可用暂存素材试运行，或启用规则后等待新素材。');
+    if (!list.childElementCount) empty(list,lane==='art'?artScope:'暂无好屎精选。可用暂存素材试运行，或启用规则后等待新素材。');
   }
   for (const [key,label] of Object.entries(lanes)) {
     const tab = node('button',label);

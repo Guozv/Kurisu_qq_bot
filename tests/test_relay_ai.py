@@ -29,10 +29,11 @@ IMAGE_CHOICES = {
     "漫画",
     "整活拼图",
     "抽象梗图",
+    "抽象发言", "离谱发言", "逆天发言", "尴尬名场面", "奇葩新闻", "吃瓜材料", "荒诞事件", "怪图",
     "上下文截图",
 }
-FUN_REASONS = {"完整故事", "反转", "铺垫与笑点", "神回复", "谐音双关", "视觉错位", "荒诞对比", "冷幽默"}
-SKIP_REASONS = {"纯反应", "普通内容", "缺少笑点", "仅插画", "不宜转发", "不推荐"}
+FUN_REASONS = {"完整故事", "反转", "铺垫与笑点", "神回复", "谐音双关", "视觉错位", "荒诞对比", "冷幽默", "抽象离谱", "值得吐槽", "吃瓜围观", "尴尬现场"}
+SKIP_REASONS = {"纯反应", "普通内容", "缺少槽点", "仅插画", "不宜转发", "不推荐"}
 
 
 def item(n, text, *, uid="81239123", reply="", image=False, **kw):
@@ -895,6 +896,7 @@ async def test_dynamic_joke_needs_multiple_clean_views_and_actual_movement(env, 
         ("纯反应", "reaction"),
         ("普通内容", "ordinary"),
         ("缺少笑点", "weak_joke"),
+        ("缺少槽点", "weak_joke"),
         ("仅插画", "illustration"),
         ("不宜转发", "unsuitable"),
     ],

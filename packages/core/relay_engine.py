@@ -19,7 +19,7 @@ from .relay_context import related
 from .relay_decisions import MODEL_SKIPS, record_details
 from .relay_delivery import WEEK, active, available, enqueue, material
 from .relay_pipeline import RelayPipelineV2
-from .relay_state import config, ident, in_hours, require, save, targets
+from .relay_state import config, ident, in_hours, migrate_scoring, require, save, targets
 from .relay_pool import pool
 from .relay_topics import cluster, eligible
 
@@ -63,7 +63,7 @@ def _triggers(r, rows, repeats):
 def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered):
     relevant = []
     for row in rows:
-        if not eligible(row) or (row["historical"] and not trial):
+        if not eligible(row) or ((row["historical"] or row.get("legacy_material")) and not trial):
             continue
         if rule:
             if not trial and (row["at"] < rule["since"] or not in_hours(rule, row["at"])):
@@ -121,6 +121,7 @@ class RelayRuntime(RelayStore):
         # Do not reconsider material captured before this classifier was introduced.
         # A normal restart must not advance this boundary or reset the owner's rules.
         with self.db.transaction() as c:
+            migrate_scoring(c, self.s)
             c.execute(
                 "INSERT OR IGNORE INTO state(namespace,key,value) VALUES('relay_cutover',?,?)",
                 (self.key, packed(self.clock())),
@@ -484,6 +485,10 @@ class RelayRuntime(RelayStore):
                 pick.update(ids=[], score=0, category="跳过", reason="不推荐")
                 continue
             if needs:
+                if rule and not rule.get("context_enabled", True):
+                    code = "missing_context"
+                    pick.update(ids=[], score=0, category="跳过", reason="未启用关联讨论")
+                    continue
                 if key not in attached:
                     context = await related(self.capture, item, guard, rule=rule)
                     if not guard():

@@ -54,7 +54,7 @@ def _choose(times, signatures, previews, budget):
     return sorted(chosen)
 
 
-def sample_frames(source: Image.Image, budget: int) -> list[Image.Image]:
+def sample_frames(source: Image.Image, budget: int, *, complementary=False) -> list[Image.Image]:
     """Return detached, metadata-free RGB views in playback order, up to four.
 
     Animated files require at least two slots even if all frames look alike.
@@ -96,7 +96,15 @@ def sample_frames(source: Image.Image, budget: int) -> list[Image.Image]:
         raise OSError("Animation has no playable frames")
 
     frames = []
-    for index in _choose(times, signatures, previews, min(budget, 4)):
+    chosen = _choose(times, signatures, previews, min(budget, 4))
+    if complementary:
+        seen = {signatures[i] for i in chosen}
+        unseen = [i for i, signature in enumerate(signatures) if signature not in seen]
+        if unseen:
+            subset = _choose(*([data[i] for i in unseen] for data in (times, signatures, previews)), len(chosen))
+            fresh = [unseen[i] for i in subset]
+            chosen = sorted(fresh + chosen[:len(chosen) - len(fresh)])
+    for index in chosen:
         source.seek(start + index)
         frames.append(_display(source))
     return frames

@@ -21,14 +21,14 @@ from packages.core.hybrid import LocalCall, Privacy, Revoked, UnsafePayload
 from packages.core.private_hybrid import clean
 from packages.core.relay_frames import sample_frames
 from packages.core.relay_topics import eligible, text_candidate
-from packages.core.relay_v2 import PROMPT_VERSION, REACTION_GUIDE
+from packages.core.relay_v2 import PROMPT_VERSION, REACTION_GUIDE, SHARE_CATEGORIES, SHARE_GUIDE
 
-_IMAGE_CATEGORIES = ("聊天截图", "帖子神评论", "搞笑新闻", "搞笑长图", "漫画", "整活拼图", "抽象梗图")
-_REASONS = ("完整故事", "反转", "铺垫与笑点", "神回复", "谐音双关", "视觉错位", "荒诞对比", "冷幽默")
+_IMAGE_CATEGORIES = ("聊天截图", "帖子神评论", "搞笑新闻", "搞笑长图", "漫画", "整活拼图", "抽象梗图", *SHARE_CATEGORIES)
+_REASONS = ("完整故事", "反转", "铺垫与笑点", "神回复", "谐音双关", "视觉错位", "荒诞对比", "冷幽默", "抽象离谱", "值得吐槽", "吃瓜围观", "尴尬现场")
 _SKIP_CODES = {
     "纯反应": "reaction",
     "普通内容": "ordinary",
-    "缺少笑点": "weak_joke",
+    "缺少槽点": "weak_joke",
     "仅插画": "illustration",
     "不宜转发": "unsuitable",
     "不推荐": "model_skip",
@@ -41,25 +41,14 @@ _CATEGORY_REASONS = {
     "跳过": tuple(_SKIP_CODES),
 }
 _FUN = (
-    "你是熟悉中文群聊玩梗的选稿人。找一件值得发给另一群朋友看的有趣内容。逐件看完再比较。"
-    "笑点完整指看这件素材本身能懂。一个画面、一句精准吐槽、双关、文字和画面的错位、"
-    "一本正经地说荒唐话都可以成立，不要求长故事、多人对话或结尾反转。"
-    "看聊天截图时连着读气泡、被回复的内容、贴图和标题，注意最后一句的回扣。"
-    "读打包记录时把各条发言和图片连起来理解，留意新闻标题与评论、前后两张图之间的反差。"
-    "例如公告和一条巧妙拆台的短评可以是神回复。公开新闻、赛事截图里的配图可以是铺垫，"
-    "以真人照片、肖像或单句表态为卖点的图排除。游戏战绩截图本身不构成笑点。"
-    "单图或拼图有具体荒诞细节、视觉双关、妙改原意时可选。"
-    "看动图要按时间顺序比较动作、字幕和场景变化。有铺垫和出人意料的结果才选动态梗图，"
-    "只循环做表情、卖萌、摇摆、打招呼或配一句情绪字幕都跳过。"
+    SHARE_GUIDE
+    + "逐件看完再比较，选分享价值最强的一件。连着读聊天气泡、贴图、标题和评论，注意前后反差。"
+    "按时间顺序比较动图的动作、字幕和场景，单纯循环做表情、卖萌或打招呼都跳过。"
     "kind=forward 是原生合并转发，含图片也只归合并转发。kind=image 里的聊天记录归聊天截图，"
-    "不归合并转发。搞笑图片的可选类别为" + "、".join(_IMAGE_CATEGORIES) + "，有动作笑点还可归动态梗图。"
-    "合并转发与静态笑点的 reason 选" + "、".join(_REASONS) + "。动态梗图 reason 只能是动作反差。"
-    "同一件素材有任一成立的笑点就给真实分数，选其中最强一件。"
-    "85至100分：非常巧妙或让人忍不住转述；75至84分：有具体梗，朋友无需解释能秒懂；"
-    "1至74分：梗成立但较平或依赖冷门背景。缺少反转、图片或长铺垫本身不扣分。"
-    "只有联系相关讨论才能理解的判决书、Tibo 额度提醒等文书或通知截图，"
-    "必须标为 category=上下文截图、reason=需要上下文。仅标记，不猜测或生成上下文。"
-    "标明 requires_context 的截图只能选为上下文截图或跳过。"
+    "不归合并转发。图片可选类别为" + "、".join(_IMAGE_CATEGORIES) + "，有动作反差还可归动态梗图。"
+    "合并转发与静态图的 reason 选" + "、".join(_REASONS) + "。动态梗图 reason 只能是动作反差。"
+    "通知、文书、判决书、Tibo 额度提醒等截图以及标明 requires_context 的截图，"
+    "只能标为 category=上下文截图、reason=需要上下文或跳过。仅标记，不猜测或生成上下文。"
 )
 _ART = (
     "插画类只收以画面审美为主的非露骨二次元插画，按画面质量、构图与创意评分，不要求有笑点。"
@@ -87,10 +76,10 @@ _COMMON = (
 _RULES = {
     "fun": _FUN + "不选纯插画。" + _COMMON,
     "art": "只挑插画类。" + _ART + _COMMON,
-    "blind": "本轮仅盲测，搞笑类、上下文截图和插画类均可选，不发送。" + _FUN + _ART + _COMMON,
+    "blind": "本轮仅盲测，好屎精选、上下文截图和插画类均可选，不发送。" + _FUN + _ART + _COMMON,
 }
 _CONTEXT_NOTICE = re.compile(
-    r"判决书|裁定书|裁判文书|原告.{0,80}被告|被告.{0,80}原告|(?:tibo.{0,40}(?:额度|限额|用量|配额)|(?:额度|限额|配额)(?:提醒|通知|不足|已用完|已耗尽))",
+    r"通知|文书|判决书|裁定书|裁判文书|原告.{0,80}被告|被告.{0,80}原告|(?:tibo.{0,40}(?:额度|限额|用量|配额)|(?:额度|限额|配额)(?:提醒|通知|不足|已用完|已耗尽))",
     re.I,
 )
 _RISK = re.compile(
@@ -276,6 +265,8 @@ def _decode(raw, index, lane="fun", context_only=(), *, diagnostics=False, anima
         if not isinstance(result, dict) or set(result) != {"ids", "score", "reason", "category"}:
             raise ValueError()
         ids, score, reason, category = result["ids"], result["score"], result["reason"], result["category"]
+        if reason == "缺少笑点":  # Accept a legacy skip without advertising it as a V2.2 criterion.
+            reason = "缺少槽点"
         if (
             type(score) is not int
             or not 0 <= score <= 100
@@ -323,20 +314,30 @@ def _safe(text, settings, privacy):
 _PREVIEW_BUDGET = 5
 
 
-def _sample_positions(count, limit=_PREVIEW_BUDGET):
+def _sample_positions(count, limit=_PREVIEW_BUDGET, *, complementary=False, previous=()):
     limit = max(1, min(int(limit or _PREVIEW_BUDGET), _PREVIEW_BUDGET))
     if count <= limit:
         return set(range(count))
+    if complementary:
+        # Fill from unseen originals first. When both rounds overlap, retain a central anchor.
+        seen = {i - 1 for i in previous if type(i) is int and 1 <= i <= count}
+        if not seen:
+            seen = _sample_positions(count, limit)
+        unseen = [i for i in range(count) if i not in seen]
+        if len(unseen) > limit:
+            return {unseen[i] for i in _sample_positions(len(unseen), limit)}
+        anchors = sorted(seen, key=lambda i: (abs(i * 2 - count + 1), i))
+        return set(unseen + anchors[:limit - len(unseen)])
     if limit == 1:
         return {0}
     return {round(i * (count - 1) / (limit - 1)) for i in range(limit)}
 
 
-def _picture(data, settings, privacy, budget, image_ocr):
+def _picture(data, settings, privacy, budget, image_ocr, *, complementary=False):
     # A slot is one transmitted view, including each crop and animation frame.
     # An unsampled original is only decoded here for rules with local OCR enabled.
     with Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP", "GIF")) as source:
-        pictures = sample_frames(source, max(2, budget))
+        pictures = sample_frames(source, max(2, budget), complementary=complementary)
     parts, notice = [], False
     sequence = len(pictures) > 1
     for i, picture in enumerate(pictures):
@@ -371,7 +372,8 @@ def _picture(data, settings, privacy, budget, image_ocr):
 
 
 def _prepare(
-    app, cache, gid, rows, standard, vision, lane, *, rejected=None, image_ocr=True, preview_limit=_PREVIEW_BUDGET
+    app, cache, gid, rows, standard, vision, lane, *, rejected=None, image_ocr=True, preview_limit=_PREVIEW_BUDGET,
+    complementary=False, samples=None,
 ):
     if rejected is None:
         rejected = {}
@@ -400,7 +402,10 @@ def _prepare(
         if omit and not (lane == "blind" and text_candidate(item)):
             rejected[key] = "media"
             continue
-        positions = _sample_positions(total, budget_limit) if not omit else set()
+        positions = _sample_positions(
+            total, budget_limit, complementary=complementary, previous=item.get("_intake_positions", ()),
+        ) if not omit else set()
+        sampling = {"total": total, "positions": sorted(i + 1 for i in positions), "views": []}
         if len(parts) + len(positions) > budget_limit:
             continue
         speakers, nodes, images = {}, [], []
@@ -427,7 +432,14 @@ def _prepare(
                             pending -= 1
                         data, _ = cache.image(gid, image_id)
                         budget = budget_limit - len(parts) - len(images) - pending if chosen else 0
-                        views, detected, sequence = _picture(data, app.settings, privacy, budget, image_ocr)
+                        views, detected, sequence = _picture(
+                            data, app.settings, privacy, budget, image_ocr, complementary=complementary
+                        )
+                        if chosen:
+                            sampling["views"].append({
+                                "position": cursor, "count": len(views),
+                                "kind": "frames" if sequence else ("panels" if len(views) > 1 else "image"),
+                            })
                         notice |= detected
                         first = len(parts) + len(images) + 1
                         numbers = list(range(first, first + len(views)))
@@ -467,6 +479,8 @@ def _prepare(
         cost += size
         parts.extend(images)
         index[ordinal] = key, item["kind"], bool(images)
+        if samples is not None:
+            samples[str(ordinal)] = sampling
         topics.append([record])
     call = LocalCall(
         rules,

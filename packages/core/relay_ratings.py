@@ -13,7 +13,7 @@ import secrets
 def origin(job, item):
     if str(job.get("rule_id", "")).startswith("manual:") or job.get("source_kind") == "manual":
         return "manual"
-    if item.get("historical") or job.get("review_only"):
+    if item.get("historical") or item.get("legacy_material") or job.get("review_only"):
         return "history"
     return "live"
 
@@ -68,6 +68,14 @@ def hydrate_feedback(conn, owner, item_id):
         )
 
 
+def require_context(conn, item_id):
+    """Record the dependency only. A verified discussion must belong to this item."""
+    conn.execute(
+        "INSERT OR IGNORE INTO attachments(item_id,body,expires,deps) VALUES (?,NULL,0,'[]')",
+        (item_id,),
+    )
+
+
 def _clone(conn, source, *, item_id, rule_id, at, kind, version):
     """Materialise a local score with its own ID, but no second cost or timer."""
     row = dict(source)
@@ -89,6 +97,8 @@ def _clone(conn, source, *, item_id, rule_id, at, kind, version):
     fields = ",".join(row)
     params = ",".join("?" for _ in row)
     conn.execute(f"INSERT INTO relay_assessments ({fields}) VALUES ({params})", tuple(row.values()))
+    if kind != "repair" and row["context_required"]:
+        require_context(conn, item_id)
     hydrate_feedback(conn, row["owner"], item_id)
     return row
 
@@ -96,7 +106,7 @@ def _clone(conn, source, *, item_id, rule_id, at, kind, version):
 def reuse(conn, job, key, owner, now, cutoff, config_version):
     """Resolve the key and bind the result to this specific item and rule atomically."""
     j = conn.execute(
-        """SELECT i.id,i.gid,i.payload FROM items i JOIN relay_evaluation_jobs j
+        """SELECT i.id,i.gid,i.payload,i.scoring_version FROM items i JOIN relay_evaluation_jobs j
              ON i.id=j.item_id AND i.gid=j.gid
            WHERE j.id=? AND j.owner=? AND j.cancel_generation=? AND j.stage=? AND j.rule_id=?
              AND j.item_id=? AND i.excluded=0 AND i.archived=0 AND i.at>?
@@ -136,7 +146,7 @@ def reuse(conn, job, key, owner, now, cutoff, config_version):
         item_id=j["id"],
         rule_id=job["rule_id"],
         at=now,
-        kind=origin(job, json.loads(j["payload"])),
+        kind=origin(job, dict(json.loads(j["payload"]), legacy_material=not j["scoring_version"])),
         version=config_version,
     )
 

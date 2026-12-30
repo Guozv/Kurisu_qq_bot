@@ -3,8 +3,8 @@
 REASONS = {
     "reaction": "只有表情或情绪反应",
     "ordinary": "普通照片或日常内容",
-    "weak_joke": "笑点不足或缺少铺垫",
-    "illustration": "仅有插画，不属于搞笑类",
+    "weak_joke": "槽点或分享价值不足",
+    "illustration": "仅有插画，不属于好屎精选",
     "unsuitable": "模型认为不适合转发",
     "legacy": "旧版未记录具体原因",
     "model_skip": "模型没有推荐本批素材",

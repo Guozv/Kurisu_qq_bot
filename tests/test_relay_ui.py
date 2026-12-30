@@ -301,14 +301,18 @@ def test_relay_center(env, width):
         d.get_by_label("技术交流").check()
         standard = d.get_by_label("自然语言筛选标准").input_value()
         for term in (
-            "笑点完整",
+            "有槽点就搬",
+            "不要求笑点",
+            "逆天发言",
+            "怪图",
+            "匿名关联讨论",
             "聊天截图",
             "抽象帖子配神评",
             "搞笑新闻",
             "长图",
             "漫画",
             "整活拼图",
-            "排除反应表情、普通照片和壁纸",
+            "排除普通日常、反应表情、普通照片和纯壁纸",
         ):
             assert term in standard
         pw.expect(d).not_to_contain_text("引用次数")
@@ -331,7 +335,7 @@ def test_relay_center(env, width):
         click("重新探测")
         pw.expect(app).to_contain_text("已探测")
         pw.expect(app).to_contain_text("文字盲测只使用已打包的聊天记录")
-        pw.expect(app).to_contain_text("排除反应表情、普通照片和壁纸")
+        pw.expect(app).to_contain_text("排除普通日常、反应表情、普通照片和纯壁纸")
         if width == 375:
             click("从暂存库取样")
             click("确认取样", d)
@@ -498,7 +502,7 @@ def test_relay_center(env, width):
         click("生成预览", d)
         pw.expect(d).to_contain_text("瑟图 · 二次元插画 · 插画 → 技术交流")
         click("关闭", d)
-        app.get_by_role("tab", name="搞笑精选").click()
+        app.get_by_role("tab", name="好屎精选").click()
         pw.expect(app).to_contain_text("上下文截图")
         tab("素材库")
         app.get_by_label("第 1 条").check()
@@ -840,3 +844,29 @@ def test_relay_views_load_on_demand(env):
         assert scripts.count("queue.js") == scripts.count("models.js") == 1
         assert "library.js" in scripts
         assert "blind.js" not in scripts
+
+
+def test_relay_scoring_v22_sample_and_legacy_details(env):
+    pw = pytest.importorskip("playwright.sync_api")
+    state = dict(groups=[dict(id="103", name="选课互助")], sources=[], blind=dict(model=""),
+                 v2={"enabled": True}, categories={"好屎精选": ["怪图"]})
+    common = dict(category="怪图", score=85, views=5, model="qwen", prompt_version="relay-v2.2")
+    row = dict(
+        material(1),
+        intake=dict(common, share_score=85, art_score=10, samples={"total": 9, "positions": [1, 3, 5, 7, 9]}),
+        outbound=dict(common, recommend=True, samples={"total": 9, "positions": [2, 4, 5, 6, 8]}),
+    )
+    older = dict(material(0), intake=dict(common, legacy=True, humor_score=75, prompt_version="relay-v2.1"))
+    with console(env, 375, lambda *args: pytest.fail("unexpected write"), state, [row, older]) as (page, app, d, _, click, fit):
+        page.evaluate("location.hash = '#groups/relay/library'")
+        app.wait_for()
+        entries = app.locator(".relay-item")
+        click("详情", entries.first)
+        for text in ("分享 85", "第 1、3、5、7、9 张", "第 2、4、5、6、8 张"):
+            pw.expect(d).to_contain_text(text)
+        fit("scoring-details")
+        click("关闭", d)
+        pw.expect(entries.last).to_contain_text("旧版")
+        click("详情", entries.last)
+        pw.expect(d).to_contain_text("旧版搞笑分 75")
+        pw.expect(d).not_to_contain_text("分享 75")

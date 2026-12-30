@@ -310,7 +310,7 @@ class RelayStore:
                 out_map[r["item_id"]] = dict(r)
             in_map = {}
             for r in rc.execute(
-                "SELECT item_id, category, humor_score, art_score, score, context_required, status FROM relay_assessments "
+                "SELECT item_id, category, share_score, humor_score, art_score, score, context_required, status FROM relay_assessments "
                 "WHERE owner=? AND stage IN ('intake','legacy') AND status IN ('completed','legacy') "
                 "AND rule_id NOT LIKE 'manual:%' AND origin NOT IN ('manual','repair') "
                 "ORDER BY (stage='legacy') DESC, created_at ASC, rowid ASC",
@@ -344,7 +344,7 @@ class RelayStore:
             if iid in sent_ids:
                 skipped["already_sent"] += 1
                 continue
-            if item.get("context_required") and not item.get("context"):
+            if item.get("context_required") and (not item.get("context") or not rule.get("context_enabled", True)):
                 skipped["missing_context"] += 1
                 continue
             if _rule_local_filter(item, rule, check_hours=False):

@@ -253,7 +253,7 @@ docker compose up -d --no-build --force-recreate qqbot chatgpt-web
 
 ### 注册模块
 
-`apps/qqbot/plugins` 中每个模块导出 `PLUGIN: PluginSpec`，声明名称、命令说明、处理函数、权限、配置键及可选后台任务；自动发现并进入统一帮助。参考 `example.py` 的命令与定时任务。
+`apps/qqbot/plugins` 中每个模块导出 `PLUGIN: PluginSpec`，声明名称、命令说明、处理函数、权限、配置键及可选后台任务；自动发现并进入统一帮助。参考 `example.py` 的命令、`sticker.py` 的事件唤醒任务和[插件接入说明](architecture.md#增加一个插件)。
 
 处理函数接收当前请求上下文；后台任务接收应用上下文。插件开关使用数据库 `features` 命名空间，可由主人通过 `#feature 插件名 on|off` 管理。注册命令名必须唯一，配置字段加到 `Settings` 中。开发或安装插件属于可信代码操作，QQ/LLM 不提供远程执行任意代码功能。
 

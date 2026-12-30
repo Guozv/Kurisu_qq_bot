@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from contextlib import closing
 
+from packages.platform import usage
+
 from . import bot_management as ledger, reasoning_policy as tier
 from .admin_catalog import INDEX, render
 from .admin_management import FEATURES, ManagementStore
@@ -421,6 +423,15 @@ def _retry_notice(app, ident):
 
 async def execute_admin_action(app, item, identifier, *, reverting=False):
     """Consume a validated, locally constructed capability. No free-form command dispatcher."""
+    action = item["action"]
+    # Queued actions are counted once at execution in admin_management.process.
+    if action in LABELS or action == "bot.inherit_stickers":
+        with usage.measure(app.db, "admin", action):
+            return await _execute(app, item, identifier, reverting)
+    return await _execute(app, item, identifier, reverting)
+
+
+async def _execute(app, item, identifier, reverting):
     a, p = item["action"], item["params"]
     if a == "bot.inherit_stickers" and reverting:
         with app.db.transaction() as c:

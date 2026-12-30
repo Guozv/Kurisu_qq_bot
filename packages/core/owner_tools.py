@@ -11,6 +11,7 @@ import time
 from typing import Literal
 
 from packages.core import agent_public
+from packages.platform import usage
 from packages.core.agent_store import offline
 from packages.core.private_hybrid import owner, private_scope, configured, clean
 from packages.core.profile_memory import packed, state
@@ -423,6 +424,12 @@ class OwnerTools:
         self.used = True
         if not isinstance(args, dict) or set(args) != ({"code"} if self.key == "python" else set()):
             return {"ok": False, "error": "参数不符合本轮授权。"}
+        with usage.measure(self.db, "tool", TOOLS[self.key].name) as outcome:
+            result = await self._execute(args)
+            outcome.success = result.get("ok") is True
+            return result
+
+    async def _execute(self, args):
         try:
             async with asyncio.timeout(TOOLS[self.key].seconds):
                 if self.key == "python":

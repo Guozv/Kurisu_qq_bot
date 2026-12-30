@@ -5,7 +5,8 @@ import json
 import time
 from contextlib import closing
 
-from packages.core.admin_catalog import ACTIONS, render
+from packages.core.admin_catalog import ACTIONS, INDEX, render
+from packages.platform import usage
 from packages.core.profile_memory import ProfileError, packed
 
 FEATURES={"chat":"聊天","gpt":"GPT 聊天","web":"网页桥接","autoreply":"自动接话",
@@ -14,25 +15,11 @@ FEATURES={"chat":"聊天","gpt":"GPT 聊天","web":"网页桥接","autoreply":"�
           "sticker":"表情库","gmail":"邮件通知","ddl":"私人提醒","aidaily":"AI 日报",
           "tibo":"Tibo 公告","steam":"Steam","cs":"赛事订阅","hltv":"HLTV 查询",
           "bili":"B站下载","pixiv":"Pixiv 下载","hustrun":"校园跑","blacklist":"回复黑名单","gptlang":"龙语生成器","quiz":"群聊竞猜","example":"扩展连通测试"}
-SCHEMA="""
-CREATE TABLE IF NOT EXISTS admin_jobs (
- bot INTEGER NOT NULL,id TEXT NOT NULL,owner INTEGER NOT NULL,action TEXT NOT NULL,params TEXT NOT NULL,
- fingerprint TEXT NOT NULL,state TEXT NOT NULL,created_at REAL NOT NULL,started_at REAL,
- finished_at REAL,result TEXT NOT NULL DEFAULT '',PRIMARY KEY(bot,id)
-);
-CREATE TABLE IF NOT EXISTS admin_uploads (
- bot INTEGER NOT NULL,id TEXT NOT NULL,image BLOB NOT NULL,at REAL NOT NULL,PRIMARY KEY(bot,id)
-);
-"""
 
 
 class ManagementStore:
     def __init__(self,settings,db,*,clock=time.time):
         self.settings,self.db,self.clock=settings,db,clock
-        db.execute_script(SCHEMA)
-        with db.transaction() as conn:
-            if "result_data" not in {r["name"] for r in conn.execute("PRAGMA table_info(admin_jobs)")}:
-                conn.execute("ALTER TABLE admin_jobs ADD COLUMN result_data TEXT NOT NULL DEFAULT '{}' ")
 
     def catalog(self):
         flags=[]
@@ -106,13 +93,17 @@ async def process(app):
         if not row:
             return
         conn.execute("UPDATE admin_jobs SET state='running',started_at=? WHERE bot=? AND id=?",(now,app.settings.bot_qq,row["id"]))
+    started = time.monotonic()
+    action_id = row["action"]
+    tracked = action_id == "feature" or action_id in INDEX
     result,status,structured="","done",{}
     try:
         if row["owner"]!=app.settings.owner_qq:
             raise ProfileError("管理账号已变更，本操作已停止。",403)
         params=json.loads(row["params"])
         if row["action"].startswith("ui."):
-            from packages.core.admin_workspace import execute
+            from packages.core.admin_workspace import OPERATIONS, execute
+            tracked = action_id in OPERATIONS
             async with asyncio.timeout(240):
                 response=await execute(app,row["action"],params,row["id"])
             result=response["message"]
@@ -187,3 +178,5 @@ async def process(app):
         with app.db.transaction() as conn:
             conn.execute("UPDATE admin_jobs SET state=?,finished_at=?,result=?,result_data=? WHERE bot=? AND id=? AND state='running'",
                          (status,store.clock(),str(result)[:16000],packed(structured),app.settings.bot_qq,row["id"]))
+        if tracked:
+            usage.record(app.db, "admin", action_id, started, status == "done")

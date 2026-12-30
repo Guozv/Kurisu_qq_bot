@@ -115,6 +115,6 @@ docker compose ps
 
 ## 开发与许可
 
-[运行测试](docs/operations.md#验证) · [注册插件](docs/chat.md#注册模块) · [报告安全问题](SECURITY.md)
+[架构与维护](docs/architecture.md) · [持续集成](docs/ci.md) · [运行测试](docs/operations.md#验证) · [注册插件](docs/chat.md#注册模块) · [报告安全问题](SECURITY.md)
 
 项目原创代码以 [MIT](LICENSE) 授权。第三方代码、字体、地图数据和其他素材的授权范围见[第三方声明](THIRD_PARTY_NOTICES.md)。

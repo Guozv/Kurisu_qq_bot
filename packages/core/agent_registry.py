@@ -14,6 +14,8 @@ from functools import cached_property
 
 from jsonschema import Draft202012Validator
 
+from packages.platform import usage
+
 from . import agent_metrics, agent_mode
 from .agent_store import Stale
 from .personal_hub import denied
@@ -85,9 +87,6 @@ def _claim(turn):
     # One durable command per incoming message. Keep no arguments or result data.
     # The domain ledger owns the receipt. An interrupted write is never retried.
     with turn.app.db.transaction() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS agent_action_claims(
-            bot INTEGER, owner INTEGER, mid TEXT, created REAL,
-            PRIMARY KEY(bot,owner,mid))""")
         return (
             c.execute(
                 "INSERT OR IGNORE INTO agent_action_claims VALUES(?,?,?,?)",
@@ -239,6 +238,7 @@ class Turn:
     async def call(self, t, raw, number):
         started = time.monotonic()
         status = "invalid"
+        outcome = None  # Rejected and cached calls never enter the handler.
         try:
             try:
                 args = parse(raw)
@@ -270,6 +270,7 @@ class Turn:
             status = "error"
             with agent_metrics.span("tool"):
                 async with asyncio.timeout(t.timeout):
+                    outcome = False
                     result = await t.handler(self, args)
             if not isinstance(result, dict) or type(result.get("ok")) is not bool:
                 raise ValueError("missing tool outcome")
@@ -288,6 +289,7 @@ class Turn:
                     self.cache[key] = result
             if result.get("pending"):
                 status = "pending"
+            outcome = result["ok"]
             return result
         except (Stale, agent_metrics.BudgetExceeded):
             raise
@@ -301,6 +303,8 @@ class Turn:
                 self.receipt = "本次操作状态待核对，未自动重复执行。"
             return error(self.receipt or "工具暂时不可用，请检查来源或换用其他可用方法。")
         finally:
+            if outcome is not None:
+                usage.record(self.app.db, "tool", t.name, started, outcome)
             self.record(t.name, number, started, status)
 
     def safe(self, text):

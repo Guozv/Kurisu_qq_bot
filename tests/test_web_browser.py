@@ -389,3 +389,43 @@ async def test_rendered_new_thread_document_navigation_never_adopts_old_reply(re
     assert result["error_code"] == "conversation_changed"
     assert not bridge._binding()
     assert "reply" not in result
+
+
+async def test_page_changed_during_state_read_never_persists_a_candidate(bridge, monkeypatch):
+    insert_receipt(bridge, "redirect-race", "old prompt", "submitted")
+    bridge._managed_url = "https://chatgpt.com/"
+    bridge.page = SimpleNamespace(url=bridge._managed_url)
+    same_page = True
+
+    async def state():
+        nonlocal same_page
+        bridge.page.url = "https://chatgpt.com/c/existing1234"
+        same_page = False
+        return {"status": "ready"}
+
+    async def same(_):
+        return same_page
+
+    monkeypatch.setattr(bridge, "_same_document", same)
+    monkeypatch.setattr(bridge, "_page_state", state)
+    response = await bridge._wait_for_reply("redirect-race", "old prompt", (0, None, ""), (0, None, ""), "m")
+    assert response["error_code"] == "conversation_changed"
+    assert response["status"] == "uncertain" and not bridge._binding()
+    assert not response["conversation_url"] and "reply" not in response
+
+
+async def test_unconfirmed_candidate_is_not_bound_on_timeout(bridge, monkeypatch):
+    insert_receipt(bridge, "pending-url", "pending", "submitted")
+    bridge._managed_url = "https://chatgpt.com/"
+    bridge.settings.chatgpt_web_timeout_seconds = .08
+    bridge.page = SimpleNamespace(url="https://chatgpt.com/c/newthread1234")
+    from unittest.mock import AsyncMock, Mock
+
+    node = SimpleNamespace(evaluate=AsyncMock(return_value=True))
+    bridge.page.locator = Mock(return_value=SimpleNamespace(last=SimpleNamespace(element_handle=AsyncMock(return_value=node))))
+    monkeypatch.setattr(bridge, "_same_document", AsyncMock(return_value=True))
+    monkeypatch.setattr(bridge, "_page_state", AsyncMock(return_value={"status": "ready"}))
+    monkeypatch.setattr(bridge, "_message_signature", AsyncMock(side_effect=[(1, "id", "pending"), (0, None, "")]))
+    response = await bridge._wait_for_reply("pending-url", "pending", (0, None, ""), (0, None, ""), "m")
+    assert response["status"] == "uncertain" and response["error_code"] == "reply_timeout"
+    assert not bridge._binding() and not response["conversation_url"]

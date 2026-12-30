@@ -26,6 +26,7 @@ class PluginSpec:
     manage_when_disabled: bool = False
     previews: tuple[tuple[str, object], ...] = ()
     agent_tools: tuple = ()
+    group_direct: tuple[str, ...] = ()
 
 
 def load_plugins():
@@ -39,6 +40,8 @@ def load_plugins():
             continue
         spec = getattr(importlib.import_module(package.__name__ + "." + module.name), "PLUGIN", None)
         if spec:
+            if set(spec.group_direct) - spec.commands.keys() or (spec.private_only and spec.group_direct):
+                raise ValueError("Invalid direct group command")
             for command in spec.commands:
                 if command in seen:
                     raise ValueError("Duplicate plugin command")

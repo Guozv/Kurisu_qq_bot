@@ -63,7 +63,7 @@ async def describe(router):
 
 
 PLUGIN = PluginSpec("sticker", "全群静默学习并按语境发送 QQ 表情", {"表情": "收藏、管理或发送表情", "sticker": "表情库"},
-                    handle, config_keys=("STICKER_ENABLED",),
+                    handle, group_direct=("sticker", "表情"), config_keys=("STICKER_ENABLED",),
                     background_tasks=(
                         BackgroundTaskSpec("collect", 10, collect, run_when_disabled=True,
                                            wait_event=lambda router: router.stickers.collect_event()),

@@ -31,5 +31,5 @@ async def handle(ctx, command, argument):
     return f"任务 #{identifier} 已加入下载队列。发送 #bili 状态 {identifier} 可查看进度。"
 
 
-PLUGIN = PluginSpec("bili", "B站视频下载", {"bili": "链接或BV号下载视频，查看状态、取消或重发"}, handle,
+PLUGIN = PluginSpec("bili", "B站视频下载", {"bili": "链接或BV号下载视频，查看状态、取消或重发"}, handle, group_direct=("bili",),
                     config_keys=("BILI_ENABLED", "BILI_MAX_FILE_BYTES", "BILI_VIDEO_MAX_BYTES"))

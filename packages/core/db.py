@@ -1,5 +1,6 @@
 import json
 from packages.core.agent_metrics import span
+from packages.platform import migrations
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -67,6 +68,7 @@ class Database:
                 fields = ",".join(names)
                 conn.execute(f"INSERT INTO outbox({fields}) SELECT {fields} FROM outbox_before_media")
                 conn.execute("DROP TABLE outbox_before_media")
+            migrations.apply(conn)
             conn.commit()
         finally:
             conn.close()

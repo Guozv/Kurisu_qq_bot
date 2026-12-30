@@ -2,6 +2,7 @@ from test_admin_management import env as env, ORIGIN, PASSWORD
 from test_admin_workspace import directory
 from test_interaction import request
 from packages.core import chat_runtime
+from packages.platform import usage
 from fastapi.testclient import TestClient
 from urllib.parse import urlsplit
 import pytest
@@ -14,6 +15,9 @@ def test_runtime_and_feedback_in_admin(env, width):
     playwright = pytest.importorskip("playwright.sync_api")
     sync_playwright, expect = playwright.sync_playwright, playwright.expect
     directory(env)
+    with usage.measure(env.db, "tool", "read_private_context"):
+        pass
+    usage.flush(env.db)
     with env.db.transaction() as conn:
         conn.execute(
             "INSERT INTO chat_deliveries(id,scope,sender,incoming,created_at,state,body_total,receipts)"
@@ -81,6 +85,11 @@ def test_runtime_and_feedback_in_admin(env, width):
         assert chat_runtime.controls(env.db, 800, 101)["judge_seconds"] == 4
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
         page.evaluate("window.location.hash='#global/runtime'")
+        feature = page.get_by_text("Agent 工具 · read_private_context", exact=True)
+        expect(feature).to_be_visible()
+        page.get_by_text("近 30 天", exact=True).click()
+        expect(page.get_by_text("近 30 天", exact=True)).to_have_attribute("aria-pressed", "true")
+        expect(feature).to_be_visible()
         field = page.get_by_label("私聊等待秒数")
         field.fill("28")
         field.locator("..").get_by_text("应用").click()

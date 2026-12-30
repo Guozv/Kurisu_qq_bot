@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -298,6 +299,23 @@ class BrowserBridge:
                          (status, reply, error_code, self._binding() or None, time.time(),
                           request_id, self.settings.owner_qq))
 
+    def _complete(self, request_id, answer, url):
+        # Bind a new thread and its confirmed answer together. A candidate URL
+        # observed during a navigation must never select the next destination.
+        with self.db.transaction() as conn:
+            updated = conn.execute(
+                "UPDATE webchat_requests SET status='completed',reply=?,error_code=NULL,"
+                "conversation_url=?,updated_at=? WHERE request_id=? AND owner_id=? AND status='streaming'",
+                (answer, url, time.time(), request_id, self.settings.owner_qq),
+            )
+            if updated.rowcount:
+                conn.execute(
+                    "INSERT INTO state(namespace,key,value) VALUES('chatgpt_web','conversation_url',?) "
+                    "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value", (json.dumps(url),)
+                )
+        if updated.rowcount:
+            self._managed_url = url
+
     async def _message_signature(self, role):
         messages = self.page.locator(f'[data-message-author-role="{role}"]')
         count = await messages.count()
@@ -430,6 +448,9 @@ class BrowserBridge:
                 self._update_receipt(request_id, "uncertain", error_code="conversation_changed")
                 return await self.result(request_id)
             state = await self._page_state()
+            if not await self._same_document(document_marker):
+                self._update_receipt(request_id, "uncertain", error_code="conversation_changed")
+                return await self.result(request_id)
             if state["status"] in {"login_required", "verification_required", "unavailable"}:
                 self._update_receipt(request_id, "uncertain", error_code=state.get("error_code", "manual_intervention"))
                 return await self.result(request_id)
@@ -458,9 +479,6 @@ class BrowserBridge:
             if acknowledged and not await user_node.evaluate("node => node.isConnected"):
                 self._update_receipt(request_id, "uncertain", error_code="conversation_changed")
                 return await self.result(request_id)
-            if acknowledged and candidate_url and not self._binding():
-                self.db.set_state("chatgpt_web", "conversation_url", candidate_url)
-                self._managed_url = candidate_url
             assistant = await self._message_signature("assistant")
             assistant_new = assistant[0] > before_assistant[0] or bool(assistant[1] and assistant[1] != before_assistant[1])
             if acknowledged and assistant_new:
@@ -470,11 +488,15 @@ class BrowserBridge:
                     if stable_since is not None and time.monotonic() - stable_since >= 1.5:
                         # A new conversation must acquire a durable URL before
                         # it can become the selected thread for the next turn.
-                        if not self._binding():
+                        if not candidate_url:
                             self._update_receipt(request_id, "uncertain", error_code="conversation_url_missing")
                             return await self.result(request_id)
-                        self._managed_url = self._canonical_current()
-                        self._update_receipt(request_id, "completed", reply=answer)
+                        if (not await self._same_document(document_marker)
+                                or not await user_node.evaluate("node => node.isConnected")
+                                or self._canonical_current() != candidate_url):
+                            self._update_receipt(request_id, "uncertain", error_code="conversation_changed")
+                            return await self.result(request_id)
+                        self._complete(request_id, answer, candidate_url)
                         return await self.result(request_id)
                 else:
                     stable_since = time.monotonic() if answer and stopped else None

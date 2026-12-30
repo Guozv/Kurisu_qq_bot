@@ -90,7 +90,7 @@ DEALS = Tool(
 )
 
 
-PLUGIN = PluginSpec("steam", "Steam史低与推荐", {"steam": "史低 游戏名/AppID/链接，优惠，新游；支持预算/类型/单人/联机/中文/页码"}, handle,
+PLUGIN = PluginSpec("steam", "Steam史低与推荐", {"steam": "史低 游戏名/AppID/链接，优惠，新游；支持预算/类型/单人/联机/中文/页码"}, handle, group_direct=("steam",),
                     previews=tuple((key, preview) for key in ("steam_price", "steam_deals", "steam_new")),
                     agent_tools=(DEALS,),
                     config_keys=("ITAD_API_KEY", "STEAM_MIN_DISCOUNT", "STEAM_AUTO_PUSH", "STEAM_DIGEST_HOUR",

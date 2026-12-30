@@ -79,7 +79,7 @@ PLUGIN = PluginSpec(
         "龙语": "生成龙语回复或翻译，如 #龙语 翻译 这家店真难吃",
         "gptlang": "龙语生成器的英文别名",
     },
-    handle,
+    handle, group_direct=("gptlang", "龙语"),
     owner_only=False,
     private_only=False,
     config_keys=("GPTLANG_ENABLED",),

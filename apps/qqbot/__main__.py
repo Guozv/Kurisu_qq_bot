@@ -14,6 +14,7 @@ from apps.qqbot.document_chat import file_segments
 from apps.qqbot import personal
 from apps.qqbot.plugins import quiz
 from packages.core import ai_egress
+from packages.platform import usage
 from packages.core.agent_metrics import span
 from apps.qqbot.transport import send_reply
 from apps.qqbot.background import permanent, run_plugin_task
@@ -100,6 +101,7 @@ def main():
         async def flush_model_stats():
             while True:
                 await asyncio.sleep(15)
+                await asyncio.to_thread(usage.flush, db)
                 try:
                     router.hybrid.flush()
                     await router.hybrid.maintain()
@@ -175,6 +177,7 @@ def main():
                     except Exception as exc:
                         logger.warning("NapCat client close error: {}", type(exc).__name__)
         finally:
+            await asyncio.to_thread(usage.flush, db)
             try:
                 await router.hybrid.close()
             except Exception as exc:

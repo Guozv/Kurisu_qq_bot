@@ -49,6 +49,7 @@ from services.ddl_reminder import ReminderService
 from services.steam_notifier import SteamService
 
 from apps.qqbot.registry import load_plugins
+from packages.platform import usage
 from apps.qqbot.plugins import quiz
 from packages.core.quiz import QuizStore
 from apps.qqbot.memory import GroupResets
@@ -293,10 +294,7 @@ class Router:
         help_requested = selection.help_topic is not None
         if req.kind == "private":
             return req.target_id == req.user_id and (owner or command in {"hustrun", "校园跑"} or help_requested)
-        explicit_command = help_requested or command in {
-            "steam", "bili", "pixiv", "pid", "sticker", "表情", "imagesearch", "搜图",
-            "read", "读链接", "cs", "hltv", "gpt", "龙语", "gptlang",
-        }
+        explicit_command = help_requested or any(command in p.group_direct for p in self.plugins)
         return (req.kind == "group" and req.target_id in self.groups
                 and (req.addressed or explicit_command or quiz.argument(self, req) is not None)
                 and not self.blacklist.blocked(req.target_id, req.user_id))
@@ -654,7 +652,8 @@ class Router:
             return None
         plugin = next(p for p in self.plugins if p.name == "quiz")
         if self.db.get_state("features", plugin.name, True):
-            answer = await plugin.handler(Context(self, req), "竞猜", argument)
+            with usage.measure(self.db, "plugin", plugin.name):
+                answer = await plugin.handler(Context(self, req), "竞猜", argument)
         else:
             answer = "该功能已关闭。"
         if not send or not answer:
@@ -931,7 +930,8 @@ class Router:
             if not plugin.manage_when_disabled and not self.db.get_state("features", plugin.name, default):
                 return "该功能已关闭。"
             try:
-                return await plugin.handler(ctx, command, argument)
+                with usage.measure(self.db, "plugin", plugin.name):
+                    return await plugin.handler(ctx, command, argument)
             except (ValueError, KeyError):
                 return "参数不正确，请查看 #help。"
             except LLMUnavailable as exc:

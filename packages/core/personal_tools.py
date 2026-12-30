@@ -5,6 +5,7 @@ import asyncio
 import re
 from contextlib import closing
 from packages.agent.context import CURRENT
+from packages.platform import usage
 from packages.core import hub_tool
 from packages.core.agent_store import offline
 from packages.core.agent_schedule import CALENDAR, cadence
@@ -294,9 +295,15 @@ class PersonalTools:
                 or getattr(self.req, "_hub_query", False)
             ):
                 return {"ok": False, "error": "本轮没有对应的教务授权。"}
-            return await hub_tool.invoke(self.app, self.req, self.hub, allowed=self.allowed)
+            with usage.measure(self.app.db, "tool", hub_tool.NAME) as outcome:
+                result = await hub_tool.invoke(self.app, self.req, self.hub, allowed=self.allowed)
+                outcome.success = result.get("ok") is True
+                return result
         if name == CONTEXT_TOOL:
-            return self._context(args)
+            with usage.measure(self.app.db, "tool", CONTEXT_TOOL) as outcome:
+                result = self._context(args)
+                outcome.success = result.get("ok") is True
+                return result
         if name in self.extra.names and not self.action:
             return await self.extra.call(name, args, call_id)
         if (
@@ -308,6 +315,12 @@ class PersonalTools:
             or (self.allowed and not self.allowed())
         ):
             return {"ok": False, "error": "本轮没有对应授权。"}
+        with usage.measure(self.app.db, "tool", self.action) as outcome:
+            result = await self._execute(self.action)
+            outcome.success = result.get("ok") is True
+            return result
+
+    async def _execute(self, name):
         if name == "list_agent_tasks":
             from . import task_inventory
 

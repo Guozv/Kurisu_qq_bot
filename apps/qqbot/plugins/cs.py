@@ -522,7 +522,7 @@ async def collect_top20(router):
 
 
 PLUGIN = PluginSpec(
-    "cs", "CS2 赛果订阅、Top 20 追踪与今日赛程", {"cs": "查看今日赛程、Top 20 榜单，或管理 HLTV 订阅"}, handle,
+    "cs", "CS2 赛果订阅、Top 20 追踪与今日赛程", {"cs": "查看今日赛程、Top 20 榜单，或管理 HLTV 订阅"}, handle, group_direct=("cs",),
     owner_only=False, private_only=False, config_keys=("CS_ENABLED",),
     background_tasks=(BackgroundTaskSpec("hltv", 5, collect, run_when_disabled=True),
                       BackgroundTaskSpec("posters", 10, collect_posters),

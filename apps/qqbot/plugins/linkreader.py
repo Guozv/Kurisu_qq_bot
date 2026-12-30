@@ -198,6 +198,6 @@ async def handle(ctx, command, argument):
 
 PLUGIN = PluginSpec(
     "linkreader", "阅读网页并概括正文或回答问题",
-    {"读链接": "阅读公开网页", "read": "读链接的英文别名"}, handle,
+    {"读链接": "阅读公开网页", "read": "读链接的英文别名"}, handle, group_direct=("read", "读链接"),
     config_keys=("LINKREADER_ENABLED",), guide=USAGE,
 )

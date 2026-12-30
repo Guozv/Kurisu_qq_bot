@@ -210,7 +210,7 @@ PLUGIN = PluginSpec(
     "gpt",
     "GPT 聊天切换与提问",
     {"gpt": "切换 DeepSeek/GPT 模型或单次用 GPT 回复"},
-    handle,
+    handle, group_direct=("gpt",),
     owner_only=False,
     private_only=False,
     config_keys=("CHAT_BACKEND", "CHATGPT_CHAT_ENABLED", "CHATGPT_CHAT_MODEL", "CHATGPT_CHAT_REASONING_EFFORT"),

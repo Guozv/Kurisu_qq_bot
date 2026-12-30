@@ -1,0 +1,17 @@
+packages/core/admin_management.py -> apps.qqbot.router.Request
+packages/core/admin_management.py -> apps.qqbot.transport.send_reply
+packages/core/admin_workspace.py -> apps.qqbot.plugins.aidaily._digest
+packages/core/admin_workspace.py -> apps.qqbot.plugins.cs.handle
+packages/core/admin_workspace.py -> apps.qqbot.plugins.hltv.handle
+packages/core/admin_workspace.py -> apps.qqbot.plugins.linkreader.reply
+packages/core/admin_workspace.py -> apps.qqbot.router.Context
+packages/core/admin_workspace.py -> apps.qqbot.router.Request
+packages/core/admin_workspace.py -> apps.qqbot.router.Request
+packages/core/admin_workspace.py -> apps.qqbot.router.Request
+packages/core/admin_workspace.py -> apps.qqbot.transport.send_reply
+packages/core/agent_actions.py -> apps.qqbot.bot_management
+packages/core/agent_source_files.py -> apps.qqbot.document_chat._context
+packages/core/agent_source_files.py -> apps.qqbot.document_chat._context
+packages/core/agent_source_files.py -> apps.qqbot.document_chat._ingest
+packages/core/bot_management_planner.py -> apps.qqbot.help.guide
+packages/core/bot_management_planner.py -> services.admin_web.memories.memory_view

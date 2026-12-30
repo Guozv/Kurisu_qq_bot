@@ -156,4 +156,4 @@ async def handle(ctx, command, argument):
 
 
 PLUGIN = PluginSpec("hltv", "查看 HLTV 新闻与本群订阅的赛程、赛果和战绩", {"hltv": "HLTV 数据助手"},
-                    handle, guide=USAGE)
+                    handle, group_direct=("hltv",), guide=USAGE)

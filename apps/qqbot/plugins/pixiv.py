@@ -39,4 +39,4 @@ PLUGIN = PluginSpec("pixiv", "Pixiv 图片与小说下载",
                     {"pixiv": "PID或作品链接下载插画、漫画、动图，查看状态、取消或重发",
                      "pid": "Pixiv 下载命令别名",
                      "novel": "Pixiv 小说ID或链接下载为 TXT"},
-                    handle, config_keys=("PIXIV_ENABLED", "PIXIV_MAX_PAGES", "PIXIV_MAX_IMAGE_BYTES"))
+                    handle, group_direct=("pixiv", "pid"), config_keys=("PIXIV_ENABLED", "PIXIV_MAX_PAGES", "PIXIV_MAX_IMAGE_BYTES"))

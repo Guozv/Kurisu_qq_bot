@@ -190,6 +190,50 @@ window.KurisuRuntime = (() => {
     return area;
   }
 
+  function featureUsage(root, token) {
+    const panel = U.card('功能使用统计',
+      '全局汇总，按北京时间自然日统计，含今天。每 15 秒合并一次。插件、工具和管理操作分别计数，同一请求可调用多个功能。');
+    const controls = U.node('div'), results = U.node('div');
+    const labels = {plugin:'QQ 插件',tool:'Agent 工具',admin:'管理操作'};
+    let generation = 0, days = 7;
+    panel.append(controls, results);
+    root.append(panel);
+
+    async function load(next) {
+      const seq = ++generation;
+      days = next;
+      controls.replaceChildren(U.segments('功能统计时段',[[7,'近 7 天'],[30,'近 30 天']],days,load),
+        U.button('刷新使用统计',()=>load(days)));
+      try {
+        const data = await U.api('runtime/usage?days='+days);
+        if (!U.live(token) || seq !== generation) return;
+        results.replaceChildren(U.node('p',data.start+' 至 '+data.end+' · 按调用次数排序','muted'));
+        if (!data.items.length) {
+          results.append(U.node('p','所选时段暂无功能调用记录。'));
+          return;
+        }
+        const totals = ['calls','successes','failures','elapsed_ms'].map(
+          key=>data.items.reduce((sum,item)=>sum+item[key],0));
+        const average = (ms,n) => (ms/n).toFixed(1)+' ms';
+        results.append(metrics([['调用次数',totals[0]],['成功',totals[1]],['失败',totals[2]],
+          ['平均耗时',average(totals[3],totals[0])]]));
+        const more = U.node('details');
+        more.append(U.node('summary','查看其余 '+(data.items.length-5)+' 项功能'));
+        data.items.forEach((item,index)=>{
+          const title = item.label ? item.label+'（'+item.name+'）' : item.name;
+          const row = U.row(labels[item.kind]+' · '+title,
+            '调用 '+item.calls+' 次 · 成功 '+item.successes+' · 失败 '+item.failures+
+            ' · 平均耗时 '+average(item.elapsed_ms,item.calls)+' · 总耗时 '+item.elapsed_ms+' ms');
+          (index < 5 ? results : more).append(row.element);
+        });
+        if (data.items.length > 5) results.append(more);
+      } catch {
+        if (U.live(token) && seq === generation) results.replaceChildren(U.node('p','暂时无法读取功能统计，请刷新重试。'));
+      }
+    }
+    void load(days);
+  }
+
   async function render(root, data, route, token) {
     const gid = route.group || '';
     const path = gid?'groups/'+gid+'/runtime':'runtime';
@@ -198,6 +242,7 @@ window.KurisuRuntime = (() => {
     const opened = new Set();
     let days = 1, scope = gid?'group':'all', generation = 0;
     filters.append(range,message,U.button('刷新统计',()=>load()));
+    if (!gid) featureUsage(root, token);
     root.append(filters,analysis,config);
 
     function showSettings(settings) {

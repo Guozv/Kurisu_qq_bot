@@ -1,4 +1,4 @@
-"""Allowlisted, group-only projections of content-free runtime measurements."""
+"""Group runtime measurements and global content-free feature counts."""
 from __future__ import annotations
 
 import json
@@ -344,6 +344,23 @@ def install(app, settings, db, authenticated):
             return number(gid)
         except ProfileError as exc:
             raise HTTPException(exc.status, str(exc)) from None
+
+    @app.get(main + "/usage", dependencies=access)
+    def feature_usage(days: int = 7):
+        from packages.core.admin_catalog import INDEX
+        from packages.core.admin_management import FEATURES
+        from packages.platform import usage
+
+        if days not in (7, 30):
+            raise HTTPException(422, "只支持 7 或 30 天。")
+        data = usage.summary(db, days)
+        for item in data["items"]:
+            name = item["name"]
+            if item["kind"] == "plugin" and name in FEATURES:
+                item["label"] = FEATURES[name]
+            elif item["kind"] == "admin" and name in INDEX:
+                item["label"] = INDEX[name]["label"]
+        return data
 
     @app.get(main, dependencies=access)
     def all_runtime(days: int = 1):

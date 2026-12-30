@@ -374,49 +374,55 @@ class ChatService:
                               self.db.get_state("features", "multimodal", self.settings.multimodal_enabled))
             group_view = GroupView(scope.bot_id, user_id) if scope.kind == "group" else None
             image_tool = None
+            original_attachment = attachment_context
             if (group_view and vision_enabled and group_context
-                    and (group_context.recent_images or group_context.as_of is not None or group_context.note)
-                    and not (images or attachments or focus.explicit or share_cards)):
-                # The live QQ page is authoritative: a keyword match in an older bot turn
-                # cannot replace a newer picture or bypass the model's decision to skip it.
-                if focus.pictures:
-                    if group_context.note:
-                        raise MediaUnavailable("暂时读不到本群最近的图片，请直接引用原图。")
-                    focus = replace(focus, pictures=(), archive=None)
-                if group_context.recent_images and not group_context.note:
-                    image_tool = GroupImageTool(self, scope, user_id, group_context, group_view, history, authorize_tools)
-                    await image_tool.select(effective, mentioned_user_ids, focus.anchors)
-                if image_tool and image_tool.images:
-                    images = image_tool.images
-                    prepared = PreparedMedia(images=images)
+                    and (group_context.recent_images or group_context.as_of is not None or group_context.note)):
+                if group_context.note and focus.pictures and not (focus.explicit or images):
+                    raise MediaUnavailable("暂时读不到本群最近的图片，请直接引用原图。")
+                image_tool = GroupImageTool(self, scope, user_id, group_context, group_view, history, authorize_tools)
+                await image_tool.select(
+                    effective, mentioned_user_ids, focus.anchors,
+                    reply_id=reply_message_id, focus=focus, current_images=images,
+                    attachment=attachment_context, message_id=message_id,
+                )
+                if image_tool.handles_focus:
+                    # Never replay the legacy text match alongside the verified selection.
+                    focus = replace(focus, pictures=(), archive=focus.archive if focus.explicit else None)
+                if image_tool.images:
+                    images = (*images, *image_tool.images)
+                    prepared = replace(prepared, images=images) if prepared else PreparedMedia(images=images)
                     group_images = True
-                    image_only = bare_mention
+                    image_only = bare_mention or image_only
                     attachment_context = image_tool.attachment()
             if bare_mention and not images:
                 return "请发送文字、图片或语音。"
-            image_limit = max(0, self.settings.media_max_images - len(images)) if vision_enabled else 0
+            autonomous = False
+            if (active_backend == "gpt" and not auto_reply and self._owner_agent(scope, user_id)
+                    and hasattr(self.personal, "answer")):
+                from packages.core.personal_tools import CURRENT
+                autonomous = getattr(CURRENT.get(), "_autonomous_revision", None) is not None
+            # The owner agent selects from authorized sources itself. Do not inject
+            # the four newest pictures before it has even seen the question.
+            image_limit = max(0, min(4, self.settings.media_max_images) - len(images)) if vision_enabled and not autonomous else 0
             image_history = view
             if focus:
                 image_history = focus.pictures if vision_enabled else ()
             rendered_history, history_images, missing_history = await asyncio.to_thread(
                 self._render_history, scope, image_history, image_limit, display_sources, group_view,
             )
-            if (active_backend == "gpt" and not auto_reply and self._owner_agent(scope, user_id)
-                    and hasattr(self.personal, "answer")):
-                from packages.core.personal_tools import CURRENT
-                if getattr(CURRENT.get(), "_autonomous_revision", None) is not None:
-                    from packages.core import agent_registry, agent_runtime
-                    req = agent_registry.active_request(self, scope, user_id, message_id)
-                    draft = await agent_runtime.answer(
-                        self, req, scope, authorize=authorize_tools, history=history,
-                        rendered=rendered_history, effective=effective, images=images,
-                        attachment=attachment_context, card=card_context, missing=missing_history,
-                        labels=sticker_labels, faces=inline_faces, prepared=prepared,
-                    )
-                    if defer_commit:
-                        return draft
-                    warning = await self._save(draft)
-                    return draft.assistant["content"] + warning if warning else draft.answer
+            if autonomous:
+                from packages.core import agent_registry, agent_runtime
+                req = agent_registry.active_request(self, scope, user_id, message_id)
+                draft = await agent_runtime.answer(
+                    self, req, scope, authorize=authorize_tools, history=history,
+                    rendered=rendered_history, effective=effective, images=images,
+                    attachment=attachment_context, card=card_context, missing=missing_history,
+                    labels=sticker_labels, faces=inline_faces, prepared=prepared,
+                )
+                if defer_commit:
+                    return draft
+                warning = await self._save(draft)
+                return draft.assistant["content"] + warning if warning else draft.answer
             owner_active_rows = ()
             ddl_history = history
             evicted_chain_msgs = []
@@ -553,7 +559,7 @@ class ChatService:
                 media_policy = ""
                 if group_images:
                     media_policy = _group_image_policy(attachments, prepared, bool(attachment_context),
-                                                        bool(focus.bot_reply), recent=bool(image_tool))
+                                                        bool(focus.bot_reply), recent=bool(image_tool and image_tool.images))
                 elif (available_images or transcript or missing_history
                       or (not group_view and attachment_context and not text_quote_only)):
                     media_policy = MEDIA_POLICY
@@ -603,7 +609,7 @@ class ChatService:
                     private_ddl_titles=private_ddl_titles,
                     ddl_clarification_turn=is_ddl_followup,
                     prepared_turn_cls=PreparedTurn,
-                    image_tool=image_tool,
+                    image_tool=image_tool, original_attachment=original_attachment,
                 )
                 if image_tool:
                     image_tool.record(draft)
@@ -626,11 +632,12 @@ class ChatService:
             stored_text = effective
             if card_context:
                 stored_text += "\n\n" + card_context
-            if images and not image_tool:
-                stored_text += ("\n" if effective else "") + f"[本轮附有 {len(images)} 张图片，原图按当前会话缓存。]"
-            if attachment_context and not image_tool:
+            attached_count = image_tool.initial_count if image_tool else len(images)
+            if attached_count:
+                stored_text += ("\n" if effective else "") + f"[本轮附有 {attached_count} 张图片，原图按当前会话缓存。]"
+            if original_attachment:
                 quote_label = "引用消息" if text_quote_only else "引用图片的原消息"
-                stored_text += f"\n{quote_label}资料（仅作引用，保留原发言者归属）：\n" + attachment_context[:3000]
+                stored_text += f"\n{quote_label}资料（仅作引用，保留原发言者归属）：\n" + original_attachment[:3000]
             current = GroupLine(user_id, name[:100], effective)
             system_prompt = (private_system_prompt(self.settings) if scope.kind == "private"
                              else group_system_prompt(self.settings, image_turn=group_images))
@@ -679,7 +686,7 @@ class ChatService:
             request_messages = messages + rendered_history
             if group_images:
                 policy = _group_image_policy(attachments, prepared, bool(attachment_context),
-                                             bool(focus.bot_reply), recent=bool(image_tool))
+                                             bool(focus.bot_reply), recent=bool(image_tool and image_tool.images))
                 request_messages.append({"role": "system", "content": policy})
             elif (available_images or transcript or missing_history
                   or (not group_view and attachment_context and not text_quote_only)):
@@ -987,6 +994,24 @@ class ChatService:
             if warning:
                 logger.warning("Image cache maintenance failed after delivery")
 
+    def _images_still_allowed(self, scope, sources):
+        # A QQ receipt can arrive after a group or its image author was reset.
+        if scope.kind != "group":
+            return False
+        groups = self.db.get_state("access", "groups", self.settings.group_ids)
+        if scope.target_id not in groups or not self.db.get_state("features", "multimodal", self.settings.multimodal_enabled):
+            return False
+        reset = self.db.get_state("group_context_reset", scope.key, {}).get("at", 0)
+        blacklist = getattr(self, "blacklist", None)
+        for source in sources:
+            uid = source["speaker_id"]
+            if blacklist and blacklist.blocked(scope.target_id, uid):
+                return False
+            member = self.db.get_state("group_member_reset", f"{scope.key}:{uid}", {})
+            if max(reset, member.get("at", 0)) >= source["time"]:
+                return False
+        return True
+
     async def _save(self, draft):
         scope, user_id, names = draft.scope, draft.sender, draft.names
         user_message, assistant_message = draft.user, draft.assistant
@@ -994,8 +1019,7 @@ class ChatService:
         # A different member can reset their pictures between generation and
         # the QQ receipt. Never re-create a removed association on confirmation.
         if sources := user_message.get("image_sources"):
-            if any(self.db.get_state("group_member_reset", f"{scope.key}:{p['speaker_id']}", {})
-                   .get("at", 0) >= p["time"] for p in sources):
+            if not self._images_still_allowed(scope, sources):
                 draft.images = ()
                 user_message.pop("image_sources")
         if draft.images:
@@ -1003,6 +1027,12 @@ class ChatService:
                 user_message["image_ids"] = await asyncio.to_thread(self.image_history.save, scope, draft.images)
             except (OSError, ValueError, MediaUnavailable):
                 warning += "\n\n本次图片已读取，历史图片缓存保存失败，后续可重新引用原图。"
+            # The cache write awaited a thread. Recheck before recording any
+            # association; unreferenced bytes are pruned below.
+            if sources and not self._images_still_allowed(scope, sources):
+                draft.images = ()
+                user_message.pop("image_sources", None)
+                user_message.pop("image_ids", None)
         with self.db.transaction() as conn:
             row = conn.execute("SELECT * FROM conversations WHERE scope=?", (scope.key,)).fetchone()
             summary = row["summary"] if row else ""
@@ -1145,6 +1175,10 @@ class ChatService:
                              (summary, json.dumps(history, ensure_ascii=False), scope.key, updated))
         keep_images = [image_id for item in history for image_id in item.get("image_ids", [])]
         try:
+            if self._owner_agent(scope, user_id):
+                dialogue = getattr(self.personal, "dialogue", None)
+                if hasattr(dialogue, "image_ids"):
+                    keep_images.extend(dialogue.image_ids())
             await asyncio.to_thread(self.image_history.prune, scope, keep_images)
         except MediaUnavailable:
             warning += "\n\n历史图片缓存清理暂未完成，可稍后重试。"

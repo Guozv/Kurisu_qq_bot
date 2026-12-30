@@ -29,6 +29,21 @@ OLD_REFERENCE = re.compile(
 )
 
 
+SKIP_AUTOMATIC_IMAGE = re.compile(
+    r"(?:别|不要|不用|无需|不必)(?:再)?(?:看|读|分析|识别|查看|发|用|搜).{0,5}(?:图|照片|张)|(?:画|生成|搜|找)(?:一张|个|张)?图"
+)
+
+
+def reply_needs_image(question, anchors):
+    """Prefetch only clear follow-ups. The catalogue stays available for the rest."""
+    if SKIP_AUTOMATIC_IMAGE.search(question) or match_map_question(question, anchors):
+        return False
+    return bool(
+        PICTURE.search(question) or VISUAL_DETAIL.search(question) or CONTINUE.fullmatch(question)
+        or re.search(r"这(?:是|位|人|个)|那(?:是|位|人|个)|认得|认出|看得出|看出来|长得|像谁|画面|右下|左下", question)
+    )
+
+
 def shared_records(context):
     if not context:
         return ()
@@ -53,6 +68,18 @@ class GroupFocus:
     bot_reply: tuple[str, ...] = ()
     resolved: bool = False
     linked_id: str = ""
+
+
+def receipt_parent(history, mid):
+    """Resolve media only with a delivery receipt, never a guessed caption match."""
+    if not mid:
+        return None
+    parents = [
+        m for m, answer in pairwise(history)
+        if m.get("role") == "user" and answer.get("role") == "assistant"
+        and (mid == str(answer.get("message_id") or "") or mid in map(str, answer.get("message_ids", ())))
+    ]
+    return parents[0] if len(parents) == 1 else None
 
 
 def _answer_parent(history, mid, quoted):
@@ -170,13 +197,19 @@ def _best_match(candidates, question):
     return max(reversed(candidates), key=score, default=None)
 
 
-def _picture_turns(users, recent, question, linked, anchors, *, mid, explicit, current_images, user_id):
+def _picture_turns(users, recent, question, linked, anchors, *, mid, explicit, current_images, user_id,
+                   verified_bot_reply=False):
     compare = re.search(r"比较|对比|两张|几张|这些图|那些图", question)
+    if SKIP_AUTOMATIC_IMAGE.search(question):
+        return []
     if current_images and not (compare and re.search(r"之前|上面|前面|刚才|上一张|上次", question)):
         return []
     visual = PICTURE.search(question)
     number = map_number(question)
     if linked and mid and linked[1].mid == mid and has_image(linked[0]):
+        return [linked]
+    if (verified_bot_reply and linked and len(linked[0].get("image_ids", ())) == 1
+            and reply_needs_image(question, anchors)):
         return [linked]
     if match_map_question(question, anchors):
         return []
@@ -217,6 +250,12 @@ def _picture_turns(users, recent, question, linked, anchors, *, mid, explicit, c
     if not best:
         return []
     selected = [best]
+    if number and not compare and len(best[0].get("image_ids", ())) >= number and not best[1].references:
+        # Keep a stable index for a single requested original, including archived turns.
+        item = dict(best[0], image_ids=[best[0]["image_ids"][number - 1]])
+        if len(best[0].get("image_sources", ())) >= number:
+            item["image_sources"] = [best[0]["image_sources"][number - 1]]
+        return [(item, best[1])]
     if number and len(best[0].get("image_ids", ())) < number:
         # A sequence can be sent in several consecutive messages.
         for item in reversed(users[: users.index(best)]):
@@ -264,28 +303,14 @@ def group_focus(history, recent, question, reply_id, attachment, *, current_imag
         explicit=explicit,
         current_images=current_images,
         user_id=user_id,
+        verified_bot_reply=bool(linked and mid and (
+            receipt_parent(history, mid) is linked[0] or any(
+                str(r.get("message_id")) == mid and r.get("speaker_id") == bot_id
+                and str(r.get("reply_to_message_id") or "") == linked[1].mid and linked[1].mid
+                for r in recent
+            )
+        )),
     )
-    # A text answer quoting a single photo is also an unambiguous visual
-    # reference. Require an actual reply edge or a recorded delivery ID;
-    # matching a caption by text alone cannot grant access to an image.
-    skip_visual = match_map_question(question, anchors) or re.search(
-        r"(?:别|不要|不用|无需|不必)(?:再)?(?:看|读|分析|用|发|识别|解读|参考).{0,6}图", question
-    )
-    if skip_visual and not current_images:
-        selected = []
-    elif (mid and linked and not selected and not current_images
-            and len(linked[0].get("image_ids") or ()) == 1
-            and linked[1].speaker == user_id
-            and all(p.get("speaker_id") == user_id for p in linked[0].get("image_sources", ()))
-            and not any(r.get("image_numbers") for r in linked[1].references)
-            and re.search(r"认得|认出|看出|看清|识别|[这那它他她].{0,5}(?:谁|什么|啥|哪|怎么)|[左右][边侧上下]", question)):
-        edge = any(
-            str(m.get("message_id")) == mid and m.get("speaker_id") == bot_id
-            and linked[1].mid and str(m.get("reply_to_message_id")) == linked[1].mid
-            for m in recent
-        )
-        if edge or _answer_parent(history, mid, "") is linked[0]:
-            selected = [linked]
     archive = None
     if linked and mid and linked[1].mid == mid and not current_images:
         archive = linked[1]

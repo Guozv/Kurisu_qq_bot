@@ -6,7 +6,7 @@ from contextlib import closing
 import json
 import re
 import time
-from packages.core import hub_archive, site_reader
+from packages.core import agent_mode, hub_archive, site_reader
 from packages.core.memory_privacy import redact_private_links
 from packages.core.agent_schedule import cadence, CALENDAR
 from packages.core.agent_store import offline
@@ -96,7 +96,7 @@ def bounded_message(message, settings):
     return {**message, "content": _safe_text(message.get("content"), settings) or "[已隐藏私密内容]"}
 
 
-def private_history(personal, history, rendered_history):
+def private_history(personal, history, rendered_history, *, source_rows=None):
     """Merge confirmed, reauthorized working turns into the model view only."""
     app, req = personal.app, personal.req
     ctx = req.personal
@@ -108,13 +108,20 @@ def private_history(personal, history, rendered_history):
         or not owner(app.settings, req)
         or not app.valid(req)
     ):
+        if source_rows is not None and owner(app.settings, req):
+            source_rows.extend(history[-HISTORY_MESSAGES:])
         return bounded_history(rendered_history), False
     incoming = {str(m.get("message_id")) for m in history if m.get("role") == "user"}
     incoming.add(str(req.message_id))
     # DDL clarification may restore older, previously evicted turns at the front.
     offset = len(rendered_history) - len(history)
     timeline = [
-        (history[i - offset].get("time", 0) if i >= offset else 0, view, None)
+        (
+            history[i - offset].get("time", 0) if i >= offset else 0,
+            view,
+            None,
+            history[i - offset] if i >= offset else {},
+        )
         for i, view in enumerate(rendered_history)
     ]
     with closing(app.db.connect()) as c:
@@ -126,21 +133,38 @@ def private_history(personal, history, rendered_history):
             ):
                 continue
             incoming.add(item["incoming"])
-            timeline.append((item["at"], {"role": "user", "content": item["question"]}, item))
+            timeline.append((item["at"], {"role": "user", "content": item["question"]}, item, None))
             if item.get("answer"):
-                timeline.append((item["at"], {"role": "assistant", "content": item["answer"]}, item))
+                timeline.append((item["at"], {"role": "assistant", "content": item["answer"]}, item, None))
 
     window = sorted(timeline, key=lambda row: row[0])[-HISTORY_MESSAGES:]
-    used = {item["incoming"]: item for _, _, item in window if item}
+    if source_rows is not None:
+        for stamp, msg, item, original in window:
+            if not item:
+                source_rows.append(original)
+                continue
+            # These identifiers never enter the text transcript.
+            source = dict(msg, agent_private=True, time=stamp)
+            if msg["role"] == "user":
+                source.update(
+                    message_id=item["incoming"],
+                    image_ids=item.get("image_ids", []),
+                    image_authors=item.get("image_authors", []),
+                    reply_to_message_id=item.get("reply_to_message_id"),
+                )
+            else:
+                source.update(message_ids=item["mids"], image_links=item.get("image_links"))
+            source_rows.append(source)
+    used = {item["incoming"]: item for _, _, item, _ in window if item}
     # enrich() also serves non-chat callers. Only a direct quote can bring an
     # older answer back after its turn has left the forty-message window.
     if ctx.get("recalled_incoming") and (not req.reply_message_id or ctx["recalled_incoming"] in used):
         ctx["text"] = ctx["text"].removesuffix(ctx["recalled_text"])
     if used:
-        ctx["history_grants"] = [i["site"] for i in used.values() if "site" in i]
+        ctx["history_grants"] = _grants(used.values())
         ctx["history_hits"] = list({tuple(pair) for i in used.values() for pair in i.get("hits", ())})
         ctx["has_private_history"] = True
-    return bounded_history([msg for _, msg, _ in window]), bool(used)
+    return bounded_history([msg for _, msg, _, _ in window]), bool(used)
 
 
 def private_search(text, settings):
@@ -191,6 +215,15 @@ def _available_reference(c, s, ref):
     )
 
 
+def _grants(items):
+    grants = []
+    for item in items:
+        for grant in (item.get("site"), *item.get("grants", ())):
+            if grant and grant not in grants:
+                grants.append(grant)
+    return grants
+
+
 class Dialogue:
     def __init__(self, app):
         self.app = app
@@ -202,9 +235,13 @@ class Dialogue:
         return [r for r in state(c, NS, self.key, []) if r["at"] > now - 86400]
 
     def _available(self, c, ctx, item):
+        if "image_revision" in item:
+            policy = agent_mode.autonomous_policy(c, self.s)
+            if not policy["enabled"] or policy["revision"] != item["image_revision"]:
+                return False
         return (
             ctx["project_id"] == item.get("project")
-            and ("site" not in item or _available_reference(c, self.s, item["site"]))
+            and all(_available_reference(c, self.s, grant) for grant in _grants([item]))
             and self.app.memory._valid(
                 c,
                 {
@@ -215,6 +252,36 @@ class Dialogue:
                 },
             )
         )
+
+    def image_ids(self):
+        """Keep authorized private originals when ordinary history is compacted."""
+        with closing(self.db.connect()) as c:
+            return [
+                key
+                for item in self._history(c)
+                if item.get("image_ids") and self._available(c, {"project_id": item["project"]}, item)
+                for key in item["image_ids"]
+            ]
+
+    def has_image_reply(self, req):
+        """A missing QQ quote may fall back to an acknowledged answer in this chat."""
+        from copy import copy
+        from types import SimpleNamespace
+        from .private_images import Catalogue
+
+        if not req.reply_message_id or not owner(self.s, req) or not self.app.valid(req):
+            return False
+        with closing(self.db.connect()) as c:
+            row = c.execute("SELECT messages FROM conversations WHERE scope=?", (self.key,)).fetchone()
+        history = recent_messages(
+            [m for m in json.loads(row[0]) if not m.get("agent_private")] if row else [], req.message_id
+        )
+        # Inspect the same bounded merge without consuming the real turn's recall.
+        probe = copy(req)
+        probe.personal = dict(req.personal or {})
+        sources = []
+        private_history(SimpleNamespace(app=self.app, req=probe), history, history, source_rows=sources)
+        return bool(Catalogue(sources, req, self.s).quoted)
 
     def _reference(self, c, req):
         mid = str(req.reply_message_id or "")
@@ -463,6 +530,7 @@ class Dialogue:
             return
         item = dict(at=time.time(), mids=[str(x) for x in result.receipts])
         ctx = req.personal
+        binding = getattr(req, "_private_image_turn", None)
         receipt = self.store.receipt("qq:" + str(req.message_id))
         if receipt and (match := re.match(r"任务 #([0-9a-f]{10})", receipt)):
             task = match[1]
@@ -473,6 +541,12 @@ class Dialogue:
             item["report"] = req._report_id
             item["project"] = self.app.memory.project_id(req)
             item["epoch"] = self.app.memory.epoch()
+        elif binding:
+            # The real answer may depend on private files or tool results. Keep
+            # just the picture references and which tools need to be rerun.
+            tools = getattr(req, "_agent_tools", None)
+            label = "上轮使用 " + "、".join(tools) if tools else "已查看图片"
+            item["answer"] = f"[{label}，详情请按需重新核实]"
         elif getattr(req, "_agent_tools", None) and ctx and ctx.get("epoch") is not None:
             # Preserve the conversational reference without replaying tool contents.
             # The next turn has to re-read live records and re-check its grants.
@@ -485,9 +559,14 @@ class Dialogue:
             answer = "[上轮使用 " + "、".join(sorted(tools)) + "，详情请按需重新查询]"
             if tools <= {"list_agent_tasks", "get_agent_task", "reconcile_tasks"}:
                 answer = _safe_text(result.text, self.s) or answer
-            item.update(question=question, answer=answer, incoming=str(req.message_id),
-                        project=ctx.get("project_id", 0), epoch=ctx["epoch"],
-                        hits=[*ctx.get("hits", ()), *ctx.get("history_hits", ())])
+            item.update(
+                question=question,
+                answer=answer,
+                incoming=str(req.message_id),
+                project=ctx.get("project_id", 0),
+                epoch=ctx["epoch"],
+                hits=[*ctx.get("hits", ()), *ctx.get("history_hits", ())],
+            )
             if grant := getattr(req, "_site_grant", None):
                 item["site"] = {k: grant.get(k) for k in ("kind", "account", "target")}
         elif grant := getattr(req, "_site_grant", None):
@@ -533,7 +612,43 @@ class Dialogue:
             item.update(project=ctx["project_id"], epoch=ctx["epoch"])
         else:
             return
+        if binding:
+            user, bot = binding
+            if (
+                not ctx
+                or ctx.get("ambiguous")
+                or ctx.get("scope") != self.key
+                or ctx.get("epoch") is None
+                or not self.app.valid(req)
+                or user["message_id"] != str(req.message_id)
+                or bot.get("message_ids") != item["mids"]
+            ):
+                return
+            if grant := getattr(req, "_site_grant", None):
+                item["site"] = {k: grant.get(k) for k in ("kind", "account", "target")}
+            item.update(
+                image_revision=req._autonomous_revision,
+                image_ids=user.get("image_ids", []),
+                image_links=bot.get("image_links", []),
+                image_authors=user.get("image_authors", []),
+                reply_to_message_id=user.get("reply_to_message_id"),
+                question=_safe_text(req.text, self.s) or "[图片]",
+                incoming=str(req.message_id),
+                epoch=ctx["epoch"],
+                project=ctx["project_id"],
+                hits=[*ctx.get("hits", ()), *ctx.get("history_hits", ())],
+                grants=ctx.get("history_grants", []),
+            )
+            item.setdefault("answer", "[已查看图片，详情请按需重新核实]")
         with self.db.transaction() as c:
+            if (
+                binding
+                and not c.execute(
+                    "SELECT 1 FROM chat_deliveries WHERE id=? AND scope=? AND sender=? AND state='sent'",
+                    (result.id, self.key, req.user_id),
+                ).fetchone()
+            ):
+                return  # Reset between chat.confirm and personal.confirm_turn.
             if item.get("question") and not self._available(c, ctx, item):
                 return
             history = self._history(c)

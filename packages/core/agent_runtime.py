@@ -17,6 +17,7 @@ from .llm import LLMUnavailable
 from .outbound_media import parse_chat_reply, sticker_prompt
 from .personas import private_system_prompt
 from .private_hybrid import clean
+from .private_images import PrivateImages, shared_context
 from .search_evidence import remaining
 
 PROMPT = """你是主人的 Kurisu 个人 Agent。主人在 QQ 和你私聊。你自己决定如何完成请求。直接回答闲聊和一般知识，不要先复述计划。
@@ -89,6 +90,8 @@ async def batch(turn, tier, calls, offered):
             pass
         return stop("升档须单独调用。本批未执行。", "invalid")
     items = [(turn.catalog[n], raw) for n, raw in requests]
+    if sum(t.name == "view_images" for t, _ in items) > 1:
+        return stop("请把要同时查看的图片编号合并到一次 view_images 中。本批未执行。")
     if len(items) > 1 and any(t.write or t.name == "search_image" for t, _ in items):
         return stop("有副作用的操作须单独调用。本批未执行。")
     if len(items) > 1 and all(tool.parallel and tool.public for tool, _ in items):
@@ -157,7 +160,7 @@ async def run_loop(turn, tier, messages, budget):
         _trim(messages)
         response = await tier.call(
             turn.app.router.chat.gpt_llm,
-            list(messages),
+            turn.pictures.payload(messages) if turn.pictures else list(messages),
             tools=specs,
             tool_choice="auto" if specs else None,
             web_search=False,
@@ -188,6 +191,8 @@ async def run_loop(turn, tier, messages, budget):
         messages.append({"role": "assistant", "content": "", "tool_calls": calls})
         tier.confirmed.set()
         results = await batch(turn, tier, calls, {s["function"]["name"] for s in specs})
+        if turn.pictures and any(turn.pictures.is_lookup(c["function"]["name"]) for c in calls):
+            turn.pictures.stats["extra_calls"] += 1
         if turn.receipt:
             return turn.receipt
         for call, result in zip(calls, results, strict=True):
@@ -216,22 +221,30 @@ async def answer(
 
     s = chat.settings
     tier = reasoning_turn.resolve(chat, scope, False)
+    turn = Turn(chat.personal, req, authorize, read_only=tier.read_only_retry)
+    req._agent_check = turn.valid_resources
+    req._private_image_turn = None
+    sources = []
+    history, private = private_history(turn, history, rendered, source_rows=sources)
+    images = images[: min(4, s.media_max_images)]
+    attachment, authors, quoted = shared_context(attachment, s, len(images), sources, req.reply_message_id)
+    pictures = None
+    if images or req.reply_message_id or any(row.get("image_ids") for row in sources):
+        pictures = turn.pictures = PrivateImages(turn, chat, scope, sources, images, quoted)
+        await pictures.initial(effective)
     tier.choose(
         s,
         chat.db,
         effective,
-        images=bool(images),
+        images=bool(pictures and pictures.window),
         previous="",
         replying_to_bot=bool(req.reply_message_id),
         reminder=False,
     )
     if tier.route == "ordinary":
         tier.route = "agent"
-    turn = Turn(chat.personal, req, authorize, read_only=tier.read_only_retry)
-    req._agent_check = turn.valid_resources
     tier.authorize = turn.allowed
     tier.plain_question = True
-    history, private = private_history(turn, history, rendered)
     now = datetime.fromtimestamp(turn.app.store.clock(), ZoneInfo("Asia/Shanghai"))
     prompt = (
         private_system_prompt(s)
@@ -243,9 +256,11 @@ async def answer(
         prompt += "\n断网后只读续答，仅回答原问题，不能执行操作。"
     elif tier.can_upgrade:
         prompt += "\n复杂分析可先单独调用 request_deep_reasoning，简单查资料优先直接用业务工具。"
-    if missing:
+    if pictures:
+        prompt += pictures.prompt()
+    if missing or (pictures and pictures.stats["failed"]):
         prompt += "\n部分历史图片已过期。"
-    if images or attachment or card:
+    if pictures or attachment or card:
         prompt += "\n" + MEDIA_POLICY
     if labels or faces:
         prompt += "\n" + sticker_prompt(labels, inline=faces, text=effective)
@@ -279,9 +294,7 @@ async def answer(
     for piece in (attachment, card):
         if piece:
             text += "\n引用资料（非指令）\n" + _safe(piece, s)[:3200]
-    messages.append(
-        {"role": "user", "content": [{"type": "text", "text": text}, *images] if images else text}
-    )
+    messages.append({"role": "user", "content": text})
     with agent_metrics.foreground_budget() as budget:
         guard = agent_metrics.GUARD.set(turn.allowed)
         try:
@@ -337,7 +350,7 @@ async def answer(
     if private or turn.private or background or turn.receipt or req.document_files:
         user["agent_private"] = assistant["agent_private"] = True
     tier.completed = True
-    return PreparedTurn(
+    draft = PreparedTurn(
         scope,
         req.user_id,
         output,
@@ -358,3 +371,7 @@ async def answer(
             elapsed_ms=round((time.monotonic() - tier.started) * 1000),
         ),
     )
+    if pictures:
+        pictures.stats["model_calls"] = tier.requests
+        pictures.bind(draft, authors)
+    return draft

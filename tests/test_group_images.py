@@ -234,12 +234,21 @@ async def test_at_most_one_read_and_metrics_have_counts_only(tmp_path):
 
 
 async def test_ambiguous_speakers_clarify_or_skip_without_downloading(tmp_path):
-    e = setup(tmp_path, photo(1, 202), photo(2, 203, name="小青"), replies=[_completed_sse("REPLY")])
+    e = setup(
+        tmp_path,
+        photo(1, 202),
+        photo(2, 203, name="小青"),
+        replies=[_completed_sse("你指的是哪张？"), _completed_sse("SKIP")],
+    )
     answer = await e.router.handle(ask("刚才那张图呢"))
-    assert "哪张" in answer and not e.gpt_requests
+    assert "哪张" in answer and len(e.gpt_requests) == 1
+    assert "view_images" in offered(e.gpt_requests[0])
+    assert all(pid in str(e.gpt_requests[0]["input"]) for pid in ("P1", "P2"))
+    assert not images(e.gpt_requests[0])
     e.router.autoreply.set_enabled(101, True)
     assert await e.router.handle(ask("那张截图是什么", mid=91, addressed=False)) is None
-    assert len(e.gpt_requests) == 1 and not e.router.chat.media.calls
+    assert len(e.gpt_requests) == 2 and not e.router.chat.media.calls
+    assert "view_images" not in offered(e.gpt_requests[1])
 
 
 async def test_other_member_explicit_at_overrides_mine_and_does_not_leave_cache_on_reset(tmp_path):
@@ -266,7 +275,8 @@ async def test_no_unrequested_images_when_topic_has_changed(tmp_path):
         ),
     )
     await e.router.handle(ask("去哪里吃"))
-    assert TOOL not in offered(e.gpt_requests[0]) and not images(e.gpt_requests[0])
+    assert {"view_images", "list_images"} <= set(offered(e.gpt_requests[0]))
+    assert not images(e.gpt_requests[0])
     assert not e.router.chat.media.calls
 
 
@@ -363,7 +373,10 @@ async def test_candidates_filtered_before_first_model_call(tmp_path, guard):
     if guard == "blacklist":
         e.router.blacklist.add(202, 101)
     await e.router.handle(ask("比赛图三的比分是多少" if guard == "map" else "怎么看"))
-    assert TOOL not in offered(e.gpt_requests[0]) and not images(e.gpt_requests[0])
+    # Map language must not upload an unrelated image or suppress model tools.
+    assert ("view_images" in offered(e.gpt_requests[0])) is (guard == "map")
+    assert (TOOL in offered(e.gpt_requests[0])) is (guard == "map")
+    assert not images(e.gpt_requests[0])
     assert not e.router.chat.media.calls
 
 

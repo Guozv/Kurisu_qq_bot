@@ -40,7 +40,8 @@ from packages.core.ddl_tool import (
     is_pure_ddl_turn,
 )
 from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, SEARCH_GROUP_MEMORY, GroupMemoryTool
-from packages.core.group_images import IMAGE_TOOL, TOOL_NAME as IMAGE_TOOL_NAME
+from packages.core.group_images import IMAGE_TOOL_NAMES
+from packages.core.vision_window import add_images
 from packages.core.link_intent import LinkIntentError, normalize_link_url
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.llm import LLMUnavailable
@@ -154,7 +155,7 @@ SOURCE_DIRECTIVE = re.compile(
 FAREWELL = re.compile(r"(?:我?先(?:睡了?|下线了?|走了?|撤了?)?[，,。！! ]*)?(?:晚安[啦呀啊]?|明天见|回头聊|拜拜|再见)[！!。，,.？?～~\s]*")
 
 PROTOCOL = re.compile(
-    r"<\|(?:tool|dsml)|</?(?:tool_call|think|analysis)\b|(?:web_search|read_webpage|search_group_memory|get_group_images|manage_ddl|hltv_\w+)\s*\(|"
+    r"<\|(?:tool|dsml)|</?(?:tool_call|think|analysis)\b|(?:web_search|read_webpage|search_group_memory|get_group_images|list_images|view_images|get_reply_context|manage_ddl|hltv_\w+)\s*\(|"
     r'"(?:tool_calls|arguments|revision_draft)"\s*:|\[\[sources:[^]]*$',
     re.I,
 )
@@ -254,7 +255,7 @@ def protocol_text(text):
     return isinstance(value, dict) and (
         value.get("role") == "tool"
         or "tool_call_id" in value
-        or (isinstance(value.get("name"), str) and value["name"] in {"web_search", "read_webpage", "search_group_memory", IMAGE_TOOL_NAME})
+        or (isinstance(value.get("name"), str) and value["name"] in {"web_search", "read_webpage", "search_group_memory", *IMAGE_TOOL_NAMES})
         or (
             isinstance(value.get("name"), str)
             and value["name"] == "manage_ddl"
@@ -2041,7 +2042,7 @@ class KnowledgeTurn:
                     "content": json.dumps(result, ensure_ascii=False),
                 }
                 continue
-            if name == IMAGE_TOOL_NAME:
+            if name in IMAGE_TOOL_NAMES:
                 if self.image_tool and name in schemas and call.get("type") == "function":
                     result = await self.image_tool.from_call(call)
                 results[idx] = {"role": "tool", "tool_call_id": call["id"],
@@ -2129,7 +2130,7 @@ class KnowledgeTurn:
         tools = await self.schemas()
         if self.image_tool and self.image_tool.available and hasattr(self.llm, "complete_message"):
             initial[-1:-1] = self.image_tool.prompt()
-            tools = [*tools, IMAGE_TOOL]
+            tools = [*tools, *self.image_tool.tools]
         if self.alias and WEB not in tools and RESEARCH_WEB not in tools:
             return self.finish(None)
         if not tools or not hasattr(self.llm, "complete_message"):
@@ -2183,8 +2184,10 @@ class KnowledgeTurn:
         try:
             while self.count < self.limit and self.tool_remaining() > 0:
                 offered = self.offer(tools)
-                if self.image_tool and not self.image_tool.available:
-                    offered = [t for t in offered if t["function"]["name"] != IMAGE_TOOL_NAME]
+                if self.image_tool:
+                    current_image_tools = {t["function"]["name"] for t in self.image_tool.tools} if self.image_tool.available else set()
+                    offered = [t for t in offered if t["function"]["name"] not in IMAGE_TOOL_NAMES
+                               or t["function"]["name"] in current_image_tools]
                 if self.image_tool and self.image_tool.images:
                     self.image_tool.check()
                 available = {t["function"]["name"] for t in offered}
@@ -2280,14 +2283,16 @@ class KnowledgeTurn:
                     k: message[k] for k in ("content", "tool_calls", "reasoning_content") if k in message
                 }})
                 try:
+                    before_images = len(self.image_tool.images) if self.image_tool else 0
+                    if self.image_tool:
+                        self.image_tool.begin_round()
                     thread.extend(await self.execute_calls(calls, offered, seen, web_fallback=WEB in tools or RESEARCH_WEB in tools))
-                    if self.image_tool and self.image_tool.images and not self.has_images:
+                    if self.image_tool and len(self.image_tool.images) > before_images:
                         self.has_images = True
                         if self.chat.settings.vision_model:
                             gen["model"] = self.chat.settings.vision_model
-                        detail = self.image_tool.supplement()
-                        thread.append(detail)
-                        messages.insert(-1, detail)
+                        add_images(thread, self.image_tool, before_images)
+                        add_images(messages, self.image_tool, before_images, before_question=True)
                 except ValueError:
                     return self.finish(None)
                 if self.hltv_ok or self.bundle and (self.bundle.state == "grounded"

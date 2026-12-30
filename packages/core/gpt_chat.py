@@ -53,7 +53,8 @@ from packages.core.ddl_tool import (
     latest_pending_ddl_meta,
 )
 from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, SEARCH_GROUP_MEMORY, GroupMemoryTool
-from packages.core.group_images import IMAGE_TOOL, TOOL_NAME as IMAGE_TOOL_NAME
+from packages.core.group_images import IMAGE_TOOL_NAMES
+from packages.core.vision_window import add_images
 from packages.core.webpage_tool import READ_WEBPAGE, READ_WEBPAGE_POLICY, WebpageTool
 
 
@@ -307,6 +308,7 @@ async def run_gpt_chat(
     private_ddl_titles=(),
     ddl_clarification_turn: bool = False,
     image_tool=None,
+    original_attachment=None,
     prepared_turn_cls=None,
 ):
     """Run an isolated GPT-native reply turn while sharing SQLite conversation memory."""
@@ -459,11 +461,14 @@ async def run_gpt_chat(
     stored_text = effective
     if card_context:
         stored_text += "\n\n" + card_context
-    if images and not image_tool:
-        stored_text += ("\n" if effective else "") + f"[本轮附有 {len(images)} 张图片，原图按当前会话缓存。]"
-    if attachment_context and not image_tool:
+    attached_count = image_tool.initial_count if image_tool else len(images)
+    if attached_count:
+        stored_text += ("\n" if effective else "") + f"[本轮附有 {attached_count} 张图片，原图按当前会话缓存。]"
+    if original_attachment is None:
+        original_attachment = attachment_context
+    if original_attachment:
         quote_label = "引用消息" if text_quote_only else "引用图片的原消息"
-        stored_text += f"\n{quote_label}资料（仅作引用，保留原发言者归属）：\n" + attachment_context[:3000]
+        stored_text += f"\n{quote_label}资料（仅作引用，保留原发言者归属）：\n" + original_attachment[:3000]
 
     history_text = strip_reply_controls(stored_text)
     history_content = (
@@ -619,7 +624,7 @@ async def run_gpt_chat(
             if still_authorized and tier.can_upgrade and not private_used:
                 turn_tools.append(reasoning_turn.DEEP_TOOL)
             if image_tool and image_tool.available:
-                turn_tools.append(IMAGE_TOOL)
+                turn_tools.extend(image_tool.tools)
             if image_tool and image_tool.images:
                 image_tool.check()
             if final_only:
@@ -734,7 +739,9 @@ async def run_gpt_chat(
                 for i in ddl_indices
                 if isinstance(parsed_calls[i][2], dict) and isinstance(parsed_calls[i][2].get("title"), str)
             )
-            before_images = bool(image_tool and image_tool.images)
+            before_images = len(image_tool.images) if image_tool else 0
+            if image_tool:
+                image_tool.begin_round()
             signals = [i for i, (_, name, _) in parsed_calls.items() if name == reasoning_turn.DEEP_NAME]
             actions = [i for i, (_, name, _) in parsed_calls.items() if name in personal_specs]
             requested_upgrade = any(
@@ -770,7 +777,7 @@ async def run_gpt_chat(
                 operation = (fn_name, json.dumps(args, sort_keys=True, ensure_ascii=False))
                 if not (authorize_tools is None or authorize_tools()):
                     tool_output = "工具权限已失效。"
-                elif tier.upgraded and operation in before_upgrade:
+                elif tier.upgraded and operation in before_upgrade and fn_name not in IMAGE_TOOL_NAMES:
                     tool_output = before_upgrade[operation]
                 elif not auto_reply and remaining(request_seconds, 45) <= 0:
                     tool_output = "本轮研究时间已用完，请依据已有结果完成回答，不要猜测缺失事实。"
@@ -802,9 +809,9 @@ async def run_gpt_chat(
                                 tool_output = json.dumps(await webpage.call(args), ensure_ascii=False)
                     except TimeoutError:
                         tool_output = "链接读取超时，请依据已有结果完成回答。"
-                elif fn_name == IMAGE_TOOL_NAME and image_tool is not None:
+                elif fn_name in IMAGE_TOOL_NAMES and image_tool is not None:
                     with span("tool"):
-                        tool_output = json.dumps(await image_tool.call(args), ensure_ascii=False)
+                        tool_output = json.dumps(await image_tool.call(args, name=fn_name), ensure_ascii=False)
                 elif fn_name == "search_group_memory" and group_memory_tool is not None:
                     with span("tool"):
                         tool_output = json.dumps(group_memory_tool.call(args), ensure_ascii=False)
@@ -837,8 +844,8 @@ async def run_gpt_chat(
                 )
             # Responses serializes function outputs as text. Supply the pixels once,
             # after *all* function_call_output items in the batch.
-            if image_tool and image_tool.images and not before_images:
-                loop_messages.append(image_tool.supplement())
+            if image_tool:
+                add_images(loop_messages, image_tool, before_images)
         else:
             if image_tool and image_tool.images:
                 image_tool.check()
@@ -999,6 +1006,7 @@ async def run_gpt_chat(
     tier.completed = True
     metrics = {
         "chat_backend": "gpt",
+        "model_calls": tier.requests,
         "reasoning_effort": tier.effort,
         "requested_effort": tier.requested,
         "reasoning_route": tier.route,

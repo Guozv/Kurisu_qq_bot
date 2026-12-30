@@ -1249,6 +1249,8 @@ class Router:
             except (MediaUnavailable, TimeoutError):
                 resolved = None
             if resolved is not None:
+                if not self._quote_allowed(scope, resolved.context):
+                    return None, "", ()
                 resolved_images = tuple(ref for ref in resolved.refs if ref.kind == "image")
                 existing_count = len(prepared.images) if prepared else 0
                 room = max(0, max_images - existing_count)
@@ -1260,6 +1262,8 @@ class Router:
                     except MediaUnavailable:
                         extra_prepared = None
                 if extra_prepared:
+                    if not self._quote_allowed(scope, resolved.context):
+                        return None, "", ()
                     seen_refs.extend(chosen)
                 prepared = _merge(prepared, extra_prepared)
                 if resolved.context:
@@ -1281,6 +1285,40 @@ class Router:
                     context = json.dumps(data, ensure_ascii=False)
 
         return prepared, context, tuple(seen_refs)
+
+    def _has_image_receipt(self, req, scope):
+        if not req.reply_message_id or req.forward_ids:
+            return False
+        if scope.kind == "private":
+            return (req.user_id == self.settings.owner_qq and getattr(req, "_autonomous_revision", None) is not None
+                    and self.personal.dialogue.has_image_reply(req))
+        from contextlib import closing
+        from packages.core.group_focus import receipt_parent
+        with closing(self.db.connect()) as c:
+            row = c.execute("SELECT messages FROM conversations WHERE scope=?", (scope.key,)).fetchone()
+        source = row and receipt_parent(json.loads(row[0]), str(req.reply_message_id))
+        # The linked picture will still be checked against the group's current
+        # reset markers and sender restrictions in GroupImageTool.select().
+        return bool(self.group_history.configured and source and source.get("image_ids"))
+
+    def _quote_allowed(self, scope, context):
+        """A reply may predate the last reset, even when QQ still has the file."""
+        if scope.kind != "group" or not context:
+            return True
+        from packages.core.group_focus import shared_records
+        for row in shared_records(context):
+            if row.get("source") != "quote" or not row.get("image_numbers"):
+                continue
+            uid = row.get("speaker_id")
+            if type(uid) is not int or uid <= 0 or self.blacklist.blocked(scope.target_id, uid):
+                return False
+            boundary = max(
+                self.db.get_state("group_context_reset", scope.key, {}).get("at", 0),
+                self.db.get_state("group_member_reset", f"{scope.key}:{uid}", {}).get("at", 0),
+            )
+            if boundary and (row.get("quoted_at") or 0) <= boundary:
+                return False
+        return True
 
     async def prepare_request_media(self, req, scope, *, allow_api=False):
         enabled = self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
@@ -1319,6 +1357,10 @@ class Router:
             resolved = await self.message_images.resolve(scope, req.user_id,
                 reply_message_id=req.reply_message_id, forward_ids=req.forward_ids)
             if resolved.notes and not resolved.refs and not req.attachments:
+                if not getattr(resolved, "quote_rejected", False) and self._has_image_receipt(req, scope):
+                    # A confirmed local answer can refer to a photo even when
+                    # the transport can no longer expand the quoted message.
+                    return PreparedMedia(), ""
                 raise MediaUnavailable("\n".join(resolved.notes))
             quote = getattr(resolved, "plain_quote", "")
             plain = text_quote and bool(quote) and not (resolved.refs or resolved.notes)
@@ -1328,6 +1370,8 @@ class Router:
                     return PreparedMedia(text_quote_only=text_quote_only), ""
                 raise MediaUnavailable("图片和语音目前通过模型 API 处理，请先发送 #web off 切换聊天通道。")
             context, notes = resolved.context, resolved.notes
+            if not self._quote_allowed(scope, context):
+                raise MediaUnavailable("引用图片已不可用，请重新发图。")
             extra = tuple(ref for ref in resolved.refs if ref not in refs)
             room = max(0, self.settings.media_max_images - sum(ref.kind == "image" for ref in refs))
             refs += extra[:room]
@@ -1342,6 +1386,8 @@ class Router:
             if len(extra) > room:
                 notes += ("本轮图片较多，先读取其中四张；其余图片可分次引用询问。",)
         prepared = await self.chat.media.prepare(scope, refs) if refs else PreparedMedia()
+        if not self._quote_allowed(scope, context):
+            raise MediaUnavailable("引用图片已不可用，请重新发图。")
         return replace(prepared, notes=prepared.notes + notes, text_quote_only=text_quote_only), context
 
     async def optional_health(self):

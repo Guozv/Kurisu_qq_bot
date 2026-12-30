@@ -38,6 +38,7 @@ class GroupContext:
     earlier_summary: str = ""
     recent_posts: tuple = field(default=(), repr=False, compare=False)
     background: str = field(default="", repr=False, compare=False)
+    image_messages: tuple[dict, ...] = field(default=(), repr=False, compare=False)
 
     def validate(self, scope):
         if scope.kind != "group" or self.scope_key != scope.key:
@@ -151,15 +152,17 @@ class GroupHistoryClient:
                 raise ValueError("Invalid group history response")
             cutoff = _timestamp(message_time) or self.clock()
             posts = [] if include_posts else None
+            image_messages = []
             messages, recent_images = self._parse_with_images(
-                scope, raw, current_id, cutoff, posts=posts,
+                scope, raw, current_id, cutoff, posts=posts, image_messages=image_messages,
                 unanchored_neronet=neronet and anchor not in parameters,
             )
             oldest_live = min((m["time"] for m in messages if m.get("time")), default=cutoff)
             earlier_summary = self.archive.get_summary(scope.target_id, before_at=oldest_live) if self.archive is not None else ""
             return GroupContext(scope.key, tuple(messages), as_of=cutoff,
                                 verify_earlier=self.verify_earlier if neronet else None,
-                                recent_images=recent_images, earlier_summary=earlier_summary, recent_posts=tuple(posts or ()))
+                                recent_images=recent_images, image_messages=tuple(image_messages),
+                                earlier_summary=earlier_summary, recent_posts=tuple(posts or ()))
         except (TimeoutError, httpx.HTTPError, SendRejected, ValueError, TypeError, KeyError):
             cutoff = _timestamp(message_time) or self.clock()
             earlier_summary = self.archive.get_summary(scope.target_id, before_at=cutoff) if self.archive is not None else ""
@@ -222,7 +225,7 @@ class GroupHistoryClient:
             scope, raw, current_id, cutoff_time, unanchored_neronet=unanchored_neronet
         )[0]
 
-    def _parse_with_images(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False, posts=None):
+    def _parse_with_images(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False, posts=None, image_messages=None):
         post_segments = {}
         candidates = []
         seen = set()
@@ -297,6 +300,13 @@ class GroupHistoryClient:
             for i, item in enumerate(window)
             if item["role"] == "user" and item["message_id"] in image_refs_by_id
         )
+        if image_messages is not None and recent_images:
+            # The text budget may cut a reply edge or hide its target. Keep this metadata
+            # local to the image tools, with the same reset and scope checks as the page.
+            image_messages.extend(
+                {**row, "text": row["text"][:160], "offset": i - len(window)}
+                for i, row in enumerate(window) if i >= len(window) - 40
+            )
         remaining = self.settings.group_context_max_chars
         retained = []
         for message in reversed(window):

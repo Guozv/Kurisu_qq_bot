@@ -56,9 +56,9 @@ class Tool:
 
 
 def tools():
-    from . import agent_actions, agent_sources, agent_web
+    from . import agent_actions, agent_sources, agent_web, private_images
 
-    return [*agent_sources.TOOLS, *agent_actions.TOOLS, *agent_web.TOOLS]
+    return [*agent_sources.TOOLS, *agent_actions.TOOLS, *agent_web.TOOLS, *private_images.TOOLS]
 
 
 def error(message):
@@ -122,6 +122,7 @@ class Turn:
         self.private = self.written = False
         self.success = set()
         self.media = None
+        self.pictures = None
         self.receipt = ""
         self.web_sources = set()
         self.context = ""
@@ -176,6 +177,8 @@ class Turn:
     def enabled(self, t):
         if self.read_only and (t.write or t.name not in {"discover_tools", "read_private_context"}):
             return False
+        if t.name in {"list_images", "view_images", "get_reply_context"}:
+            return bool(self.pictures and self.pictures.offered(t.name))
         # Searching/reading an email synchronously must not spawn an unsolicited
         # second job as a fallback. Explicit background work is a separate path.
         if t.name == "run_mail_workflow" and "read_mail" in self.success:
@@ -245,6 +248,8 @@ class Turn:
             if not self.allowed() or not self.enabled(t):
                 return error("工具权限已变化。")
             key = (t.name, encoded)
+            if self.pictures and self.pictures.is_lookup(t.name):
+                self.pictures.stats["lookups"] += 1
             if key in self.cache:
                 status = "skipped"
                 return self.cache[key]
@@ -272,7 +277,9 @@ class Turn:
             status = "ok" if result["ok"] else "failed"
             if result["ok"]:
                 self.success.add(t.name)
-                self.cache[key] = result
+                # A second view may restore a picture evicted from the model input.
+                if t.name != "view_images":
+                    self.cache[key] = result
             if result.get("pending"):
                 status = "pending"
             return result

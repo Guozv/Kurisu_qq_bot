@@ -123,6 +123,7 @@ class ResolvedMessageImages:
     context: str = field(default="", repr=False)
     notes: tuple[str, ...] = ()
     plain_quote: str = field(default="", repr=False)
+    quote_rejected: bool = False
 
 
 @dataclass
@@ -136,6 +137,7 @@ class _Collection:
     nodes: int = 0
     lookups: int = 0
     protected: bool = False
+    quote_rejected: bool = False
 
 
 def _shared_context(records):
@@ -177,6 +179,7 @@ class MessageImageResolver:
     async def _quote(self, state, scope, identifier):
         message = await self._call(state, "get_msg", {"message_id": identifier})
         if isinstance(message, dict) and _message_id(message.get("message_id")) != identifier:
+            state.quote_rejected = True
             state.notes.append("引用消息标识已变化，请重新引用或转发原图。")
             return None
         if _same_scope(message, scope):
@@ -198,6 +201,7 @@ class MessageImageResolver:
                         and ("self_id" not in item or _integer(item["self_id"]) == scope.bot_id)):
                     return item
         if message is not None:
+            state.quote_rejected = True
             state.notes.append("无法确认引用消息属于当前聊天，请在这里重新转发原图。")
         return None
 
@@ -263,6 +267,10 @@ class MessageImageResolver:
             record = {"source": source, "speaker_id": speaker_id,
                       "speaker_name": name[:60] if isinstance(name, str) else "",
                       "text": caption, "image_numbers": image_numbers}
+            if source == "quote" and image_numbers:
+                stamp = message.get("time")
+                if type(stamp) in (int, float) and 0 < stamp < 10**14:
+                    record["quoted_at"] = stamp / 1000 if stamp >= 10**12 else stamp
             if cards:
                 record["share_cards"] = True
             state.records.append(record)
@@ -292,6 +300,7 @@ class MessageImageResolver:
         except TimeoutError:
             state.notes.append("引用或转发记录读取超时，请稍后重试或重新发送原图。")
         if state.protected:
-            return ResolvedMessageImages(notes=(_PRIVATE_NOTE,))
+            return ResolvedMessageImages(notes=(_PRIVATE_NOTE,), quote_rejected=True)
         context = _shared_context(state.records) if state.records else ""
-        return ResolvedMessageImages(tuple(state.refs), context, tuple(dict.fromkeys(state.notes)), quoted_text)
+        return ResolvedMessageImages(tuple(state.refs), context, tuple(dict.fromkeys(state.notes)), quoted_text,
+                                     quote_rejected=state.quote_rejected)

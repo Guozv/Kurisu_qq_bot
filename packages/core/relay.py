@@ -81,6 +81,33 @@ def _comparison(c, s, cache, trial):
     )
 
 
+def _parse_backfill_markers(raw) -> dict[str, int]:
+    """Normalize persisted `relay_backfill_v2` state (supports legacy list & versioned dict)."""
+    if isinstance(raw, list):
+        return {str(g): 1 for g in raw if g}
+    if isinstance(raw, dict):
+        out: dict[str, int] = {}
+        for k, v in raw.items():
+            if k and type(v) is int and v > 0:
+                out[str(k)] = v
+        return out
+    return {}
+
+
+def _bump_backfill_generations(c, key: str, gids) -> None:
+    glist = [str(g) for g in gids if g]
+    if not glist:
+        return
+    markers = _parse_backfill_markers(state(c, "relay_backfill_v2", key, {}))
+    for gid in glist:
+        markers[gid] = markers.get(gid, 0) + 1
+    c.execute(
+        "INSERT INTO state(namespace,key,value) VALUES('relay_backfill_v2',?,?) "
+        "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+        (key, packed(markers)),
+    )
+
+
 class RelayStore:
     def __init__(self, settings, db, *, clock=time.time):
         self.s, self.db, self.clock = settings, db, clock
@@ -273,6 +300,83 @@ class RelayStore:
             blind.update(report="已生成全部 20 组，请完成剩余投票。", retry_at=0)
         return blind
 
+    def queue_view(self, gid="", status="", tier="", limit=60):
+        """Server-side filtered queue view with live worker state, throughput metrics & alerts."""
+        require(0 <= limit <= 200)
+        if str(tier) not in ("", "0", "1", "2", "3"):
+            raise ProfileError("优先级筛选无效。")
+        from .relay_pipeline import (
+            INTAKE_ACTIVE_STATUSES,
+            OUTBOUND_ACTIVE_STATUSES,
+            compute_queue_alerts,
+        )
+        with closing(self.db.connect()) as c:
+            cfg = config(c, self.s)
+        v2 = normalize_v2_config(cfg.get("v2"))
+        quota = self.quota.summary(v2)
+        summary = self.cache.queue_summary(status=text(status, 32), gid=text(gid, 32), tier=str(tier), limit=limit)
+        by_source = self.cache.queue_by_source(list(cfg.get("sources", {}).keys()))
+        # Prefer live runtime telemetry published by the bot worker process.
+        published = self.db.get_state("relay_runtime_v2", self.key, {}) or {}
+        tiers = self.cache.count_runnable_by_tier("intake", INTAKE_ACTIVE_STATUSES)
+        out_waiting = self.cache.count_runnable_by_tier("outbound", OUTBOUND_ACTIVE_STATUSES)["total"]
+        pub_workers = published.get("workers") if isinstance(published, dict) else None
+        pub_iw = (pub_workers or {}).get("intake") or {}
+        pub_ow = (pub_workers or {}).get("outbound") or {}
+        intake_paused = bool(v2.get("paused") or v2.get("intake_paused"))
+        outbound_paused = bool(v2.get("paused") or v2.get("outbound_paused"))
+        now = self.clock()
+        metrics = self.cache.throughput_metrics(
+            window_seconds=600,
+            current_batch_size=int(pub_iw.get("current_batch_items") or 0),
+        )
+        workers = {
+            "intake": {
+                "model": v2.get("intake_model", "qwen"),
+                "state": "paused" if intake_paused else (
+                    pub_iw.get("state") if pub_iw.get("state") in ("working", "offline", "waiting_quota")
+                    else "idle"
+                ),
+                "current_batch_items": int(pub_iw.get("current_batch_items") or 0),
+                "current_batch_images": int(pub_iw.get("current_batch_images") or 0),
+                "elapsed_seconds": float(pub_iw.get("elapsed_seconds") or 0.0),
+                "live_waiting": tiers[0] + tiers[1],
+                "retry_waiting": tiers[2],
+                "history_waiting": tiers[3],
+                "rate_per_min": metrics["intake_per_min"],
+                "eta_seconds": metrics["eta_seconds"],
+                "offline_since": float(pub_iw.get("offline_since") or 0.0),
+                "last_progress_at": float(pub_iw.get("last_progress_at") or 0.0),
+                "last_error": str(pub_iw.get("last_error") or ""),
+                "paused": intake_paused,
+            },
+            "outbound": {
+                "model": v2.get("default_outbound_model", "gpt"),
+                "state": "paused" if outbound_paused else (
+                    "waiting_quota" if (quota.get("gpt") or {}).get("recover_at") and v2.get("default_outbound_model") == "gpt"
+                    else (pub_ow.get("state") if pub_ow.get("state") in ("working", "offline", "waiting_quota") else "idle")
+                ),
+                "waiting": out_waiting,
+                "hourly_used": (quota.get("gpt") or {}).get("hourly_requests", 0),
+                "hourly_limit": (quota.get("gpt") or {}).get("hourly_limit", v2.get("gpt_hourly_limit", 6)),
+                "daily_used": (quota.get("gpt") or {}).get("requests", 0),
+                "daily_limit": (quota.get("gpt") or {}).get("daily_limit", v2.get("gpt_daily_limit", 30)),
+                "avg_seconds": round(float((quota.get("gpt") or {}).get("avg_ms", 0.0)) / 1000.0, 1),
+                "recover_at": (quota.get("gpt") or {}).get("recover_at", 0.0),
+                "last_error": str(pub_ow.get("last_error") or ""),
+                "paused": outbound_paused,
+            },
+            "history_paused": bool(v2.get("history_paused")),
+        }
+        alerts = compute_queue_alerts(workers, metrics, quota, now)
+        return {
+            **summary,
+            "by_source": by_source,
+            "workers": workers,
+            "metrics": metrics,
+            "alerts": alerts,
+        }
+
     def view(self):
         now = self.clock()
         today = datetime.fromtimestamp(now, BJ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -343,7 +447,7 @@ class RelayStore:
             v2 = normalize_v2_config(cfg.get("v2"))
             quota = self.quota.summary(v2)
             funnel = self.cache.funnel_stats(since=today)
-            queue = self.cache.queue_summary(limit=40)
+            queue = self.queue_view(limit=40)
             prefs = self.prefs.summary()
             compare = self.cache.compare_stats()
             return dict(
@@ -490,6 +594,10 @@ class RelayStore:
                 for key, low, high in (
                     ("intake_batch_size", 1, 4),
                     ("intake_preview_limit", 1, 5),
+                    ("intake_coalesce_seconds", 0, 10),
+                    ("qwen_timeout", 15, 180),
+                    ("qwen_max_output_tokens", 256, 4096),
+                    ("idle_poll_seconds", 5, 60),
                     ("outbound_batch_size", 1, 4),
                     ("outbound_preview_limit", 1, 5),
                     ("gpt_timeout", 15, 180),
@@ -502,7 +610,10 @@ class RelayStore:
                         val = patch[key]
                         require(type(val) is int and low <= val <= high, f"{key} 超出允许范围。")
                         cur_v2[key] = val
-                for bkey in ("independent_review", "use_preferences", "auto_fallback", "paused"):
+                for bkey in (
+                    "independent_review", "use_preferences", "auto_fallback",
+                    "paused", "intake_paused", "outbound_paused", "history_paused",
+                ):
                     if bkey in patch:
                         require(type(patch[bkey]) is bool)
                         cur_v2[bkey] = patch[bkey]
@@ -518,25 +629,113 @@ class RelayStore:
                     cur_v2["enabled_at"] = now
                 elif old_v2.get("enabled_at"):
                     cur_v2["enabled_at"] = old_v2["enabled_at"]
-                bump = any(
+                bump_intake = any(
+                    old_v2.get(k) != cur_v2.get(k)
+                    for k in ("intake_model", "source_intake_models", "intake_preview_limit", "prompt_version")
+                )
+                bump_outbound = any(
                     old_v2.get(k) != cur_v2.get(k)
                     for k in (
-                        "intake_model", "source_intake_models", "default_outbound_model",
-                        "intake_preview_limit", "outbound_preview_limit",
+                        "default_outbound_model", "outbound_preview_limit",
                         "gpt_reasoning_effort", "independent_review", "use_preferences",
-                        "auto_fallback", "paused", "prompt_version",
+                        "auto_fallback", "prompt_version",
                     )
                 )
+                if bump_intake:
+                    cur_v2["intake_config_version"] = int(old_v2.get("intake_config_version", 1)) + 1
+                if bump_outbound:
+                    cur_v2["outbound_config_version"] = int(old_v2.get("outbound_config_version", 1)) + 1
+                bump = bump_intake or bump_outbound
                 if bump:
                     cur_v2["config_version"] = int(old_v2.get("config_version", 1)) + 1
+                # P1-1: Persist resumed source gids atomically in bot.sqlite3 so a fast
+                # pause->capture->resume between worker polls ALWAYS backfills!
+                from .relay_v2 import effective_intake_model
+                resumed_gids = [
+                    gid for gid, src in cfg["sources"].items()
+                    if src["enabled"] and src["models"]
+                    and effective_intake_model(old_v2, gid) == "paused"
+                    and effective_intake_model(cur_v2, gid) in ("qwen", "gpt")
+                ]
+                if resumed_gids:
+                    _bump_backfill_generations(c, self.key, resumed_gids)
                 cfg["v2"] = cur_v2
                 msg = "V2 模型与额度设置已保存。" + ("已更新配置版本，在途旧任务将重新校验。" if bump else "")
                 extra["config_version"] = cur_v2["config_version"]
+                extra["intake_config_version"] = cur_v2["intake_config_version"]
+                extra["outbound_config_version"] = cur_v2["outbound_config_version"]
+            elif action == "queue_control":
+                ctrl_op = data.get("op")
+                allowed_ops = (
+                    "pause_intake", "resume_intake",
+                    "pause_outbound", "resume_outbound",
+                    "pause_history", "resume_history",
+                    "probe_models", "retry_failed",
+                    "prioritize_job", "clean_redundant_history",
+                )
+                require(ctrl_op in allowed_ops, "队列控制操作无效。")
+                cur_v2 = normalize_v2_config(cfg.get("v2"))
+                if ctrl_op in ("pause_intake", "resume_intake"):
+                    paused = ctrl_op == "pause_intake"
+                    cur_v2["intake_paused"] = paused
+                    if not paused:
+                        cur_v2["paused"] = False
+                        from .relay_v2 import effective_intake_model
+                        resumed_gids = [
+                            gid for gid, src in cfg["sources"].items()
+                            if src["enabled"] and src["models"]
+                            and effective_intake_model(cur_v2, gid) in ("qwen", "gpt")
+                        ]
+                        if resumed_gids:
+                            _bump_backfill_generations(c, self.key, resumed_gids)
+                    # P1-1: Normal pause/resume MUST NOT bump config_version or revoke in-flight jobs!
+                    cfg["v2"] = cur_v2
+                    msg = "已暂停入库初评队列。" if paused else "已恢复入库初评队列。"
+                elif ctrl_op in ("pause_outbound", "resume_outbound"):
+                    paused = ctrl_op == "pause_outbound"
+                    cur_v2["outbound_paused"] = paused
+                    if not paused:
+                        cur_v2["paused"] = False
+                    # P1-1: Pausing outbound review MUST NOT invalidate or revoke in-flight intake jobs!
+                    cfg["v2"] = cur_v2
+                    msg = "已暂停出库复评队列。" if paused else "已恢复出库复评队列。"
+                elif ctrl_op in ("pause_history", "resume_history"):
+                    paused = ctrl_op == "pause_history"
+                    cur_v2["history_paused"] = paused
+                    cfg["v2"] = cur_v2
+                    msg = "已暂停历史评分任务。" if paused else "已恢复历史评分任务。"
+                elif ctrl_op == "probe_models":
+                    status, msg = "queued", "已排队重新探测模型能力。"
+                    params = {"action": "probe"}
+                elif ctrl_op == "retry_failed":
+                    retried = self.cache.retry_failed_jobs()
+                    msg = f"已将 {retried} 条失败任务重新加入重试队列（P2）。"
+                    extra["retried"] = retried
+                elif ctrl_op == "prioritize_job":
+                    jid = text(data.get("id"), 64)
+                    require(jid, "缺少任务编号。", 422)
+                    require(self.cache.prioritize_job(jid), "任务不存在或当前状态不支持置顶。", 409)
+                    msg = "已将该任务提升为最高优先级（P0）。"
+                else:
+                    cleaned = self.cache.migrate_redundant_history_intake_jobs()
+                    msg = f"已清理 {cleaned} 条冗余历史初评任务（未删除任何素材或有效评分）。"
+                    extra["cleaned"] = cleaned
             elif action == "pause_scoring":
                 cur_v2 = normalize_v2_config(cfg.get("v2"))
                 paused = bool_field(data, "paused")
                 cur_v2["paused"] = paused
-                cur_v2["config_version"] = int(cur_v2.get("config_version", 1)) + 1
+                if not paused:
+                    cur_v2["intake_paused"] = False
+                    cur_v2["outbound_paused"] = False
+                    from .relay_v2 import effective_intake_model
+                    resumed_gids = [
+                        gid for gid, src in cfg["sources"].items()
+                        if src["enabled"] and src["models"]
+                        and effective_intake_model(cur_v2, gid) in ("qwen", "gpt")
+                    ]
+                    if resumed_gids:
+                        _bump_backfill_generations(c, self.key, resumed_gids)
+                # P1-1: Normal pause/resume keeps unfinished tasks resumable without revoking them!
                 cfg["v2"] = cur_v2
                 msg = "已暂停自动评分。" if paused else "已恢复自动评分。"
             elif action == "feedback":
@@ -605,13 +804,13 @@ class RelayStore:
                     has_img = any(n.get("images") for n in item.get("nodes", []))
                     require(not has_img or src["images"], "来源群未授权图片外发，无法重评图片素材。", 403)
                     if stage == "compare":
-                        self.cache.enqueue_job(key, item["gid"], "intake", rule_id="manual:compare:qwen", model="qwen", status="pending_intake", config_version=cur_v2["config_version"])
-                        self.cache.enqueue_job(key, item["gid"], "outbound", rule_id="manual:compare:gpt", model="gpt", status="pending_outbound", config_version=cur_v2["config_version"])
+                        self.cache.enqueue_job(key, item["gid"], "intake", rule_id="manual:compare:qwen", model="qwen", status="pending_intake", config_version=cur_v2["config_version"], priority_tier=0, source_kind="manual")
+                        self.cache.enqueue_job(key, item["gid"], "outbound", rule_id="manual:compare:gpt", model="gpt", status="pending_outbound", config_version=cur_v2["config_version"], priority_tier=0, source_kind="manual")
                     else:
                         st = "pending_intake" if stage == "intake" else "pending_outbound"
-                        jid = self.cache.enqueue_job(key, item["gid"], stage, rule_id=f"manual:{stage}:{model}", model=model, status=st, config_version=cur_v2["config_version"])
+                        jid = self.cache.enqueue_job(key, item["gid"], stage, rule_id=f"manual:{stage}:{model}", model=model, status=st, config_version=cur_v2["config_version"], priority_tier=0, source_kind="manual")
                         if jid:
-                            self.cache.update_job(jid, model=model, status=st, attempts=0, next_attempt_at=now, lease_owner="", lease_until=0, config_version=cur_v2["config_version"], skip_reason="", error="")
+                            self.cache.update_job(jid, model=model, status=st, attempts=0, next_attempt_at=now, lease_owner="", lease_until=0, config_version=cur_v2["config_version"], priority_tier=0, source_kind="manual", skip_reason="", error="", last_error_code="")
                     queued_n += 1
                 msg = f"已排队 {queued_n} 件素材重新评分（仅更新评分，不会自动发送）。"
                 extra["queued"] = queued_n

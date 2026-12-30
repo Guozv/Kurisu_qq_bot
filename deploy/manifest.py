@@ -22,6 +22,14 @@ LEGACY_JOBS = ("steam", "ddl", "maintenance")
 OPTIONAL_V2 = {**OPTIONAL, **dict.fromkeys(LEGACY_JOBS, "legacy-workers"), "hltv-mcp": "mcp"}
 ROLES = (*OLD_ROLES, "worker")
 POLICY = {"worker"} | set(ACTIVE) | {"speech", "chatgpt-web"}
+PROTECTED_HYBRID_KEYS = (
+    "HYBRID_ENABLED",
+    "LOCAL_LLM_BASE_URL",
+    "LOCAL_LLM_API_KEY",
+    "LOCAL_LLM_MODEL",
+    "LOCAL_LLM_MAX_CONCURRENCY",
+    "LOCAL_LLM_CONNECT_TIMEOUT",
+)
 
 
 def command(*args):
@@ -107,7 +115,35 @@ def capture(name):
     return result
 
 
-def stage(name, base, predecessor, images, env_files=()):
+def _env_non_empty(env, key):
+    value = env.get(key)
+    return value is not None and bool(str(value).strip())
+
+
+def check_env_regression(old_services: dict, new_services: dict, *, role: str = "qqbot") -> list[str]:
+    old_env = (old_services.get(role) or {}).get("environment") or {}
+    new_env = (new_services.get(role) or {}).get("environment") or {}
+    hybrid_was_on = str(old_env.get("HYBRID_ENABLED", "")).strip().lower() in {"1", "true", "yes", "on"}
+    missing = []
+    for key in PROTECTED_HYBRID_KEYS:
+        if key == "HYBRID_ENABLED":
+            if hybrid_was_on and not _env_non_empty(new_env, key):
+                missing.append(key)
+        elif _env_non_empty(old_env, key) and not _env_non_empty(new_env, key):
+            missing.append(key)
+    return sorted(missing)
+
+
+def _guard_env_regression(old_services: dict, new_services: dict, *, role: str = "qqbot",
+                          allow_drop: bool = False) -> None:
+    if allow_drop:
+        return
+    missing = check_env_regression(old_services, new_services, role=role)
+    if missing:
+        raise ValueError(f"{role} protected hybrid env keys missing or emptied: {', '.join(missing)}")
+
+
+def stage(name, base, predecessor, images, env_files=(), *, allow_hybrid_env_drop=False):
     dest = folder(name)
     if dest.exists():
         raise ValueError("release already exists")
@@ -189,7 +225,10 @@ def stage(name, base, predecessor, images, env_files=()):
                         "./" + str(asset.relative_to(ROOT)) + ":/opt/kurisu/solver_health.py:ro"]))
                     break
         (path / "images.yaml").write_text("\n".join(rows) + "\n")
-        check(path)
+        staged_services = check(path)
+        if predecessor:
+            _guard_env_regression(check(folder(predecessor)), staged_services,
+                                  allow_drop=allow_hybrid_env_drop)
         for file in path.iterdir():
             file.chmod(0o444)
         path.rename(dest)
@@ -295,10 +334,12 @@ def retire(path, roles):
             command("docker", "rm", cid)
 
 
-def activate(target, *, dry=False):
+def activate(target, *, dry=False, allow_hybrid_env_drop=False):
     refs = pointer()
     old, new = folder(refs["current"]), folder(target)
     a, b = check(old), check(new)
+    if old != new:
+        _guard_env_regression(a, b, allow_drop=allow_hybrid_env_drop)
     old_active, new_active = defaults(a), defaults(b)
     retired = old_active - new_active
     added = new_active - old_active
@@ -337,19 +378,29 @@ def main():
     st.add_argument("--from", dest="source")
     st.add_argument("--image", action="append", default=[])
     st.add_argument("--env", action="append", default=[])
+    st.add_argument("--allow-hybrid-env-drop", action="store_true")
     init = cmds.add_parser("adopt")
     init.add_argument("current")
     init.add_argument("previous")
     for op in ("check", "activate", "rollback", "rollback-check"):
         sub = cmds.add_parser(op)
         sub.add_argument("name", nargs="?" if op != "activate" else None)
+        if op == "activate":
+            sub.add_argument("--allow-hybrid-env-drop", action="store_true")
+    env_chk = cmds.add_parser("check-env")
+    env_chk.add_argument("target", nargs="?")
+    env_chk.add_argument("--from", dest="source")
     rec = cmds.add_parser("start")
     rec.add_argument("roles", nargs="*")
     a = p.parse_args()
     STORE.mkdir(exist_ok=True, parents=True)
-    if a.cmd in {"check", "rollback-check"}:
+    if a.cmd in {"check", "rollback-check", "check-env"}:
         if a.cmd == "check":
             check(folder(a.name or pointer()["current"]))
+        elif a.cmd == "check-env":
+            current = pointer()["current"] if (not a.source or not a.target) else None
+            _guard_env_regression(check(folder(a.source or current)),
+                                  check(folder(a.target or current)))
         else:
             activate(a.name or pointer()["previous"], dry=True)
         print("verified")
@@ -358,7 +409,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if a.cmd == "stage":
             stage(a.name, a.base, a.source or (pointer()["current"] if POINTER.exists() else None),
-                  a.image, a.env)
+                  a.image, a.env, allow_hybrid_env_drop=a.allow_hybrid_env_drop)
         elif a.cmd == "adopt":
             if POINTER.exists():
                 raise ValueError("already adopted")
@@ -366,7 +417,8 @@ def main():
             check(folder(a.previous))
             point(a.current, a.previous)
         elif a.cmd in {"activate", "rollback"}:
-            activate(a.name or pointer()["previous"])
+            activate(a.name or pointer()["previous"],
+                     allow_hybrid_env_drop=getattr(a, "allow_hybrid_env_drop", False))
         else:
             path = folder(pointer()["current"])
             start_current(path, a.roles)

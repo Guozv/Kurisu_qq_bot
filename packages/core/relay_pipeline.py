@@ -31,6 +31,10 @@ from .relay_state import config, in_hours, scope, targets
 from .relay_topics import eligible
 from .relay_v2 import (
     CATEGORY_TO_PRIMARY,
+    OFFLINE_BACKOFF,
+    PRIORITY_HISTORY,
+    PRIORITY_LIVE,
+    PRIORITY_RETRY,
     PROMPT_VERSION,
     STOPPED_CANDIDATE_STATUSES,
     build_cache_key,
@@ -48,6 +52,12 @@ from .relay_v2 import (
 
 logger = logging.getLogger(__name__)
 
+INTAKE_ACTIVE_STATUSES = ("pending_intake", "waiting_intake_quota", "waiting_quota", "waiting_vision")
+OUTBOUND_ACTIVE_STATUSES = ("pending_outbound", "waiting_outbound_quota", "waiting_quota", "waiting_vision")
+DELIVERY_ACTIVE_STATUSES = ("pending_delivery", "waiting_delivery_quota")
+_SPLITTABLE_CODES = frozenset(("truncated", "generation_timeout", "invalid_json"))
+_OFFLINE_CODES = frozenset(("connect_failed", "offline"))
+
 
 def _item_body(row: dict) -> str:
     return " ".join(n.get("text", "") for n in row.get("nodes", [])).casefold()
@@ -60,6 +70,69 @@ def _has_image(row: dict) -> bool:
 def _is_truncated_error(msg: str) -> bool:
     lower = (msg or "").casefold()
     return any(k in lower for k in ("内容不完整", "truncated", "thinking_limit", "incomplete_stream", "截断"))
+
+
+def _classify_error(exc: RelayAIError) -> str:
+    code = getattr(exc, "error_code", "") or ""
+    if code:
+        return code
+    msg = str(exc).casefold()
+    if _is_truncated_error(msg):
+        return "truncated"
+    if "连接" in msg or "connect" in msg:
+        return "connect_failed"
+    if "首包" in msg or "first_timeout" in msg:
+        return "first_timeout"
+    if "超时" in msg or "timeout" in msg:
+        return "generation_timeout"
+    if "格式无效" in msg or "invalid_json" in msg or "json" in msg:
+        return "invalid_json"
+    if "限流" in msg or "额度" in msg or "rate_limit" in msg:
+        return "rate_limit"
+    if "忙" in msg or "busy" in msg:
+        return "busy"
+    if "授权" in msg or "revoked" in msg:
+        return "revoked"
+    if "离线" in msg or "offline" in msg or "unconfigured" in msg:
+        return "offline"
+    return "error"
+
+
+def compute_queue_alerts(workers: dict, metrics: dict, quota: dict, now: float) -> list[dict]:
+    """Compute Part G anomaly alerts from real runtime telemetry."""
+    alerts: list[dict] = []
+    iw = workers.get("intake") or {}
+    offline_since = float(iw.get("offline_since") or 0.0)
+    if offline_since and (now - offline_since) >= 600:
+        alerts.append({"code": "qwen_offline", "level": "error", "message": f"Qwen 已连续离线超过 {int((now - offline_since) // 60)} 分钟"})
+    live_waiting = int(iw.get("live_waiting") or 0)
+    if live_waiting > 30:
+        alerts.append({"code": "live_backlog", "level": "warn", "message": f"实时初评队列积压 {live_waiting} 条"})
+    oldest_wait = float(metrics.get("oldest_live_wait_seconds") or 0.0)
+    if oldest_wait > 600:
+        alerts.append({"code": "high_latency", "level": "warn", "message": f"最老实时素材已等待 {int(oldest_wait // 60)} 分钟"})
+    rec_n = int(metrics.get("recent_sample_count") or 0)
+    fail_rate = float(metrics.get("recent_failure_rate") or 0.0)
+    if rec_n >= 5 and fail_rate > 30.0:
+        alerts.append({"code": "model_error_rate", "level": "error", "message": f"最近 {rec_n} 次请求失败率达 {fail_rate:.1f}%"})
+    gpt_q = (quota or {}).get("gpt") or {}
+    if gpt_q.get("recover_at"):
+        alerts.append({
+            "code": "gpt_quota_exhausted",
+            "level": "warn",
+            "message": "GPT 复评额度已达上限，等待自动恢复",
+            "recover_at": gpt_q["recover_at"],
+        })
+    last_prog = float(iw.get("last_progress_at") or 0.0)
+    if (
+        not iw.get("paused")
+        and iw.get("state") not in ("working", "offline", "waiting_quota")
+        and live_waiting > 0
+        and last_prog > 0
+        and (now - last_prog) >= 300
+    ):
+        alerts.append({"code": "worker_stuck", "level": "error", "message": "存在可执行任务但超过 5 分钟无进展，请检查 Worker"})
+    return alerts
 
 
 def _rule_local_filter(row: dict, rule: dict, *, repeat_counts: Counter | None = None, check_hours: bool = True) -> str:
@@ -253,7 +326,7 @@ def sync_delivery_statuses(db, cache, owner_key: str) -> int:
 
 
 class RelayPipelineV2:
-    """Orchestrates V2 persistent queue steps using existing RelayRuntime components."""
+    """Orchestrates V2.1 event-driven persistent queues using existing RelayRuntime components."""
 
     def __init__(self, runtime):
         self.rt = runtime
@@ -261,6 +334,451 @@ class RelayPipelineV2:
         self.quota = RelayQuota(runtime.cache, clock=runtime.clock)
         self.prefs = RelayPreferences(runtime.cache, clock=runtime.clock)
         self.key = scope(runtime.s)
+        # Lazy per-loop asyncio primitives
+        self._loop = None
+        self._intake_event: asyncio.Event | None = None
+        self._outbound_event: asyncio.Event | None = None
+        self._delivery_event: asyncio.Event | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._qwen_sem: asyncio.Semaphore | None = None
+        self._qwen_sem_cap: int = 1
+        # Fairness & adaptive batching state
+        self._intake_last_gid = ""
+        self._outbound_last_gid = ""
+        self._live_batches_since_history = 0
+        self._adaptive_batch_cap = 0  # 0 means use configured intake_batch_size
+        self._stable_intake_streak = 0
+        self._timeout_intake_streak = 0
+        # Offline backoff state (15s -> 30s -> 60s -> 120s -> 300s)
+        self._qwen_offline_streak = 0
+        self._qwen_offline_since = 0.0
+        self._qwen_offline_until = 0.0
+        self._outbound_waiting_qwen = 0
+        # Live worker telemetry
+        self._intake_state = "idle"
+        self._intake_active_items = 0
+        self._intake_active_images = 0
+        self._intake_started_at = 0.0
+        self._intake_last_error = ""
+        self._outbound_state = "idle"
+        self._outbound_last_error = ""
+        self._last_progress_at = 0.0
+        self._last_runtime_snapshot = None
+        self._last_runtime_publish = 0.0
+        self._last_enabled_state = None
+        self._last_config_version = None
+        self._startup_synced = False
+        self._seed_pending = False
+        self._seed_cursor: tuple[float, str] = (0.0, "")
+        self._last_active_intake: dict[str, str] = {}
+        self._resume_backfill_gids: set[str] = set()
+        self.stopping = False
+
+    def _ensure_events(self):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._loop is not loop or self._intake_event is None:
+            self._loop = loop
+            self._intake_event = asyncio.Event()
+            self._outbound_event = asyncio.Event()
+            self._delivery_event = asyncio.Event()
+            self._stop_event = asyncio.Event()
+            cap = max(1, int(getattr(getattr(self.rt, "s", None), "local_llm_max_concurrency", 1) or 1))
+            self._qwen_sem = asyncio.Semaphore(cap)
+            self._qwen_sem_cap = cap
+
+    @property
+    def intake_event(self) -> asyncio.Event:
+        self._ensure_events()
+        return self._intake_event
+
+    @property
+    def outbound_event(self) -> asyncio.Event:
+        self._ensure_events()
+        return self._outbound_event
+
+    @property
+    def delivery_event(self) -> asyncio.Event:
+        self._ensure_events()
+        return self._delivery_event
+
+    @property
+    def stop_event(self) -> asyncio.Event:
+        self._ensure_events()
+        return self._stop_event
+
+    @property
+    def qwen_semaphore(self) -> asyncio.Semaphore:
+        self._ensure_events()
+        return self._qwen_sem
+
+    def notify_intake(self, *_args, **_kwargs) -> None:
+        if self._intake_event is not None:
+            self._intake_event.set()
+
+    def notify_outbound(self, *_args, **_kwargs) -> None:
+        if self._outbound_event is not None:
+            self._outbound_event.set()
+
+    def notify_delivery(self, *_args, **_kwargs) -> None:
+        if self._delivery_event is not None:
+            self._delivery_event.set()
+
+    def notify_all(self) -> None:
+        self.notify_intake()
+        self.notify_outbound()
+        self.notify_delivery()
+
+    def request_stop(self) -> None:
+        self.stopping = True
+        if self._stop_event is not None:
+            self._stop_event.set()
+        self.notify_all()
+
+    def intake_policy(self, gid: str) -> dict:
+        """Called by RelayCapture when persisting a new item to decide atomic intake enqueue."""
+        with closing(self.rt.db.connect()) as c:
+            cfg = config(c, self.rt.s)
+        v2 = self._v2(cfg)
+        if not v2.get("enabled"):
+            return {"enqueue": False, "paused": False}
+        src = cfg["sources"].get(str(gid))
+        if not src or not src.get("enabled") or not src.get("models"):
+            return {"enqueue": False, "paused": False}
+        model = effective_intake_model(v2, str(gid))
+        if model not in ("qwen", "gpt"):
+            return {"enqueue": False, "paused": True}
+        return {"enqueue": True, "paused": False, "model": model, "config_version": int(v2.get("intake_config_version", v2.get("config_version", 1)))}
+
+    def mark_backfill_pending(self, gid: str) -> None:
+        """Scene B fix: persist a versioned backfill marker after a paused-policy capture commits.
+
+        If the source resumed and finished scanning between `intake_policy()` and
+        `cache.save()`, bumping the marker generation guarantees the next worker pass
+        discovers and scores the item (and wakes immediately if already active).
+        If the source is still paused, the marker sits silently until resume.
+        If source consent was revoked, no marker is written.
+        """
+        from .relay import _bump_backfill_generations
+
+        g = str(gid)
+        should_wake = False
+        with self.rt.db.transaction() as c:
+            cfg = config(c, self.rt.s)
+            v2 = self._v2(cfg)
+            src = cfg["sources"].get(g)
+            if not v2.get("enabled") or not src or not src.get("enabled") or not src.get("models"):
+                return
+            _bump_backfill_generations(c, self.key, [g])
+            should_wake = (
+                not v2.get("paused")
+                and not v2.get("intake_paused")
+                and effective_intake_model(v2, g) in ("qwen", "gpt")
+            )
+        if should_wake:
+            self.notify_intake()
+
+    def _active_intake_sources(self, cfg: dict, v2: dict) -> list[str]:
+        return [
+            gid for gid, src in cfg["sources"].items()
+            if src["enabled"] and src["models"] and effective_intake_model(v2, gid) != "paused"
+        ]
+
+    def _active_outbound_sources(self, cfg: dict) -> list[str]:
+        return [
+            gid for gid, src in cfg["sources"].items()
+            if src["enabled"] and src["models"]
+        ]
+
+    def _consume_persisted_backfill(self, cfg: dict, v2: dict) -> int:
+        """P1-1 / Scene A: Seed any source gids persisted in `relay_backfill_v2`.
+
+        Uses per-gid monotonic generations (with backwards-compatible legacy list read).
+        After scanning, deletes ONLY entries whose generation still matches the snapshot
+        we scanned, so a concurrent second resume on the SAME group is never lost.
+        """
+        from .relay import _parse_backfill_markers
+
+        markers = _parse_backfill_markers(self.rt.db.get_state("relay_backfill_v2", self.key, {}))
+        if not markers:
+            return 0
+        ready_snapshot = {
+            g: gen for g, gen in markers.items()
+            if g in cfg["sources"]
+            and cfg["sources"][g]["enabled"]
+            and cfg["sources"][g]["models"]
+            and effective_intake_model(v2, g) != "paused"
+        }
+        if not ready_snapshot:
+            return 0
+        ready_gids = sorted(ready_snapshot)
+        seeded = 0
+        after_at, after_id = 0.0, ""
+        while True:
+            n, after_at, after_id, has_more = self.cache.seed_untracked_batch(
+                ready_gids,
+                model=v2["intake_model"],
+                config_version=int(v2.get("intake_config_version", v2.get("config_version", 1))),
+                limit=200,
+                after_at=after_at,
+                after_id=after_id,
+            )
+            seeded += n
+            if not has_more:
+                break
+        # Atomically clear ONLY gids whose generation did NOT advance during our scan!
+        with self.rt.db.transaction() as c:
+            row = c.execute(
+                "SELECT value FROM state WHERE namespace='relay_backfill_v2' AND key=?",
+                (self.key,),
+            ).fetchone()
+            current = _parse_backfill_markers(json.loads(row[0]) if row and row[0] else {})
+            for g, scanned_gen in ready_snapshot.items():
+                if current.get(g) == scanned_gen:
+                    current.pop(g, None)
+            if current:
+                c.execute(
+                    "INSERT INTO state(namespace,key,value) VALUES('relay_backfill_v2',?,?) "
+                    "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (self.key, json.dumps(current, ensure_ascii=False, sort_keys=True)),
+                )
+            else:
+                c.execute(
+                    "DELETE FROM state WHERE namespace='relay_backfill_v2' AND key=?",
+                    (self.key,),
+                )
+        return seeded
+
+    def _detect_resumed_sources(self, cfg: dict, v2: dict) -> list[str]:
+        """Track per-source pause->active transitions and queue targeted backfill (P1-4)."""
+        current: dict[str, str] = {}
+        resumed: list[str] = []
+        for gid, src in cfg["sources"].items():
+            eff = effective_intake_model(v2, gid) if (src["enabled"] and src["models"]) else "paused"
+            current[gid] = eff
+            if gid in self._last_active_intake:
+                prev = self._last_active_intake[gid]
+                if prev == "paused" and eff in ("qwen", "gpt"):
+                    resumed.append(gid)
+            elif self._startup_synced and eff in ("qwen", "gpt"):
+                resumed.append(gid)
+        self._last_active_intake = current
+        if resumed:
+            self._resume_backfill_gids.update(resumed)
+        return resumed
+
+    def schedule_source_backfill(self, gids: list[str]) -> None:
+        self._resume_backfill_gids.update(str(g) for g in gids if g)
+        self.notify_intake()
+
+    def _seed_one_page(self, cfg: dict, v2: dict, *, limit: int = 200) -> int:
+        """Run at most one paginated seed batch (for non-blocking startup & source resume)."""
+        total_seeded = 0
+        # 1) Targeted backfill for any source(s) that resumed from paused!
+        if self._resume_backfill_gids:
+            gids = sorted(
+                g for g in self._resume_backfill_gids
+                if g in cfg["sources"]
+                and cfg["sources"][g]["enabled"]
+                and cfg["sources"][g]["models"]
+                and effective_intake_model(v2, g) != "paused"
+            )
+            self._resume_backfill_gids.clear()
+            if gids:
+                after_at, after_id = 0.0, ""
+                while True:
+                    n, after_at, after_id, has_more = self.cache.seed_untracked_batch(
+                        gids,
+                        model=v2["intake_model"],
+                        config_version=int(v2.get("intake_config_version", v2.get("config_version", 1))),
+                        limit=limit,
+                        after_at=after_at,
+                        after_id=after_id,
+                    )
+                    total_seeded += n
+                    if not has_more:
+                        break
+        # 2) One chunk of startup migration if still pending.
+        if self._seed_pending:
+            sources = self._active_intake_sources(cfg, v2)
+            if not sources:
+                return total_seeded
+            after_at, after_id = self._seed_cursor
+            n, last_at, last_id, has_more = self.cache.seed_untracked_batch(
+                sources,
+                model=v2["intake_model"],
+                config_version=int(v2.get("intake_config_version", v2.get("config_version", 1))),
+                limit=limit,
+                after_at=after_at,
+                after_id=after_id,
+            )
+            total_seeded += n
+            self._seed_cursor = (last_at, last_id)
+            self._seed_pending = has_more
+            if not has_more:
+                self._seed_cursor = (0.0, "")
+        return total_seeded
+
+    def startup_sync(self, cfg: dict | None = None, *, max_batches: int = 0) -> int:
+        """Run on startup or V2 enable: clean redundant jobs and paginate ALL unscored items at P3.
+
+        When `max_batches=0` (default synchronous call), drains all pages cleanly so
+        450+ item backlogs are fully queued. When `max_batches=1` (from async worker),
+        queues one page at a time so live P1 items run between migration chunks.
+        """
+        if cfg is None:
+            with closing(self.rt.db.connect()) as c:
+                cfg = config(c, self.rt.s)
+        v2 = self._v2(cfg)
+        if not v2.get("enabled"):
+            return 0
+        removed = self.cache.migrate_redundant_history_intake_jobs()
+        sources = self._active_intake_sources(cfg, v2)
+        seeded = 0
+        if sources:
+            if not self._seed_pending:
+                self._seed_cursor = (0.0, "")
+            self._seed_pending = True
+            batches = 0
+            while self._seed_pending:
+                seeded += self._seed_one_page(cfg, v2, limit=200)
+                batches += 1
+                if max_batches > 0 and batches >= max_batches:
+                    break
+        else:
+            self._seed_pending = False
+            self._seed_cursor = (0.0, "")
+        self._startup_synced = True
+        self._last_enabled_state = True
+        self._last_config_version = int(v2.get("config_version", 1))
+        self._last_active_intake = {
+            gid: (effective_intake_model(v2, gid) if (src["enabled"] and src["models"]) else "paused")
+            for gid, src in cfg["sources"].items()
+        }
+        if seeded or removed:
+            logger.info("Relay V2.1 startup sync: cleaned=%d redundant history jobs, seeded=%d unscored items", removed, seeded)
+        if seeded:
+            self.notify_intake()
+        return seeded
+
+    def _record_qwen_success(self, v2: dict) -> None:
+        self._qwen_offline_streak = 0
+        self._qwen_offline_since = 0.0
+        self._qwen_offline_until = 0.0
+        self._intake_last_error = ""
+        self._last_progress_at = self.rt.clock()
+        self._timeout_intake_streak = 0
+        self._stable_intake_streak += 1
+        cfg_cap = int(v2.get("intake_batch_size", 4))
+        if self._adaptive_batch_cap and self._adaptive_batch_cap < cfg_cap and self._stable_intake_streak >= 3:
+            self._adaptive_batch_cap = min(cfg_cap, max(self._adaptive_batch_cap * 2, self._adaptive_batch_cap + 1))
+            self._stable_intake_streak = 0
+
+    def _record_qwen_offline(self, error: str) -> float:
+        now = self.rt.clock()
+        if self._qwen_offline_streak == 0:
+            self._qwen_offline_since = now
+        self._qwen_offline_streak += 1
+        delay = OFFLINE_BACKOFF[min(self._qwen_offline_streak - 1, len(OFFLINE_BACKOFF) - 1)]
+        self._qwen_offline_until = now + delay
+        self._intake_last_error = error[:120]
+        self._intake_state = "offline"
+        return self._qwen_offline_until
+
+    def _effective_intake_batch_size(self, v2: dict) -> int:
+        cfg_cap = max(1, int(v2.get("intake_batch_size", 4)))
+        if self._adaptive_batch_cap > 0:
+            return min(cfg_cap, max(1, self._adaptive_batch_cap))
+        return cfg_cap
+
+    def _worker_snapshot(self, cfg: dict | None = None) -> dict:
+        now = self.rt.clock()
+        if cfg is None:
+            with closing(self.rt.db.connect()) as c:
+                cfg = config(c, self.rt.s)
+        v2 = self._v2(cfg)
+        quota = self.quota.summary(v2)
+        tiers = self.cache.count_runnable_by_tier("intake", INTAKE_ACTIVE_STATUSES)
+        out_waiting = self.cache.count_runnable_by_tier("outbound", OUTBOUND_ACTIVE_STATUSES)["total"]
+        metrics = self.cache.throughput_metrics(
+            window_seconds=600,
+            current_batch_size=self._intake_active_items,
+        )
+        intake_paused = bool(v2.get("paused") or v2.get("intake_paused"))
+        outbound_paused = bool(v2.get("paused") or v2.get("outbound_paused"))
+        intake_state = "paused" if intake_paused else (
+            "offline" if self._qwen_offline_until > now else self._intake_state
+        )
+        outbound_state = "paused" if outbound_paused else (
+            "waiting_quota" if (quota.get("gpt") or {}).get("recover_at") and v2.get("default_outbound_model") == "gpt"
+            else self._outbound_state
+        )
+        elapsed = round(max(0.0, now - self._intake_started_at), 1) if self._intake_started_at else 0.0
+        workers = {
+            "intake": {
+                "model": v2.get("intake_model", "qwen"),
+                "state": intake_state,
+                "current_batch_items": self._intake_active_items,
+                "current_batch_images": self._intake_active_images,
+                "elapsed_seconds": elapsed,
+                "live_waiting": tiers[0] + tiers[1],
+                "retry_waiting": tiers[2],
+                "history_waiting": tiers[3],
+                "rate_per_min": metrics["intake_per_min"],
+                "eta_seconds": metrics["eta_seconds"],
+                "offline_since": self._qwen_offline_since,
+                "offline_until": self._qwen_offline_until,
+                "adaptive_batch_cap": self._effective_intake_batch_size(v2),
+                "last_progress_at": self._last_progress_at,
+                "last_error": self._intake_last_error,
+                "paused": intake_paused,
+            },
+            "outbound": {
+                "model": v2.get("default_outbound_model", "gpt"),
+                "state": outbound_state,
+                "waiting": out_waiting,
+                "hourly_used": (quota.get("gpt") or {}).get("hourly_requests", 0),
+                "hourly_limit": (quota.get("gpt") or {}).get("hourly_limit", v2.get("gpt_hourly_limit", 6)),
+                "daily_used": (quota.get("gpt") or {}).get("requests", 0),
+                "daily_limit": (quota.get("gpt") or {}).get("daily_limit", v2.get("gpt_daily_limit", 30)),
+                "avg_seconds": round(float((quota.get("gpt") or {}).get("avg_ms", 0.0)) / 1000.0, 1),
+                "recover_at": (quota.get("gpt") or {}).get("recover_at", 0.0),
+                "last_error": self._outbound_last_error,
+                "paused": outbound_paused,
+            },
+            "history_paused": bool(v2.get("history_paused")),
+            "updated_at": now,
+        }
+        alerts = compute_queue_alerts(workers, metrics, quota, now)
+        return {"workers": workers, "metrics": metrics, "alerts": alerts}
+
+    def publish_runtime_state(self, *, force: bool = False) -> None:
+        now = self.rt.clock()
+        if not force and (now - self._last_runtime_publish) < 4.0:
+            return
+        snap = self._worker_snapshot()
+        # Compare without volatile updated_at/elapsed_seconds to skip no-op SQLite writes when idle!
+        sig = (
+            snap["workers"]["intake"]["state"],
+            snap["workers"]["intake"]["current_batch_items"],
+            snap["workers"]["intake"]["live_waiting"],
+            snap["workers"]["intake"]["retry_waiting"],
+            snap["workers"]["intake"]["history_waiting"],
+            snap["workers"]["intake"]["paused"],
+            snap["workers"]["intake"]["offline_until"],
+            snap["workers"]["outbound"]["state"],
+            snap["workers"]["outbound"]["waiting"],
+            snap["workers"]["outbound"]["paused"],
+            snap["workers"]["history_paused"],
+            len(snap["alerts"]),
+        )
+        if not force and sig == self._last_runtime_snapshot:
+            return
+        self._last_runtime_snapshot = sig
+        self._last_runtime_publish = now
+        self.rt.db.set_state("relay_runtime_v2", self.key, snap)
 
     def _v2(self, cfg: dict) -> dict:
         return normalize_v2_config(cfg.get("v2"))
@@ -313,29 +831,67 @@ class RelayPipelineV2:
             and self.rt.clock() >= getattr(self.rt, "next_probe", 0)
         )
 
-    def _split_truncated_batch(self, items_to_eval: list, *, stage: str, v2: dict) -> bool:
-        """P1-3: Persistently split a truncated multi-item batch into halves (4 -> 2 -> 1).
+    def _split_truncated_batch(self, items_to_eval: list, *, stage: str, v2: dict, error_code: str = "truncated") -> bool:
+        """P0 / P1-3 / V2.1: Persistently split active items into halves (4 -> 2 -> 1).
 
-        Persists `batch_group` and `batch_limit` so scheduler delays NEVER re-merge
-        halves back into an oversized batch. Single-item truncation uses finite retries.
+        Checks `cancel_generation` and performs atomic conditional updates so a
+        cancelled, excluded, or revoked task is NEVER resurrected during a timeout,
+        truncation, or invalid-JSON split!
         """
         if len(items_to_eval) < 2:
             return False
         import secrets
 
+        active_pairs = [
+            pair for pair in items_to_eval
+            if self.cache.job_not_cancelled(pair[0]["id"], pair[0].get("cancel_generation", 0))
+        ]
+        if not active_pairs:
+            # Every job in this batch was cancelled/stopped while in flight.
+            return True
+
         now = self.rt.clock()
-        mid = len(items_to_eval) // 2
-        left = items_to_eval[:mid]
-        right = items_to_eval[mid:]
+        status = "pending_intake" if stage == "intake" else "pending_outbound"
+        label = {"generation_timeout": "生成超时", "invalid_json": "JSON 格式错误"}.get(error_code, "输出截断")
+
+        if len(active_pairs) == 1:
+            j = active_pairs[0][0]
+            grp = f"split:{secrets.token_hex(4)}"
+            updated = self.cache.update_job_if_active(
+                j["id"],
+                j.get("cancel_generation", 0),
+                status=status,
+                next_attempt_at=now + 1.0,
+                lease_owner="",
+                lease_until=0,
+                batch_group=grp,
+                batch_limit=1,
+                split_depth=int(j.get("split_depth", 0) or 0) + 1,
+                truncation_count=int(j.get("truncation_count", 0) or 0) + (1 if error_code == "truncated" else 0),
+                last_error_code=error_code,
+                error=f"{label}，同批其余任务已取消，已拆为单件重试",
+            )
+            if updated and stage == "intake":
+                self._adaptive_batch_cap = 1
+                self._stable_intake_streak = 0
+                self.notify_intake()
+            elif updated:
+                self.notify_outbound()
+            return True
+
+        mid = len(active_pairs) // 2
+        left = active_pairs[:mid]
+        right = active_pairs[mid:]
         left_group = f"split:{secrets.token_hex(4)}"
         right_group = f"split:{secrets.token_hex(4)}"
-        status = "pending_intake" if stage == "intake" else "pending_outbound"
+        any_updated = False
         for sub, grp in ((left, left_group), (right, right_group)):
             lim = len(sub)
             for pair in sub:
                 j = pair[0]
-                self.cache.update_job(
+                ok = self.cache.update_job_if_active(
                     j["id"],
+                    j.get("cancel_generation", 0),
                     status=status,
                     next_attempt_at=now + 1.0,
                     lease_owner="",
@@ -343,9 +899,17 @@ class RelayPipelineV2:
                     batch_group=grp,
                     batch_limit=lim,
                     split_depth=int(j.get("split_depth", 0) or 0) + 1,
-                    truncation_count=int(j.get("truncation_count", 0) or 0) + 1,
-                    error=f"输出截断，已持久化拆分为 {lim} 条子批",
+                    truncation_count=int(j.get("truncation_count", 0) or 0) + (1 if error_code == "truncated" else 0),
+                    last_error_code=error_code,
+                    error=f"{label}，已持久化拆分为 {lim} 条子批",
                 )
+                any_updated |= ok
+        if any_updated and stage == "intake":
+            self._adaptive_batch_cap = max(1, min(self._effective_intake_batch_size(v2), len(left)))
+            self._stable_intake_streak = 0
+            self.notify_intake()
+        elif any_updated:
+            self.notify_outbound()
         return True
 
     def _verify_delivery_credential(self, cand: dict, item: dict, rule: dict, v2: dict) -> str:
@@ -392,22 +956,52 @@ class RelayPipelineV2:
                 return ""
         return f"缺少有效的 {out_model.upper()} 出库复评结果"
 
-    def _handle_model_failure(self, job: dict, item: dict, model: str, v2: dict, error: str, *, deferred: bool = False, retry_at: float = 0.0, invalid: bool = False):
+    def _handle_model_failure(self, job: dict, item: dict, model: str, v2: dict, error: str, *, deferred: bool = False, retry_at: float = 0.0, invalid: bool = False, error_code: str = ""):
+        expected_gen = int(job.get("cancel_generation", 0) or 0)
+        if not self.cache.job_not_cancelled(job["id"], expected_gen):
+            return
         now = self.rt.clock()
         attempts = int(job["attempts"])
         max_attempts = int(v2.get("max_retries", 3))
+        if error_code == "busy":
+            # Busy model yields briefly without counting as a failure!
+            self.cache.update_job_if_active(
+                job["id"],
+                expected_gen,
+                next_attempt_at=max(now + 2.0, retry_at),
+                lease_owner="",
+                lease_until=0,
+                last_error_code="busy",
+                error=error[:180],
+            )
+            return
+        if error_code in _OFFLINE_CODES:
+            # Offline model pauses worker via backoff without consuming per-item attempts!
+            until = self._record_qwen_offline(error) if model == "qwen" else max(now + 30.0, retry_at)
+            self.cache.update_job_if_active(
+                job["id"],
+                expected_gen,
+                next_attempt_at=until,
+                lease_owner="",
+                lease_until=0,
+                last_error_code=error_code,
+                error=error[:180],
+            )
+            return
         if deferred:
             q_status = (
                 ("waiting_intake_quota" if job["stage"] == "intake" else "waiting_outbound_quota")
-                if ("额度" in error or "限额" in error)
+                if ("额度" in error or "限额" in error or error_code == "rate_limit")
                 else job["status"]
             )
-            self.cache.update_job(
+            self.cache.update_job_if_active(
                 job["id"],
+                expected_gen,
                 status=q_status,
                 next_attempt_at=max(now + 15, retry_at),
                 lease_owner="",
                 lease_until=0,
+                last_error_code=error_code or "deferred",
                 error=error[:180],
             )
             return
@@ -434,48 +1028,62 @@ class RelayPipelineV2:
         )
         if attempts < max_attempts:
             delay = _retry_delay(attempts, v2.get("retry_backoff", [60, 300, 900]))
-            self.cache.update_job(
+            next_tier = int(job.get("priority_tier", PRIORITY_LIVE))
+            if next_tier == PRIORITY_LIVE:
+                next_tier = PRIORITY_RETRY
+            self.cache.update_job_if_active(
                 job["id"],
+                expected_gen,
                 attempts=attempts,
                 next_attempt_at=now + delay,
                 lease_owner="",
                 lease_until=0,
+                priority_tier=next_tier,
+                source_kind="retry" if next_tier == PRIORITY_RETRY else job.get("source_kind", "live"),
+                last_error_code=error_code or ("invalid_json" if invalid else "error"),
                 error=error[:180],
             )
         else:
-            self.cache.update_job(
+            self.cache.update_job_if_active(
                 job["id"],
+                expected_gen,
                 status="model_unavailable",
                 attempts=attempts,
                 lease_owner="",
                 lease_until=0,
+                last_error_code=error_code or ("invalid_json" if invalid else "error"),
                 skip_reason=error[:120],
                 error=error[:180],
             )
 
-    def _route_after_intake(self, item: dict, assessment: dict, intake_id: str, cfg: dict, v2: dict, intake_cache_key: str):
+    def _route_after_intake(self, item: dict, assessment: dict, intake_id: str, cfg: dict, v2: dict, intake_cache_key: str, *, intake_job: dict | None = None):
         """Evaluate all enabled rules locally using ONE shared intake assessment."""
         now = self.rt.clock()
         gid = item["gid"]
-        intake_job_id = self.cache.enqueue_job(item["id"], gid, "intake")
+        intake_job_id = intake_job["id"] if intake_job else self.cache.enqueue_job(item["id"], gid, "intake")
+        expected_gen = int((intake_job or {}).get("cancel_generation", 0) or 0)
+        if not intake_job_id or not self.cache.job_not_cancelled(intake_job_id, expected_gen):
+            return
         if item.get("excluded"):
-            self.cache.update_job(intake_job_id, status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
+            self.cache.update_job_if_active(intake_job_id, expected_gen, status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
             return
         needs_ctx = _needs_context(item, assessment)
-        self.cache.update_job(
+        if not self.cache.update_job_if_active(
             intake_job_id,
+            expected_gen,
             status="intake_done",
             lease_owner="",
             lease_until=0,
             context_required=int(needs_ctx),
             priority_score=int(assessment.get("score") or 0),
-        )
+        ):
+            return
         # Historical backfill OR pre-cutover/pre-V2 items stay review_only!
         if item.get("historical"):
-            self.cache.update_job(intake_job_id, status="review_only", skip_reason="历史补拉仅供审阅")
+            self.cache.update_job_if_active(intake_job_id, expected_gen, status="review_only", skip_reason="历史补拉仅供审阅")
             return
         if float(item.get("at", 0)) < self._auto_boundary(v2, None):
-            self.cache.update_job(intake_job_id, status="review_only", skip_reason="V2 启用前采集，仅供审阅")
+            self.cache.update_job_if_active(intake_job_id, expected_gen, status="review_only", skip_reason="V2 启用前采集，仅供审阅")
             return
 
         rules = [r for r in cfg["rules"].values() if r["enabled"] and gid in r["sources"]]
@@ -486,7 +1094,7 @@ class RelayPipelineV2:
                     config_version=v2["config_version"],
                 )
             else:
-                self.cache.update_job(intake_job_id, status="review_only", skip_reason="无启用规则")
+                self.cache.update_job_if_active(intake_job_id, expected_gen, status="review_only", skip_reason="无启用规则")
             return
 
         repeats = self._repeat_counts(gid)
@@ -562,38 +1170,69 @@ class RelayPipelineV2:
             final_status = "review_only" if best_skip == "review_only" else (
                 "intake_below" if best_skip == "intake_below" else "category_mismatch"
             )
-            self.cache.update_job(intake_job_id, status=final_status, skip_reason=best_skip)
+            self.cache.update_job_if_active(intake_job_id, expected_gen, status=final_status, skip_reason=best_skip)
+        else:
+            # Wake outbound worker immediately when any candidate needs context or outbound review.
+            self.notify_outbound()
 
-    async def step_intake(self) -> bool:
-        """Process one Stage-1 intake batch across pending, quota-recovered, and vision-recovered items."""
+    async def step_intake(self, *, seed: bool = True) -> bool:
+        """Process one Stage-1 intake batch with priority tiers, fair group RR, and adaptive sizing."""
         with closing(self.rt.db.connect()) as c:
             cfg = config(c, self.rt.s)
         v2 = self._v2(cfg)
-        if v2.get("paused"):
+        if v2.get("paused") or v2.get("intake_paused"):
             return False
-        sources = [
-            gid for gid, src in cfg["sources"].items()
-            if src["enabled"] and src["models"] and effective_intake_model(v2, gid) != "paused"
-        ]
+        self._detect_resumed_sources(cfg, v2)
+        await asyncio.to_thread(self._consume_persisted_backfill, cfg, v2)
+        if self._resume_backfill_gids:
+            await asyncio.to_thread(self._seed_one_page, cfg, v2, limit=200)
+        now = self.rt.clock()
+        sources = self._active_intake_sources(cfg, v2)
         if not sources:
+            self._intake_state = "paused" if cfg["sources"] else "idle"
             return False
-        await asyncio.to_thread(
-            self.cache.seed_untracked_items,
-            sources,
-            model=v2["intake_model"],
-            config_version=v2["config_version"],
+        # P1-2: Isolate Qwen offline backoff to Qwen tasks ONLY; keep GPT sources and
+        # manual GPT rescore jobs running without ever auto-switching Qwen jobs to GPT!
+        qwen_offline = self._qwen_offline_until > now
+        gpt_only_gids = (
+            [gid for gid in sources if effective_intake_model(v2, gid) == "gpt"]
+            if qwen_offline
+            else None
         )
-        # P0-1 & P1-1 & P1-2: Lease distinct intake quota/vision recovery states!
+        if seed:
+            await asyncio.to_thread(
+                self.cache.seed_untracked_items,
+                sources,
+                model=v2["intake_model"],
+                config_version=int(v2.get("intake_config_version", v2.get("config_version", 1))),
+            )
+        prefer_history = (
+            not v2.get("history_paused")
+            and self._live_batches_since_history >= 4
+        )
+        eff_limit = self._effective_intake_batch_size(v2)
         jobs = await asyncio.to_thread(
             self.cache.lease_jobs,
             "intake",
-            ("pending_intake", "waiting_intake_quota", "waiting_quota", "waiting_vision"),
-            limit=v2["intake_batch_size"],
+            INTAKE_ACTIVE_STATUSES,
+            limit=eff_limit,
             lease_owner="intake",
+            last_gid=self._intake_last_gid,
+            prefer_history=prefer_history,
+            exclude_history=bool(v2.get("history_paused")),
+            allowed_gids=sources,
+            gpt_only_gids=gpt_only_gids,
         )
         if not jobs:
+            self._intake_state = "idle"
+            self._live_batches_since_history = 0
             return False
         gid = jobs[0]["gid"]
+        self._intake_last_gid = gid
+        if int(jobs[0].get("priority_tier", PRIORITY_LIVE)) == PRIORITY_HISTORY:
+            self._live_batches_since_history = 0
+        elif int(jobs[0].get("priority_tier", PRIORITY_LIVE)) in (0, 1):
+            self._live_batches_since_history += 1
         is_manual = str(jobs[0].get("rule_id", "")).startswith("manual:")
         src = cfg["sources"].get(gid)
         if not src or not src["enabled"] or not src["models"]:
@@ -605,6 +1244,10 @@ class RelayPipelineV2:
         if model == "paused":
             for j in jobs:
                 self.cache.update_job(j["id"], lease_owner="", lease_until=0)
+            return False
+        if model == "qwen" and self._qwen_offline_until > now:
+            for j in jobs:
+                self.cache.update_job(j["id"], next_attempt_at=self._qwen_offline_until, lease_owner="", lease_until=0)
             return False
         # P1-1: Auto-probe Qwen vision capability if due!
         if self._maybe_probe_vision(model, src):
@@ -664,6 +1307,7 @@ class RelayPipelineV2:
             if cached:
                 self.quota.record_cache_hit(model=model, stage="intake", gid=gid)
                 self._route_after_intake(item, cached, cached["id"], cfg, v2, ckey)
+                self._last_progress_at = self.rt.clock()
                 continue
             cache_keys[item["id"]] = ckey
             items_to_eval.append((j, item))
@@ -683,55 +1327,100 @@ class RelayPipelineV2:
                     return True
                 return await self._exec_intake_batch(gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys)
 
-        self.quota.reserve(model=model, stage="intake", gid=gid, v2=v2)
-        return await self._exec_intake_batch(gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys)
+        # Shared physical Qwen concurrency gate (Part D 6.3): yield briefly if outbound Qwen is waiting.
+        if self._outbound_waiting_qwen > 0:
+            await asyncio.sleep(0)
+        async with self.qwen_semaphore:
+            self.quota.reserve(model=model, stage="intake", gid=gid, v2=v2)
+            return await self._exec_intake_batch(gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys)
 
     async def _exec_intake_batch(self, gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys):
         rows = [item for _, item in items_to_eval]
         batch_has_images = any(_has_image(r) for r in rows)
         reserved_at = self.rt.clock()
         pref_text = self.prefs.retrieve_examples(gid=gid) if v2.get("use_preferences", True) else ""
-        expected_cfg_ver = v2["config_version"]
+        expected_intake_ver = int(v2.get("intake_config_version", v2.get("config_version", 1)))
+        req_timeout = int(v2.get("qwen_timeout", 90) if model == "qwen" else v2.get("gpt_timeout", 90))
+        self._intake_state = "working"
+        self._intake_active_items = len(rows)
+        self._intake_active_images = min(preview_limit, sum(len(n.get("images", [])) for r in rows for n in r.get("nodes", [])))
+        self._intake_started_at = reserved_at
 
-        def allowed():
+        def auth_ok():
+            return self._check_source_auth(gid, rev, model=model, require_images=batch_has_images)
+
+        def intake_ver_ok():
             with closing(self.rt.db.connect()) as c:
                 current = config(c, self.rt.s)
             cur_v2 = self._v2(current)
             return (
-                cur_v2["config_version"] == expected_cfg_ver
-                and not cur_v2.get("paused")
-                and self._check_source_auth(gid, rev, model=model, require_images=batch_has_images)
+                not cur_v2.get("paused")
+                and int(cur_v2.get("intake_config_version", cur_v2.get("config_version", 1))) == expected_intake_ver
             )
 
+        # P1-1: Pausing outbound review (or even stage-local intake_paused after a batch
+        # started) MUST NOT revoke or kill an in-flight intake batch! Global pause or an
+        # intake config version change discards stale output and keeps the job resumable
+        # as pending_intake (NEVER permanently revoked). Only consent revocation revokes.
+        def allowed():
+            return intake_ver_ok() and auth_ok()
+
         try:
-            results, rejected, meta = await self.rt.ai.evaluate_intake(
-                model,
-                rows,
-                allowed,
-                vision=vision,
-                image_ocr=ocr,
-                preview_limit=preview_limit,
-                preferences=pref_text,
-                reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
-                timeout=int(v2.get("gpt_timeout", 90)),
-                prompt_version=v2["prompt_version"],
-            )
-        except RelayAIError as exc:
-            msg = str(exc)
-            invalid = "格式无效" in msg
-            self.quota.complete(
-                model=model, stage="intake", gid=gid, failed=not exc.deferred, error=msg, reserved_at=reserved_at
-            )
-            if _is_truncated_error(msg) and self._split_truncated_batch(items_to_eval, stage="intake", v2=v2):
+            try:
+                results, rejected, meta = await self.rt.ai.evaluate_intake(
+                    model,
+                    rows,
+                    allowed,
+                    vision=vision,
+                    image_ocr=ocr,
+                    preview_limit=preview_limit,
+                    preferences=pref_text,
+                    reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
+                    timeout=req_timeout,
+                    prompt_version=v2["prompt_version"],
+                )
+            except RelayAIError as exc:
+                msg = str(exc)
+                err_code = _classify_error(exc)
+                invalid = err_code == "invalid_json" or "格式无效" in msg
+                self.quota.complete(
+                    model=model, stage="intake", gid=gid, failed=(not exc.deferred and err_code != "busy"),
+                    error=msg, reserved_at=reserved_at,
+                )
+                if err_code in _OFFLINE_CODES and model == "qwen":
+                    until = self._record_qwen_offline(msg)
+                    for j, _ in items_to_eval:
+                        self.cache.update_job_if_active(
+                            j["id"], j.get("cancel_generation", 0),
+                            next_attempt_at=until, lease_owner="", lease_until=0,
+                            last_error_code=err_code, error=msg[:180],
+                        )
+                    return True
+                if err_code in _SPLITTABLE_CODES and self._split_truncated_batch(items_to_eval, stage="intake", v2=v2, error_code=err_code):
+                    return True
+                if err_code == "generation_timeout":
+                    self._timeout_intake_streak += 1
+                    self._stable_intake_streak = 0
+                for j, item in items_to_eval:
+                    if err_code == "truncated":
+                        self.cache.update_job_if_active(
+                            j["id"], j.get("cancel_generation", 0),
+                            truncation_count=int(j.get("truncation_count", 0) or 0) + 1,
+                        )
+                        msg_eff = "单件输出仍被截断" if len(items_to_eval) == 1 else msg
+                    else:
+                        msg_eff = msg
+                    self._handle_model_failure(
+                        j, item, model, v2, msg_eff,
+                        deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid, error_code=err_code,
+                    )
                 return True
-            for j, item in items_to_eval:
-                if _is_truncated_error(msg):
-                    self.cache.update_job(j["id"], truncation_count=int(j.get("truncation_count", 0) or 0) + 1)
-                    msg_eff = "单件输出仍被截断" if len(items_to_eval) == 1 else msg
-                else:
-                    msg_eff = msg
-                self._handle_model_failure(j, item, model, v2, msg_eff, deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid)
-            return True
+        finally:
+            self._intake_active_items = 0
+            self._intake_active_images = 0
+            self._intake_started_at = 0.0
+            if self._intake_state == "working":
+                self._intake_state = "idle"
 
         self.quota.complete(
             model=model, stage="intake", gid=gid,
@@ -740,25 +1429,41 @@ class RelayPipelineV2:
             output_tokens=meta.get("output_tokens"),
             reserved_at=reserved_at,
         )
-        if not allowed():
+        if model == "qwen":
+            self._record_qwen_success(v2)
+        else:
+            self._last_progress_at = self.rt.clock()
+        if not auth_ok():
             for j, _ in items_to_eval:
-                self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="配置或授权已变更，结果作废")
+                self.cache.update_job_if_active(
+                    j["id"], j.get("cancel_generation", 0),
+                    status="revoked", lease_owner="", lease_until=0, skip_reason="授权已撤销，结果作废",
+                )
+            return True
+        if not intake_ver_ok():
+            # Global pause or config change requeues for resume/re-eval, NEVER revokes!
+            for j, _ in items_to_eval:
+                self.cache.update_job_if_active(
+                    j["id"], j.get("cancel_generation", 0),
+                    status="pending_intake", lease_owner="", lease_until=0, skip_reason="入库配置已变更或全局暂停，等待恢复",
+                )
             return True
         with closing(self.rt.db.connect()) as c:
             fresh_cfg = config(c, self.rt.s)
         for j, item in items_to_eval:
             iid = item["id"]
+            expected_gen = int(j.get("cancel_generation", 0) or 0)
             # P0-2: Guard against in-flight cancellation!
-            if not self.cache.job_not_cancelled(j["id"], j.get("cancel_generation", 0)):
+            if not self.cache.job_not_cancelled(j["id"], expected_gen):
                 continue
             # Re-verify item exclusion & sender blacklist before committing!
             fresh_item = self.cache.get(iid)
             if not fresh_item or fresh_item.get("excluded"):
-                self.cache.update_job(j["id"], status="excluded" if fresh_item else "expired", lease_owner="", lease_until=0, skip_reason="提交前复检已排除")
+                self.cache.update_job_if_active(j["id"], expected_gen, status="excluded" if fresh_item else "expired", lease_owner="", lease_until=0, skip_reason="提交前复检已排除")
                 continue
             with closing(self.rt.db.connect()) as c:
                 if not available(c, self.rt.s, gid, fresh_item["uid"]):
-                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="提交前复检发言人被屏蔽")
+                    self.cache.update_job_if_active(j["id"], expected_gen, status="revoked", lease_owner="", lease_until=0, skip_reason="提交前复检发言人被屏蔽")
                     continue
             if iid in results:
                 res = results[iid]
@@ -767,7 +1472,7 @@ class RelayPipelineV2:
                 aid = self.cache.save_assessment(
                     iid, gid, res, allowed=allowed, cache_key=ckey,
                     rule_id=j.get("rule_id", ""),
-                    config_version=expected_cfg_ver, context_fp=ctx_fp,
+                    config_version=expected_intake_ver, context_fp=ctx_fp,
                     views=res.get("views", 0),
                     input_tokens=meta.get("input_tokens"),
                     output_tokens=meta.get("output_tokens"),
@@ -775,18 +1480,18 @@ class RelayPipelineV2:
                 )
                 if aid:
                     if str(j.get("rule_id", "")).startswith("manual:"):
-                        self.cache.update_job(j["id"], status="intake_done", lease_owner="", lease_until=0, skip_reason="人工重评完成（不自动发送）")
+                        self.cache.update_job_if_active(j["id"], expected_gen, status="intake_done", lease_owner="", lease_until=0, skip_reason="人工重评完成（不自动发送）")
                     else:
-                        self._route_after_intake(item, {**res, "context_fp": ctx_fp}, aid, fresh_cfg, v2, ckey)
+                        self._route_after_intake(item, {**res, "context_fp": ctx_fp}, aid, fresh_cfg, v2, ckey, intake_job=j)
                 else:
-                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="授权或素材变化")
+                    self.cache.update_job_if_active(j["id"], expected_gen, status="revoked", lease_owner="", lease_until=0, skip_reason="授权或素材变化")
             elif iid in rejected:
-                self.cache.update_job(
-                    j["id"], status="category_mismatch", lease_owner="", lease_until=0,
+                self.cache.update_job_if_active(
+                    j["id"], expected_gen, status="category_mismatch", lease_owner="", lease_until=0,
                     skip_reason=f"本地安全检查未通过：{rejected[iid]}",
                 )
             else:
-                self.cache.update_job(j["id"], lease_owner="", lease_until=0)
+                self.cache.update_job_if_active(j["id"], expected_gen, lease_owner="", lease_until=0)
         return True
 
     def _is_job_valid(self, job: dict, gid: str, rev: int | None = None, *, rule_id: str = "", rule_rev: int = 0, model: str = "", require_images: bool = False) -> bool:
@@ -805,7 +1510,13 @@ class RelayPipelineV2:
                     "SELECT status FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
                     (self.cache.owner, job["item_id"], rule_id),
                 ).fetchone()
-            if cand and cand["status"] in ("cancelled", "revoked", "excluded"):
+                stopped = conn.execute(
+                    "SELECT 1 FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
+                    "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
+                    "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                    (self.cache.owner, job["item_id"], rule_id),
+                ).fetchone()
+            if (cand and cand["status"] in ("cancelled", "revoked", "excluded")) or stopped:
                 return False
         return True
 
@@ -874,22 +1585,31 @@ class RelayPipelineV2:
         return True
 
     async def step_outbound(self) -> bool:
-        """Stage-2: independent outbound evaluation with strict image consent, quota & caching."""
+        """Stage-2: independent outbound evaluation with strict image consent, quota, priority & caching."""
         with closing(self.rt.db.connect()) as c:
             cfg = config(c, self.rt.s)
         v2 = self._v2(cfg)
-        if v2.get("paused"):
+        if v2.get("paused") or v2.get("outbound_paused"):
+            return False
+        sources = self._active_outbound_sources(cfg)
+        if not sources:
+            self._outbound_state = "idle"
             return False
         jobs = await asyncio.to_thread(
             self.cache.lease_jobs,
             "outbound",
-            ("pending_outbound", "waiting_outbound_quota", "waiting_quota", "waiting_vision"),
+            OUTBOUND_ACTIVE_STATUSES,
             limit=v2["outbound_batch_size"],
             lease_owner="outbound",
+            last_gid=self._outbound_last_gid,
+            exclude_history=bool(v2.get("history_paused")),
+            allowed_gids=sources,
         )
         if not jobs:
+            self._outbound_state = "idle"
             return False
         gid, rule_id = jobs[0]["gid"], jobs[0]["rule_id"]
+        self._outbound_last_gid = gid
         is_manual_job = str(rule_id).startswith("manual:")
         same = jobs
         rule = (
@@ -1041,6 +1761,14 @@ class RelayPipelineV2:
                     return True
                 return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
 
+        if out_model == "qwen":
+            self._outbound_waiting_qwen += 1
+            try:
+                async with self.qwen_semaphore:
+                    self.quota.reserve(model=out_model, stage="outbound", gid=gid, v2=v2)
+                    return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
+            finally:
+                self._outbound_waiting_qwen = max(0, self._outbound_waiting_qwen - 1)
         self.quota.reserve(model=out_model, stage="outbound", gid=gid, v2=v2)
         return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
 
@@ -1067,64 +1795,101 @@ class RelayPipelineV2:
                 for _, item, intake in items_to_eval
                 if intake and intake.get("status") == "completed"
             }
-        expected_cfg_ver = v2["config_version"]
+        expected_outbound_ver = int(v2.get("outbound_config_version", v2.get("config_version", 1)))
         rule_id = rule["id"]
         expected_rule_rev = int(rule.get("rev", 0) or 0)
         is_manual_job = str(rule_id).startswith("manual:")
+        req_timeout = int(v2.get("qwen_timeout", 90) if model == "qwen" else v2.get("gpt_timeout", 90))
+        self._outbound_state = "working"
 
-        def allowed():
+        def auth_ok():
             with closing(self.rt.db.connect()) as c:
                 current = config(c, self.rt.s)
-            cur_v2 = self._v2(current)
             cur_rule = current["rules"].get(rule_id)
             rule_ok = is_manual_job or bool(
                 cur_rule and cur_rule["enabled"] and (not expected_rule_rev or cur_rule["rev"] == expected_rule_rev)
             )
+            return rule_ok and self._check_source_auth(gid, rev, model=model, require_images=batch_has_images)
+
+        def outbound_ver_ok():
+            with closing(self.rt.db.connect()) as c:
+                current = config(c, self.rt.s)
+            cur_v2 = self._v2(current)
             return (
-                cur_v2["config_version"] == expected_cfg_ver
-                and not cur_v2.get("paused")
-                and rule_ok
-                and self._check_source_auth(gid, rev, model=model, require_images=batch_has_images)
+                not cur_v2.get("paused")
+                and int(cur_v2.get("outbound_config_version", cur_v2.get("config_version", 1))) == expected_outbound_ver
             )
+
+        # P1-1: Pausing intake (or stage-local outbound_paused after a batch started)
+        # MUST NOT revoke or kill this batch! Global pause or an outbound config version
+        # change discards stale output and keeps the job resumable as pending_outbound.
+        def allowed():
+            return outbound_ver_ok() and auth_ok()
 
         try:
-            results, rejected, meta = await self.rt.ai.evaluate_outbound(
-                model,
-                rows,
-                allowed,
-                lane=lane,
-                standard=standard,
-                vision=vision,
-                image_ocr=ocr,
-                preview_limit=preview_limit,
-                preferences=pref_text,
-                reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
-                timeout=int(v2.get("gpt_timeout", 90)),
-                prompt_version=v2["prompt_version"],
-                intake_hints=hints,
-            )
-        except RelayAIError as exc:
-            msg = str(exc)
-            invalid = "格式无效" in msg
-            self.quota.complete(
-                model=model, stage="outbound", gid=gid, failed=not exc.deferred, error=msg, reserved_at=reserved_at
-            )
-            if _is_truncated_error(msg) and self._split_truncated_batch(items_to_eval, stage="outbound", v2=v2):
+            try:
+                results, rejected, meta = await self.rt.ai.evaluate_outbound(
+                    model,
+                    rows,
+                    allowed,
+                    lane=lane,
+                    standard=standard,
+                    vision=vision,
+                    image_ocr=ocr,
+                    preview_limit=preview_limit,
+                    preferences=pref_text,
+                    reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
+                    timeout=req_timeout,
+                    prompt_version=v2["prompt_version"],
+                    intake_hints=hints,
+                )
+            except RelayAIError as exc:
+                msg = str(exc)
+                err_code = _classify_error(exc)
+                invalid = err_code == "invalid_json" or "格式无效" in msg
+                self._outbound_last_error = msg[:120]
+                self.quota.complete(
+                    model=model, stage="outbound", gid=gid, failed=(not exc.deferred and err_code != "busy"),
+                    error=msg, reserved_at=reserved_at,
+                )
+                if err_code in _OFFLINE_CODES and model == "qwen":
+                    until = self._record_qwen_offline(msg)
+                    for j, _, _ in items_to_eval:
+                        self.cache.update_job_if_active(
+                            j["id"], j.get("cancel_generation", 0),
+                            next_attempt_at=until, lease_owner="", lease_until=0,
+                            last_error_code=err_code, error=msg[:180],
+                        )
+                    return True
+                if err_code in _SPLITTABLE_CODES and self._split_truncated_batch(items_to_eval, stage="outbound", v2=v2, error_code=err_code):
+                    return True
+                if v2.get("auto_fallback") and not invalid and not exc.deferred:
+                    alt = "qwen" if model == "gpt" else "gpt"
+                    for j, _item, _ in items_to_eval:
+                        self.cache.update_job_if_active(
+                            j["id"], j.get("cancel_generation", 0),
+                            model=alt, lease_owner="", lease_until=0, last_error_code=err_code, error=f"降级自 {model}: {msg}",
+                        )
+                    return True
+                for j, item, _ in items_to_eval:
+                    if err_code == "truncated":
+                        self.cache.update_job_if_active(
+                            j["id"], j.get("cancel_generation", 0),
+                            truncation_count=int(j.get("truncation_count", 0) or 0) + 1,
+                        )
+                        msg_eff = "单件输出仍被截断" if len(items_to_eval) == 1 else msg
+                    else:
+                        msg_eff = msg
+                    self._handle_model_failure(
+                        j, item, model, v2, msg_eff,
+                        deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid, error_code=err_code,
+                    )
                 return True
-            if v2.get("auto_fallback") and not invalid and not exc.deferred:
-                alt = "qwen" if model == "gpt" else "gpt"
-                for j, _item, _ in items_to_eval:
-                    self.cache.update_job(j["id"], model=alt, lease_owner="", lease_until=0, error=f"降级自 {model}: {msg}")
-                return True
-            for j, item, _ in items_to_eval:
-                if _is_truncated_error(msg):
-                    self.cache.update_job(j["id"], truncation_count=int(j.get("truncation_count", 0) or 0) + 1)
-                    msg_eff = "单件输出仍被截断" if len(items_to_eval) == 1 else msg
-                else:
-                    msg_eff = msg
-                self._handle_model_failure(j, item, model, v2, msg_eff, deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid)
-            return True
+        finally:
+            if self._outbound_state == "working":
+                self._outbound_state = "idle"
 
+        self._outbound_last_error = ""
         self.quota.complete(
             model=model, stage="outbound", gid=gid,
             ms=meta.get("ms", 0.0),
@@ -1132,29 +1897,40 @@ class RelayPipelineV2:
             output_tokens=meta.get("output_tokens"),
             reserved_at=reserved_at,
         )
-        if not allowed():
+        if not auth_ok():
             for j, _, _ in items_to_eval:
-                self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="配置/规则或授权已变更，结果作废")
+                self.cache.update_job_if_active(
+                    j["id"], j.get("cancel_generation", 0),
+                    status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更，结果作废",
+                )
+            return True
+        if not outbound_ver_ok():
+            for j, _, _ in items_to_eval:
+                self.cache.update_job_if_active(
+                    j["id"], j.get("cancel_generation", 0),
+                    status="pending_outbound", lease_owner="", lease_until=0, skip_reason="出库配置已变更或全局暂停，等待恢复",
+                )
             return True
 
         for j, item, _ in items_to_eval:
             iid = item["id"]
+            expected_gen = int(j.get("cancel_generation", 0) or 0)
             # P0-2: Guard against in-flight cancellation!
-            if not self.cache.job_not_cancelled(j["id"], j.get("cancel_generation", 0)):
+            if not self.cache.job_not_cancelled(j["id"], expected_gen):
                 continue
             fresh_item = self.cache.get(iid)
             if not fresh_item or fresh_item.get("excluded"):
-                self.cache.update_job(j["id"], status="excluded" if fresh_item else "expired", lease_owner="", lease_until=0, skip_reason="提交前复检已排除")
+                self.cache.update_job_if_active(j["id"], expected_gen, status="excluded" if fresh_item else "expired", lease_owner="", lease_until=0, skip_reason="提交前复检已排除")
                 continue
             with closing(self.rt.db.connect()) as c:
                 if not available(c, self.rt.s, gid, fresh_item["uid"]):
-                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="提交前复检发言人被屏蔽")
+                    self.cache.update_job_if_active(j["id"], expected_gen, status="revoked", lease_owner="", lease_until=0, skip_reason="提交前复检发言人被屏蔽")
                     continue
             if iid in results:
                 res = results[iid]
                 aid = self.cache.save_assessment(
                     iid, gid, res, allowed=allowed, cache_key=cache_keys[iid],
-                    rule_id=rule_id, config_version=expected_cfg_ver,
+                    rule_id=rule_id, config_version=expected_outbound_ver,
                     context_fp=context_fingerprint(item.get("context")),
                     views=res.get("views", 0),
                     input_tokens=meta.get("input_tokens"),
@@ -1163,18 +1939,18 @@ class RelayPipelineV2:
                 )
                 if aid:
                     if is_manual_job:
-                        self.cache.update_job(j["id"], status="outbound_done", lease_owner="", lease_until=0, skip_reason="人工复评完成（不自动发送）")
+                        self.cache.update_job_if_active(j["id"], expected_gen, status="outbound_done", lease_owner="", lease_until=0, skip_reason="人工复评完成（不自动发送）")
                     else:
                         self._apply_outbound_verdict(j, item, res, aid, rule, v2)
                 else:
-                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="授权或素材变化")
+                    self.cache.update_job_if_active(j["id"], expected_gen, status="revoked", lease_owner="", lease_until=0, skip_reason="授权或素材变化")
             elif iid in rejected:
-                self.cache.update_job(
-                    j["id"], status="category_mismatch", lease_owner="", lease_until=0,
+                self.cache.update_job_if_active(
+                    j["id"], expected_gen, status="category_mismatch", lease_owner="", lease_until=0,
                     skip_reason=f"本地安全检查未通过：{rejected[iid]}",
                 )
             else:
-                self.cache.update_job(j["id"], lease_owner="", lease_until=0)
+                self.cache.update_job_if_active(j["id"], expected_gen, lease_owner="", lease_until=0)
         return True
 
     def _apply_local_outbound(self, job: dict, item: dict, intake: dict | None, rule: dict, v2: dict, *, reuse_reason: str):
@@ -1223,6 +1999,7 @@ class RelayPipelineV2:
             status="pending_delivery", priority_score=int(score),
             manual_boost=int(job.get("manual_boost", 0)), config_version=v2["config_version"],
         )
+        self.notify_delivery()
 
     def _next_target_slot(self, c, target_list: list[str], now: float) -> float:
         """Estimate earliest time a rolling 3600s target quota frees up."""
@@ -1272,8 +2049,9 @@ class RelayPipelineV2:
                 continue
             with self.cache._db() as conn:
                 stopped_job = conn.execute(
-                    "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? AND rule_id=? "
-                    "AND stage IN ('context','outbound','delivery') AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                    "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
+                    "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
+                    "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
                     (self.cache.owner, cand["item_id"], cand["rule_id"]),
                 ).fetchone()
             if stopped_job:
@@ -1348,8 +2126,9 @@ class RelayPipelineV2:
                         (self.cache.owner, cand["item_id"], cand["rule_id"]),
                     ).fetchone()
                     fresh_stopped = rc.execute(
-                        "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? AND rule_id=? "
-                        "AND stage IN ('context','outbound','delivery') AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                        "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
+                        "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
+                        "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
                         (self.cache.owner, cand["item_id"], cand["rule_id"]),
                     ).fetchone()
                 if (
@@ -1506,14 +2285,225 @@ class RelayPipelineV2:
             count += 1
         return count
 
+    async def _wait_event(self, event: asyncio.Event, timeout: float) -> None:
+        if self.stopping:
+            return
+        timeout = max(0.05, float(timeout))
+        stop = self.stop_event
+        ev_task = asyncio.create_task(event.wait())
+        st_task = asyncio.create_task(stop.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (ev_task, st_task),
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+        finally:
+            if not ev_task.done():
+                ev_task.cancel()
+            if not st_task.done():
+                st_task.cancel()
+
+    def _next_wait_seconds(
+        self,
+        stage: str,
+        statuses: tuple[str, ...],
+        *,
+        idle_poll: float,
+        exclude_history: bool = False,
+        allowed_gids: list[str] | None = None,
+        gpt_only_gids: list[str] | None = None,
+    ) -> float:
+        now = self.rt.clock()
+        nxt = self.cache.next_runnable_time(
+            stage,
+            statuses,
+            exclude_history=exclude_history,
+            allowed_gids=allowed_gids,
+            gpt_only_gids=gpt_only_gids,
+        )
+        if nxt is None:
+            return idle_poll
+        if nxt <= now:
+            return 0.0
+        return min(idle_poll, max(0.05, nxt - now))
+
+    async def intake_worker(self) -> None:
+        """Queue A (Part B): persistent event-driven Qwen intake consumer."""
+        while not self.stopping:
+            self.intake_event.clear()
+            with closing(self.rt.db.connect()) as c:
+                cfg = config(c, self.rt.s)
+            v2 = self._v2(cfg)
+            idle_poll = float(v2.get("idle_poll_seconds", 15))
+            if not v2.get("enabled") or cfg["blind"].get("running"):
+                await self._wait_event(self.intake_event, idle_poll)
+                continue
+            if not self._startup_synced or self._last_enabled_state is not True:
+                await asyncio.to_thread(self.startup_sync, cfg, max_batches=1)
+            self._detect_resumed_sources(cfg, v2)
+            if v2.get("paused") or v2.get("intake_paused"):
+                self._intake_state = "paused"
+                self.publish_runtime_state()
+                await self._wait_event(self.intake_event, idle_poll)
+                continue
+            active_sources = self._active_intake_sources(cfg, v2)
+            if not active_sources:
+                self._intake_state = "paused" if cfg["sources"] else "idle"
+                self.publish_runtime_state()
+                await self._wait_event(self.intake_event, idle_poll)
+                continue
+            # P1-1: Always drain persisted resume backfill markers even if the worker
+            # missed the pause->resume transition while busy!
+            await asyncio.to_thread(self._consume_persisted_backfill, cfg, v2)
+            if self._resume_backfill_gids:
+                await asyncio.to_thread(self._seed_one_page, cfg, v2, limit=200)
+            now = self.rt.clock()
+            qwen_offline = self._qwen_offline_until > now
+            gpt_only_gids = (
+                [gid for gid in active_sources if effective_intake_model(v2, gid) == "gpt"]
+                if qwen_offline
+                else None
+            )
+            # Dynamic coalescing (Part B 4.4): wait up to coalesce_seconds ONLY if a single live item awaits with no backlog.
+            coalesce = float(v2.get("intake_coalesce_seconds", 2))
+            if coalesce > 0:
+                tiers = await asyncio.to_thread(
+                    self.cache.count_runnable_by_tier,
+                    "intake",
+                    INTAKE_ACTIVE_STATUSES,
+                    exclude_history=bool(v2.get("history_paused")),
+                    allowed_gids=active_sources,
+                    gpt_only_gids=gpt_only_gids,
+                )
+                if tiers["total"] == 1 and tiers[1] == 1:
+                    self.intake_event.clear()
+                    await self._wait_event(self.intake_event, coalesce)
+                    if self.stopping:
+                        break
+            try:
+                did = await self.step_intake(seed=False)
+            except Exception as exc:
+                logger.warning("Relay V2.1 intake worker error (%s)", type(exc).__name__)
+                await self._wait_event(self.intake_event, 2.0)
+                continue
+            # If paginated startup migration still has remaining pages, advance one chunk
+            # AFTER giving live P1 items a turn to execute first!
+            if self._seed_pending:
+                seeded = await asyncio.to_thread(self._seed_one_page, cfg, v2, limit=200)
+                if seeded:
+                    did = True
+            self.publish_runtime_state()
+            if did:
+                # Immediately drain next batch with zero fixed sleep!
+                await asyncio.sleep(0)
+                continue
+            wait_s = await asyncio.to_thread(
+                self._next_wait_seconds,
+                "intake",
+                INTAKE_ACTIVE_STATUSES,
+                idle_poll=idle_poll,
+                exclude_history=bool(v2.get("history_paused")),
+                allowed_gids=active_sources,
+                gpt_only_gids=gpt_only_gids,
+            )
+            if qwen_offline:
+                self._intake_state = "offline"
+                wait_s = min(wait_s, max(0.1, self._qwen_offline_until - self.rt.clock()))
+            # Never busy-spin with sleep(0) when step_intake made no progress!
+            if wait_s <= 0:
+                wait_s = min(idle_poll, 0.5)
+            await self._wait_event(self.intake_event, wait_s)
+
+    async def outbound_worker(self) -> None:
+        """Queue B (Part D): independent GPT/Qwen outbound & context enrichment worker."""
+        while not self.stopping:
+            self.outbound_event.clear()
+            with closing(self.rt.db.connect()) as c:
+                cfg = config(c, self.rt.s)
+            v2 = self._v2(cfg)
+            idle_poll = float(v2.get("idle_poll_seconds", 15))
+            if not v2.get("enabled") or cfg["blind"].get("running"):
+                await self._wait_event(self.outbound_event, idle_poll)
+                continue
+            if v2.get("paused") or v2.get("outbound_paused"):
+                self._outbound_state = "paused"
+                self.publish_runtime_state()
+                await self._wait_event(self.outbound_event, idle_poll)
+                continue
+            active_sources = self._active_outbound_sources(cfg)
+            if not active_sources:
+                self._outbound_state = "idle"
+                self.publish_runtime_state()
+                await self._wait_event(self.outbound_event, idle_poll)
+                continue
+            try:
+                did_ctx = await self.step_context()
+                did_out = await self.step_outbound()
+                did = did_ctx or did_out
+            except Exception as exc:
+                logger.warning("Relay V2.1 outbound worker error (%s)", type(exc).__name__)
+                await self._wait_event(self.outbound_event, 2.0)
+                continue
+            self.publish_runtime_state()
+            if did:
+                await asyncio.sleep(0)
+                continue
+            w_ctx = await asyncio.to_thread(
+                self._next_wait_seconds,
+                "context",
+                ("pending_context",),
+                idle_poll=idle_poll,
+                allowed_gids=active_sources,
+            )
+            w_out = await asyncio.to_thread(
+                self._next_wait_seconds,
+                "outbound",
+                OUTBOUND_ACTIVE_STATUSES,
+                idle_poll=idle_poll,
+                exclude_history=bool(v2.get("history_paused")),
+                allowed_gids=active_sources,
+            )
+            wait_s = min(w_ctx, w_out)
+            if wait_s <= 0:
+                wait_s = min(idle_poll, 0.5)
+            await self._wait_event(self.outbound_event, wait_s)
+
+    async def delivery_worker(self) -> None:
+        """Queue C: independent delivery dispatch & receipt sync worker."""
+        while not self.stopping:
+            self.delivery_event.clear()
+            with closing(self.rt.db.connect()) as c:
+                cfg = config(c, self.rt.s)
+            v2 = self._v2(cfg)
+            idle_poll = float(v2.get("idle_poll_seconds", 15))
+            if not v2.get("enabled") or cfg["blind"].get("running"):
+                await self._wait_event(self.delivery_event, idle_poll)
+                continue
+            try:
+                did = await self.step_delivery()
+            except Exception as exc:
+                logger.warning("Relay V2.1 delivery worker error (%s)", type(exc).__name__)
+                await self._wait_event(self.delivery_event, 2.0)
+                continue
+            if did:
+                await asyncio.sleep(0)
+                continue
+            await self._wait_event(self.delivery_event, idle_poll)
+
     async def tick(self) -> bool:
-        """Priority order (Part E 7.3): delivery -> outbound -> context -> intake."""
+        """Synchronous single-step compatibility entrypoint (used by unit tests & fallback).
+
+        Priority order (Part E 7.3): delivery -> outbound -> context -> intake.
+        """
         if await self.step_delivery():
             return True
         if await self.step_outbound():
             return True
         if await self.step_context():
             return True
-        if await self.step_intake():
+        if await self.step_intake(seed=True):
             return True
         return False

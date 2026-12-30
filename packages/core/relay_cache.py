@@ -9,6 +9,7 @@ import os
 import secrets
 import sqlite3
 import stat
+import threading
 import time
 import unicodedata
 from contextlib import contextmanager
@@ -20,6 +21,10 @@ from .relay_v2 import (
     CANCELLABLE_JOB_STATUSES,
     CATEGORY_TO_PRIMARY,
     LEGACY_CATEGORY_MAP,
+    PRIORITY_HISTORY,
+    PRIORITY_LIVE,
+    PRIORITY_MANUAL,
+    PRIORITY_RETRY,
     PROMPT_VERSION,
 )
 
@@ -242,6 +247,7 @@ class RelayCache:
         self.zone = ZoneInfo(getattr(settings, "timezone", "Asia/Hong_Kong"))
         self.path = settings.data_dir / "relay" / f"{int(settings.bot_qq)}.sqlite3"
         self._ready = False
+        self._init_lock = threading.Lock()
 
     def _prepare(self):
         # qqbot may run as container root while the host UI runs as the data owner.
@@ -281,18 +287,27 @@ class RelayCache:
     @contextmanager
     def _db(self, *, write=False):
         if not self._ready:
-            self._prepare()
+            with self._init_lock:
+                if not self._ready:
+                    self._prepare()
+                    init_conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+                    try:
+                        init_conn.row_factory = sqlite3.Row
+                        init_conn.execute("PRAGMA foreign_keys=ON")
+                        init_conn.execute("PRAGMA secure_delete=ON")
+                        init_conn.execute("PRAGMA temp_store=MEMORY")
+                        init_conn.executescript(_SCHEMA)
+                        self._migrate_v2_columns(init_conn)
+                        self._migrate_legacy_reviews(init_conn)
+                        self._ready = True
+                    finally:
+                        init_conn.close()
         conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA secure_delete=ON")
             conn.execute("PRAGMA temp_store=MEMORY")
-            if not self._ready:
-                conn.executescript(_SCHEMA)
-                self._migrate_v2_columns(conn)
-                self._migrate_legacy_reviews(conn)
-                self._ready = True
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
             conn.commit()
@@ -303,6 +318,7 @@ class RelayCache:
     def _migrate_v2_columns(conn):
         """Idempotently add V2 Round-2/3 columns to existing SQLite tables."""
         job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(relay_evaluation_jobs)")}
+        migrating_priority = ("priority_tier" not in job_cols) or ("source_kind" not in job_cols)
         for col, ddl in (
             ("rule_rev", "INTEGER NOT NULL DEFAULT 0"),
             ("cancel_generation", "INTEGER NOT NULL DEFAULT 0"),
@@ -310,9 +326,47 @@ class RelayCache:
             ("batch_limit", "INTEGER NOT NULL DEFAULT 0"),
             ("split_depth", "INTEGER NOT NULL DEFAULT 0"),
             ("truncation_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("priority_tier", "INTEGER NOT NULL DEFAULT 1"),
+            ("source_kind", "TEXT NOT NULL DEFAULT 'live'"),
+            ("last_error_code", "TEXT NOT NULL DEFAULT ''"),
+            ("enqueued_at", "REAL NOT NULL DEFAULT 0"),
         ):
             if col not in job_cols:
                 conn.execute(f"ALTER TABLE relay_evaluation_jobs ADD COLUMN {col} {ddl}")
+        # Backfill enqueued_at & priority_tier idempotently for pre-V2.1 rows (P1-3).
+        conn.execute("UPDATE relay_evaluation_jobs SET enqueued_at=created_at WHERE enqueued_at=0")
+        if migrating_priority:
+            # First-time upgrade from pre-V2.1 table: preserve manual P0 and active leases,
+            # classify retries as P2, and classify historical & pre-upgrade backlog as P3.
+            conn.execute(
+                "UPDATE relay_evaluation_jobs SET priority_tier=0, source_kind='manual' "
+                "WHERE rule_id LIKE 'manual:%' OR manual_boost!=0"
+            )
+            conn.execute(
+                "UPDATE relay_evaluation_jobs SET priority_tier=2, source_kind='retry' "
+                "WHERE NOT (rule_id LIKE 'manual:%' OR manual_boost!=0) AND attempts>0"
+            )
+            conn.execute(
+                "UPDATE relay_evaluation_jobs SET priority_tier=3, source_kind='history' "
+                "WHERE NOT (rule_id LIKE 'manual:%' OR manual_boost!=0) AND attempts=0 "
+                "AND EXISTS (SELECT 1 FROM items i WHERE i.id=relay_evaluation_jobs.item_id "
+                "AND coalesce(json_extract(i.payload,'$.historical'),0)=1)"
+            )
+            conn.execute(
+                "UPDATE relay_evaluation_jobs SET priority_tier=3, source_kind='migration' "
+                "WHERE NOT (rule_id LIKE 'manual:%' OR manual_boost!=0) AND attempts=0 "
+                "AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id=relay_evaluation_jobs.item_id "
+                "AND coalesce(json_extract(i.payload,'$.historical'),0)=1)"
+            )
+        else:
+            conn.execute(
+                "UPDATE relay_evaluation_jobs SET priority_tier=0, source_kind='manual' "
+                "WHERE (rule_id LIKE 'manual:%' OR manual_boost!=0) AND priority_tier!=0"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS rej_priority "
+            "ON relay_evaluation_jobs(owner,stage,status,priority_tier,next_attempt_at,created_at)"
+        )
         cand_cols = {r["name"] for r in conn.execute("PRAGMA table_info(relay_candidates)")}
         for col, ddl in (
             ("next_attempt_at", "REAL NOT NULL DEFAULT 0"),
@@ -818,17 +872,54 @@ class RelayCache:
             "at": row["created_at"],
         }
 
-    def enqueue_job(self, item_id, gid, stage, *, rule_id="", rule_rev=0, model="", status="pending_intake", max_attempts=3, config_version=1, context_required=False, priority_score=0, manual_boost=0, next_attempt_at=0.0, skip_reason=""):
+    def enqueue_job(
+        self,
+        item_id,
+        gid,
+        stage,
+        *,
+        rule_id="",
+        rule_rev=0,
+        model="",
+        status="pending_intake",
+        max_attempts=3,
+        config_version=1,
+        context_required=False,
+        priority_score=0,
+        manual_boost=0,
+        next_attempt_at=0.0,
+        skip_reason="",
+        priority_tier=None,
+        source_kind=None,
+        last_error_code="",
+    ):
         if not self.owner:
             return None
         now = self.clock()
+        rid = str(rule_id or "")
+        if priority_tier is None:
+            if rid.startswith("manual:") or manual_boost:
+                priority_tier = PRIORITY_MANUAL
+            elif source_kind == "history":
+                priority_tier = PRIORITY_HISTORY
+            elif source_kind == "retry":
+                priority_tier = PRIORITY_RETRY
+            else:
+                priority_tier = PRIORITY_LIVE
+        if source_kind is None:
+            source_kind = (
+                "manual" if priority_tier == PRIORITY_MANUAL
+                else "history" if priority_tier == PRIORITY_HISTORY
+                else "retry" if priority_tier == PRIORITY_RETRY
+                else "live"
+            )
         jid = secrets.token_hex(10)
         with self._db(write=True) as conn:
             if not conn.execute("SELECT 1 FROM items WHERE id=? AND at>?", (item_id, now - TTL)).fetchone():
                 return None
             existing = conn.execute(
                 "SELECT id,status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? AND stage=? AND rule_id=?",
-                (self.owner, item_id, stage, str(rule_id or "")),
+                (self.owner, item_id, stage, rid),
             ).fetchone()
             if existing:
                 return existing["id"]
@@ -836,14 +927,16 @@ class RelayCache:
                 """INSERT INTO relay_evaluation_jobs(
                     id,item_id,owner,gid,rule_id,rule_rev,stage,model,status,attempts,max_attempts,
                     next_attempt_at,lease_owner,lease_until,config_version,context_required,
-                    priority_score,manual_boost,skip_reason,error,created_at,updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,'',0,?,?,?,?,?,'',?,?)""",
+                    priority_score,manual_boost,skip_reason,error,priority_tier,source_kind,
+                    last_error_code,enqueued_at,created_at,updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,0,?,?,'',0,?,?,?,?,?,'',?,?,?,?,?,?)""",
                 (
-                    jid, item_id, self.owner, str(gid), str(rule_id or ""), int(rule_rev or 0), stage,
+                    jid, item_id, self.owner, str(gid), rid, int(rule_rev or 0), stage,
                     str(model or ""), status, int(max_attempts), float(next_attempt_at or now),
                     int(config_version or 1), int(bool(context_required)),
                     int(priority_score or 0), int(manual_boost or 0), str(skip_reason or "")[:120],
-                    now, now,
+                    int(priority_tier), str(source_kind)[:16], str(last_error_code or "")[:32],
+                    now, now, now,
                 ),
             )
             return jid
@@ -854,6 +947,7 @@ class RelayCache:
             "lease_owner", "lease_until", "config_version", "context_required",
             "priority_score", "manual_boost", "skip_reason", "error",
             "cancel_generation", "batch_group", "batch_limit", "split_depth", "truncation_count",
+            "priority_tier", "source_kind", "last_error_code", "enqueued_at",
         }
         updates = {k: v for k, v in fields.items() if k in allowed_cols}
         if not updates:
@@ -868,7 +962,49 @@ class RelayCache:
                 ).rowcount
             )
 
-    def lease_jobs(self, stage, statuses, *, limit=4, lease_owner="worker", lease_seconds=180, gid=None, model=None):
+    def update_job_if_active(self, job_id, expected_generation, **fields):
+        """Atomically update a job ONLY if not cancelled/excluded/revoked and generation matches."""
+        allowed_cols = {
+            "model", "rule_rev", "status", "attempts", "max_attempts", "next_attempt_at",
+            "lease_owner", "lease_until", "config_version", "context_required",
+            "priority_score", "manual_boost", "skip_reason", "error",
+            "cancel_generation", "batch_group", "batch_limit", "split_depth", "truncation_count",
+            "priority_tier", "source_kind", "last_error_code", "enqueued_at",
+        }
+        updates = {k: v for k, v in fields.items() if k in allowed_cols}
+        if not updates:
+            return False
+        updates["updated_at"] = self.clock()
+        cols = ",".join(f"{k}=?" for k in updates)
+        with self._db(write=True) as conn:
+            return bool(
+                conn.execute(
+                    f"UPDATE relay_evaluation_jobs SET {cols} "
+                    "WHERE id=? AND owner=? "
+                    "AND status NOT IN ('cancelled','excluded','revoked') "
+                    "AND cancel_generation=?",
+                    (*updates.values(), job_id, self.owner, int(expected_generation or 0)),
+                ).rowcount
+            )
+
+    def lease_jobs(
+        self,
+        stage,
+        statuses,
+        *,
+        limit=4,
+        lease_owner="worker",
+        lease_seconds=180,
+        gid=None,
+        model=None,
+        last_gid="",
+        prefer_history=False,
+        exclude_history=False,
+        allowed_gids=None,
+        gpt_only_gids=None,
+    ):
+        if allowed_gids is not None and not allowed_gids:
+            return []
         now = self.clock()
         ph = ",".join("?" for _ in statuses)
         where = (
@@ -876,49 +1012,101 @@ class RelayCache:
             "AND next_attempt_at<=? AND (lease_until<=? OR lease_owner='')"
         )
         args = [self.owner, stage, *statuses, now, now]
+        if exclude_history:
+            where += f" AND priority_tier<{PRIORITY_HISTORY}"
+        if allowed_gids is not None:
+            g_ph = ",".join("?" for _ in allowed_gids)
+            where += f" AND gid IN ({g_ph})"
+            args.extend(str(g) for g in allowed_gids)
+        if gpt_only_gids is not None:
+            if gpt_only_gids:
+                gg_ph = ",".join("?" for _ in gpt_only_gids)
+                where += f" AND ((rule_id NOT LIKE 'manual:%' AND gid IN ({gg_ph})) OR (rule_id LIKE 'manual:%' AND model!='qwen'))"
+                args.extend(str(g) for g in gpt_only_gids)
+            else:
+                where += " AND (rule_id LIKE 'manual:%' AND model!='qwen')"
         if gid is not None:
             where += " AND gid=?"
             args.append(str(gid))
         if model is not None:
             where += " AND model=?"
             args.append(model)
+        # P2-2: Lightweight read-only short-circuit before opening any write transaction!
+        with self._db() as rconn:
+            if not rconn.execute(f"SELECT 1 FROM relay_evaluation_jobs {where} LIMIT 1", args).fetchone():
+                return []
         with self._db(write=True) as conn:
             # Expire stale leases on items already past 72h TTL.
             conn.execute(
                 "DELETE FROM relay_evaluation_jobs WHERE owner=? AND item_id IN (SELECT id FROM items WHERE at<=?)",
                 (self.owner, now - TTL),
             )
-            # Fetch a small lookahead window so grouping by (gid, model, rule_id)
-            # packs full batches instead of wasting partial model requests.
+            # Determine target priority tier first (starvation guard: allow P3 turn when prefer_history=True).
+            tier_row = None
+            if prefer_history and not exclude_history:
+                has_p0 = conn.execute(
+                    f"SELECT 1 FROM relay_evaluation_jobs {where} AND priority_tier=0 LIMIT 1",
+                    args,
+                ).fetchone()
+                if not has_p0:
+                    tier_row = conn.execute(
+                        f"SELECT priority_tier FROM relay_evaluation_jobs {where} AND priority_tier={PRIORITY_HISTORY} LIMIT 1",
+                        args,
+                    ).fetchone()
+            if tier_row is None:
+                tier_row = conn.execute(
+                    f"SELECT priority_tier FROM relay_evaluation_jobs {where} "
+                    "ORDER BY priority_tier ASC, split_depth DESC, manual_boost DESC, created_at ASC LIMIT 1",
+                    args,
+                ).fetchone()
+            if not tier_row:
+                return []
+            chosen_tier = int(tier_row["priority_tier"])
+            tier_where = f"{where} AND priority_tier=?"
+            tier_args = [*args, chosen_tier]
+            # Fair round-robin across source groups within the chosen tier!
+            chosen_gid = str(gid) if gid is not None else ""
+            if gid is None:
+                gids_rows = [
+                    r[0]
+                    for r in conn.execute(
+                        f"SELECT DISTINCT gid FROM relay_evaluation_jobs {tier_where} ORDER BY gid ASC",
+                        tier_args,
+                    ).fetchall()
+                ]
+                if not gids_rows:
+                    return []
+                if last_gid and len(gids_rows) > 1:
+                    after = [g for g in gids_rows if g > str(last_gid)]
+                    chosen_gid = after[0] if after else gids_rows[0]
+                else:
+                    chosen_gid = gids_rows[0]
+            group_where = f"{tier_where} AND gid=?"
+            group_args = [*tier_args, chosen_gid]
+            # FIFO within priority tier (except split batches & manual boost go first).
             fetch_limit = max(1, limit) * 6
             rows = conn.execute(
-                f"SELECT * FROM relay_evaluation_jobs {where} "
-                "ORDER BY manual_boost DESC, split_depth DESC, priority_score DESC, created_at ASC LIMIT ?",
-                (*args, fetch_limit),
+                f"SELECT * FROM relay_evaluation_jobs {group_where} "
+                "ORDER BY split_depth DESC, manual_boost DESC, created_at ASC, priority_score DESC LIMIT ?",
+                (*group_args, fetch_limit),
             ).fetchall()
             if not rows:
                 return []
-            if gid is None and rows:
-                first_gid = rows[0]["gid"]
-                first_model = rows[0]["model"]
-                first_rule = rows[0]["rule_id"]
-                first_group = rows[0]["batch_group"] or ""
-                first_limit = int(rows[0]["batch_limit"] or 0)
-                if first_group:
-                    # Persisted split batch: NEVER re-merge with other groups or unsplit rows!
-                    rows = [r for r in rows if (r["batch_group"] or "") == first_group]
-                else:
-                    rows = [
-                        r for r in rows
-                        if r["gid"] == first_gid
-                        and r["model"] == first_model
-                        and (r["batch_group"] or "") == ""
-                        and (stage != "outbound" or r["rule_id"] == first_rule)
-                    ]
-                cap = min(max(1, limit), first_limit) if first_limit > 0 else max(1, limit)
+            first_model = rows[0]["model"]
+            first_rule = rows[0]["rule_id"]
+            first_group = rows[0]["batch_group"] or ""
+            first_limit = int(rows[0]["batch_limit"] or 0)
+            if first_group:
+                # Persisted split batch: NEVER re-merge with other groups or unsplit rows!
+                rows = [r for r in rows if (r["batch_group"] or "") == first_group]
             else:
-                cap = max(1, limit)
-            # Deduplicate item_ids within a single leased batch and respect persisted batch_limit.
+                rows = [
+                    r for r in rows
+                    if r["model"] == first_model
+                    and (r["batch_group"] or "") == ""
+                    and (stage != "outbound" or r["rule_id"] == first_rule)
+                ]
+            cap = min(max(1, limit), first_limit) if first_limit > 0 else max(1, limit)
             unique_rows, seen_ids = [], set()
             for r in rows:
                 if r["item_id"] in seen_ids:
@@ -937,45 +1125,202 @@ class RelayCache:
             )
             return [dict(r, lease_owner=lease_owner, lease_until=until) for r in rows]
 
-    def recover_stale_leases(self):
-        """Release expired worker leases on startup so unfinished jobs resume cleanly."""
+    def next_runnable_time(self, stage, statuses, *, exclude_history=False, allowed_gids=None, gpt_only_gids=None):
+        """Read-only earliest next_attempt_at for waiting jobs (zero writes when idle)."""
+        if not self.owner or not statuses:
+            return None
+        if allowed_gids is not None and not allowed_gids:
+            return None
         now = self.clock()
-        with self._db(write=True) as conn:
-            return conn.execute(
-                "UPDATE relay_evaluation_jobs SET lease_owner='', lease_until=0, updated_at=? "
-                "WHERE owner=? AND lease_owner!='' AND lease_until<=?",
-                (now, self.owner, now),
-            ).rowcount
+        ph = ",".join("?" for _ in statuses)
+        where = (
+            f"WHERE owner=? AND stage=? AND status IN ({ph}) "
+            "AND (lease_until<=? OR lease_owner='')"
+        )
+        args = [self.owner, stage, *statuses, now]
+        if exclude_history:
+            where += f" AND priority_tier<{PRIORITY_HISTORY}"
+        if allowed_gids is not None:
+            g_ph = ",".join("?" for _ in allowed_gids)
+            where += f" AND gid IN ({g_ph})"
+            args.extend(str(g) for g in allowed_gids)
+        if gpt_only_gids is not None:
+            if gpt_only_gids:
+                gg_ph = ",".join("?" for _ in gpt_only_gids)
+                where += f" AND ((rule_id NOT LIKE 'manual:%' AND gid IN ({gg_ph})) OR (rule_id LIKE 'manual:%' AND model!='qwen'))"
+                args.extend(str(g) for g in gpt_only_gids)
+            else:
+                where += " AND (rule_id LIKE 'manual:%' AND model!='qwen')"
+        with self._db() as conn:
+            row = conn.execute(
+                f"SELECT min(next_attempt_at) FROM relay_evaluation_jobs {where}",
+                args,
+            ).fetchone()
+            return float(row[0]) if row and row[0] is not None else None
 
-    def seed_untracked_items(self, gids, *, model="qwen", config_version=1, limit=200):
-        """Enqueue collected items without an intake job yet (never auto-deletes or sends)."""
-        if not self.owner or not gids:
+    def count_runnable_by_tier(self, stage, statuses, *, gid=None, exclude_history=False, allowed_gids=None, gpt_only_gids=None):
+        if not self.owner or not statuses:
+            return {0: 0, 1: 0, 2: 0, 3: 0, "total": 0}
+        if allowed_gids is not None and not allowed_gids:
+            return {0: 0, 1: 0, 2: 0, 3: 0, "total": 0}
+        now = self.clock()
+        ph = ",".join("?" for _ in statuses)
+        where = (
+            f"WHERE owner=? AND stage=? AND status IN ({ph}) "
+            "AND next_attempt_at<=? AND (lease_until<=? OR lease_owner='')"
+        )
+        args = [self.owner, stage, *statuses, now, now]
+        if exclude_history:
+            where += f" AND priority_tier<{PRIORITY_HISTORY}"
+        if allowed_gids is not None:
+            g_ph = ",".join("?" for _ in allowed_gids)
+            where += f" AND gid IN ({g_ph})"
+            args.extend(str(g) for g in allowed_gids)
+        if gpt_only_gids is not None:
+            if gpt_only_gids:
+                gg_ph = ",".join("?" for _ in gpt_only_gids)
+                where += f" AND ((rule_id NOT LIKE 'manual:%' AND gid IN ({gg_ph})) OR (rule_id LIKE 'manual:%' AND model!='qwen'))"
+                args.extend(str(g) for g in gpt_only_gids)
+            else:
+                where += " AND (rule_id LIKE 'manual:%' AND model!='qwen')"
+        if gid is not None:
+            where += " AND gid=?"
+            args.append(str(gid))
+        out = {0: 0, 1: 0, 2: 0, 3: 0, "total": 0}
+        with self._db() as conn:
+            for tier, cnt in conn.execute(
+                f"SELECT priority_tier, count(*) FROM relay_evaluation_jobs {where} GROUP BY priority_tier",
+                args,
+            ).fetchall():
+                t = int(tier if tier is not None else 1)
+                if t in out:
+                    out[t] = int(cnt)
+                out["total"] += int(cnt)
+        return out
+
+    def migrate_redundant_history_intake_jobs(self):
+        """Idempotently clean ONLY Class-1 redundant auto-migrated intake jobs (Part C 5.1).
+
+        Preserves:
+        - Owner-initiated manual rescore jobs (rule_id LIKE 'manual:%', source_kind='manual', priority_tier=0)
+        - Real unscored items (no scored V1 review and no completed/legacy assessment)
+        - In-flight leased jobs (lease_owner!='' AND lease_until>now)
+        Never deletes items, images, reviews, or assessments!
+        """
+        if not self.owner:
             return 0
         now = self.clock()
+        with self._db(write=True) as conn:
+            cur = conn.execute(
+                """DELETE FROM relay_evaluation_jobs
+                   WHERE owner=? AND stage='intake' AND rule_id=''
+                     AND source_kind!='manual' AND priority_tier!=0
+                     AND status IN ('pending_intake','waiting_intake_quota','waiting_quota','waiting_vision','model_unavailable')
+                     AND (lease_owner='' OR lease_until<=?)
+                     AND (
+                         EXISTS (
+                             SELECT 1 FROM relay_assessments a
+                             WHERE a.owner=relay_evaluation_jobs.owner
+                               AND a.item_id=relay_evaluation_jobs.item_id
+                               AND a.stage IN ('intake','legacy')
+                               AND a.status IN ('completed','legacy')
+                         )
+                         OR EXISTS (
+                             SELECT 1 FROM reviews r
+                             WHERE r.owner=relay_evaluation_jobs.owner
+                               AND r.item_id=relay_evaluation_jobs.item_id
+                               AND json_extract(r.body,'$.status')='scored'
+                         )
+                     )""",
+                (self.owner, now),
+            )
+            return int(cur.rowcount or 0)
+
+    def seed_untracked_batch(
+        self,
+        gids,
+        *,
+        model="qwen",
+        config_version=1,
+        limit=200,
+        min_at=0.0,
+        after_at=0.0,
+        after_id="",
+    ):
+        """Enqueue one paginated batch of truly unscored pre-existing items at P3 priority.
+
+        Returns `(inserted_count, last_at, last_id, has_more)`.
+        NEVER re-queues V1-scored items, and always assigns PRIORITY_HISTORY (P3) so
+        live incoming messages arriving after startup always take precedence.
+        """
+        if not self.owner or not gids:
+            return 0, float(after_at or 0.0), str(after_id or ""), False
+        now = self.clock()
+        limit = max(1, int(limit or 200))
         ph = ",".join("?" for _ in gids)
+        cutoff = max(now - TTL, float(min_at or 0.0))
+        cursor_clause = ""
+        cursor_args = []
+        if after_at or after_id:
+            cursor_clause = "AND (i.at>? OR (i.at=? AND i.id>?))"
+            cursor_args = [float(after_at), float(after_at), str(after_id)]
         with self._db(write=True) as conn:
             rows = conn.execute(
-                f"""SELECT i.id, i.gid, i.excluded FROM items i
+                f"""SELECT i.id, i.gid, i.at, i.excluded,
+                           coalesce(json_extract(i.payload,'$.historical'),0) AS is_hist
+                    FROM items i
                     WHERE i.kind IN ('image','forward') AND i.at>? AND i.gid IN ({ph})
+                      {cursor_clause}
                       AND NOT coalesce(json_extract(i.payload,'$.incomplete'),0)
                       AND NOT EXISTS (
                           SELECT 1 FROM relay_evaluation_jobs j
                            WHERE j.owner=? AND j.item_id=i.id AND j.stage='intake' AND j.rule_id=''
                       )
-                    ORDER BY i.at ASC LIMIT ?""",
-                (now - TTL, *[str(g) for g in gids], self.owner, limit),
+                      AND NOT EXISTS (
+                          SELECT 1 FROM relay_assessments a
+                           WHERE a.owner=? AND a.item_id=i.id
+                             AND a.stage IN ('intake','legacy') AND a.status IN ('completed','legacy')
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM reviews r
+                           WHERE r.owner=? AND r.item_id=i.id
+                             AND json_extract(r.body,'$.status')='scored'
+                      )
+                    ORDER BY i.at ASC, i.id ASC LIMIT ?""",
+                (cutoff, *[str(g) for g in gids], *cursor_args, self.owner, self.owner, self.owner, limit + 1),
             ).fetchall()
-            for r in rows:
+            has_more = len(rows) > limit
+            page = rows[:limit]
+            inserted = 0
+            last_at = float(after_at or 0.0)
+            last_id = str(after_id or "")
+            for r in page:
+                last_at = float(r["at"])
+                last_id = str(r["id"])
                 st = "excluded" if r["excluded"] else "pending_intake"
-                conn.execute(
+                tier = PRIORITY_HISTORY
+                skind = "history" if r["is_hist"] else "migration"
+                cur = conn.execute(
                     """INSERT OR IGNORE INTO relay_evaluation_jobs(
                         id,item_id,owner,gid,rule_id,stage,model,status,attempts,max_attempts,
                         next_attempt_at,lease_owner,lease_until,config_version,context_required,
-                        priority_score,manual_boost,skip_reason,error,created_at,updated_at
-                    ) VALUES (?,?,?,?,'','intake',?,?,0,3,?,'',0,?,0,0,0,'','',?,?)""",
-                    (secrets.token_hex(10), r["id"], self.owner, r["gid"], model, st, now, config_version, now, now),
+                        priority_score,manual_boost,skip_reason,error,priority_tier,source_kind,
+                        last_error_code,enqueued_at,created_at,updated_at
+                    ) VALUES (?,?,?,?,'','intake',?,?,0,3,?,'',0,?,0,0,0,'','',?,?,'',?,?,?)""",
+                    (
+                        secrets.token_hex(10), r["id"], self.owner, r["gid"], model, st,
+                        now, config_version, tier, skind, now, now, now,
+                    ),
                 )
-            return len(rows)
+                inserted += int(cur.rowcount or 0)
+            return inserted, last_at, last_id, has_more
+
+    def seed_untracked_items(self, gids, *, model="qwen", config_version=1, limit=200, min_at=0.0):
+        """Enqueue truly unscored items without an intake job (NEVER re-queues V1-scored items!)."""
+        inserted, _, _, _ = self.seed_untracked_batch(
+            gids, model=model, config_version=config_version, limit=limit, min_at=min_at
+        )
+        return inserted
 
     def cancel_source_jobs(self, gid, *, images_only=False):
         """Cancel all active/waiting V2 jobs & candidates on consent revocation (P1-3)."""
@@ -1130,7 +1475,7 @@ class RelayCache:
             ).fetchone()
             return bool(
                 row
-                and row["status"] != "cancelled"
+                and row["status"] not in ("cancelled", "excluded", "revoked")
                 and int(row["cancel_generation"] or 0) == int(expected_generation or 0)
             )
 
@@ -1152,7 +1497,7 @@ class RelayCache:
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(owner,item_id,rule_id) DO UPDATE SET
                     target_key=excluded.target_key,
-                    status=CASE WHEN relay_candidates.status='cancelled' AND excluded.status!='pending_delivery' THEN 'cancelled' ELSE excluded.status END,
+                    status=CASE WHEN relay_candidates.status IN ('cancelled','excluded','revoked') THEN relay_candidates.status ELSE excluded.status END,
                     priority_score=excluded.priority_score,
                     manual_boost=max(relay_candidates.manual_boost, excluded.manual_boost),
                     manual_approved=CASE WHEN ? IS NOT NULL THEN excluded.manual_approved ELSE relay_candidates.manual_approved END,
@@ -1178,7 +1523,7 @@ class RelayCache:
             )
             return cid
 
-    def queue_summary(self, *, status="", limit=60):
+    def queue_summary(self, *, status="", gid="", tier="", limit=60):
         with self._db() as conn:
             counts = dict(
                 conn.execute(
@@ -1191,19 +1536,195 @@ class RelayCache:
             if status:
                 where += " AND j.status=?"
                 args.append(status)
+            if gid:
+                where += " AND j.gid=?"
+                args.append(str(gid))
+            if str(tier) in ("0", "1", "2", "3"):
+                where += " AND j.priority_tier=?"
+                args.append(int(tier))
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    f"""SELECT j.id,j.item_id,j.gid,j.rule_id,j.stage,j.model,j.status,j.attempts,
+                    f"""SELECT j.id,j.item_id,j.gid,j.rule_id,j.stage,j.model,j.status,
+                               j.priority_tier,j.source_kind,j.last_error_code,j.attempts,
                                j.max_attempts,j.next_attempt_at,j.priority_score,j.manual_boost,
                                j.skip_reason,j.error,j.config_version,j.context_required,j.updated_at,
                                i.kind,i.at AS item_at,i.excluded
                         FROM relay_evaluation_jobs j LEFT JOIN items i ON i.id=j.item_id
-                        {where} ORDER BY j.updated_at DESC LIMIT ?""",
+                        {where} ORDER BY j.priority_tier ASC, j.updated_at DESC LIMIT ?""",
                     (*args, max(1, min(limit, 200))),
                 ).fetchall()
             ]
             return {"counts": counts, "items": rows}
+
+    def queue_by_source(self, gids=None):
+        """Per-source-group queue breakdown for live Queue UI (Part F 8.2)."""
+        now = self.clock()
+        start_day = datetime.fromtimestamp(now, self.zone).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with self._db() as conn:
+            group_set = set(str(g) for g in (gids or ()))
+            for r in conn.execute(
+                "SELECT DISTINCT gid FROM relay_evaluation_jobs WHERE owner=?", (self.owner,)
+            ).fetchall():
+                group_set.add(r[0])
+            out = []
+            for g in sorted(group_set):
+                new_items = conn.execute(
+                    "SELECT count(*) FROM items WHERE gid=? AND collected>=? AND at>?",
+                    (g, start_day, now - TTL),
+                ).fetchone()[0]
+                row = conn.execute(
+                    """SELECT
+                        count(*) FILTER (WHERE stage='intake' AND status IN ('pending_intake','waiting_intake_quota','waiting_quota','waiting_vision')) AS pending_intake,
+                        count(*) FILTER (WHERE stage='outbound' AND status IN ('pending_outbound','waiting_outbound_quota','waiting_quota','waiting_vision','waiting_manual')) AS pending_outbound,
+                        count(*) FILTER (WHERE stage='delivery' AND status IN ('pending_delivery','waiting_delivery_quota','in_outbox','sending')) AS pending_delivery,
+                        count(*) FILTER (WHERE status IN ('model_unavailable','delivery_failed','delivery_uncertain','missing_context')) AS failed,
+                        count(*) FILTER (WHERE stage='intake' AND status IN ('pending_intake','waiting_intake_quota','waiting_vision') AND priority_tier IN (0,1)) AS live_waiting,
+                        count(*) FILTER (WHERE stage='intake' AND status IN ('pending_intake','waiting_intake_quota','waiting_vision') AND priority_tier=2) AS retry_waiting,
+                        count(*) FILTER (WHERE stage='intake' AND status IN ('pending_intake','waiting_intake_quota','waiting_vision') AND priority_tier=3) AS history_waiting
+                       FROM relay_evaluation_jobs WHERE owner=? AND gid=?""",
+                    (self.owner, g),
+                ).fetchone()
+                out.append(
+                    {
+                        "gid": g,
+                        "new_items": int(new_items or 0),
+                        "pending_intake": int(row["pending_intake"] or 0),
+                        "pending_outbound": int(row["pending_outbound"] or 0),
+                        "pending_delivery": int(row["pending_delivery"] or 0),
+                        "failed": int(row["failed"] or 0),
+                        "live_waiting": int(row["live_waiting"] or 0),
+                        "retry_waiting": int(row["retry_waiting"] or 0),
+                        "history_waiting": int(row["history_waiting"] or 0),
+                    }
+                )
+            return out
+
+    def throughput_metrics(self, *, window_seconds=600, current_batch_size=0):
+        """Compute real throughput, P50/P95 latency, wait time, error rates & ETA (Part G)."""
+        now = self.clock()
+        since = now - max(60, window_seconds)
+        mins = max(1.0, window_seconds / 60.0)
+        start_day = datetime.fromtimestamp(now, self.zone).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with self._db() as conn:
+            new_n = conn.execute(
+                "SELECT count(*) FROM items WHERE collected>=? AND at>?",
+                (since, now - TTL),
+            ).fetchone()[0]
+            intake_n = conn.execute(
+                "SELECT count(*) FROM relay_assessments WHERE owner=? AND stage='intake' AND status='completed' AND created_at>=?",
+                (self.owner, since),
+            ).fetchone()[0]
+            outbound_n = conn.execute(
+                "SELECT count(*) FROM relay_assessments WHERE owner=? AND stage='outbound' AND status='completed' AND created_at>=?",
+                (self.owner, since),
+            ).fetchone()[0]
+            lat_rows = [
+                float(r[0])
+                for r in conn.execute(
+                    "SELECT ms FROM relay_assessments WHERE owner=? AND stage='intake' AND status='completed' "
+                    "AND ms IS NOT NULL AND ms>0 AND created_at>=? ORDER BY ms ASC",
+                    (self.owner, since),
+                ).fetchall()
+            ]
+            avg_ms = round(sum(lat_rows) / len(lat_rows), 1) if lat_rows else 0.0
+            p50_ms = round(lat_rows[len(lat_rows) // 2], 1) if lat_rows else 0.0
+            p95_ms = round(lat_rows[min(len(lat_rows) - 1, int(len(lat_rows) * 0.95))], 1) if lat_rows else 0.0
+            oldest_row = conn.execute(
+                "SELECT min(enqueued_at) FROM relay_evaluation_jobs "
+                "WHERE owner=? AND stage='intake' AND status IN ('pending_intake','waiting_intake_quota','waiting_vision') "
+                "AND priority_tier IN (0,1) AND enqueued_at>0",
+                (self.owner,),
+            ).fetchone()
+            oldest_wait = round(max(0.0, now - float(oldest_row[0])), 1) if oldest_row and oldest_row[0] else 0.0
+            live_waiting = conn.execute(
+                "SELECT count(*) FROM relay_evaluation_jobs "
+                "WHERE owner=? AND stage='intake' AND status IN ('pending_intake','waiting_intake_quota','waiting_vision') "
+                "AND priority_tier IN (0,1)",
+                (self.owner,),
+            ).fetchone()[0]
+            recent20 = conn.execute(
+                "SELECT status, error FROM relay_assessments WHERE owner=? AND stage IN ('intake','outbound') "
+                "AND status!='legacy' ORDER BY created_at DESC, rowid DESC LIMIT 20",
+                (self.owner,),
+            ).fetchall()
+            rec_n = len(recent20)
+            rec_fail = sum(1 for r in recent20 if r["status"] in ("failed", "invalid_output", "unavailable"))
+            rec_timeout = sum(1 for r in recent20 if "超时" in (r["error"] or "") or "timeout" in (r["error"] or "").casefold())
+            rec_json = sum(1 for r in recent20 if r["status"] == "invalid_output" or "格式" in (r["error"] or ""))
+            usage_row = conn.execute(
+                "SELECT coalesce(sum(requests),0), coalesce(sum(cache_hits),0) "
+                "FROM relay_model_usage WHERE owner=? AND updated_at>=?",
+                (self.owner, start_day),
+            ).fetchone()
+            daily_reqs = int(usage_row[0] or 0)
+            cache_hits = int(usage_row[1] or 0)
+            denom = daily_reqs + cache_hits
+            intake_per_min = round(intake_n / mins, 2)
+            eta = round(live_waiting / (intake_per_min / 60.0), 1) if (intake_per_min > 0 and live_waiting > 0) else (0.0 if live_waiting == 0 else None)
+            return {
+                "new_items_per_min": round(new_n / mins, 2),
+                "intake_per_min": intake_per_min,
+                "outbound_per_min": round(outbound_n / mins, 2),
+                "current_batch_size": int(current_batch_size or 0),
+                "avg_batch_ms": avg_ms,
+                "p50_ms": p50_ms,
+                "p95_ms": p95_ms,
+                "oldest_live_wait_seconds": oldest_wait,
+                "timeout_rate": round(100.0 * rec_timeout / rec_n, 1) if rec_n else 0.0,
+                "invalid_json_rate": round(100.0 * rec_json / rec_n, 1) if rec_n else 0.0,
+                "recent_failure_rate": round(100.0 * rec_fail / rec_n, 1) if rec_n else 0.0,
+                "recent_sample_count": rec_n,
+                "cache_hit_rate": round(100.0 * cache_hits / denom, 1) if denom else 0.0,
+                "daily_requests": daily_reqs,
+                "eta_seconds": eta,
+            }
+
+    def retry_failed_jobs(self):
+        """Reset retryable failed evaluation jobs to their stage pending status as P2."""
+        now = self.clock()
+        total = 0
+        with self._db(write=True) as conn:
+            for stage, target_st in (
+                ("intake", "pending_intake"),
+                ("context", "pending_context"),
+                ("outbound", "pending_outbound"),
+            ):
+                cur = conn.execute(
+                    """UPDATE relay_evaluation_jobs
+                       SET status=?, attempts=0, next_attempt_at=?, lease_owner='', lease_until=0,
+                           priority_tier=?, source_kind='retry', error='', skip_reason='',
+                           last_error_code='', batch_group='', batch_limit=0, split_depth=0, updated_at=?
+                       WHERE owner=? AND stage=? AND status IN ('model_unavailable','missing_context')""",
+                    (target_st, now, PRIORITY_RETRY, now, self.owner, stage),
+                )
+                total += int(cur.rowcount or 0)
+        return total
+
+    def prioritize_job(self, job_id):
+        """Promote a waiting job to P0 (manual priority) without bypassing consent/stop states."""
+        now = self.clock()
+        with self._db(write=True) as conn:
+            cur = conn.execute(
+                """UPDATE relay_evaluation_jobs
+                   SET priority_tier=?, manual_boost=1, next_attempt_at=?, updated_at=?
+                   WHERE id=? AND owner=?
+                     AND status IN ('pending_intake','pending_context','pending_outbound','pending_delivery',
+                                    'waiting_intake_quota','waiting_outbound_quota','waiting_delivery_quota',
+                                    'waiting_quota','waiting_vision')""",
+                (PRIORITY_MANUAL, now, now, job_id, self.owner),
+            )
+            return cur.rowcount == 1
+
+    def recover_stale_leases(self):
+        """Release expired worker leases on startup so unfinished jobs resume cleanly."""
+        now = self.clock()
+        with self._db(write=True) as conn:
+            return conn.execute(
+                "UPDATE relay_evaluation_jobs SET lease_owner='', lease_until=0, updated_at=? "
+                "WHERE owner=? AND lease_owner!='' AND lease_until<=?",
+                (now, self.owner, now),
+            ).rowcount
 
     def funnel_stats(self, *, since=0.0):
         with self._db() as conn:
@@ -1522,8 +2043,20 @@ class RelayCache:
         with self._db() as conn:
             return self._known(conn, gid, mid)
 
-    def save(self, item, images, allowed, *, collected=None):
-        """Commit a complete item atomically with all its media, after checking consent again."""
+    def save(
+        self,
+        item,
+        images,
+        allowed,
+        *,
+        collected=None,
+        enqueue_intake=False,
+        intake_model="qwen",
+        config_version=1,
+        priority_tier=None,
+        source_kind=None,
+    ):
+        """Commit a complete item (and optionally its intake job) atomically after checking consent."""
         gid, mid, at = item["gid"], item["mid"], item["at"]
         # A delayed image download must not reorder same-second QQ packages.
         collected = self.clock() if collected is None else collected
@@ -1554,6 +2087,33 @@ class RelayCache:
                 "INSERT INTO images VALUES (?,?,?,?)",
                 ((identifier, key, mime, body) for key, (body, mime, _) in images.items()),
             )
+            if (
+                enqueue_intake
+                and self.owner
+                and not item.get("excluded")
+                and not item.get("incomplete")
+                and item["kind"] in ("image", "forward")
+                and intake_model in ("qwen", "gpt")
+            ):
+                now = self.clock()
+                tier = (
+                    int(priority_tier)
+                    if priority_tier is not None
+                    else (PRIORITY_HISTORY if item.get("historical") else PRIORITY_LIVE)
+                )
+                skind = source_kind or ("history" if item.get("historical") else "live")
+                conn.execute(
+                    """INSERT OR IGNORE INTO relay_evaluation_jobs(
+                        id,item_id,owner,gid,rule_id,stage,model,status,attempts,max_attempts,
+                        next_attempt_at,lease_owner,lease_until,config_version,context_required,
+                        priority_score,manual_boost,skip_reason,error,priority_tier,source_kind,
+                        last_error_code,enqueued_at,created_at,updated_at
+                    ) VALUES (?,?,?,?,'','intake',?,'pending_intake',0,3,?,'',0,?,0,0,0,'','',?,?,'',?,?,?)""",
+                    (
+                        secrets.token_hex(10), identifier, self.owner, str(gid), intake_model,
+                        now, int(config_version or 1), tier, skind, now, now, now,
+                    ),
+                )
             self._prune(conn)
             if not allowed():
                 conn.rollback()

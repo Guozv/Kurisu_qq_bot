@@ -242,8 +242,9 @@ def _fetch(c, s, cache, row, now):
                 (cache.owner, item_id, data["rule"]),
             ).fetchone()
             stopped_job = rc.execute(
-                "SELECT 1 FROM relay_evaluation_jobs WHERE owner=? AND item_id=? AND rule_id=? "
-                "AND stage IN ('context','outbound','delivery') AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                "SELECT 1 FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
+                "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
+                "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
                 (cache.owner, item_id, data["rule"]),
             ).fetchone()
         require(stopped_job is None, "任务已取消、拒绝或撤权。")

@@ -116,6 +116,12 @@ JOB_STATUSES = (
     "cancelled",
 )
 
+OFFLINE_BACKOFF: tuple[int, ...] = (15, 30, 60, 120, 300)
+PRIORITY_MANUAL = 0
+PRIORITY_LIVE = 1
+PRIORITY_RETRY = 2
+PRIORITY_HISTORY = 3
+
 # Centralized lifecycle status sets (P1-3): reused across cancellation, revocation & UI.
 QUOTA_WAIT_STATUSES = (
     "waiting_quota",
@@ -187,6 +193,10 @@ def default_v2_config() -> dict:
         "default_outbound_model": "gpt",
         "intake_batch_size": 4,
         "intake_preview_limit": 5,
+        "intake_coalesce_seconds": 2,
+        "qwen_timeout": 90,
+        "qwen_max_output_tokens": 2048,
+        "idle_poll_seconds": 15,
         "outbound_batch_size": 4,
         "outbound_preview_limit": 5,
         "gpt_reasoning_effort": "medium",
@@ -204,8 +214,13 @@ def default_v2_config() -> dict:
         "outbound_thresholds": dict(DEFAULT_OUTBOUND_THRESHOLDS),
         "prompt_version": PROMPT_VERSION,
         "config_version": 1,
+        "intake_config_version": 1,
+        "outbound_config_version": 1,
         "preference_version": 0,
         "paused": False,
+        "intake_paused": False,
+        "outbound_paused": False,
+        "history_paused": False,
     }
 
 
@@ -219,6 +234,9 @@ def normalize_v2_config(raw: dict | None) -> dict:
         "use_preferences",
         "auto_fallback",
         "paused",
+        "intake_paused",
+        "outbound_paused",
+        "history_paused",
     ):
         if type(raw.get(key)) is bool:
             base[key] = raw[key]
@@ -237,6 +255,10 @@ def normalize_v2_config(raw: dict | None) -> dict:
     for key, low, high in (
         ("intake_batch_size", 1, 4),
         ("intake_preview_limit", 1, 5),
+        ("intake_coalesce_seconds", 0, 10),
+        ("qwen_timeout", 15, 180),
+        ("qwen_max_output_tokens", 256, 4096),
+        ("idle_poll_seconds", 5, 60),
         ("outbound_batch_size", 1, 4),
         ("outbound_preview_limit", 1, 5),
         ("gpt_timeout", 15, 180),
@@ -246,6 +268,8 @@ def normalize_v2_config(raw: dict | None) -> dict:
         ("max_auto_age_hours", 1, 72),
         ("max_retries", 0, 6),
         ("config_version", 1, 10**9),
+        ("intake_config_version", 1, 10**9),
+        ("outbound_config_version", 1, 10**9),
         ("preference_version", 0, 10**9),
     ):
         val = raw.get(key)

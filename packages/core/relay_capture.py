@@ -403,9 +403,12 @@ class _Material:
 
 
 class RelayCapture:
-    def __init__(self, app, cache, source):
+    def __init__(self, app, cache, source, *, intake_policy=None, on_saved=None, on_paused_saved=None):
         self.settings, self.blacklist = app.settings, app.blacklist
         self.cache, self.source = cache, source
+        self.intake_policy = intake_policy
+        self.on_saved = on_saved
+        self.on_paused_saved = on_paused_saved
         self.queue = asyncio.Queue(maxsize=256)
         self.napcat = NapCatClient(self.settings)
         self.media = MediaService(self.settings, napcat=self.napcat)
@@ -521,7 +524,28 @@ class RelayCapture:
                 for forwarded in material.speakers:
                     if forwarded > 0:
                         self.check_sender(gid, forwarded)
-                return await _stage_io(self.cache.save, item, images, allowed, collected=now)
+                policy = self.intake_policy(str(gid)) if self.intake_policy else None
+                enqueue_intake = bool(policy and policy.get("enqueue"))
+                outcome = await _stage_io(
+                    self.cache.save,
+                    item,
+                    images,
+                    allowed,
+                    collected=now,
+                    enqueue_intake=enqueue_intake,
+                    intake_model=(policy or {}).get("model", "qwen"),
+                    config_version=int((policy or {}).get("config_version", 1)),
+                    priority_tier=3 if historical else 1,
+                    source_kind="history" if historical else "live",
+                )
+                if outcome == "saved":
+                    if enqueue_intake and self.on_saved:
+                        self.on_saved(str(gid), historical=historical)
+                    elif policy and policy.get("paused") and self.on_paused_saved:
+                        # Scene B fix: persist backfill marker after commit so even if the
+                        # source resumed & finished scanning before save(), this item is caught.
+                        self.on_paused_saved(str(gid))
+                return outcome
         except _Skip:
             return "skipped"
 

@@ -106,7 +106,15 @@ def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered):
 class RelayRuntime(RelayStore):
     def __init__(self, app, *, clock=time.time):
         super().__init__(app.settings, app.db, clock=clock)
-        self.capture = RelayCapture(app, self.cache, self.source)
+        self.v2 = RelayPipelineV2(self)
+        self.capture = RelayCapture(
+            app,
+            self.cache,
+            self.source,
+            intake_policy=self.v2.intake_policy,
+            on_saved=self._on_item_saved,
+            on_paused_saved=self.v2.mark_backfill_pending,
+        )
         self.ai = RelayAI(app, self.cache)
         self.next_cleanup = self.blocked_until = self.next_probe = 0
         self.probe_backoff = 30
@@ -125,9 +133,11 @@ class RelayRuntime(RelayStore):
         self.cursor = 0
         self.review_cursor = self.review_after = 0
         self._first_pick = None
-        self.v2 = RelayPipelineV2(self)
         # Release any expired leases left over from a prior process crash/restart.
         self.cache.recover_stale_leases()
+
+    def _on_item_saved(self, _gid: str, *, historical: bool = False) -> None:
+        self.v2.notify_intake()
 
     def _report(self, message, *, retry_at=0):
         with self.db.transaction() as c:
@@ -564,8 +574,14 @@ class RelayRuntime(RelayStore):
 
     async def _job(self, job, cfg):
         params = json.loads(job["params"])
-        if job["action"] == "probe":
-            return (await self._probe())["detail"]
+        if job["action"] == "probe" or (job["action"] == "queue_control" and params.get("action") == "probe"):
+            outcome = await self._probe()
+            if outcome.get("available"):
+                self.v2._qwen_offline_streak = 0
+                self.v2._qwen_offline_since = 0.0
+                self.v2._qwen_offline_until = 0.0
+            self.v2.notify_all()
+            return outcome["detail"]
         if job["action"] == "backfill":
             gid = int(params["gid"])
             require((self.source(gid) or {}).get("rev") == params["rev"], "采集权限已变化。")
@@ -802,6 +818,71 @@ class RelayRuntime(RelayStore):
                 except ProfileError:
                     c.execute("DELETE FROM relay_trials WHERE scope=? AND id=?", (self.key, row["id"]))
 
+    async def _run_housekeeping(self):
+        """Handle queued admin requests, cleanup, config wakeups, and V1 fallback loop."""
+        last_v2_ver = None
+        while not self.v2.stopping:
+            try:
+                now = self.clock()
+                with closing(self.db.connect()) as c:
+                    cfg = config(c, self.s)
+                    job = c.execute(
+                        "SELECT * FROM relay_requests WHERE scope=? AND status='queued' ORDER BY at LIMIT 1",
+                        (self.key,),
+                    ).fetchone()
+                v2_cfg = cfg.get("v2") or {}
+                v2_sig = (
+                    bool(v2_cfg.get("enabled")),
+                    int(v2_cfg.get("config_version", 1)),
+                    int(v2_cfg.get("intake_config_version", 1)),
+                    int(v2_cfg.get("outbound_config_version", 1)),
+                    str(v2_cfg.get("intake_model", "qwen")),
+                    tuple(sorted((v2_cfg.get("source_intake_models") or {}).items())),
+                    tuple(sorted((g, bool(s.get("enabled")), bool(s.get("models"))) for g, s in cfg["sources"].items())),
+                    bool(v2_cfg.get("paused")),
+                    bool(v2_cfg.get("intake_paused")),
+                    bool(v2_cfg.get("outbound_paused")),
+                    bool(v2_cfg.get("history_paused")),
+                )
+                if v2_sig != last_v2_ver:
+                    if v2_sig[0] and (last_v2_ver is None or not last_v2_ver[0]):
+                        await asyncio.to_thread(self.v2.startup_sync, cfg, max_batches=1)
+                    last_v2_ver = v2_sig
+                    self.v2.notify_all()
+                if now >= self.next_cleanup:
+                    await asyncio.to_thread(self.cleanup)
+                    self.next_cleanup = now + 60
+                if job:
+                    with self.db.transaction() as c:
+                        if c.execute(
+                            "UPDATE relay_requests SET status='running' WHERE op=? AND scope=? AND status='queued'",
+                            (job["op"], self.key),
+                        ).rowcount:
+                            claimed = True
+                        else:
+                            claimed = False
+                    if claimed:
+                        try:
+                            message, status = await self._job(job, cfg), "done"
+                        except (ProfileError, RelayAIError) as exc:
+                            message, status = str(exc), "failed"
+                        except Exception:
+                            message, status = "处理失败，请检查模型或群连接。", "failed"
+                        with self.db.transaction() as c:
+                            c.execute(
+                                "UPDATE relay_requests SET status=?,message=? WHERE op=? AND scope=?",
+                                (status, message, job["op"], self.key),
+                            )
+                        self.v2.notify_all()
+                        continue
+                # When V2 is disabled or blind trial is running, run legacy V1 tick cadence.
+                if not v2_cfg.get("enabled") or cfg["blind"].get("running"):
+                    await self.tick()
+            except Exception as exc:
+                logger.warning("Relay cycle failed (%s)", type(exc).__name__)
+                self.blocked_until = self.clock() + 60
+            await asyncio.sleep(5)
+
     async def run(self):
         with self.db.transaction() as c:
             c.execute(
@@ -809,10 +890,16 @@ class RelayRuntime(RelayStore):
                 "WHERE scope=? AND status='running'",
                 (self.key,),
             )
-        while True:
-            try:
-                await self.tick()
-            except Exception as exc:
-                logger.warning("Relay cycle failed (%s)", type(exc).__name__)
-                self.blocked_until = self.clock() + 60
-            await asyncio.sleep(5)
+        self.v2.stopping = False
+        try:
+            await asyncio.to_thread(self.v2.startup_sync, max_batches=1)
+        except Exception as exc:
+            logger.warning("Relay V2.1 startup sync deferred (%s)", type(exc).__name__)
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(self._run_housekeeping())
+                tg.create_task(self.v2.intake_worker())
+                tg.create_task(self.v2.outbound_worker())
+                tg.create_task(self.v2.delivery_worker())
+        finally:
+            self.v2.request_stop()

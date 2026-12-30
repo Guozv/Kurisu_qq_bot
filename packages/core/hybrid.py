@@ -17,7 +17,7 @@ from packages.core.hybrid_state import HybridStore, NS
 from packages.core.link_intent import _PRIVATE_DATA
 from packages.core.memory_privacy import redact_private_links, redact_privacy
 
-BUDGET = {"judge": 6, "sticker": 10, "url": 15, "memory": 18, "learning": 25, "history": 15, "relay": 30, "relay_probe": 25}
+BUDGET = {"judge": 6, "sticker": 10, "url": 15, "memory": 18, "learning": 25, "history": 15, "relay": 90, "relay_probe": 25}
 BACKGROUND = {"memory", "history", "learning", "relay", "relay_probe"}
 # Strip contact data before truncating text. Do not send any URLs, files or raw segment objects.
 _CONTACT = re.compile(
@@ -142,7 +142,7 @@ class AuxiliaryClient:
             await self.client.aclose()
             self.client = None
 
-    async def request(self, messages=None, *, max_tokens=16, temperature=0.1, trace=None, mode="default", constraint=None):
+    async def request(self, messages=None, *, max_tokens=16, temperature=0.1, trace=None, mode="default", constraint=None, timeout_seconds=None):
         if not self.configured:
             raise RemoteError("unconfigured")
         if self.client is None:
@@ -182,9 +182,13 @@ class AuxiliaryClient:
             if name.endswith("send_request_headers.complete"):
                 trace["connected"] = True
 
+        stream_kwargs = {}
+        if timeout_seconds is not None:
+            stream_kwargs["timeout"] = httpx.Timeout(timeout_seconds, connect=self.settings.local_llm_connect_timeout)
         async with self.client.stream(
             "POST" if body else "GET", "chat/completions" if body else "models", json=body, headers=headers,
             extensions={"trace": timing},
+            **stream_kwargs,
         ) as response:
             trace["connected"] = True
             status = response.status_code
@@ -461,7 +465,7 @@ class AuxiliaryModelRouter:
         reason, result, usage = "", None, None
         config = config or {}
         trace = trace if trace is not None else {}
-        seconds = min(BUDGET.get(task, 12), config.get(task+"_seconds", 60))
+        seconds = min(BUDGET.get(task, 12), config.get(task+"_seconds", BUDGET.get(task, 60)))
         mode = config.get("thinking", "auto")
         if mode == "auto":
             mode = self.task_modes.get(task, self.llama_mode)
@@ -486,7 +490,8 @@ class AuxiliaryModelRouter:
                 raw, usage = await self.local.request(
                     messages,
                     max_tokens=call.max_tokens if v2_schema else (min(call.max_tokens, 128) if relay_schema else call.max_tokens),
-                    temperature=call.temperature, trace=trace, mode=mode, constraint=constraint)
+                    temperature=call.temperature, trace=trace, mode=mode, constraint=constraint,
+                    timeout_seconds=seconds)
                 if (
                     _PRIVATE_DATA.search(raw)
                     or _CREDENTIAL.search(raw)

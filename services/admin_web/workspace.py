@@ -119,6 +119,10 @@ def install(app, settings, db, authenticated):
     def relay_review_queue(offset: int = 0, limit: int = 20):
         return call(relay.review_queue, offset, limit)
 
+    @app.get("/api/workspace/relay/queue", dependencies=[Depends(authenticated)])
+    def relay_queue(gid: str = "", status: str = "", tier: str = "", limit: int = 60):
+        return call(relay.queue_view, gid, status, tier, limit)
+
     @app.get("/api/workspace/relay/image/{gid}/{key}", dependencies=[Depends(authenticated)])
     def relay_image(gid: str, key: str):
         raw, mime = call(relay.image, gid, key)

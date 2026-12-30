@@ -13,6 +13,7 @@ import secrets
 import time
 import unicodedata
 
+import httpx
 from PIL import Image
 
 from packages.core import agent_metrics, chat_runtime, document_text, llama_tasks
@@ -105,32 +106,66 @@ _JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.I | r
 
 
 class RelayAIError(Exception):
-    def __init__(self, message, *, deferred=False, retry_at=0):
+    def __init__(self, message, *, deferred=False, retry_at=0, error_code=""):
         super().__init__(message)
         self.deferred = deferred
         self.retry_at = retry_at
+        self.error_code = error_code
 
 
 def _qwen_error(aux, task, reason):
     _, until = aux.circuits.get(task, (0, 0))
     if reason in ("busy", "foreground"):
-        return RelayAIError(_BUSY, deferred=True)
+        return RelayAIError(_BUSY, deferred=True, error_code="busy")
     if reason == "paused":
         seconds = max(1, math.ceil(until - aux.clock()))
-        return RelayAIError(f"Qwen 处于冷却期，约 {seconds} 秒后重试。", deferred=True, retry_at=until)
+        return RelayAIError(
+            f"Qwen 处于冷却期，约 {seconds} 秒后重试。", deferred=True, retry_at=until, error_code="busy"
+        )
     if reason in ("auth", "model", "unconfigured"):
-        return RelayAIError("Qwen 鉴权或模型配置异常，请检查分流设置。", deferred=True)
+        return RelayAIError("Qwen 鉴权或模型配置异常，请检查分流设置。", deferred=True, error_code=reason)
     if reason == "rate_limit":
-        return RelayAIError("Qwen 请求受限，稍后重试。", deferred=True, retry_at=until)
+        return RelayAIError(
+            "Qwen 请求受限，稍后重试。", deferred=True, retry_at=until, error_code="rate_limit"
+        )
     if reason in ("bad_shape", "invalid_json", "invalid", "empty"):
         message = "Qwen 探测回复格式无效。" if task == "relay_probe" else _INVALID
+        code = "invalid_json"
     elif reason in ("thinking_limit", "truncated", "incomplete_stream"):
         message = "Qwen 返回的内容不完整，本次筛选已停止。"
+        code = "truncated"
+    elif reason in ("connect_failed", "connect_timeout"):
+        message = "Qwen 连接失败，本次筛选已停止。" if reason == "connect_failed" else "Qwen 请求超时，本次筛选已停止。"
+        code = "connect_failed"
+    elif reason == "first_timeout":
+        message = "Qwen 请求超时，本次筛选已停止。"
+        code = "first_timeout"
+    elif reason == "generation_timeout":
+        message = "Qwen 请求超时，本次筛选已停止。"
+        code = "generation_timeout"
     elif reason.endswith("_timeout"):
         message = "Qwen 请求超时，本次筛选已停止。"
+        code = "generation_timeout"
     else:
         message = _UNAVAILABLE
-    return RelayAIError(message, retry_at=until)
+        code = "offline"
+    return RelayAIError(message, retry_at=until, error_code=code)
+
+
+def _exception_error(exc):
+    if isinstance(exc, (TimeoutError, httpx.ReadTimeout)):
+        return RelayAIError("请求超时，本次筛选已停止。", error_code="generation_timeout")
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return RelayAIError(_UNAVAILABLE, error_code="connect_failed")
+    text = str(exc)
+    if (
+        getattr(exc, "kind", None) == "rate_limit"
+        or (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429)
+        or "（429）" in text
+        or "rate_limit" in text.lower()
+    ):
+        return RelayAIError("后台 GPT 请求受限，稍后重试。", deferred=True, error_code="rate_limit")
+    return RelayAIError(_UNAVAILABLE, error_code="offline")
 
 
 def _part(data, mime):
@@ -273,7 +308,7 @@ def _decode(raw, index, lane="fun", context_only=(), *, diagnostics=False, anima
             skipped.update(skip_code="category_mismatch", reported_score=score)
         return skipped
     except (TypeError, ValueError, RecursionError):
-        raise RelayAIError(_INVALID) from None
+        raise RelayAIError(_INVALID, error_code="invalid_json") from None
 
 
 def _safe(text, settings, privacy):
@@ -477,7 +512,7 @@ class RelayAI:
         if reason := aux._bypass(task):
             return _qwen_error(aux, task, reason)
         if aux.active or (self.metrics and self.metrics.foreground):
-            return RelayAIError(_BUSY, deferred=True)
+            return RelayAIError(_BUSY, deferred=True, error_code="busy")
         return None
 
     async def probe(self):
@@ -515,12 +550,13 @@ class RelayAI:
             return dict(available=False, vision=False, detail=str(error), retry_at=error.retry_at)
         return dict(available=True, vision=False, detail="Qwen 文本可用，视觉未通过验证，仅筛选文字。")
 
-    async def _request_qwen(self, gid, call, messages, response_format, authorized):
+    async def _request_qwen(self, gid, call, messages, response_format, authorized, *, timeout=90):
         aux = self.app.hybrid
         result, reason, elapsed, usage = await aux._request(
             "relay",
             call,
             messages,
+            config={"relay_seconds": max(15, min(180, int(timeout or 90)))},
             trace={"allowed": authorized},
             relay_format=response_format,
         )
@@ -567,7 +603,7 @@ class RelayAI:
 
         def ready():
             if not authorized() or metrics.foreground or metrics.bg_slots.locked():
-                raise RelayAIError(_BUSY, deferred=True)
+                raise RelayAIError(_BUSY, deferred=True, error_code="busy")
             if wait := self._qwen_wait("relay"):
                 raise wait
 
@@ -587,7 +623,7 @@ class RelayAI:
                 try:
                     result, _ = await self._request_qwen(int(rows[0]["gid"]), call, messages, fmt, current)
                 except Revoked:
-                    raise RelayAIError(_REVOKED, deferred=True) from None
+                    raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
         return result, rejected
 
     async def _run_v2_call(
@@ -606,7 +642,7 @@ class RelayAI:
         """Shared V2 execution path reusing existing Qwen/GPT clients and metrics."""
         metrics = self.metrics
         if not metrics:
-            raise RelayAIError("后台计量服务不可用。")
+            raise RelayAIError("后台计量服务不可用。", error_code="offline")
         started = time.monotonic()
 
         def current():
@@ -617,7 +653,9 @@ class RelayAI:
                 with metrics.track("maintenance"):
                     if not current():
                         raise Revoked()
-                    result, usage = await self._request_qwen(gid, call, messages, fmt, current)
+                    result, usage = await self._request_qwen(
+                        gid, call, messages, fmt, current, timeout=timeout
+                    )
             in_tok = usage[0] if usage else None
             out_tok = usage[1] if usage else None
             return result, {
@@ -628,7 +666,7 @@ class RelayAI:
             }
         client = self.app.chat.gpt_llm
         if not client or not client.configured:
-            raise RelayAIError("GPT 未配置。", deferred=True)
+            raise RelayAIError("GPT 未配置。", deferred=True, error_code="unconfigured")
         async with metrics.bg_slots:
             with metrics.track("maintenance"):
                 if not current():
@@ -650,7 +688,7 @@ class RelayAI:
                 try:
                     result = call.decode(raw)
                 except (TypeError, ValueError, RecursionError, json.JSONDecodeError):
-                    raise RelayAIError(_INVALID) from None
+                    raise RelayAIError(_INVALID, error_code="invalid_json") from None
                 samples = agent_metrics.TRACE.get()[3]
                 in_vals = [inp for _, st, _, _, inp, _, _ in samples if st == "gpt" and inp is not None]
                 out_vals = [out for _, st, _, _, _, out, _ in samples if st == "gpt" and out is not None]
@@ -683,10 +721,10 @@ class RelayAI:
             raise RelayAIError("不支持的入库模型。")
         metrics = self.metrics
         if not metrics:
-            raise RelayAIError("后台计量服务不可用。")
+            raise RelayAIError("后台计量服务不可用。", error_code="offline")
         identity = self._qwen() if model == "qwen" else None
         if model == "qwen" and (not identity or (vision and self._vision != identity)):
-            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True)
+            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured")
         model_version = identity[1] if identity else (getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
 
         def auth():
@@ -700,7 +738,7 @@ class RelayAI:
             if not auth():
                 raise Revoked()
             if metrics.foreground or metrics.bg_slots.locked():
-                raise RelayAIError(_BUSY, deferred=True)
+                raise RelayAIError(_BUSY, deferred=True, error_code="busy")
             if model == "qwen" and (wait := self._qwen_wait("relay")):
                 raise wait
 
@@ -739,11 +777,11 @@ class RelayAI:
         except RelayAIError:
             raise
         except agent_metrics.BudgetExceeded:
-            raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True) from None
+            raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True, error_code="rate_limit") from None
         except Revoked:
-            raise RelayAIError(_REVOKED, deferred=True) from None
-        except Exception:
-            raise RelayAIError(_UNAVAILABLE) from None
+            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
+        except Exception as exc:
+            raise _exception_error(exc) from None
 
     async def evaluate_outbound(
         self,
@@ -769,10 +807,10 @@ class RelayAI:
             raise RelayAIError("不支持的出库模型。")
         metrics = self.metrics
         if not metrics:
-            raise RelayAIError("后台计量服务不可用。")
+            raise RelayAIError("后台计量服务不可用。", error_code="offline")
         identity = self._qwen() if model == "qwen" else None
         if model == "qwen" and (not identity or (vision and self._vision != identity)):
-            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True)
+            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured")
         model_version = identity[1] if identity else (getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
 
         def auth():
@@ -786,7 +824,7 @@ class RelayAI:
             if not auth():
                 raise Revoked()
             if metrics.foreground or metrics.bg_slots.locked():
-                raise RelayAIError(_BUSY, deferred=True)
+                raise RelayAIError(_BUSY, deferred=True, error_code="busy")
             if model == "qwen" and (wait := self._qwen_wait("relay")):
                 raise wait
 
@@ -827,11 +865,11 @@ class RelayAI:
         except RelayAIError:
             raise
         except agent_metrics.BudgetExceeded:
-            raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True) from None
+            raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True, error_code="rate_limit") from None
         except Revoked:
-            raise RelayAIError(_REVOKED, deferred=True) from None
-        except Exception:
-            raise RelayAIError(_UNAVAILABLE) from None
+            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
+        except Exception as exc:
+            raise _exception_error(exc) from None
 
     async def pick(
         self, model, groups, standard, vision, allowed, *, compare=None, lane="fun", image_ocr=True
@@ -841,11 +879,11 @@ class RelayAI:
         except RelayAIError:
             raise
         except agent_metrics.BudgetExceeded:
-            raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True) from None
+            raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True, error_code="rate_limit") from None
         except Revoked:
-            raise RelayAIError(_REVOKED, deferred=True) from None
-        except Exception:
-            raise RelayAIError(_UNAVAILABLE) from None
+            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
+        except Exception as exc:
+            raise _exception_error(exc) from None
 
     async def _pick(self, model, groups, standard, vision, allowed, compare, lane, image_ocr):
         rows = [r for group in groups for r in group]
@@ -862,14 +900,14 @@ class RelayAI:
         gid = int(rows[0]["gid"])
         metrics = self.metrics
         if not metrics:
-            raise RelayAIError("后台计量服务不可用。")
+            raise RelayAIError("后台计量服务不可用。", error_code="offline")
         identity = self._qwen() if model == "qwen" else None
         if model == "qwen" and (not identity or vision and self._vision != identity):
-            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True)
+            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured")
         if model == "gpt":
             client = self.app.chat.gpt_llm
             if not client or not client.configured:
-                raise RelayAIError("GPT 未配置。", deferred=True)
+                raise RelayAIError("GPT 未配置。", deferred=True, error_code="unconfigured")
 
         def authorized():
             if not allowed() or self.metrics is not metrics:
@@ -882,7 +920,7 @@ class RelayAI:
             if not authorized():
                 raise Revoked()
             if metrics.foreground or metrics.bg_slots.locked():
-                raise RelayAIError(_BUSY, deferred=True)
+                raise RelayAIError(_BUSY, deferred=True, error_code="busy")
             if model == "qwen" and (wait := self._qwen_wait("relay")):
                 raise wait
 

@@ -165,3 +165,65 @@
   .relay-grid { grid-template-columns:minmax(0,1fr) }
   .relay-funnel { grid-template-columns:repeat(2,minmax(0,1fr)) }
 }
+
+/* Queue dashboard: alerts, live worker cards, responsive metrics & source table */
+.relay-queue-panel,.relay-worker-card,.relay-table-wrap,.relay-task-body { min-width:0 }
+.relay-alerts { display:grid; gap:8px }
+.relay-alert {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px 10px;
+  padding:11px 14px; border-radius:11px; border:1px solid var(--amber);
+  background:var(--amber-soft); color:var(--amber); font-size:13px; overflow-wrap:anywhere
+}
+.relay-alert.is-error { border-color:var(--danger); background:var(--danger-soft); color:var(--danger) }
+.relay-alert-tag {
+  display:inline-flex; align-items:center; padding:2px 8px; border-radius:6px;
+  background:rgba(0,0,0,.22); font-size:12px; font-weight:700; white-space:nowrap
+}
+.relay-alert-code { margin-left:auto; font-size:12px; opacity:.85; white-space:nowrap }
+.relay-workers { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px }
+.relay-worker-card { display:grid; gap:12px; align-content:start }
+.relay-worker-stats { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+.relay-worker-stat {
+  background:var(--input); border:1px solid var(--hairline); border-radius:10px;
+  padding:9px 11px; display:grid; gap:3px; min-width:0; overflow-wrap:anywhere
+}
+.relay-worker-stat strong { font-size:15px; line-height:1.35; color:var(--text) }
+.relay-worker-state.is-working { background:var(--green-soft); color:var(--green) }
+.relay-worker-state.is-idle { background:var(--raised); color:var(--muted) }
+.relay-worker-state.is-paused { background:var(--amber-soft); color:var(--amber) }
+.relay-worker-state.is-waiting_quota { background:var(--amber-soft); color:var(--amber) }
+.relay-worker-state.is-offline { background:var(--danger-soft); color:var(--danger) }
+.relay-queue-metrics { grid-template-columns:repeat(5,minmax(0,1fr)) }
+.relay-queue-filters {
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) auto auto;
+  align-items:end; gap:10px
+}
+.relay-queue-filters label { margin-bottom:0 }
+.relay-queue-filters .button { min-height:44px; align-self:end; margin-bottom:0 }
+.relay-table-wrap { width:100%; max-width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; border:1px solid var(--hairline); border-radius:11px; background:var(--input) }
+.relay-table { width:100%; min-width:520px; border-collapse:collapse; font-size:13px }
+.relay-table th,.relay-table td { padding:10px 12px; text-align:left; border-bottom:1px solid var(--hairline); vertical-align:middle }
+.relay-table thead th { color:var(--muted); font-weight:600; background:var(--raised); white-space:nowrap }
+.relay-table tbody tr:last-child td { border-bottom:0 }
+.relay-table th:not(:first-child),.relay-table td.relay-num { text-align:right; white-space:nowrap }
+.relay-table td.relay-num.is-danger { color:var(--danger); font-weight:700 }
+.relay-task-body { gap:6px }
+.relay-tier {
+  display:inline-flex; align-items:center; padding:2px 8px; border-radius:6px;
+  font-size:12px; font-weight:700; white-space:nowrap;
+  background:var(--raised); color:var(--muted); border:1px solid var(--hairline)
+}
+.relay-tier.is-p0 { background:var(--danger-soft); color:var(--danger); border-color:var(--danger) }
+.relay-tier.is-p1 { background:var(--accent-soft); color:var(--accent); border-color:#b56882 }
+.relay-tier.is-p2 { background:var(--amber-soft); color:var(--amber); border-color:var(--amber) }
+.relay-tier.is-p3 { background:var(--raised); color:var(--muted) }
+@media(max-width:760px) {
+  .relay-workers { grid-template-columns:minmax(0,1fr) }
+  .relay-queue-metrics { grid-template-columns:repeat(3,minmax(0,1fr)) }
+  .relay-queue-filters { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .relay-queue-filters label:first-child { grid-column:1/-1 }
+}
+@media(max-width:560px) {
+  .relay-worker-stats { grid-template-columns:minmax(0,1fr) }
+  .relay-queue-metrics { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}

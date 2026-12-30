@@ -8,13 +8,13 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from . import post_answer, xhs_reader, xhs_url
+from . import post_answer
 from .chat import PreparedTurn
 from .group_context import GroupLine
 from .group_history import _timestamp
 from .link_intent import LinkIntentError, _strip_link_end, normalize_link_url
 from .llm import LLMUnavailable
-from .memory_privacy import is_private_link_url, redact_private_links
+from .memory_privacy import PRIVATE_LINK_PLACEHOLDER, is_private_link_url, redact_private_links
 from .message_images import _integer, _message_id, _same_scope, _segment, _segments
 from .napcat import SendRejected
 from .share_cards import parse_share_card
@@ -22,7 +22,7 @@ from .webpage_tool import WebpageTool
 
 _LINK = re.compile(r"https?://[^\s<>\x22'`「」『』〈〉《》【】（）“”‘’，。！？、；：]+", re.I)
 _TOPIC = re.compile(
-    r"小红书|小红薯|红薯笔记|(?:这|那|该|原)(?:篇|条|个)?笔记|帖子|贴子|原帖|这(?:条|个|篇|篇文)?(?:分享|帖子?|链接|文章|动态|推文|新闻|网页)|那(?:条|个|篇)(?:分享|链接|文章|贴|动态)|评论区|楼中楼|这篇|这条帖|那篇"
+    r"(?:这|那|该|原)(?:篇|条|个)?笔记|帖子|贴子|原帖|这(?:条|个|篇|篇文)?(?:分享|帖子?|链接|文章|动态|推文|新闻|网页)|那(?:条|个|篇)(?:分享|链接|文章|贴|动态)|评论区|楼中楼|这篇|这条帖|那篇"
 )
 _ACTION = re.compile(
     r"讲[了的啥什讲]|写[了的啥什]|说[了的啥什]|(?:大家|网友|评论区|作者|楼主).{0,6}(?:怎么|什么|咋|如何)|读(?:一读|下|一下|这|原帖|帖|评论)|总结|概括|分析|解释|翻译|看看|看下|看一下|具体内容|什么内容|主要内容|讲啥|什么意思|说啥|原文|全文|要点|真假|什么情况|咋回事|评价|解读|提炼|怎么说|分享的什么"
@@ -45,18 +45,13 @@ class PostRef:
     at: float = 0
     offset: int = 0
 
-    @property
-    def xhs(self):
-        return bool(xhs_url.candidate(self.url))
-
 
 def _dedup(refs):
     seen = {}
     for ref in refs:
-        key = xhs_url.note_id(ref.url) or ref.url
-        prev = seen.get(key)
-        if prev is None or (ref.summary and not prev.summary) or ("?" in ref.url and "?" not in prev.url):
-            seen[key] = ref
+        prev = seen.get(ref.url)
+        if prev is None or (ref.summary and not prev.summary):
+            seen[ref.url] = ref
     return tuple(seen.values())
 
 
@@ -65,16 +60,14 @@ def candidates(segments, row=None, offset=0):
     row = row or {}
 
     def add(raw, card=None):
-        if not isinstance(raw, str) or len(result) >= 8:
+        if len(result) >= 8:
             return
-        url = xhs_url.candidate(raw)
-        if not url:
-            if re.match(
-                r"https?://(?:[\w.-]+\.)?(?:xiaohongshu\.com|xhslink\.com|rednote\.com)(?=[/:?#]|$)",
-                raw,
-                re.I,
-            ) or is_private_link_url(raw):
-                return
+        if is_private_link_url(raw):
+            # Remember the position only, so a question about the latest
+            # share cannot silently fall through to an older public page.
+            url = ""
+            card = None
+        else:
             try:
                 url = normalize_link_url(raw)
             except LinkIntentError:
@@ -96,9 +89,7 @@ def candidates(segments, row=None, offset=0):
         kind, data = _segment(segment)
         if kind == "text":
             for match in _LINK.finditer(str(data.get("text", ""))[:8192]):
-                value = _strip_link_end(match[0])
-                trimmed = re.sub(r"[\u3400-\u9fff]+$", "", value)
-                add(trimmed if trimmed != value and xhs_url.candidate(trimmed) else value)
+                add(_strip_link_end(match[0]))
         elif kind in ("json", "xml", "share"):
             raw = []
             card = parse_share_card(segment, capture=raw.append)
@@ -108,12 +99,12 @@ def candidates(segments, row=None, offset=0):
 
 
 def prepare_incoming(req, segments):
-    # Capture only transient navigation data. Neither the request text nor
-    # its quoted caption may expose a share token to another feature.
+    # Keep private navigation targets out of prompts and the history index.
     if req.kind == "group" and req.addressed:
-        req.post_refs = candidates(segments)
-        if any(p.xhs for p in req.post_refs):
-            req.text = redact_private_links(req.text)
+        refs = candidates(segments)
+        req.has_private_share = any(not ref.url for ref in refs)
+        req.post_refs = tuple(ref for ref in refs if ref.url)
+        req.text = redact_private_links(req.text)
         req.quoted_text = redact_private_links(req.quoted_text)
 
 
@@ -127,7 +118,7 @@ def _direct(req, text):
 def wants(req, text):
     if not req.addressed or req.kind != "group" or req.forward_ids or text.startswith(("#", "/")):
         return False
-    body = _LINK.sub("", text).replace("[已隐藏私密链接]", "").strip()[:1500]
+    body = _LINK.sub("", text).replace(PRIVATE_LINK_PLACEHOLDER, "").strip()[:1500]
     if _NEG.search(body):
         return False
     return bool(
@@ -136,15 +127,6 @@ def wants(req, text):
             req.reply_message_id
             and _ACTION.search(body)
             and (req.has_quoted_share_card or re.search("说了什么|讲的啥|总结一下|讲了什么", body))
-        )
-        or (
-            any(p.xhs for p in _direct(req, text))
-            and (
-                not body
-                or _ACTION.search(body)
-                or body.startswith("[分享]")
-                or re.search("什么|[？?]|读一下|说说", body)
-            )
         )
     )
 
@@ -155,10 +137,6 @@ def choose(refs, text, mentions):
         return None
     if mentions:
         refs = [r for r in refs if r.sender in mentions]
-        if not refs:
-            return _MISSING
-    if re.search("小红书|小红薯", text):
-        refs = [r for r in refs if r.xhs]
         if not refs:
             return _MISSING
     # Mentions and explicit selectors take priority over adjacency.
@@ -225,15 +203,15 @@ async def quote(router, scope, identifier, as_of):
     )
 
 
-def missing(ref, status):
-    message = xhs_reader.ERRORS.get(status, "无法读取原帖正文。") if ref.xhs else "网页暂时无法读取。"
+def missing(ref):
+    message = "网页暂时无法读取。"
     excerpt = post_answer.clean(ref.summary, 220)
     if excerpt:
         message += f"\n目前只看到分享卡片的摘要「{excerpt}」，没有读到原文。"
     return message + "\n请补一张原帖截图，我可以接着看。"
 
 
-def _draft(req, scope, text, answer, backend, success, extra):
+def _draft(req, scope, text, answer, backend, success, status):
     user = dict(
         role="user",
         message_id=req.message_id,
@@ -245,7 +223,7 @@ def _draft(req, scope, text, answer, backend, success, extra):
     reply = dict(
         role="assistant", content=answer, reply_to_speaker_id=req.user_id, reply_to_speaker_name=req.nickname
     )
-    metrics = dict(chat_backend=backend, webpage_reads=1, webpage_successes=int(success), **extra)
+    metrics = dict(chat_backend=backend, webpage_reads=1, webpage_successes=int(success), post_status=status)
     return PreparedTurn(scope, req.user_id, answer, user, reply, (), (), (), metrics)
 
 
@@ -256,10 +234,12 @@ async def handle(router, req, scope, text, backend, *, defer_commit, forbidden):
     # A supplied screenshot supersedes implicit historical shares. Keep the
     # existing explicit link/command handlers for ordinary non-post questions.
     if (req.attachments and not refs) or (
-        refs and not any(r.xhs for r in refs) and not re.search(r"原帖|帖子|这条动态|评论区|楼中楼", req.text)
+        refs and not re.search(r"原帖|帖子|这条动态|评论区|楼中楼", req.text)
     ):
         return False, None
-    if not refs and (req.share_cards or _LINK.search(text)):
+    if not refs and (
+        req.has_private_share or req.share_cards or _LINK.search(text) or PRIVATE_LINK_PLACEHOLDER in text
+    ):
         return True, "这条分享没有可验证的公开地址，请重新引用原帖或发截图。"
     if not refs and req.reply_message_id:
         refs = await quote(router, scope, req.reply_message_id, req.message_time or time.time())
@@ -269,7 +249,7 @@ async def handle(router, req, scope, text, backend, *, defer_commit, forbidden):
             return True, _MISSING
     if not refs:
         if not router.group_history.configured:
-            return (True, _MISSING) if re.search("帖子|原帖|小红书", text) else (False, None)
+            return (True, _MISSING) if re.search("帖子|原帖", text) else (False, None)
         context = await router.group_history.fetch(
             scope, message_id=req.message_id, message_time=req.message_time, include_posts=True
         )
@@ -277,12 +257,12 @@ async def handle(router, req, scope, text, backend, *, defer_commit, forbidden):
         refs = context.recent_posts
     selection = choose(refs, text, tuple(u for u in req.mentioned_user_ids if u != scope.bot_id))
     if not selection:
-        return (
-            (True, _MISSING) if re.search("帖子|原帖|小红书", text) and not req.attachments else (False, None)
-        )
+        return (True, _MISSING) if re.search("帖子|原帖", text) and not req.attachments else (False, None)
     if isinstance(selection, str):
         return True, selection
     ref = selection
+    if not ref.url or is_private_link_url(ref.url):
+        return True, _MISSING
     if forbidden:
         return True, "本次按要求不访问网页。" + (
             f"卡片摘要是「{post_answer.clean(ref.summary, 220)}」。" if ref.summary else "请直接贴出原文。"
@@ -294,9 +274,6 @@ async def handle(router, req, scope, text, backend, *, defer_commit, forbidden):
         return True, "聊天功能已关闭。"
     if not post_answer.available(router.chat, backend):
         return True, "当前群选择的模型不可用，未读取原帖。"
-    # Login is restricted to explicit @ questions, never implicit auto-replies.
-    grant = xhs_reader.grant(s, db, scope.target_id) if ref.xhs and req.explicit_at else None
-    started = time.monotonic()
 
     def valid():
         if not router._permitted(req) or not router.turns.valid(req):
@@ -313,48 +290,29 @@ async def handle(router, req, scope, text, backend, *, defer_commit, forbidden):
             )
         ):
             return False
-        return not grant or grant == xhs_reader.grant(s, db, scope.target_id)
+        return True
 
     if not valid():
         return True, None
     data = {}
     try:
-        if ref.xhs:
-            data = await post_answer.read_shared_post(router.chat, ref.url, grant=grant, allowed=valid)
-        else:
-            result = await WebpageTool(router.chat, authorize=valid).call(dict(url=ref.url))
-            data = post_answer.material(
-                dict(result, status="ok" if result.get("ok") else "unavailable"), images=0, generic=True
-            )
-        status = data.get("status", "unavailable")
-        if status == "ok" and valid():
+        result = await WebpageTool(router.chat, authorize=valid).call(dict(url=ref.url))
+        data = post_answer.material(result)
+        status = "ok" if data else "unavailable"
+        if data and valid():
             answer = await post_answer.answer(router.chat, scope, backend, text, data, allowed=valid)
         else:
-            answer = missing(ref, status)
+            answer = missing(ref)
     except TimeoutError:
         status = "timeout"
-        answer = missing(ref, status)
+        answer = missing(ref)
     except (LLMUnavailable, ValueError, TypeError, KeyError, AttributeError, OSError):
-        status = "model" if data.get("status") == "ok" else "unavailable"
-        answer = (
-            missing(ref, status) if status != "model" else "读到了原帖，但当前模型暂时无法整理，请稍后重试。"
-        )
-    comments = len(data.get("comments", []))
-    images = len(data.get("images", []))
-    if ref.xhs:
-        xhs_reader.record(s, db, scope.target_id, status, time.monotonic() - started, comments, images)
-    if not valid() and status != "expired":
+        status = "model" if data else "unavailable"
+        answer = "读到了原帖，但当前模型暂时无法整理，请稍后重试。" if data else missing(ref)
+    if not valid():
         return True, None
     if status == "ok":
         req.post_valid = valid
     if defer_commit:
-        answer = _draft(
-            req,
-            scope,
-            text,
-            answer,
-            backend,
-            data.get("status") == "ok",
-            dict(post_status=status, post_images=images, post_comments=comments),
-        )
+        answer = _draft(req, scope, text, answer, backend, bool(data), status)
     return True, answer

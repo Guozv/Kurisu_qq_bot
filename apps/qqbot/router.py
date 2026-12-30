@@ -88,6 +88,7 @@ class Request:
     retry_notice: bool = field(default=False, init=False, repr=False)
     explicit_at: bool = False
     post_refs: tuple = field(default=(),repr=False)
+    has_private_share: bool = field(default=False, init=False, repr=False)
     post_valid: object = field(default=None,init=False,repr=False)
     agent_turn: bool = field(default=False, init=False, repr=False)
     _selection: Selection | None = field(default=None, init=False, repr=False, compare=False)
@@ -249,13 +250,11 @@ class Router:
             groups=sorted(set(groups+[group]))
         else:
             groups=[g for g in groups if g!=group]
-            from packages.core import xhs_reader
             from packages.core.personal_delivery import put
             with self.db.transaction() as c:
                 put(c, "access", "groups", groups)
                 revoke_group_summaries(c, self.settings.bot_qq, group)
                 vision_diagnostics.forget(c, ConversationScope(self.settings.bot_qq, "group", group))
-                xhs_reader.forget_group(c,self.settings,group)
                 self.quiz.revoke(c, group)
                 self.relay.revoke(c, group)
             self.relay.cache.clear(group)

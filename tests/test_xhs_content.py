@@ -150,6 +150,9 @@ async def test_unsafe_redirect_stops_before_leaking_token(monkeypatch, target):
 async def test_pinned_short_anonymous_first_minimal_then_official_redirect(monkeypatch, caplog):
     requests = []
     caplog.set_level(logging.DEBUG)
+    # Worker startup configures the httpcore parent at WARNING. Exercise the
+    # actual child logger even when the worker suite ran first in this process.
+    caplog.set_level(logging.DEBUG, logger="httpcore.http11")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:12345")
 
     def handler(req):
@@ -167,6 +170,7 @@ async def test_pinned_short_anonymous_first_minimal_then_official_redirect(monke
     assert requests == [SHORT, URL, SIGNED, SIGNED.replace(links.ORIGIN, links.REDNOTE)]
     assert data["status"] == "ok" and data["text"] == "花开 undefined"
     assert TOKEN not in str(data) + caplog.text and "abcdef" not in caplog.text
+    assert "private fixture" not in caplog.text
     logging.getLogger("httpcore.http11").debug("other request")
     assert "other request" in caplog.text
 

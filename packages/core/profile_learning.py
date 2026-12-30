@@ -6,7 +6,7 @@ import time
 import uuid
 from contextlib import closing
 
-from packages.core import profile_policy as policy
+from packages.core import memory_evidence, memory_lifecycle, profile_policy as policy
 from packages.core.group_context import suspect_summary
 from packages.core.hybrid import LocalCall, Revoked, auxiliary, json_object
 from packages.core.memory_privacy import redact_list, redact_private_links, redact_privacy, safe_display_name
@@ -199,6 +199,7 @@ class ProfileLearner:
                     raise ValueError("missing_evidence")
                 verified=[]
                 joke = False
+                complete_sources=[]
                 for entry in evidence:
                     if evidence_map is not None:
                         origin = evidence_map[entry["message_id"]]
@@ -213,7 +214,9 @@ class ProfileLearner:
                         raise ValueError("unsupported_evidence")
                     # A clipped quote can omit "开玩笑的" from the same message.
                     joke = joke or policy.classify("fact", src_text) == "joke"
+                    complete_sources.append(src_text)
                     verified.append({
+                        "support_key":memory_lifecycle.fingerprint(src_text),
                         "message_id":row["message_id"],
                         "quote":redact_privacy(quote,known_ids=known_ids,limit=180),
                         "at":row["at"],
@@ -227,8 +230,15 @@ class ProfileLearner:
                     "replaces":[],
                     "pinned":False,
                 }
-                if joke:
+                issue = memory_evidence.assess(complete_sources,sanitized_item["text"],category="fact")
+                signals = {memory_lifecycle.profile_signal(s) for s in complete_sources}
+                if joke or issue=="unsupported_joke":
                     sanitized_item["kind"] = "joke"
+                    sanitized_item["alias"] = ""
+                elif issue or ("observed" in signals and sanitized_item.get("kind") not in {"observation","joke"}):
+                    continue
+                elif "temporary" in signals:
+                    sanitized_item.update(kind="temporary",alias="")
                 fact=m._fact(sanitized_item,source="auto",evidence=verified)
                 fact["evidence"]=verified
                 proposals.append((uid,fact))

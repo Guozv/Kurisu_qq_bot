@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import memory_candidates, memory_conflicts, memory_events
+from . import memory_candidates, memory_conflicts, memory_events, memory_lifecycle
 
 from packages.core import group_memory_policy as policy
 from packages.core.group_context import suspect_summary
@@ -77,6 +77,8 @@ _COLUMNS = {
     "publisher": "INTEGER",
     "event_key": "TEXT NOT NULL DEFAULT ''",
     "event_json": "TEXT NOT NULL DEFAULT ''",
+    "proofs_json": "TEXT NOT NULL DEFAULT '[]'",
+    "origin": "TEXT NOT NULL DEFAULT 'legacy'",
     "conflict": "INTEGER NOT NULL DEFAULT 0",
     "conflict_until": "REAL",
     "parent_id": "INTEGER REFERENCES group_long_term_memories(id) ON DELETE CASCADE",
@@ -324,6 +326,7 @@ class GroupMemoryStore:
             "parent_id": row["parent_id"],
             "importance": row["importance"],
             "confidence": row["confidence"],
+            "origin": row["origin"] if row["origin"] in memory_lifecycle.ORIGINS else "legacy",
             "expires_at": row["expires_at"],
             "confirmed_at": row["confirmed_at"],
             "access_count": row["access_count"],
@@ -412,10 +415,12 @@ class GroupMemoryStore:
                 "source_segments_json": json.dumps(segments),
                 "support_count": len(evidence_ids) or len(relations["evidence_speakers"]),
             }
+            memory_lifecycle.initialize(values,raw)
+            merge_window=365*86400 if cat=="meme" else _MERGE_WINDOW_SECONDS
             rows = conn.execute(
                 "SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND parent_id IS NULL "
                 "AND (end_at>=? OR ?) ORDER BY end_at DESC, id DESC",
-                (self.bot, gid, start_at - _MERGE_WINDOW_SECONDS, correction),
+                (self.bot, gid, start_at - merge_window, correction),
             )
             uncertainty = raw.get("uncertainty") or ""
             event = (memory_events.extract(
@@ -424,7 +429,7 @@ class GroupMemoryStore:
             ) if cat in memory_events.CATEGORIES else {})
             previous, ambiguous = memory_conflicts.select(
                 rows,topic=topic,key=key,correction=correction,at=start_at,
-                window=_MERGE_WINDOW_SECONDS,event=event,
+                window=merge_window,event=event,
                 match_subject=lambda r: _same_subject(r, cat, relations["subjects"], publisher))
             disputed = raw.get("conflict") is True or ambiguous
             memory_events.write(values,event)
@@ -448,6 +453,13 @@ class GroupMemoryStore:
                             memory_events.conflict(previous,event,summary))
                 combined = _unique_ints([*json.loads(previous["speakers_json"]), *speakers])
                 values["speakers_json"] = json.dumps(combined)
+                if not replace and memory_lifecycle.duplicate(previous,values):
+                    # Retain conservative erasure membership, never increase support or lifetime for echoes.
+                    if len(combined)>len(json.loads(previous["speakers_json"])):
+                        conn.execute("UPDATE group_long_term_memories SET speakers_json=? "
+                                     "WHERE bot=? AND gid=? AND id=?",(values["speakers_json"],self.bot,gid,previous["id"]))
+                    memory_candidates.count(conn,self.bot,gid,now,"duplicate")
+                    continue
                 known = self._base_known_ids(gid, combined)
                 values["summary"] = redact_privacy(summary, known_ids=known, limit=_MAX_SUMMARY_LEN)
                 values["event_key"] = previous["event_key"] or key
@@ -503,6 +515,7 @@ class GroupMemoryStore:
                         importance=max(previous["importance"], values["importance"]),
                         support_count=len(evidence_ids) or len(json.loads(values["evidence_speakers_json"])),
                     )
+                    memory_lifecycle.combine(previous,values,model=raw.get("confidence"))
                     self._change(conn, previous, values)
             saved += 1
 
@@ -590,7 +603,8 @@ class GroupMemoryStore:
                 self._refresh_conflict(conn, row)
             else:
                 values = {"status": "active", "conflict": 0, "conflict_until": None, "confidence": 1., "confirmed_at": self.clock()}
-                if row["expires_at"] and row["expires_at"] <= self.clock():
+                values["origin"]="owner"
+                if row["category"]=="fact" or (row["expires_at"] and row["expires_at"] <= self.clock()):
                     values["expires_at"] = None
                 if data := memory_events.load(row):
                     if data["state"] in {"proposed","disputed"}:
@@ -603,10 +617,10 @@ class GroupMemoryStore:
                     values.update({key: row[key] for key in (
                         "topic", "category", "summary", "keywords_json", "speaker_names_json",
                         "evidence_speakers_json", "subjects_json", "direct_participants_json",
-                        "evidence_ids_json", "source_segments_json",
+                        "evidence_ids_json", "source_segments_json","proofs_json",
                         "start_at", "end_at", "importance", "support_count",
                     )})
-                    values["expires_at"] = row["expires_at"] if (row["expires_at"] or 0) > self.clock() else None
+                    values["expires_at"] = row["expires_at"] if row["category"]!="fact" and (row["expires_at"] or 0) > self.clock() else None
                     row = parent
                 self._close_pending(conn, row)
                 self._change(conn, row, values)

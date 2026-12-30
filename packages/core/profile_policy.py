@@ -78,6 +78,12 @@ def consolidate(old, proposal: dict) -> dict | None:
                 if e.get("message_id") and type(e.get("at")) in (int, float)}
     previous_count = len(evidence)
     for item in proposal["evidence"]:
+        # Collapse rapid self-repetition. A new original statement outside the echo window
+        # can independently corroborate a preference. Provider replay of the same ID never can.
+        key = item.get("support_key")
+        if key and any(other.get("support_key")==key and abs(other["at"]-item["at"])<600
+                       for other in evidence.values()):
+            continue
         evidence.setdefault(item["message_id"], item)
     if len(evidence) == previous_count:
         return None

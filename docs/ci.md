@@ -33,10 +33,36 @@ Ruff 在 CI 中检查语法、未定义名称等关键错误。仓库还存在�
 export PATH="$PWD/.venv/bin:$PATH"
 export RUN_BROWSER_TESTS=1 OMP_THREAD_LIMIT=1
 node --test tests/*.test.cjs
-python -m pytest -q -rs --tb=short
+python -m pytest -q -rs --tb=short -p scripts.ci_guard --require-suite=browser
 ```
 
-pytest 收集全部测试，`-rs` 会列出跳过原因。未提供已校验的 BGE 权重或未构建可选 Rust 扩展时，相关用例按自身条件跳过。测试无需登录 QQ、OAuth 或模型服务。真实站点冒烟脚本和付费模型评估不在 CI 范围内。
+[CI 检查插件](../scripts/ci_guard.py) 在收集测试前确认 `RUN_BROWSER_TESTS=1`、完整 Chromium 文件存在、无头浏览器能启动并读取本地 DOM。此任务要求环境中没有 `kurisu_terms`，用于验证实际缺少扩展时的 Python 回退。收集后，`tests/test_workspace_shell.py::test_operator_shell` 必须在 375、390、768、1360 和 1920 像素五个宽度上全部通过。缺少参数、漏收集、跳过、标记预期失败都会阻止通过。调整测试名称或参数时要同步核对检查插件的必跑清单。
+
+pytest 收集全部测试，`-rs` 会列出跳过原因。此任务允许真实 Rust 对照用例和缺少已校验 BGE 权重的用例按自身条件跳过。测试无需登录 QQ、OAuth 或模型服务。真实站点冒烟脚本和付费模型评估不在 CI 范围内。本地运行普通 `python -m pytest` 时不会自动开启 CI 检查插件。
+
+## Rust 独立验证
+
+`native-tests` 检出完整历史。PR 以基分支提交为起点，push 以上一次提交为起点。修改 `native/`、词项引擎、群记忆存储、语义记忆、对应的词项测试、检查插件、CI 配置、Python 依赖或锁文件时会构建扩展。新建分支或无法读取对比提交时也执行构建。其余改动只做路径判断。
+
+在 Ubuntu 24.04 的独立工作副本使用稳定版 Rust 工具链和已安装的 Python 3.12。准备依赖时可以联网。
+
+```bash
+uv sync --frozen --python 3.12 --no-install-project --group dev
+cargo fetch --locked --manifest-path native/Cargo.toml
+```
+
+以下步骤在同一回环隔离环境执行。Cargo 的 `--frozen` 同时禁止联网和更新锁文件。单独的模块目录只在这一条测试命令中可见。
+
+```bash
+export PATH="$PWD/.venv/bin:$PATH" PYO3_PYTHON="$PWD/.venv/bin/python"
+cargo build --frozen --release --manifest-path native/Cargo.toml
+mkdir -p native/target/ci
+cp native/target/release/libkurisu_terms.so native/target/ci/kurisu_terms.abi3.so
+PYTHONPATH="$PWD/native/target/ci" KURISU_TERMS=rust \
+  python -m pytest -q -rs --tb=short -p scripts.ci_guard --require-suite=native tests/test_term_engine.py
+```
+
+检查插件确认加载了原生动态库，并通过一次强制 Rust 调用验证真实执行路径。Unicode 和随机词项对照用例必须运行并通过。专用任务不会更改线上自动选择引擎的条件。
 
 ## 清理反向依赖
 

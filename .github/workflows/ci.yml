@@ -47,5 +47,55 @@ jobs:
           ' -- env -i HOME="$HOME" PATH="$PWD/.venv/bin:$PATH" LANG=C.UTF-8 \
             RUN_BROWSER_TESTS=1 OMP_THREAD_LIMIT=1 bash -ec '
               node --test tests/*.test.cjs
-              python -m pytest -q -rs --tb=short
+              python -m pytest -q -rs --tb=short -p scripts.ci_guard --require-suite=browser
+            '
+
+  native-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Detect Rust and integration changes
+        id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # New branches and unavailable pre-force-push commits get the full check.
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null && git diff --quiet "$BASE" HEAD -- \
+            native packages/core/{term_engine,group_memory_store,semantic_memory}.py \
+            tests/test_term_engine.py tests/test_ci_guards.py scripts/ci_guard.py .github/workflows/ci.yml pyproject.toml uv.lock; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: steps.paths.outputs.build == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Fetch locked dependencies
+        if: steps.paths.outputs.build == 'true'
+        run: |
+          python -m pip install uv==0.13.0
+          uv sync --frozen --python 3.12 --no-install-project --group dev
+          cargo fetch --locked --manifest-path native/Cargo.toml
+
+      - name: Build and verify the native extension with loopback only
+        if: steps.paths.outputs.build == 'true'
+        run: |
+          sudo unshare --net bash -ec '
+            ip link set lo up
+            exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs -- "$@"
+          ' -- env -i HOME="$HOME" PATH="$PWD/.venv/bin:$PATH" LANG=C.UTF-8 \
+            PYO3_PYTHON="$PWD/.venv/bin/python" OMP_THREAD_LIMIT=1 bash -ec '
+              cargo build --frozen --release --manifest-path native/Cargo.toml
+              mkdir -p native/target/ci
+              cp native/target/release/libkurisu_terms.so native/target/ci/kurisu_terms.abi3.so
+              PYTHONPATH="$PWD/native/target/ci" KURISU_TERMS=rust \
+                python -m pytest -q -rs --tb=short -p scripts.ci_guard --require-suite=native tests/test_term_engine.py
             '

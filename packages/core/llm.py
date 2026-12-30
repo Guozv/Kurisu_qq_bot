@@ -1,9 +1,25 @@
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import httpx
 
 from packages.core.llm_errors import LLMUnavailable
 from packages.core.websearch import uses_workspace
+
+
+_usage = ContextVar("completion_usage", default=None)
+
+
+@contextmanager
+def capture_usage():
+    """Request-local, opt-in observation of provider token counts, never prompt text."""
+    samples = []
+    token = _usage.set(samples)
+    try:
+        yield samples
+    finally:
+        _usage.reset(token)
 
 
 class LLMContentBlocked(LLMUnavailable):
@@ -55,7 +71,14 @@ class LLMClient:
                     if isinstance(error,dict) and error.get("code") == "data_inspection_failed":
                         raise LLMContentBlocked("模型服务未通过资料审核。") from None
                 r.raise_for_status()
-                message = r.json()["choices"][0]["message"]
+                data = r.json()
+                message = data["choices"][0]["message"]
+                usage = data.get("usage")
+                samples = _usage.get()
+                if samples is not None and isinstance(usage, dict):
+                    pair = (usage.get("prompt_tokens"), usage.get("completion_tokens"))
+                    if all(type(n) is int and 0 <= n < 2**53 for n in pair):
+                        samples.append(pair)
                 if not isinstance(message, dict):
                     raise ValueError("Invalid message")
                 return message

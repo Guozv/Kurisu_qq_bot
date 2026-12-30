@@ -96,6 +96,7 @@ class LocalCall:
     decode: Callable[[str], Any]
     temperature: float = 0.1
     recent_scores: tuple = ()
+    before_fallback: Callable[[], None] | None = None
 
     def messages(self):
         data = json.dumps(self.payload, ensure_ascii=False, allow_nan=False)
@@ -579,6 +580,7 @@ class AuxiliaryModelRouter:
             self.last_foreground = self.mono()
         reason = self._bypass(task)
         elapsed = usage = None
+        before_fallback = None
         config = chat_runtime.controls(self.db, self.settings.bot_qq, gid)
         trace = {}
         if not reason:
@@ -593,6 +595,7 @@ class AuxiliaryModelRouter:
         if not reason:
             if not current():
                 raise Revoked()
+            before_fallback = getattr(call, "before_fallback", None)
             trace["start"] = time.monotonic()
             result, reason, elapsed, usage = await self._request(task, call, messages, config=config, trace=trace)
         if not current():
@@ -616,6 +619,8 @@ class AuxiliaryModelRouter:
         start = self.mono()
         outcome = "failed"
         try:
+            if before_fallback:
+                before_fallback()
             result = await original()
             if not current():
                 raise Revoked()

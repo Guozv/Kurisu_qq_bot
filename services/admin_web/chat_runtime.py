@@ -11,6 +11,7 @@ from typing import Literal
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 
+from . import memory_diagnostics
 from packages.core import chat_runtime
 from packages.core.compaction_queue import ERRORS
 from packages.core.hybrid_state import TASKS
@@ -97,6 +98,10 @@ def _update(db, settings, gid, changes):
             conn.execute("INSERT OR REPLACE INTO state VALUES('chat_controls',?,?)", (scope, packed(current)))
         else:
             conn.execute("DELETE FROM state WHERE namespace='chat_controls' AND key=?", (scope,))
+        if "memory_processing" in changes and _has(conn, "group_context_archives"):
+            # Also invalidate work if pause and resume both happen during a model call.
+            conn.execute("UPDATE group_context_archives SET lease='',lease_until=0 "
+                         "WHERE bot=? AND (?=0 OR gid=?) AND lease!=''", (bot, gid, gid))
         if gid and changes.get("relations") is False and _has(conn, "interaction_authors"):
             conn.execute("DELETE FROM interaction_authors WHERE bot=? AND gid=?", (bot, gid))
         return _settings(conn, bot, gid)
@@ -182,7 +187,7 @@ def _rate(n, total):
 
 
 def _events(conn, bot, gids, since, now):
-    stats = {key: _Stats() for key in ("chat", "compression", "progress", "recall", "sticker", "qwen", *TASK_KEYS)}
+    stats = {key: _Stats() for key in ("chat", "compression", "memory_call", "memory_wait", "progress", "recall", "sticker", "qwen", *TASK_KEYS)}
     expired = blocked = 0
     lifecycle = Counter()
     auto = dict.fromkeys(("judge_skip", "judge_pass", "retry", "cancel", "sent"), 0)
@@ -268,8 +273,9 @@ def _backlog(conn, settings, gids, now):
     result.update(unprocessed=0, urgent_unprocessed=0)
     if _has(conn, "group_context_buffer"):
         for size, oldest, urgent in conn.execute(
-            "SELECT count(*),min(at),sum(at<=?) FROM group_context_buffer "
-            "WHERE bot=? AND gid IN (SELECT value FROM json_each(?)) AND at>=? GROUP BY gid HAVING count(*)>?",
+            "SELECT count(*),min(b.at),sum(b.at<=?) FROM group_context_buffer b "
+            "LEFT JOIN group_memory_processing p USING(bot,gid,message_id) WHERE coalesce(p.held,0)=0 "
+            "AND b.bot=? AND b.gid IN (SELECT value FROM json_each(?)) AND b.at>=? GROUP BY b.gid HAVING count(*)>?",
             (now-ttl+7200, *params, window),
         ):
             result["pending"] += size-window
@@ -280,7 +286,8 @@ def _backlog(conn, settings, gids, now):
                 """SELECT count(*),coalesce(sum(b.at<=?),0) FROM group_context_buffer b
                 LEFT JOIN group_quiet_extracted q USING(bot,gid,message_id)
                 LEFT JOIN group_compaction_retry r USING(bot,gid,message_id)
-                WHERE b.bot=? AND b.gid IN (SELECT value FROM json_each(?)) AND b.at>=?
+                LEFT JOIN group_memory_processing p USING(bot,gid,message_id)
+                WHERE coalesce(p.held,0)=0 AND b.bot=? AND b.gid IN (SELECT value FROM json_each(?)) AND b.at>=?
                   AND b.role='user' AND q.message_id IS NULL AND coalesce(r.reason,'')!='exhausted'""",
                 (now-ttl+7200, *params),
             ).fetchone()
@@ -349,6 +356,7 @@ def dashboard(settings, db, gid, days, scope, *, now=None):
             "index": _index(conn, bot, groups, now),
             "settings": _settings(conn, bot, gid), "expired": expired, "lifecycle": lifecycle, "delivery": delivery,
             "stats": {k: v.summary(routed=k == "qwen" or k in TASK_KEYS) for k, v in stats.items()},
+            "memory": memory_diagnostics.report(conn, bot, groups, now, days, scope == "group"),
             "tasks": TASK_KEYS, "backlog": _backlog(conn, settings, groups, now),
         }
 
@@ -397,6 +405,13 @@ def install(app, settings, db, authenticated):
     @app.post(main, dependencies=access)
     def change_defaults(body: _Changes):
         return _update(db, settings, 0, body.changes)
+
+    @app.post(group + "/memory-retry", dependencies=access)
+    def retry_candidate(gid: str, body: memory_diagnostics.Retry):
+        target = group_id(gid)
+        with db.transaction() as conn:
+            _groups(conn, settings, target)
+            return memory_diagnostics.expedite(conn, settings.bot_qq, target, body.ticket, time.time())
 
     @app.post(group, dependencies=access)
     def change_group(gid: str, body: _Changes):

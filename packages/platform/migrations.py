@@ -50,12 +50,33 @@ def _timing_minutes(c):
     c.execute(SCHEMA)
 
 
+def _memory_candidates(c):
+    # Source text stays in group_context_buffer. Receipts also prevent replay on reconnect.
+    c.execute("""CREATE TABLE IF NOT EXISTS group_memory_processing(
+        bot INTEGER, gid INTEGER, message_id TEXT, batch TEXT NOT NULL,
+        held INTEGER NOT NULL, expires REAL NOT NULL,
+        PRIMARY KEY(bot,gid,message_id)) WITHOUT ROWID""")
+    c.execute("CREATE INDEX IF NOT EXISTS memory_batch ON group_memory_processing(bot,gid,batch)")
+    c.execute("CREATE INDEX IF NOT EXISTS memory_expiry ON group_memory_processing(bot,expires)")
+    c.execute("""CREATE TABLE IF NOT EXISTS group_memory_candidates(
+        bot INTEGER, gid INTEGER, batch TEXT, slot INTEGER, topic TEXT NOT NULL,
+        reason TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL,
+        expires REAL NOT NULL, speakers TEXT NOT NULL, segments TEXT NOT NULL,
+        quiet INTEGER NOT NULL, size INTEGER NOT NULL, created REAL NOT NULL,
+        PRIMARY KEY(bot,gid,batch,slot)) WITHOUT ROWID""")
+    c.execute("CREATE INDEX IF NOT EXISTS memory_due ON group_memory_candidates(bot,gid,due)")
+    c.execute("""CREATE TABLE IF NOT EXISTS group_memory_metrics_daily(
+        bot INTEGER, gid INTEGER, day INTEGER, metric TEXT, n INTEGER NOT NULL,
+        PRIMARY KEY(bot,gid,day,metric)) WITHOUT ROWID""")
+
+
 MIGRATIONS = (
     (1, "owner_operations", _owner_operations),
     (2, "usage_daily", _usage),
     (3, "group_compaction_stages", _compaction),
     (4, "group_summaries", _group_summaries),
     (5, "agent_timing_minutes", _timing_minutes),
+    (6, "memory_candidates", _memory_candidates),
 )
 
 

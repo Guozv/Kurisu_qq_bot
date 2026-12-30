@@ -24,6 +24,10 @@ def test_runtime_and_feedback_in_admin(env, width):
             "VALUES('turn','800:group:101',201,'8',?,'sent',1,'[\"5555\"]')",
             (time.time() - 10,),
         )
+        now = time.time()
+        conn.execute(
+            "INSERT INTO group_memory_candidates VALUES(800,101,?,0,'不可展示的主题','unmatched_quote',"
+            "0,?,?,'[]','[]',0,1,?)", ("a" * 64, now+120, now+7200, now))
     req = request(8, "这句话没必要接", reply=5555)
     env.router.observe_group(req)
     assert "审核" in req.feedback
@@ -65,6 +69,19 @@ def test_runtime_and_feedback_in_admin(env, width):
         assert not env.router.chat.interactions.restrained(101)
         page.get_by_role("link", name="运行分析", exact=True).click()
         expect(page.get_by_text("4400 / 4400 ms").first).to_be_visible()
+        expect(page.get_by_text("群记忆诊断", exact=True)).to_be_visible()
+        toggle = page.get_by_role("switch", name="处理本群记忆")
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-checked", "false")
+        page.get_by_text("待修复明细", exact=False).click()
+        expect(page.get_by_text("提前重试", exact=True)).to_be_disabled()
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-checked", "true")
+        page.get_by_text("待修复明细", exact=False).click()
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+        expect(page.get_by_text("不可展示的主题")).to_have_count(0)
+        page.get_by_text("提前重试", exact=True).click()
+        expect(page.get_by_text("已提前排队，等待后台处理。")).to_be_visible()
         page.get_by_text("全部授权群", exact=True).click()
         expect(page.get_by_text("1050 / 4400 ms").first).to_be_visible()
         page.get_by_text("30 天", exact=True).click()

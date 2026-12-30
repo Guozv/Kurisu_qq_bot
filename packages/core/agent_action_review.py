@@ -135,6 +135,10 @@ def consume(app, req, match):
         return confirm_save(app, req, params)
     if kind == "ddl":
         return _apply_ddl(app, params, mid)
+    if kind == "revise_task":
+        from packages.agent.tasks import apply_revision
+
+        return apply_revision(app, req, params, mid)
     if kind == "control":
         return _apply_control(app, req, params, mid)
     if kind == "memory":

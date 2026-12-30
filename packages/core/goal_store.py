@@ -254,6 +254,8 @@ def _history(c, g, *, restricted):
             steps.append("早间进度核对 · " + json.loads(value))
         elif step == "order":
             steps.append("按授权范围调整来源顺序")
+        elif step == "adjust":
+            steps.append("根据本轮结果复核后续来源顺序")
         elif step.startswith("source:"):
             idx = int(step.split(":")[1])
             # Initial 4.9.1 records used plain local status text.

@@ -182,7 +182,7 @@ class ChatService:
             with self.db.transaction() as conn:
                 vision_diagnostics.forget(conn, scope)
                 conn.execute("DELETE FROM conversations WHERE scope=?", (scope.key,))
-                conn.execute("DELETE FROM state WHERE namespace IN ('agent_working_turns','task_reconciliation','private_action_previews') AND key=?", (scope.key,))
+                conn.execute("DELETE FROM state WHERE namespace IN ('agent_working_turns','task_reconciliation','private_action_previews','agent_work_index') AND key=?", (scope.key,))
                 if scope.kind == "private":
                     from packages.core.file_context import reset
                     reset(conn, scope.key)

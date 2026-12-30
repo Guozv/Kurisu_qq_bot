@@ -579,6 +579,10 @@ class DeliveryStage:
                         job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
                         changed = True
                         continue
+                    if context_fingerprint(selected[0].get("context")) != job.get("context_fingerprints", {}).get(iid, ""):
+                        job["skipped_count"] = int(job.get("skipped_count", 0)) + 1
+                        changed = True
+                        continue
                     outcomes: dict[str, str] = {}
                     try:
                         dispatched = enqueue(

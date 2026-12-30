@@ -548,6 +548,8 @@ def build_cache_key(
     prompt_version: str = PROMPT_VERSION,
     rule_standard_ver: str = "",
     intake_positions=(),
+    kind: str = "",
+    context_required: bool = False,
     preview_limit: int = 5,
     image_ocr: bool = True,
     context_fp: str = "",
@@ -575,6 +577,9 @@ def build_cache_key(
         "pref": int(preference_version),
         "as": auth_scope,
     }
+    if kind or context_required:
+        body["kind"] = kind
+        body["context_required"] = bool(context_required)
     if intake_positions:
         body["intake_positions"] = list(intake_positions)
     raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

@@ -226,7 +226,7 @@ class RuleStage:
         gid, rule_id = item["gid"], rule["id"]
         if not self.cache.job_not_cancelled(job["id"], job["cancel_generation"]):
             return
-        if job.get("review_only") or self._is_too_old_for_auto(item, v2, rule, self.rt.clock()):
+        if job.get("review_only") or item.get("legacy_material") or self._is_too_old_for_auto(item, v2, rule, self.rt.clock()):
             reason = "旧失败任务已补分，仅供审阅" if job.get("review_only") else "超过自动投递时限，仅供审阅"
             if self.cache.update_leased_job(job, status="review_only", lease_owner="", lease_until=0, skip_reason=reason):
                 self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only",

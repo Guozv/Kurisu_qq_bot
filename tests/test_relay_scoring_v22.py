@@ -238,6 +238,8 @@ async def test_upgrade_keeps_approved_delivery_and_history_but_blocks_old_auto_r
     assert await lab.rt.v2.step_intake()
     assert lab.ai.intake_calls[-1]["ids"] == [unscored]
     assert [j["status"] for j in lab.job_statuses(unscored)] == ["review_only"]
+    jobs = {j["item_id"]: j for j in lab.rt.queue_view()["items"]}
+    assert jobs[unscored]["review_only"] and not jobs[unscored].get("auto_deadline")
     assert not await lab.rt.v2.step_intake()
     assert await lab.rt.v2.step_delivery()
     assert [json.loads(d["ids"]) for d in lab.outbox()] == [[approved]]
@@ -266,9 +268,14 @@ async def test_context_can_only_be_sent_with_same_live_anonymous_attachment(lab)
     assert "pending_delivery" in {j["status"] for j in lab.job_statuses(iid)}
     item = lab.rt.cache.get(iid)
     assert not lab.rt.v2._verify_delivery_credential({}, item, rule, default_v2_config())
+    assert lab.rt.catchup_preview(rule["id"], "202")["count"] == 1
+    lab.act("catchup_start", rule_id=rule["id"], rule_rev=rule["rev"], target="202")
     replacement = await discussion()
     replacement["before"][0]["text"] = "另一份讨论"
     assert lab.rt.cache.attach_context(item, replacement)
+    assert lab.rt.catchup_preview(rule["id"], "202")["count"] == 0
+    await lab.rt.v2.step_catchup()
+    assert not lab.outbox()
     assert not await lab.rt.v2.step_delivery()
     assert not lab.outbox()
     assert {j["status"] for j in lab.job_statuses(iid) if j["stage"] == "delivery"} == {"missing_context"}
@@ -295,3 +302,34 @@ async def test_context_required_cache_hit_keeps_the_veto_and_view_metadata(lab):
     assert rating["share_score"] == 92 and rating["samples"]["positions"] == [0, 2, 4]
     assert lab.rt.cache.get(copy).get("context_required")
     assert not lab.outbox()
+
+
+@pytest.mark.parametrize("from_migration", [True, False])
+def test_manual_preview_rejects_bare_legacy_context_screenshot(lab, from_migration):
+    from packages.core.profile_memory import ProfileError
+
+    lab.add_source()
+    lab.enable_v2()
+    lab.add_rule(outbound_model="qwen")
+    iid = lab.advance_new_item("", kind="image")
+    cache = lab.rt.cache
+    review = {"score": 90, "category": "上下文截图", "reason": "需要上下文", "at": lab.now, "views": 1, "status": "scored"}
+    if from_migration:
+        with cache._db(write=True) as db:
+            db.execute("INSERT INTO reviews(item_id, owner, body) VALUES(?,?,?)", (iid, cache.owner, json.dumps(review)))
+        lab.restart()
+    else:
+        assert cache.save_review(cache.get(iid), review, lambda: True)
+    assert lab.rt.cache.get(iid)["context_required"]
+    with pytest.raises(ProfileError, match="关联讨论"):
+        lab.act("preview", ids=[iid], targets=["202"])
+    assert not lab.outbox()
+
+
+def test_same_content_with_different_reference_and_kind_has_a_distinct_key():
+    from packages.core.relay_v2 import build_cache_key
+
+    args = dict(content_fp="same", stage="intake", model="qwen")
+    plain = build_cache_key(**args, kind="image")
+    assert plain != build_cache_key(**args, kind="image", context_required=True)
+    assert plain != build_cache_key(**args, kind="forward")

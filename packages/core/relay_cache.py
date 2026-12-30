@@ -418,21 +418,7 @@ class RelayCache:
         ):
             if col not in item_cols:
                 conn.execute(f"ALTER TABLE items ADD COLUMN {col} {ddl}")
-        if "scoring_version" not in item_cols:
-            # Leave authorized intake/manual reviews and already approved deliveries alone.
-            # Mark pre-upgrade automatic routing only. Old scores remain readable as-is.
-            states = ("pending_context", "pending_outbound", "waiting_outbound_quota",
-                      "waiting_quota", "waiting_vision", "waiting_manual", "qwen_retry", "paused")
-            placeholders = ",".join("?" for _ in states)
-            for table, stages in (("relay_evaluation_jobs", "AND stage IN ('context','outbound')"),
-                                  ("relay_candidates", "")):
-                conn.execute(
-                    f"UPDATE {table} SET status='review_only',skip_reason='V2.2 上线前采集，仅供审阅' "
-                    f"WHERE status IN ({placeholders}) AND rule_id NOT LIKE 'manual:%' {stages}",
-                    states,
-                )
-        conn.execute("CREATE INDEX IF NOT EXISTS items_archived ON items(archived, at DESC)")
-        if "qwen_retry" not in job_cols:
+        if "qwen_retry" not in job_cols or "scoring_version" not in item_cols:
             # The pre-upgrade failed backlog has never been approved for automatic catch-up.
             # This is a one-time fence; a normal restart must not change a new retry's eligibility.
             conn.execute(
@@ -446,6 +432,20 @@ class RelayCache:
                      AND (status='model_unavailable' OR attempts>0 OR last_error_code!='' OR split_depth>0)"""
             )
 
+        if "scoring_version" not in item_cols:
+            # Leave authorized intake/manual reviews and already approved deliveries alone.
+            # Mark pre-upgrade automatic routing only. Old scores remain readable as-is.
+            states = ("pending_context", "pending_outbound", "waiting_outbound_quota",
+                      "waiting_quota", "waiting_vision", "waiting_manual", "qwen_retry", "paused")
+            placeholders = ",".join("?" for _ in states)
+            for table, stages in (("relay_evaluation_jobs", "AND stage IN ('context','outbound') AND NOT (review_only=1 AND qwen_retry=1)"),
+                                  ("relay_candidates", "")):
+                conn.execute(
+                    f"UPDATE {table} SET status='review_only',skip_reason='V2.2 上线前采集，仅供审阅' "
+                    f"WHERE status IN ({placeholders}) AND rule_id NOT LIKE 'manual:%' {stages}",
+                    states,
+                )
+        conn.execute("CREATE INDEX IF NOT EXISTS items_archived ON items(archived, at DESC)")
     @staticmethod
     def _migrate_legacy_reviews(conn):
         """Idempotently mirror legacy V1 reviews into relay_assessments marked legacy=1."""
@@ -465,6 +465,8 @@ class RelayCache:
             raw_cat = str(body.get("category") or "")
             mapped = LEGACY_CATEGORY_MAP.get(raw_cat, raw_cat if raw_cat in CATEGORY_TO_PRIMARY else "无法分类")
             primary = CATEGORY_TO_PRIMARY.get(mapped, "其他")
+            if body.get("status") == "scored" and primary in CONTEXT_PRIMARIES:
+                relay_ratings.require_context(conn, row["item_id"])
             humor = score if primary != "插画" else None
             art = score if primary == "插画" else None
             conn.execute(
@@ -900,7 +902,7 @@ class RelayCache:
             if row["excluded"] and status == "completed" and not allow_excluded:
                 return None
             if origin is None:
-                origin = relay_ratings.origin({"rule_id": rule_id}, json.loads(row["payload"]))
+                origin = relay_ratings.origin(job or {"rule_id": rule_id}, json.loads(row["payload"]))
             conn.execute(
                 """INSERT INTO relay_assessments(
                     id,item_id,owner,gid,stage,rule_id,model,model_version,prompt_version,cache_key,
@@ -1740,7 +1742,7 @@ class RelayCache:
                                j.skip_reason,j.error,j.config_version,j.context_required,j.updated_at,
                                j.qwen_retry,j.review_only,j.paused,j.rule_rev,j.lease_until,
                                j.batch_limit,j.split_depth,
-                               i.kind,i.at AS item_at,i.excluded,
+                               i.kind,i.at AS item_at,i.excluded,i.scoring_version,
                                coalesce(json_extract(i.payload,'$.historical'),0) AS historical
                         FROM relay_evaluation_jobs j LEFT JOIN items i ON i.id=j.item_id
                         {where} ORDER BY j.paused DESC,
@@ -2282,6 +2284,9 @@ class RelayCache:
                 "owner=excluded.owner,body=excluded.body",
                 (item["id"], self.owner, body),
             )
+            category = LEGACY_CATEGORY_MAP.get(review["category"], review["category"])
+            if status == "scored" and CATEGORY_TO_PRIMARY.get(category) in CONTEXT_PRIMARIES:
+                relay_ratings.require_context(conn, item["id"])
             # Owner review must never evict material used by the bot.
             if (
                 conn.execute("SELECT bytes FROM usage WHERE id=1").fetchone()[0] > MAX_BYTES

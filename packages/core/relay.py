@@ -228,7 +228,7 @@ class RelayStore:
                     by_id[iid].setdefault("deliveries", []).append(dict(target=target, status=status))
         return dict(items=rows, total=total, reviewed=reviewed)
 
-    def _catchup_candidates(self, c, cfg, rule, target: str, *, now: float):
+    def _catchup_candidates(self, c, cfg, rule, target: str, *, now: float, contexts=None):
         """Select eligible unsent library items meeting rule threshold for catch-up send."""
         from .relay_delivery import POSSIBLY_SENT, WEEK, _duplicate, _hashes, available
         from .relay_pipeline import _rule_local_filter
@@ -237,6 +237,7 @@ class RelayStore:
             LEGACY_CATEGORY_MAP,
             REACTION_CATEGORIES,
             STOPPED_CANDIDATE_STATUSES,
+            context_fingerprint,
             category_matches_lane,
             outbound_threshold_for,
             primary_score_for,
@@ -301,7 +302,7 @@ class RelayStore:
             # Preload latest assessments & V1 reviews per item.
             out_map = {}
             for r in rc.execute(
-                "SELECT item_id, category, score, recommend, status FROM relay_assessments "
+                "SELECT item_id, category, score, recommend, status, context_required, context_fp FROM relay_assessments "
                 "WHERE owner=? AND stage='outbound' AND rule_id=? AND status='completed' "
                 "AND origin NOT IN ('manual','repair') "
                 "ORDER BY created_at ASC, rowid ASC",
@@ -353,7 +354,11 @@ class RelayStore:
             oa = out_map.get(iid)
             ia = in_map.get(iid)
             v1 = v1_map.get(iid)
+            ctx = context_fingerprint(item.get("context"))
             if oa:
+                if (oa.get("context_required") and not ctx) or (oa.get("context_fp") or "") != ctx:
+                    skipped["missing_context"] += 1
+                    continue
                 if oa.get("recommend") == 0:
                     skipped["below_threshold"] += 1
                     continue
@@ -384,6 +389,8 @@ class RelayStore:
                 continue
             # Also reject if another candidate row stopped on STOPPED_CANDIDATE_STATUSES.
             _ = STOPPED_CANDIDATE_STATUSES
+            if contexts is not None and ctx:
+                contexts[iid] = ctx
             eligible_items.append((int(score), float(item["at"]), iid))
         eligible_items.sort(key=lambda t: (-t[0], t[1]))
         return eligible_items, skipped
@@ -558,6 +565,9 @@ class RelayStore:
                 and (not job["rule_rev"] or job["rule_rev"] == rule["rev"])
                 and at >= max(rule["since"], v2.get("enabled_at", 0))
             ]
+            approved = job["stage"] == "delivery" and job["status"] in {"pending_delivery", "waiting_delivery_quota", "in_outbox", "sent"}
+            if job["status"] == "review_only" or (not job["scoring_version"] and not approved):
+                job["review_only"] = True
             if not job["historical"] and not job["review_only"] and deadlines:
                 job["auto_deadline"] = max(deadlines)
                 job["near_deadline"] = 0 < max(deadlines) - now <= 3600
@@ -1425,7 +1435,8 @@ class RelayStore:
                         "规则已更新，请刷新后重试。", 409)
                 tgt = str(number(data.get("target")))
                 require(tgt in rule.get("targets", []) and tgt in targets(c, self.s), "目标群无效或未授权。", 403)
-                items_, skipped = self._catchup_candidates(c, cfg, rule, tgt, now=now)
+                contexts = {}
+                items_, skipped = self._catchup_candidates(c, cfg, rule, tgt, now=now, contexts=contexts)
                 require(items_, "当前没有符合门槛的未发素材可补发。", 409)
                 jobs_map = state(c, "relay_catchup_v2", self.key, {})
                 if not isinstance(jobs_map, dict):
@@ -1441,6 +1452,7 @@ class RelayStore:
                     "hourly": int(rule.get("hourly", 6) or 6),
                     "interval_seconds": 60,
                     "queue": [iid for _, _, iid in items_],
+                    "context_fingerprints": contexts,
                     "queued_total": len(items_),
                     "sent_count": 0,
                     "skipped_count": 0,

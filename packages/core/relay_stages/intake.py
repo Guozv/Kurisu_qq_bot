@@ -143,6 +143,8 @@ class IntakeStage:
             pref_ver = int(v2.get("preference_version", 0)) if v2.get("use_preferences", True) else 0
             ckey = build_cache_key(
                 content_fp=item.get("fingerprint", ""),
+                kind=item.get("kind", ""),
+                context_required=bool(item.get("context_required")),
                 model=model,
                 stage="intake",
                 prompt_version=v2["prompt_version"],

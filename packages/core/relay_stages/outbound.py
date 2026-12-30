@@ -134,7 +134,8 @@ class OutboundStage:
             if not item:
                 self.cache.update_leased_job(j, status="expired", lease_owner="", lease_until=0)
                 continue
-            if not is_manual_job and item.get("legacy_material"):
+            repair_only = j["review_only"] and j["qwen_retry"] and out_model == "qwen"
+            if not is_manual_job and item.get("legacy_material") and not repair_only:
                 reason = "V2.2 上线前采集，仅供审阅"
                 self.cache.update_leased_job(j, status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
                 self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
@@ -174,6 +175,8 @@ class OutboundStage:
             ctx_fp = context_fingerprint(item.get("context"))
             ckey = build_cache_key(
                 content_fp=item.get("fingerprint", ""),
+                kind=item.get("kind", ""),
+                context_required=bool(item.get("context_required")),
                 model=out_model,
                 stage="outbound",
                 prompt_version=v2["prompt_version"],

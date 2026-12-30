@@ -223,16 +223,21 @@ async def test_inflight_stop_fences_result_and_restart(lab, action):
 
 
 @pytest.mark.parametrize("stage", ["intake", "outbound"])
-async def test_upgrade_fences_previous_failures_even_after_success_and_restart(lab, stage):
+@pytest.mark.parametrize("joint_upgrade", [False, True])
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_upgrade_fences_previous_failures_even_after_success_and_restart(lab, stage, joint_upgrade, waiting):
     current_rule(lab, outbound_model="qwen")
     iid = lab.add_item("升级前失败记录")
     if stage == "outbound":
         assert await lab.rt.v2.step_intake()
-    lab.rt.cache.update_job(job(lab, iid, stage)["id"], attempts=3, status="model_unavailable")
+    status = "pending_" + stage if waiting else "model_unavailable"
+    lab.rt.cache.update_job(job(lab, iid, stage)["id"], attempts=3, status=status)
     # Simulate the pre-2.2 on-disk schema. Opening the existing cache upgrades it in place.
     with lab.rt.cache._db(write=True) as rc:
         for col in ("review_only", "qwen_retry", "paused"):
             rc.execute("ALTER TABLE relay_evaluation_jobs DROP COLUMN " + col)
+        if joint_upgrade:
+            rc.execute("ALTER TABLE items DROP COLUMN scoring_version")
     lab.restart()
     assert job(lab, iid, stage)["review_only"]
     assert await getattr(lab.rt.v2, "step_" + stage)()

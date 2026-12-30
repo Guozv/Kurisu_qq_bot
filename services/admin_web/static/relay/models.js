@@ -41,7 +41,7 @@ function modelsPanel(data) {
 
   const indep = check(form,'独立复评，隐藏初评分数和理由',v2.independent_review ?? true);
   const usePref = check(form,'允许使用主人审美偏好（最多 2 正 2 负样例）',v2.use_preferences ?? true);
-  const fallback = check(form,'模型不可用时自动降级（默认关闭）',!!v2.auto_fallback);
+  form.append(note('Qwen 初评与复评失败时自动排队重试，不会改用 GPT。'));
 
   const srcOverride = box('relay-stack');
   const ovSelects = {};
@@ -73,7 +73,6 @@ function modelsPanel(data) {
           max_auto_age_hours:Number(maxAge.value),
           independent_review:indep.checked,
           use_preferences:usePref.checked,
-          auto_fallback:fallback.checked,
           source_intake_models:ov
         }
       },d);

@@ -229,6 +229,7 @@ class Dispatcher:
         return tuple(g for g in groups if type(g) is int and g > 0 and not self.blacklist.blocked(g, row["target_id"]))
 
     async def _send(self, row):
+        relay_attempted = False
         caption = None
         pixiv_error = None
         pixiv_job_id = None
@@ -300,8 +301,13 @@ class Dispatcher:
                     conn.execute("UPDATE outbox SET status='cancelled' WHERE id=?", (row["id"],))
                     return
                 if feature == "relay":
-                    conn.execute("UPDATE relay_deliveries SET attempted=? WHERE id=?", (time.time(), row["body"]))
+                    from .relay_delivery import defer_recovery
+                    now = time.time()
+                    if defer_recovery(conn, self.settings, row, now):
+                        return
+                    conn.execute("UPDATE relay_deliveries SET attempted=? WHERE id=?", (now, row["body"]))
             if feature == "relay":
+                relay_attempted = True
                 action, params = prepared
                 receipt = await self.client._media_call(action, params, timeout=60)
             elif feature == "personal":
@@ -421,7 +427,10 @@ class Dispatcher:
             error, next_attempt = "pixiv_" + exc.code, time.time() + 30 * 2 ** min(attempts, 3)
             PixivJobs(self.settings, self.db)
         except (ValueError, TypeError, KeyError, OSError):
-            status, error, next_attempt = "failed", "invalid_notification_payload", 0
+            if relay_attempted:
+                status, error, next_attempt = "uncertain", "send_result_unknown", 0
+            else:
+                status, error, next_attempt = "failed", "invalid_notification_payload", 0
         except Exception:
             status, error, next_attempt = "uncertain", "send_result_unknown", 0
         else:

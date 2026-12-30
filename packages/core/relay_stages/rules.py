@@ -62,7 +62,7 @@ class RuleStage:
         if at < self._auto_boundary(v2, rule):
             return True
         max_hours = int((rule or {}).get("max_auto_age_hours") or v2.get("max_auto_age_hours", 6))
-        return (now - at) > max_hours * 3600
+        return (now - at) >= max_hours * 3600
 
     def _route_after_intake(self, item: dict, assessment: dict, intake_id: str, cfg: dict, v2: dict, intake_cache_key: str, *, intake_job: dict | None = None):
         """Evaluate all enabled rules locally using ONE shared intake assessment."""
@@ -74,6 +74,12 @@ class RuleStage:
             return
         if item.get("excluded"):
             self.cache.update_job_if_active(intake_job_id, expected_gen, status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
+            return
+        if intake_job and intake_job.get("review_only"):
+            self.cache.update_leased_job(
+                intake_job, status="review_only", lease_owner="", lease_until=0,
+                skip_reason="旧失败任务已补分，仅供审阅，不自动补发",
+            )
             return
         if item.get("archived") or assessment.get("category") in REACTION_CATEGORIES:
             self.cache.archive_reaction_item(item["id"], reason="reaction")
@@ -192,7 +198,7 @@ class RuleStage:
 
     def _apply_local_outbound(self, job: dict, item: dict, intake: dict | None, rule: dict, v2: dict, *, reuse_reason: str):
         if not intake or intake.get("status") != "completed":
-            self.cache.update_job(job["id"], status="model_unavailable", lease_owner="", lease_until=0, skip_reason="缺少初评结果")
+            self.cache.update_leased_job(job, status="model_unavailable", lease_owner="", lease_until=0, skip_reason="缺少初评结果")
             return
         lane = rule.get("lane", "fun")
         score = primary_score_for(intake, lane)
@@ -210,6 +216,14 @@ class RuleStage:
 
     def _apply_outbound_verdict(self, job: dict, item: dict, verdict: dict, out_id: str, rule: dict, v2: dict):
         gid, rule_id = item["gid"], rule["id"]
+        if not self.cache.job_not_cancelled(job["id"], job["cancel_generation"]):
+            return
+        if job.get("review_only") or self._is_too_old_for_auto(item, v2, rule, self.rt.clock()):
+            reason = "旧失败任务已补分，仅供审阅" if job.get("review_only") else "超过自动投递时限，仅供审阅"
+            if self.cache.update_leased_job(job, status="review_only", lease_owner="", lease_until=0, skip_reason=reason):
+                self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only",
+                                            outbound_assessment_id=out_id, skip_reason=reason)
+            return
         if item.get("archived") or verdict.get("category") in REACTION_CATEGORIES:
             self.cache.archive_reaction_item(item["id"], reason="reaction")
             self.cache.update_job_if_active(
@@ -224,20 +238,21 @@ class RuleStage:
         threshold = outbound_threshold_for(verdict.get("category", ""), lane, v2, rule)
         if not category_matches_lane(verdict.get("category", ""), lane, context_required=needs_ctx):
             reason = f"复评分类不匹配：{verdict.get('category', '')}"
-            self.cache.update_job(job["id"], status="category_mismatch", lease_owner="", lease_until=0, skip_reason=reason)
+            self.cache.update_leased_job(job, status="category_mismatch", lease_owner="", lease_until=0, skip_reason=reason)
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="category_mismatch", outbound_assessment_id=out_id, skip_reason=reason)
             return
         if not verdict.get("recommend") or score is None or score < threshold:
             reason = verdict.get("reason") or f"复评 {score} 分低于门槛 {threshold} 分"
-            self.cache.update_job(job["id"], status="outbound_below", lease_owner="", lease_until=0, skip_reason=reason[:120], priority_score=int(score or 0))
+            self.cache.update_leased_job(job, status="outbound_below", lease_owner="", lease_until=0, skip_reason=reason[:120], priority_score=int(score or 0))
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="outbound_below", outbound_assessment_id=out_id, priority_score=int(score or 0), skip_reason=reason[:120])
             return
         if needs_ctx and not item.get("context"):
             reason = "缺少可核验的关联讨论"
-            self.cache.update_job(job["id"], status="missing_context", lease_owner="", lease_until=0, skip_reason=reason)
+            self.cache.update_leased_job(job, status="missing_context", lease_owner="", lease_until=0, skip_reason=reason)
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="missing_context", outbound_assessment_id=out_id, skip_reason=reason)
             return
-        self.cache.update_job(job["id"], status="pending_delivery", lease_owner="", lease_until=0, priority_score=int(score), skip_reason="")
+        if not self.cache.update_leased_job(job, status="pending_delivery", lease_owner="", lease_until=0, priority_score=int(score), skip_reason=""):
+            return
         self.cache.upsert_candidate(item["id"], gid, rule_id, status="pending_delivery", outbound_assessment_id=out_id, priority_score=int(score), skip_reason="")
         self.cache.enqueue_job(
             item["id"], gid, "delivery", rule_id=rule_id, rule_rev=rule.get("rev", 0),

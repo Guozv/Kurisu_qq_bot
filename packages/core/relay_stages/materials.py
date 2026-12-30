@@ -86,6 +86,10 @@ class MaterialStage:
 
     async def _resolve_context(self, related) -> bool:
         """Stage-1.5: enrich context-required screenshots with unified cancel guard (P0-1)."""
+        with closing(self.rt.db.connect()) as c:
+            v2 = self._v2(config(c, self.rt.s))
+        if not v2.get("enabled") or v2.get("paused") or v2.get("outbound_paused"):
+            return False
         jobs = await asyncio.to_thread(
             self.cache.lease_jobs, "context", ("pending_context",), limit=1, lease_owner="context"
         )
@@ -100,10 +104,14 @@ class MaterialStage:
         rule = cfg["rules"].get(job["rule_id"])
         item = self.cache.get(job["item_id"])
         if not item or item.get("excluded"):
-            self.cache.update_job(job["id"], status="excluded" if item else "expired", lease_owner="", lease_until=0)
+            self.cache.update_leased_job(job, status="excluded" if item else "expired", lease_owner="", lease_until=0)
             return True
-        if not rule or not rule["enabled"] or not is_active:
-            self.cache.update_job(job["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更")
+        if (not rule or not rule["enabled"] or not is_active or gid not in rule["sources"]
+                or (job.get("rule_rev") and job["rule_rev"] != rule["rev"])):
+            self.cache.update_leased_job(job, status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更")
+            return True
+        if self._is_too_old_for_auto(item, v2, rule, self.rt.clock()):
+            self.cache.update_leased_job(job, status="review_only", lease_owner="", lease_until=0, skip_reason="超过自动投递时限")
             return True
         src_rev = cfg["sources"][gid]["rev"]
         rule_id = rule["id"]
@@ -113,14 +121,14 @@ class MaterialStage:
             return self._is_job_valid(job, gid, src_rev, rule_id=rule_id, rule_rev=rule_rev)
 
         if not guard():
-            self.cache.update_job(job["id"], lease_owner="", lease_until=0)
+            self.cache.update_leased_job(job, lease_owner="", lease_until=0)
             return True
 
         ctx = await related(self.rt.capture, item, guard, rule=rule)
         # Re-verify cancellation, consent, and rule_rev immediately AFTER async related() returns!
         if not guard():
             if self.cache.job_not_cancelled(job["id"], job.get("cancel_generation", 0)):
-                self.cache.update_job(job["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="授权或规则已变更")
+                self.cache.update_leased_job(job, status="revoked", lease_owner="", lease_until=0, skip_reason="授权或规则已变更")
             return True
         attached = await asyncio.to_thread(self.cache.attach_context, item, ctx) if ctx else False
         # Re-verify once more before creating downstream outbound candidate/job!
@@ -128,13 +136,13 @@ class MaterialStage:
             return True
         if not attached:
             reason = "未找到可核验的同群关联讨论，跳过自动转发"
-            self.cache.update_job(job["id"], status="missing_context", lease_owner="", lease_until=0, skip_reason=reason)
+            self.cache.update_leased_job(job, status="missing_context", lease_owner="", lease_until=0, skip_reason=reason)
             self.cache.upsert_candidate(
                 item["id"], gid, rule_id, status="missing_context",
                 context_status="missing", context_reason=reason, skip_reason=reason,
             )
             return True
-        self.cache.update_job(job["id"], status="intake_done", lease_owner="", lease_until=0, skip_reason="")
+        self.cache.update_leased_job(job, status="intake_done", lease_owner="", lease_until=0, skip_reason="")
         out_model = effective_outbound_model(rule, v2)
         out_status = "waiting_manual" if out_model == "manual" else "pending_outbound"
         self.cache.upsert_candidate(

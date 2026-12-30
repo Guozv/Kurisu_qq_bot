@@ -230,7 +230,7 @@ class RelayStore:
 
     def _catchup_candidates(self, c, cfg, rule, target: str, *, now: float):
         """Select eligible unsent library items meeting rule threshold for catch-up send."""
-        from .relay_delivery import WEEK, _duplicate, _hashes, available
+        from .relay_delivery import POSSIBLY_SENT, WEEK, _duplicate, _hashes, available
         from .relay_pipeline import _rule_local_filter
         from .relay_topics import eligible
         from .relay_v2 import (
@@ -250,8 +250,8 @@ class RelayStore:
         recent_hashes: list[dict] = []
         for ids_json, hashes_json, at in c.execute(
             "SELECT d.ids, d.hashes, d.at FROM relay_deliveries d "
-            "JOIN outbox o ON o.dedupe_key='relay:'||d.id "
-            "WHERE d.scope=? AND d.target=? AND o.status IN ('pending','sending','sent','uncertain')",
+            "LEFT JOIN outbox o ON o.dedupe_key='relay:'||d.id "
+            f"WHERE d.scope=? AND d.target=? AND {POSSIBLY_SENT}",
             (self.key, str(target)),
         ).fetchall():
             try:
@@ -538,6 +538,30 @@ class RelayStore:
         intake_paused = bool(v2.get("paused") or v2.get("intake_paused"))
         outbound_paused = bool(v2.get("paused") or v2.get("outbound_paused"))
         now = self.clock()
+        qwen = self.db.get_state("relay_qwen_backoff_v22", self.key, None)
+        if not isinstance(qwen, dict):
+            qwen = {"since": pub_iw.get("offline_since") or 0, "until": pub_iw.get("offline_until") or 0}
+        offline_until = float(qwen.get("until") or 0)
+        for job in summary["items"]:
+            at = float(job.get("item_at") or 0)
+            job["expires_at"] = at + 72 * 3600
+            job["retry_scheduled"] = bool(
+                job["qwen_retry"] and job["status"] in (*INTAKE_ACTIVE_STATUSES, *OUTBOUND_ACTIVE_STATUSES)
+            )
+            if job["model"] == "qwen" and job["status"] in (*INTAKE_ACTIVE_STATUSES, *OUTBOUND_ACTIVE_STATUSES):
+                job["next_attempt_at"] = max(job["next_attempt_at"], offline_until)
+            deadlines = [
+                at + int(rule.get("max_auto_age_hours") or v2["max_auto_age_hours"]) * 3600
+                for rule in cfg["rules"].values()
+                if rule["enabled"] and job["gid"] in rule["sources"]
+                and (not job["rule_id"] or job["rule_id"] == rule["id"])
+                and (not job["rule_rev"] or job["rule_rev"] == rule["rev"])
+                and at >= max(rule["since"], v2.get("enabled_at", 0))
+            ]
+            if not job["historical"] and not job["review_only"] and deadlines:
+                job["auto_deadline"] = max(deadlines)
+                job["near_deadline"] = 0 < max(deadlines) - now <= 3600
+            job["review_only"] = bool(job["review_only"] or job.get("auto_deadline", 0) <= now)
         metrics = self.cache.throughput_metrics(
             window_seconds=600,
             current_batch_size=int(pub_iw.get("current_batch_items") or 0),
@@ -557,7 +581,8 @@ class RelayStore:
                 "history_waiting": tiers[3],
                 "rate_per_min": metrics["intake_per_min"],
                 "eta_seconds": metrics["eta_seconds"],
-                "offline_since": float(pub_iw.get("offline_since") or 0.0),
+                "offline_since": float(qwen.get("since") or 0.0),
+                "offline_until": offline_until,
                 "last_progress_at": float(pub_iw.get("last_progress_at") or 0.0),
                 "last_error": str(pub_iw.get("last_error") or ""),
                 "paused": intake_paused,
@@ -583,6 +608,7 @@ class RelayStore:
         alerts = compute_queue_alerts(workers, metrics, quota, now)
         return {
             **summary,
+            "qwen": qwen,
             "by_source": by_source,
             "workers": workers,
             "metrics": metrics,
@@ -665,6 +691,14 @@ class RelayStore:
             prefs = self.prefs.summary()
             compare = self.cache.compare_stats()
             catchup = self.db.get_state("relay_catchup_v2", self.key, {}) or {}
+            if isinstance(catchup, dict):
+                for entry in catchup.values():
+                    if isinstance(entry, dict) and entry.get("batch_id"):
+                        entry["cancellable"] = bool(c.execute(
+                            """SELECT 1 FROM relay_delivery_policy p JOIN outbox o ON o.dedupe_key='relay:'||p.id
+                               WHERE p.scope=? AND p.batch_id=? AND p.cancelled=0 AND o.status IN ('pending','sending')
+                               LIMIT 1""", (self.key, entry["batch_id"])
+                        ).fetchone())
             return dict(
                 groups=groups,
                 sources=list(cfg["sources"].values()),
@@ -684,6 +718,76 @@ class RelayStore:
                 preferences=prefs,
                 compare=compare,
                 catchup=catchup if isinstance(catchup, dict) else {},
+            )
+
+    def _retry_queue_job(self, c, cfg, jid, target, now):
+        """Only queue failed targets. Validate the job and candidate before mutating either."""
+        with self.cache._db(write=True) as rc:
+            row = rc.execute(
+                "SELECT * FROM relay_evaluation_jobs WHERE owner=? AND id=?", (self.cache.owner, jid)
+            ).fetchone()
+            require(row, "任务不存在。", 404)
+            require(not row["paused"] and (not row["lease_owner"] or row["lease_until"] <= now),
+                    "任务已暂停或正在处理。", 409)
+            stage, iid, rid = row["stage"], row["item_id"], row["rule_id"]
+            require(stage in ("intake", "outbound", "context", "delivery"), "当前任务不可重试。", 409)
+            item = rc.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
+            require(item and not item["excluded"] and item["at"] > now - 72 * 3600,
+                    "素材已失效或已排除。", 409)
+            if rid and not rid.startswith("manual:"):
+                rule = cfg["rules"].get(rid)
+                require(rule and rule["enabled"] and row["gid"] in rule["sources"]
+                        and (not row["rule_rev"] or row["rule_rev"] == rule["rev"]),
+                        "规则已变化，无法重试。", 409)
+            if stage == "delivery":
+                cand = rc.execute(
+                    "SELECT * FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
+                    (self.cache.owner, iid, rid),
+                ).fetchone()
+                if not cand:
+                    # Legacy standalone jobs have no dispatch authority.
+                    require(row["status"] == "model_unavailable", "未找到待重试候选。", 409)
+                else:
+                    require(row["status"] in ("delivery_failed","partial_sent")
+                            and cand["status"] in ("delivery_failed","partial_sent"),
+                            "只允许重试已明确失败的目标群。", 409)
+                    ts = json.loads(cand["target_statuses"] or "{}")
+                    failed = [t for t, status in ts.items() if status == "delivery_failed"]
+                    require(failed and (not target or target in failed), "该目标群没有明确失败的投递。", 409)
+                    for tgt in ([target] if target else failed):
+                        require(tgt in rule["targets"] and tgt in targets(c, self.s), "目标群未授权。", 409)
+                        attempts = c.execute(
+                            """SELECT d.rule, d.receipt, d.attempted, o.status, o.last_error
+                               FROM relay_deliveries d LEFT JOIN outbox o ON o.dedupe_key='relay:'||d.id,
+                                    json_each(d.ids) i
+                               WHERE d.scope=? AND d.target=? AND i.value=? ORDER BY d.at DESC, o.id DESC""",
+                            (self.key, tgt, iid),
+                        ).fetchall()
+                        require(attempts and attempts[0]["rule"] == rid and attempts[0]["status"] in ("failed","expired")
+                                and all(a["status"] in ("failed","expired","cancelled") and not a["receipt"]
+                                        and (not a["attempted"] or a["last_error"] == "onebot_rejected")
+                                        for a in attempts),
+                                "原投递仍在处理、已发送或结果不确定，禁止重试。", 409)
+                        ts[tgt] = "pending_delivery"
+                    rc.execute(
+                        """UPDATE relay_candidates SET status='pending_delivery', target_statuses=?,
+                           delivery_attempt=delivery_attempt+1, retry_after_at=?, next_attempt_at=0,
+                           candidate_version=candidate_version+1, skip_reason='人工触发投递重试', updated_at=?
+                           WHERE owner=? AND item_id=? AND rule_id=?""",
+                        (packed(ts), now, now, self.cache.owner, iid, rid),
+                    )
+            else:
+                require(row["status"] in ("model_unavailable","missing_context","waiting_vision",
+                                          "waiting_quota","waiting_intake_quota","waiting_outbound_quota")
+                        or (row["status"] == "pending_" + stage and row["last_error_code"]),
+                        "仅可重试失败或等待模型的任务。", 409)
+            rc.execute(
+                """UPDATE relay_evaluation_jobs SET status=?, next_attempt_at=?,
+                   attempts=CASE WHEN model='qwen' THEN attempts ELSE 0 END,
+                   priority_tier=0, manual_boost=1, lease_owner='', lease_until=0,
+                   cancel_generation=cancel_generation+1, skip_reason='', updated_at=?
+                   WHERE owner=? AND id=?""",
+                ("pending_" + stage, now, now, self.cache.owner, jid),
             )
 
     def action(self, action, data):
@@ -985,6 +1089,7 @@ class RelayStore:
                 cur_v2["preference_version"] = int(cur_v2.get("preference_version", 0)) + 1
                 cfg["v2"] = cur_v2
                 if signal == "exclude":
+                    self.cache.exclude(item_id, True)
                     c.execute(
                         "UPDATE outbox SET status='cancelled' WHERE status='pending' AND dedupe_key IN "
                         "(SELECT 'relay:'||d.id FROM relay_deliveries d,json_each(d.ids) i "
@@ -1178,82 +1283,14 @@ class RelayStore:
             elif action == "queue_action":
                 jid = text(data.get("id"), 64)
                 op_kind = data.get("op")
-                require(op_kind in ("retry", "cancel"), "队列操作无效。")
+                require(op_kind in ("retry", "cancel", "pause", "resume"), "队列操作无效。")
                 if op_kind == "retry":
-                    with self.cache._db() as cc:
-                        jrow = cc.execute(
-                            "SELECT id,stage,status,item_id,rule_id FROM relay_evaluation_jobs WHERE id=? AND owner=?",
-                            (jid, self.cache.owner),
-                        ).fetchone()
-                    require(jrow, "任务不存在。", 404)
-                    require(
-                        jrow["status"] not in ("sent", "delivery_uncertain", "excluded", "revoked"),
-                        "已发送、不确定、已拒绝或已撤权的任务禁止直接重试。",
-                        409,
-                    )
-                    if jrow["stage"] == "delivery" and jrow["rule_id"]:
-                        with self.cache._db() as cc:
-                            crow_chk = cc.execute(
-                                "SELECT status FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
-                                (self.cache.owner, jrow["item_id"], jrow["rule_id"]),
-                            ).fetchone()
-                        require(
-                            not crow_chk or crow_chk["status"] not in ("excluded", "revoked", "cancelled"),
-                            "候选已人工拒绝、取消或撤权，禁止直接重试。",
-                            409,
-                        )
-                    if jrow["stage"] == "delivery":
-                        req_target = text(data.get("target", ""), 32)
-                        if req_target:
-                            uncertain = c.execute(
-                                "SELECT 1 FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id, json_each(d.ids) i "
-                                "WHERE d.scope=? AND i.value=? AND d.rule=? AND d.target=? AND o.status IN ('sent','uncertain') LIMIT 1",
-                                (self.key, jrow["item_id"], jrow["rule_id"], req_target),
-                            ).fetchone()
-                        else:
-                            uncertain = c.execute(
-                                "SELECT 1 FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id, json_each(d.ids) i "
-                                "WHERE d.scope=? AND i.value=? AND d.rule=? AND o.status IN ('sent','uncertain') LIMIT 1",
-                                (self.key, jrow["item_id"], jrow["rule_id"]),
-                            ).fetchone()
-                        require(not uncertain, "原投递已发送或结果不确定，禁止重试。", 409)
-                    stage_status = {
-                        "intake": "pending_intake",
-                        "context": "pending_context",
-                        "outbound": "pending_outbound",
-                        "delivery": "pending_delivery",
-                        "rescore": "pending_intake",
-                        "compare": "pending_intake",
-                    }.get(jrow["stage"], "pending_intake")
-                    self.cache.update_job(
-                        jid, status=stage_status, attempts=0, next_attempt_at=now,
-                        lease_owner="", lease_until=0, error="", skip_reason="",
-                        batch_group="", batch_limit=0, split_depth=0, truncation_count=0,
-                    )
-                    if jrow["stage"] == "delivery" and jrow["rule_id"]:
-                        req_target = text(data.get("target", ""), 32)
-                        with self.cache._db(write=True) as cc:
-                            crow = cc.execute(
-                                "SELECT target_statuses, status FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
-                                (self.cache.owner, jrow["item_id"], jrow["rule_id"]),
-                            ).fetchone()
-                            if crow and crow["status"] not in ("sent", "delivery_uncertain"):
-                                ts = json.loads(crow["target_statuses"] or "{}")
-                                if req_target:
-                                    require(ts.get(req_target) not in ("sent", "delivery_uncertain", "duplicate"), "该目标群已发送、重复或状态不确定，禁止重试。", 409)
-                                    ts[req_target] = "pending_delivery"
-                                else:
-                                    for tk, tv in list(ts.items()):
-                                        if tv == "delivery_failed":
-                                            ts[tk] = "pending_delivery"
-                                cc.execute(
-                                    "UPDATE relay_candidates SET status='pending_delivery', target_statuses=?, "
-                                    "delivery_attempt=delivery_attempt+1, retry_after_at=?, next_attempt_at=0, "
-                                    "candidate_version=candidate_version+1, skip_reason='人工触发投递重试', updated_at=? "
-                                    "WHERE owner=? AND item_id=? AND rule_id=?",
-                                    (json.dumps(ts, ensure_ascii=False, sort_keys=True, separators=(",", ":")), now, now, self.cache.owner, jrow["item_id"], jrow["rule_id"]),
-                                )
-                    msg = f"已重新加入待处理队列（{stage_status}）。"
+                    self._retry_queue_job(c, cfg, jid, text(data.get("target", ""), 32), now)
+                    msg = "已重新加入待处理队列。"
+                elif op_kind in ("pause", "resume"):
+                    paused = op_kind == "pause"
+                    require(self.cache.pause_job(jid, paused), "任务不存在或状态已变化，请刷新。", 409)
+                    msg = "已暂停，保留失败次数及计划时间。" if paused else "已恢复，按原计划继续处理。"
                 else:
                     res = self.cache.cancel_job_cascade(jid, reason="人工取消")
                     require(res is not None, "任务不存在。", 404)
@@ -1382,8 +1419,8 @@ class RelayStore:
                 rid = text(data.get("rule_id"), 64)
                 rule = cfg["rules"].get(rid)
                 require(rule and rule["enabled"], "请选择一条已启用的转发规则。", 409)
-                if type(data.get("rule_rev")) is int:
-                    require(data["rule_rev"] == int(rule.get("rev", 0)), "规则已更新，请刷新后重试。", 409)
+                require(type(data.get("rule_rev")) is int and data["rule_rev"] == int(rule.get("rev", 0)),
+                        "规则已更新，请刷新后重试。", 409)
                 tgt = str(number(data.get("target")))
                 require(tgt in rule.get("targets", []) and tgt in targets(c, self.s), "目标群无效或未授权。", 403)
                 items_, skipped = self._catchup_candidates(c, cfg, rule, tgt, now=now)
@@ -1391,8 +1428,10 @@ class RelayStore:
                 jobs_map = state(c, "relay_catchup_v2", self.key, {})
                 if not isinstance(jobs_map, dict):
                     jobs_map = {}
+                require(not (jobs_map.get(tgt) or {}).get("active"), "该目标群已有补发任务，请先停止。", 409)
                 jobs_map[tgt] = {
                     "active": True,
+                    "batch_id": ident(),
                     "rule_id": rule["id"],
                     "rule_name": rule["name"],
                     "rule_rev": int(rule.get("rev", 0)),
@@ -1419,9 +1458,22 @@ class RelayStore:
                 tgt = str(number(data.get("target")))
                 jobs_map = state(c, "relay_catchup_v2", self.key, {})
                 if isinstance(jobs_map, dict) and tgt in jobs_map:
+                    batch_id = jobs_map[tgt].get("batch_id")
+                    if data.get("batch_id"):
+                        require(data["batch_id"] == batch_id, "补发任务已变化，请刷新后重试。", 409)
+                    if batch_id:
+                        c.execute(
+                            "UPDATE relay_delivery_policy SET cancelled=1 WHERE scope=? AND batch_id=?",
+                            (self.key, batch_id),
+                        )
+                        c.execute(
+                            """UPDATE outbox SET status='cancelled' WHERE status='pending' AND dedupe_key IN
+                               (SELECT 'relay:'||id FROM relay_delivery_policy WHERE scope=? AND batch_id=?)""",
+                            (self.key, batch_id),
+                        )
                     jobs_map[tgt]["active"] = False
                     jobs_map[tgt]["queue"] = []
-                    jobs_map[tgt]["last_message"] = "已人工停止补发（已入队消息不受影响）。"
+                    jobs_map[tgt]["last_message"] = "已停止补发并取消本批待发送消息。"
                     c.execute(
                         "INSERT INTO state(namespace,key,value) VALUES('relay_catchup_v2',?,?) "
                         "ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",

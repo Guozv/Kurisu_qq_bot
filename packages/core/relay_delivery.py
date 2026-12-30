@@ -3,7 +3,6 @@
 import hashlib
 import json
 import re
-import time
 from contextlib import closing
 
 from .relay_topics import eligible
@@ -13,6 +12,13 @@ from .profile_memory import ProfileError, packed, state
 from .relay_state import config, ident, ids, in_hours, require, scope, targets
 
 WEEK = 7 * 86400
+RECOVERY_INTERVAL = 120
+
+# Missing outbox rows and transport failures without a definitive rejection
+# cannot prove that QQ did not receive a message. Apply this to manual sends too.
+POSSIBLY_SENT = """(o.status IS NULL OR o.status IN ('pending','sending','sent','uncertain')
+                   OR coalesce(d.receipt,'')!='' OR
+                   (d.attempted IS NOT NULL AND coalesce(o.last_error,'')!='onebot_rejected'))"""
 
 
 def active(c, s, cfg, gid, *, rev=None):
@@ -126,7 +132,40 @@ def _quota(c, s, target, limit, now, *, omit=""):
     return count < limit
 
 
-def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, outcomes=None, hourly_limit=None):
+def next_recovery_slot(c, owner, target, *, sending=False):
+    # Queue pacing alone cannot prevent a burst after QQ reconnects. Also gate
+    # real attempts, including retries after a definitive transport rejection.
+    column = "d.attempted" if sending else "coalesce(d.attempted,d.at)"
+    latest = c.execute(
+        f"""SELECT max({column}) FROM relay_deliveries d
+            JOIN relay_delivery_policy p ON p.scope=d.scope AND p.id=d.id
+            JOIN outbox o ON o.dedupe_key='relay:'||d.id
+            WHERE d.scope=? AND d.target=? AND p.mode='recovery'
+              AND (d.attempted IS NOT NULL OR o.status IN ('pending','sending','sent','uncertain'))""",
+        (owner, str(target)),
+    ).fetchone()[0]
+    return float(latest) + RECOVERY_INTERVAL if latest is not None else 0.0
+
+
+def defer_recovery(c, s, row, now):
+    """Called inside the dispatcher's last transaction, before committing a QQ attempt."""
+    policy = c.execute(
+        "SELECT mode FROM relay_delivery_policy WHERE scope=? AND id=?", (scope(s), row["body"])
+    ).fetchone()
+    if not policy or policy["mode"] != "recovery":
+        return False
+    due = next_recovery_slot(c, scope(s), row["target_id"], sending=True)
+    if due <= now:
+        return False
+    c.execute(
+        "UPDATE outbox SET status='pending', next_attempt=?, attempts=max(0, attempts-1) "
+        "WHERE id=? AND status='sending'", (due, row["id"]),
+    )
+    return True
+
+
+def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, outcomes=None,
+            hourly_limit=None, mode="", deadline=0, batch_id=""):
     require(len(rows) == 1 and eligible(rows[0]), "一次只能发送一份原生合并转发或一条纯图片消息。")
     source = rows[0]["gid"]
     require(active(c, s, cfg, source), "请先启用采集。", 409)
@@ -140,7 +179,7 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, 
             and in_hours(rule, now)
             and set(destinations) <= set(rule["targets"])
             and source in rule["sources"]
-            and not any(i["historical"] for i in rows),
+            and (mode == "catchup" and batch_id or not any(i["historical"] for i in rows)),
             "当前规则已暂停。",
             409,
         )
@@ -150,7 +189,7 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, 
     for target in destinations:
         cap = int(hourly_limit) if hourly_limit is not None else (rule["hourly"] if rule else 6)
         if not _quota(c, s, target, cap, now):
-            if not rule:
+            if not rule or mode == "catchup":
                 raise ProfileError("目标群已达每小时发送上限。", 409)
             if skipped is not None:
                 skipped.add("hourly_limit")
@@ -158,8 +197,8 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, 
                 outcomes[str(target)] = "hourly_limit"
             continue
         previous = c.execute(
-            "SELECT d.hashes FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id "
-            "WHERE d.scope=? AND d.target=? AND d.at>? AND o.status IN ('pending','sending','sent','uncertain')",
+            "SELECT d.hashes FROM relay_deliveries d LEFT JOIN outbox o ON o.dedupe_key='relay:'||d.id "
+            f"WHERE d.scope=? AND d.target=? AND d.at>? AND {POSSIBLY_SENT}",
             (scope(s), target, now - WEEK),
         )
         if any(_duplicate(hashes, json.loads(r[0])) for r in previous):
@@ -188,7 +227,13 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, 
                 packed(hashes),
             ),
         )
-        db.enqueue("relay:" + key, "group", int(target), key, now + 900, c, message_format="image_forward")
+        if mode:
+            c.execute(
+                "INSERT INTO relay_delivery_policy(scope,id,mode,deadline,batch_id) VALUES(?,?,?,?,?)",
+                (scope(s), key, mode, deadline, batch_id),
+            )
+        expires = min(now + 900, deadline) if deadline else now + 900
+        db.enqueue("relay:" + key, "group", int(target), key, expires, c, message_format="image_forward")
         queued.append(key)
         if outcomes is not None:
             outcomes[str(target)] = "queued"
@@ -210,6 +255,13 @@ def _fetch(c, s, cache, row, now):
         "目标不可用。",
     )
     cfg = config(c, s)
+    policy = c.execute(
+        "SELECT * FROM relay_delivery_policy WHERE scope=? AND id=?", (scope(s), data["id"])
+    ).fetchone()
+    if policy:
+        require(not policy["cancelled"] and (not policy["deadline"] or now < policy["deadline"]),
+                "补发已取消或自动投递已过期。")
+        require(cfg["v2"]["enabled"] and not cfg["v2"]["paused"], "V2 已停用或暂停。")
     require(
         active(c, s, cfg, data["gid"], rev=data["source_rev"]) and cfg["blind"].get("model"), "授权变化。"
     )
@@ -225,7 +277,8 @@ def _fetch(c, s, cache, row, now):
             and in_hours(r, now),
             "规则已变化。",
         )
-    rows = material(c, s, cache, json.loads(data["ids"]), automatic=bool(data["rule"]))
+    catchup = policy and policy["mode"] == "catchup"
+    rows = material(c, s, cache, json.loads(data["ids"]), automatic=bool(data["rule"] and not catchup))
     require(
         len(rows) == 1 and rows[0]["gid"] == data["gid"] and fingerprint(rows) == data["fingerprint"],
         "内容已变化。",
@@ -246,8 +299,9 @@ def _fetch(c, s, cache, row, now):
             stopped_job = rc.execute(
                 "SELECT 1 FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
                 "AND ((stage='intake' AND rule_id='') OR (stage IN ('context','outbound','delivery') AND rule_id=?)) "
-                "AND status IN ('cancelled','excluded','revoked') LIMIT 1",
-                (cache.owner, item_id, data["rule"]),
+                "AND (status IN ('cancelled','excluded','revoked') OR paused=1 "
+                "OR (?=0 AND (review_only=1 OR (rule_rev>0 AND rule_rev!=?)))) LIMIT 1",
+                (cache.owner, item_id, data["rule"], int(bool(catchup)), data["revision"]),
             ).fetchone()
         require(stopped_job is None, "任务已取消、拒绝或撤权。")
         if cand_row is not None:
@@ -257,7 +311,8 @@ def _fetch(c, s, cache, row, now):
             except (TypeError, ValueError):
                 ts = {}
             require(
-                not isinstance(ts, dict) or ts.get(str(data["target"])) not in STOPPED_CANDIDATE_STATUSES,
+                isinstance(ts, dict) and ts.get(str(data["target"])) not in
+                (STOPPED_CANDIDATE_STATUSES | {"sent", "delivery_uncertain", "duplicate"}),
                 "该目标群投递已停止。",
             )
     return anonymous(rows)
@@ -266,7 +321,7 @@ def _fetch(c, s, cache, row, now):
 def permitted(s, db, cache, row):
     try:
         with closing(db.connect()) as c:
-            _fetch(c, s, cache, row, time.time())
+            _fetch(c, s, cache, row, cache.clock())
             return True
     except (ProfileError, ValueError, KeyError, TypeError):
         return False
@@ -274,7 +329,7 @@ def permitted(s, db, cache, row):
 
 def prepare(s, db, cache, row):
     with closing(db.connect()) as c:
-        rows = _fetch(c, s, cache, row, time.time())
+        rows = _fetch(c, s, cache, row, cache.clock())
     nodes = []
     size = 0
     for item in rows:

@@ -110,21 +110,21 @@ class RelayPipelineV2(
         # Fairness & adaptive batching state
         self._intake_last_gid = ""
         self._outbound_last_gid = ""
-        self._live_batches_since_history = 0
         self._adaptive_batch_cap = 0  # 0 means use configured intake_batch_size
         self._stable_intake_streak = 0
         self._timeout_intake_streak = 0
         # Offline backoff state (15s -> 30s -> 60s -> 120s -> 300s)
-        self._qwen_offline_streak = 0
-        self._qwen_offline_since = 0.0
-        self._qwen_offline_until = 0.0
+        backoff = runtime.db.get_state("relay_qwen_backoff_v22", self.key, {}) or {}
+        self._qwen_offline_streak = int(backoff.get("streak", 0))
+        self._qwen_offline_since = float(backoff.get("since", 0))
+        self._qwen_offline_until = float(backoff.get("until", 0))
         self._outbound_waiting_qwen = 0
         # Live worker telemetry
         self._intake_state = "idle"
         self._intake_active_items = 0
         self._intake_active_images = 0
         self._intake_started_at = 0.0
-        self._intake_last_error = ""
+        self._intake_last_error = backoff.get("error", "")
         self._outbound_state = "idle"
         self._outbound_last_error = ""
         self._last_progress_at = 0.0
@@ -334,7 +334,10 @@ class RelayPipelineV2(
             exclude_history=exclude_history,
             allowed_gids=allowed_gids,
             gpt_only_gids=gpt_only_gids,
+            skip_qwen=stage == "outbound" and self._qwen_offline_until > now,
         )
+        if stage == "outbound" and self._qwen_offline_until > now:
+            idle_poll = min(idle_poll, self._qwen_offline_until - now)
         if nxt is None:
             return idle_poll
         if nxt <= now:

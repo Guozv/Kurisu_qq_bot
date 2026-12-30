@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+
+from ..relay_state import config
 from ..relay_ai import RelayAIError
 from ..relay_v2 import (
     OFFLINE_BACKOFF,
     PRIORITY_LIVE,
     PRIORITY_RETRY,
     PROMPT_VERSION,
+    QWEN_RETRY_BACKOFF,
 )
 
-_SPLITTABLE_CODES = frozenset(("truncated", "generation_timeout", "invalid_json"))
-_OFFLINE_CODES = frozenset(("connect_failed", "offline"))
+_SPLITTABLE_CODES = frozenset(("truncated", "generation_timeout", "first_timeout", "invalid_json"))
+_OFFLINE_CODES = frozenset(("connect_failed", "connect_timeout", "offline"))
 
 
 def _is_truncated_error(msg: str) -> bool:
@@ -45,19 +49,36 @@ def _classify_error(exc: RelayAIError) -> str:
     return "error"
 
 
-def _retry_delay(attempts: int, backoff: list[int]) -> int:
+def _retry_delay(attempts: int, backoff: list[int] | tuple[int, ...]) -> int:
     if not backoff:
         backoff = [60, 300, 900]
     return int(backoff[min(max(0, attempts - 1), len(backoff) - 1)])
 
 
 class ScoringStage:
-    def _record_qwen_success(self, v2: dict) -> None:
+    def _record_qwen_success(self, v2: dict, *, stage="intake") -> None:
+        if self._qwen_offline_streak:
+            # Include work that arrived while disconnected, even when it wasn't leased yet.
+            now = self.rt.clock()
+            with self.cache._db(write=True) as c:
+                c.execute(
+                    """UPDATE relay_evaluation_jobs SET qwen_retry=1,
+                       next_attempt_at=CASE WHEN last_error_code IN ('connect_failed','connect_timeout','offline')
+                                            THEN min(next_attempt_at, ?) ELSE next_attempt_at END
+                       WHERE owner=? AND stage IN ('intake','outbound') AND model='qwen'
+                         AND status IN ('pending_intake','pending_outbound','waiting_vision','model_unavailable')
+                         AND (status!='model_unavailable' OR qwen_retry=1) AND enqueued_at<=?""",
+                    (now, self.cache.owner, now),
+                )
+            self.rt.db.set_state("relay_qwen_backoff_v22", self.key, {"recovered_at": now})
+            self.notify_all()
         self._qwen_offline_streak = 0
         self._qwen_offline_since = 0.0
         self._qwen_offline_until = 0.0
         self._intake_last_error = ""
         self._last_progress_at = self.rt.clock()
+        if stage != "intake":
+            return
         self._timeout_intake_streak = 0
         self._stable_intake_streak += 1
         cfg_cap = int(v2.get("intake_batch_size", 4))
@@ -74,6 +95,10 @@ class ScoringStage:
         self._qwen_offline_until = now + delay
         self._intake_last_error = error[:120]
         self._intake_state = "offline"
+        self.rt.db.set_state("relay_qwen_backoff_v22", self.key, {
+            "since": self._qwen_offline_since, "until": self._qwen_offline_until,
+            "streak": self._qwen_offline_streak, "error": self._intake_last_error,
+        })
         return self._qwen_offline_until
 
     def _effective_intake_batch_size(self, v2: dict) -> int:
@@ -91,84 +116,71 @@ class ScoringStage:
             and self.rt.clock() >= getattr(self.rt, "next_probe", 0)
         )
 
-    def _split_truncated_batch(self, items_to_eval: list, *, stage: str, v2: dict, error_code: str = "truncated") -> bool:
-        """P0 / P1-3 / V2.1: Persistently split active items into halves (4 -> 2 -> 1).
+    def _defer_offline(self, jobs, until, code="offline", message="Qwen 离线，等待自动恢复"):
+        for job in jobs:
+            self.cache.update_leased_job(
+                job, model="qwen", qwen_retry=1, max_attempts=0,
+                next_attempt_at=until, lease_owner="", lease_until=0,
+                last_error_code=code, error=message[:180],
+            )
 
-        Checks `cancel_generation` and performs atomic conditional updates so a
-        cancelled, excluded, or revoked task is NEVER resurrected during a timeout,
-        truncation, or invalid-JSON split!
-        """
+    def _batch_ready(self, items, stage, model, allowed):
+        # Another worker may have discovered an outage, or the owner may have
+        # paused/revoked work while this batch waited for a physical model slot.
+        jobs = [pair[0] for pair in items]
+        if model == "qwen" and self._qwen_offline_until > self.rt.clock():
+            self._defer_offline(jobs, self._qwen_offline_until)
+            return False
+        with closing(self.rt.db.connect()) as c:
+            v2 = config(c, self.rt.s)["v2"]
+        if v2.get(stage + "_paused") or not allowed():
+            for job in jobs:
+                self.cache.update_leased_job(job, lease_owner="", lease_until=0, next_attempt_at=self.rt.clock()+1)
+            return False
+        return True
+
+    def _batch_active(self, items):
+        return all(self.cache.job_not_cancelled(j["id"], j["cancel_generation"]) for j, *_ in items)
+
+    def _split_truncated_batch(self, items_to_eval: list, *, stage: str, v2: dict, error_code: str = "truncated") -> bool:
+        """Persist both halves in one transaction. Never merge a child batch back into its siblings."""
         if len(items_to_eval) < 2:
             return False
         import secrets
 
-        active_pairs = [
-            pair for pair in items_to_eval
-            if self.cache.job_not_cancelled(pair[0]["id"], pair[0].get("cancel_generation", 0))
-        ]
-        if not active_pairs:
-            # Every job in this batch was cancelled/stopped while in flight.
-            return True
-
         now = self.rt.clock()
-        status = "pending_intake" if stage == "intake" else "pending_outbound"
-        label = {"generation_timeout": "生成超时", "invalid_json": "JSON 格式错误"}.get(error_code, "输出截断")
-
-        if len(active_pairs) == 1:
-            j = active_pairs[0][0]
-            grp = f"split:{secrets.token_hex(4)}"
-            updated = self.cache.update_job_if_active(
-                j["id"],
-                j.get("cancel_generation", 0),
-                status=status,
-                next_attempt_at=now + 1.0,
-                lease_owner="",
-                lease_until=0,
-                batch_group=grp,
-                batch_limit=1,
-                split_depth=int(j.get("split_depth", 0) or 0) + 1,
-                truncation_count=int(j.get("truncation_count", 0) or 0) + (1 if error_code == "truncated" else 0),
-                last_error_code=error_code,
-                error=f"{label}，同批其余任务已取消，已拆为单件重试",
-            )
-            if updated and stage == "intake":
-                self._adaptive_batch_cap = 1
-                self._stable_intake_streak = 0
-                self.notify_intake()
-            elif updated:
-                self.notify_outbound()
-            return True
-
-        mid = len(active_pairs) // 2
-        left = active_pairs[:mid]
-        right = active_pairs[mid:]
-        left_group = f"split:{secrets.token_hex(4)}"
-        right_group = f"split:{secrets.token_hex(4)}"
-        any_updated = False
-        for sub, grp in ((left, left_group), (right, right_group)):
-            lim = len(sub)
-            for pair in sub:
-                j = pair[0]
-                ok = self.cache.update_job_if_active(
-                    j["id"],
-                    j.get("cancel_generation", 0),
-                    status=status,
-                    next_attempt_at=now + 1.0,
-                    lease_owner="",
-                    lease_until=0,
-                    batch_group=grp,
-                    batch_limit=lim,
-                    split_depth=int(j.get("split_depth", 0) or 0) + 1,
-                    truncation_count=int(j.get("truncation_count", 0) or 0) + (1 if error_code == "truncated" else 0),
-                    last_error_code=error_code,
-                    error=f"{label}，已持久化拆分为 {lim} 条子批",
-                )
-                any_updated |= ok
-        if any_updated and stage == "intake":
-            self._adaptive_batch_cap = max(1, min(self._effective_intake_batch_size(v2), len(left)))
+        label = {"generation_timeout": "生成超时", "first_timeout": "首包超时",
+                 "invalid_json": "JSON 格式错误"}.get(error_code, "输出截断")
+        with self.cache._db(write=True) as c:
+            active = [
+                j for j, *_ in items_to_eval
+                if c.execute(
+                    """SELECT 1 FROM relay_evaluation_jobs WHERE owner=? AND id=? AND cancel_generation=?
+                       AND paused=0 AND lease_owner!='' AND lease_until>?
+                       AND status NOT IN ('cancelled','excluded','revoked')""",
+                    (self.cache.owner, j["id"], j["cancel_generation"], now),
+                ).fetchone()
+            ]
+            if not active:
+                return True
+            mid = max(1, len(active) // 2)
+            for half in (active[:mid], active[mid:]):
+                group = "split:" + secrets.token_hex(8)
+                for j in half:
+                    c.execute(
+                        """UPDATE relay_evaluation_jobs SET
+                           status=?, next_attempt_at=?, lease_owner='', lease_until=0, batch_group=?, batch_limit=?,
+                           split_depth=split_depth+1, truncation_count=truncation_count+?,
+                           qwen_retry=(model='qwen'), last_error_code=?, error=?, updated_at=?
+                           WHERE owner=? AND id=?""",
+                        ("pending_" + stage, now + 1, group, len(half), int(error_code == "truncated"),
+                         error_code, f"{label}，已拆成每批 {len(half)} 件重试", now, self.cache.owner, j["id"]),
+                    )
+        if stage == "intake":
+            self._adaptive_batch_cap = min(self._effective_intake_batch_size(v2), mid)
             self._stable_intake_streak = 0
             self.notify_intake()
-        elif any_updated:
+        else:
             self.notify_outbound()
         return True
 
@@ -240,18 +252,23 @@ class ScoringStage:
             },
             rule_id=job.get("rule_id", ""),
             config_version=int(v2.get("config_version", 1)),
-            allow_excluded=bool(item.get("excluded")),
+            job=job,
         )
-        if attempts < max_attempts:
-            delay = _retry_delay(attempts, v2.get("retry_backoff", [60, 300, 900]))
+        if model == "qwen" or attempts < max_attempts:
+            # The former terminal status is retained for older dashboards. Only
+            # explicitly flagged Qwen rows continue automatically beyond it.
+            schedule = QWEN_RETRY_BACKOFF if model == "qwen" else v2.get("retry_backoff", [60, 300, 900])
+            delay = _retry_delay(attempts, schedule)
             next_tier = int(job.get("priority_tier", PRIORITY_LIVE))
             if next_tier == PRIORITY_LIVE:
                 next_tier = PRIORITY_RETRY
             self.cache.update_job_if_active(
                 job["id"],
                 expected_gen,
-                attempts=attempts,
-                next_attempt_at=now + delay,
+                attempts=attempts, model=model, max_attempts=0 if model == "qwen" else max_attempts,
+                qwen_retry=int(model == "qwen"),
+                status=("model_unavailable" if model == "qwen" and attempts >= 3 else "pending_" + job["stage"]),
+                skip_reason="", next_attempt_at=now + delay,
                 lease_owner="",
                 lease_until=0,
                 priority_tier=next_tier,

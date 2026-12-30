@@ -117,6 +117,7 @@ JOB_STATUSES = (
 )
 
 OFFLINE_BACKOFF: tuple[int, ...] = (15, 30, 60, 120, 300)
+QWEN_RETRY_BACKOFF = (60, 300, 900, 1800, 3600)
 PRIORITY_MANUAL = 0
 PRIORITY_LIVE = 1
 PRIORITY_RETRY = 2
@@ -130,6 +131,7 @@ QUOTA_WAIT_STATUSES = (
     "waiting_delivery_quota",
 )
 CANCELLABLE_JOB_STATUSES = (
+    "model_unavailable",
     "pending_intake",
     "pending_context",
     "pending_outbound",
@@ -139,6 +141,7 @@ CANCELLABLE_JOB_STATUSES = (
     "waiting_manual",
 )
 CANCELLABLE_CANDIDATE_STATUSES = (
+    "model_unavailable",
     "pending_context",
     "pending_outbound",
     "pending_delivery",

@@ -100,8 +100,9 @@ def reuse(conn, job, key, owner, now, cutoff, config_version):
              ON i.id=j.item_id AND i.gid=j.gid
            WHERE j.id=? AND j.owner=? AND j.cancel_generation=? AND j.stage=? AND j.rule_id=?
              AND j.item_id=? AND i.excluded=0 AND i.archived=0 AND i.at>?
+             AND j.paused=0 AND j.lease_owner!='' AND j.lease_until>?
              AND j.status NOT IN ('cancelled','revoked','excluded','expired','review_only')""",
-        (job["id"], owner, job["cancel_generation"], job["stage"], job["rule_id"], job["item_id"], cutoff),
+        (job["id"], owner, job["cancel_generation"], job["stage"], job["rule_id"], job["item_id"], cutoff, now),
     ).fetchone()
     if not j:
         return None

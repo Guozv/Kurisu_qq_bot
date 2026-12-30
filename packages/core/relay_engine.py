@@ -577,9 +577,7 @@ class RelayRuntime(RelayStore):
         if job["action"] == "probe" or (job["action"] == "queue_control" and params.get("action") == "probe"):
             outcome = await self._probe()
             if outcome.get("available"):
-                self.v2._qwen_offline_streak = 0
-                self.v2._qwen_offline_since = 0.0
-                self.v2._qwen_offline_until = 0.0
+                self.v2._record_qwen_success(self.v2._v2(cfg), stage="probe")
             self.v2.notify_all()
             return outcome["detail"]
         if job["action"] == "backfill":

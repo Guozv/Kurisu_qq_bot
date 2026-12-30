@@ -71,11 +71,11 @@
   .relay-dialog h2 { font-size:18px }
 }
 
-.relay-metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-radius:16px; border:1px solid var(--hairline); background:var(--panel); padding:16px 0 }
+.relay-metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px 0; border-radius:16px; border:1px solid var(--hairline); background:var(--panel); padding:16px 0 }
 .relay-metrics button { font:inherit; text-align:left; background:none; border:0; cursor:pointer }
-.relay-metrics>.relay-note { grid-column:1/-1; border-top:1px solid var(--hairline); margin:14px 20px 0; padding-top:12px }
+.relay-metrics>.relay-note { grid-column:1/-1; border-top:1px solid var(--hairline); margin:4px 20px 0; padding-top:12px }
 .relay-metrics :is(a,button) { padding:0 22px; text-decoration:none; color:var(--text) }
-.relay-metrics a+:is(a,button) { border-left:1px solid var(--hairline) }
+.relay-metrics :is(a,button):not(:nth-child(3n+1)) { border-left:1px solid var(--hairline) }
 .relay-metrics strong { display:block; font-size:25px; line-height:1.4; margin-top:3px }
 .relay-metrics a:nth-child(2) strong,.relay-metrics :is(a,button):hover .relay-note { color:var(--accent) }
 .relay-metrics a:nth-child(3) strong { color:var(--green) }
@@ -149,3 +149,19 @@
 .relay-decision { display:grid; gap:5px; font-size:14px }
 .relay-decision .status-tag { white-space:nowrap }
 .relay-history .relay-decision+.relay-decision { margin-top:15px; padding-top:15px; border-top:1px solid var(--hairline) }
+
+/* V2 layout additions (dark theme compatible, responsive across 1920/1366/390) */
+.relay-funnel { display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr)); gap:10px }
+.relay-funnel-cell { background:var(--input); border:1px solid var(--hairline); border-radius:10px; padding:10px 12px; display:grid; gap:4px }
+.relay-funnel-cell strong { font-size:20px; color:var(--text) }
+.relay-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(320px,1fr)); gap:12px }
+.relay-card { display:grid; gap:10px; align-content:start }
+.relay-scores { display:grid; gap:8px; padding:10px; border-radius:10px; background:var(--input) }
+.relay-score-row { display:grid; grid-template-columns:auto auto 1fr; align-items:center; gap:4px 10px }
+.relay-score-row .relay-note:last-child { grid-column:1/-1 }
+.relay-bar { height:7px; border-radius:99px; background:var(--raised); overflow:hidden; min-width:60px }
+.relay-bar-fill { height:100%; background:var(--accent); border-radius:99px }
+@media(max-width:720px) {
+  .relay-grid { grid-template-columns:minmax(0,1fr) }
+  .relay-funnel { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}

@@ -7,6 +7,7 @@ import secrets
 
 from .personal_delivery import put, state
 from .profile_memory import ProfileError, number, text
+from .relay_v2 import OUTBOUND_MODELS, normalize_v2_config
 
 BJ = timezone(timedelta(hours=8))
 KINDS = {"image", "forward"}
@@ -51,7 +52,14 @@ def config(c, s):
     cfg = state(c, "relay", scope(s), {"sources": {}, "rules": {}, "probe": {}, "blind": {}, "revision": 0})
     for rule in cfg["rules"].values():
         rule.setdefault("image_ocr", True)
+        rule.setdefault("context_enabled", True)
+        rule.setdefault("preferences_enabled", True)
+    cfg["v2"] = normalize_v2_config(cfg.get("v2"))
     return cfg
+
+
+def v2_config(cfg):
+    return normalize_v2_config(cfg.get("v2"))
 
 
 def save(c, s, cfg):
@@ -131,6 +139,30 @@ def rule_config(raw, cfg, valid_targets, now):
     )
     require(image_ocr or not rule["gpt_images"], "关闭图片 OCR 时，不能将图片转交 GPT 兜底筛选。")
     require(rule["name"] and rule["model"] in ("qwen", "gpt") and rule["lane"] in ("fun", "art"))
+    # Optional V2 rule extensions (preserve full V1 compatibility when omitted).
+    if "outbound_model" in raw and raw["outbound_model"] not in (None, ""):
+        require(raw["outbound_model"] in OUTBOUND_MODELS, "出库模型选项无效。")
+        rule["outbound_model"] = raw["outbound_model"]
+    elif old and old.get("outbound_model") in OUTBOUND_MODELS:
+        rule["outbound_model"] = old["outbound_model"]
+    if "intake_threshold" in raw and raw["intake_threshold"] not in (None, ""):
+        it = raw["intake_threshold"]
+        require(type(it) is int and 0 <= it <= 100, "入库门槛应为 0 至 100 的整数。")
+        rule["intake_threshold"] = it
+    elif old and type(old.get("intake_threshold")) is int:
+        rule["intake_threshold"] = old["intake_threshold"]
+    if "max_auto_age_hours" in raw and raw["max_auto_age_hours"] not in (None, ""):
+        age_h = raw["max_auto_age_hours"]
+        require(type(age_h) is int and 1 <= age_h <= 72, "自动投递最大素材年龄应为 1 至 72 小时。")
+        rule["max_auto_age_hours"] = age_h
+    elif old and type(old.get("max_auto_age_hours")) is int:
+        rule["max_auto_age_hours"] = old["max_auto_age_hours"]
+    for bkey in ("context_enabled", "preferences_enabled"):
+        if bkey in raw:
+            require(type(raw[bkey]) is bool, "请明确开关选项。")
+            rule[bkey] = raw[bkey]
+        else:
+            rule[bkey] = (old or {}).get(bkey, True)
     if old and rule["lane"] != old.get("lane", "fun"):
         require(not enabled, "切换分类时请重新选择目标，保存后再启用。")
     for k in ("include", "exclude", "keywords", "blocked", "domains", "kinds"):

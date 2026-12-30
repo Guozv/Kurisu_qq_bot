@@ -285,10 +285,13 @@ def _safe(text, settings, privacy):
 _PREVIEW_BUDGET = 5
 
 
-def _sample_positions(count):
-    if count <= _PREVIEW_BUDGET:
+def _sample_positions(count, limit=_PREVIEW_BUDGET):
+    limit = max(1, min(int(limit or _PREVIEW_BUDGET), _PREVIEW_BUDGET))
+    if count <= limit:
         return set(range(count))
-    return {round(i * (count - 1) / (_PREVIEW_BUDGET - 1)) for i in range(_PREVIEW_BUDGET)}
+    if limit == 1:
+        return {0}
+    return {round(i * (count - 1) / (limit - 1)) for i in range(limit)}
 
 
 def _picture(data, settings, privacy, budget, image_ocr):
@@ -329,9 +332,12 @@ def _picture(data, settings, privacy, budget, image_ocr):
     return parts, notice, sequence
 
 
-def _prepare(app, cache, gid, rows, standard, vision, lane, *, rejected=None, image_ocr=True):
+def _prepare(
+    app, cache, gid, rows, standard, vision, lane, *, rejected=None, image_ocr=True, preview_limit=_PREVIEW_BUDGET
+):
     if rejected is None:
         rejected = {}
+    budget_limit = max(1, min(int(preview_limit or _PREVIEW_BUDGET), _PREVIEW_BUDGET))
     privacy = Privacy(app.db, app.settings, gid)
     for item in rows:
         privacy.add(item["uid"], item.get("name"))
@@ -356,8 +362,8 @@ def _prepare(app, cache, gid, rows, standard, vision, lane, *, rejected=None, im
         if omit and not (lane == "blind" and text_candidate(item)):
             rejected[key] = "media"
             continue
-        positions = _sample_positions(total) if not omit else set()
-        if len(parts) + len(positions) > _PREVIEW_BUDGET:
+        positions = _sample_positions(total, budget_limit) if not omit else set()
+        if len(parts) + len(positions) > budget_limit:
             continue
         speakers, nodes, images = {}, [], []
         notice = bool(item.get("context_required"))
@@ -382,7 +388,7 @@ def _prepare(app, cache, gid, rows, standard, vision, lane, *, rejected=None, im
                         else:
                             pending -= 1
                         data, _ = cache.image(gid, image_id)
-                        budget = _PREVIEW_BUDGET - len(parts) - len(images) - pending if chosen else 0
+                        budget = budget_limit - len(parts) - len(images) - pending if chosen else 0
                         views, detected, sequence = _picture(data, app.settings, privacy, budget, image_ocr)
                         notice |= detected
                         first = len(parts) + len(images) + 1
@@ -580,6 +586,249 @@ class RelayAI:
                 except Revoked:
                     raise RelayAIError(_REVOKED, deferred=True) from None
         return result, rejected
+
+    async def _run_v2_call(
+        self,
+        *,
+        model,
+        gid,
+        call,
+        messages,
+        fmt,
+        authorized,
+        reasoning_effort="medium",
+        timeout=90,
+        priority="intake",
+    ):
+        """Shared V2 execution path reusing existing Qwen/GPT clients and metrics."""
+        metrics = self.metrics
+        if not metrics:
+            raise RelayAIError("后台计量服务不可用。")
+        started = time.monotonic()
+
+        def current():
+            return not metrics.foreground and authorized()
+
+        if model == "qwen":
+            async with metrics.bg_slots:
+                with metrics.track("maintenance"):
+                    if not current():
+                        raise Revoked()
+                    result, usage = await self._request_qwen(gid, call, messages, fmt, current)
+            in_tok = usage[0] if usage else None
+            out_tok = usage[1] if usage else None
+            return result, {
+                "ms": round((time.monotonic() - started) * 1000, 1),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "model_version": (self._qwen() or ("", "configured-model"))[1],
+            }
+        client = self.app.chat.gpt_llm
+        if not client or not client.configured:
+            raise RelayAIError("GPT 未配置。", deferred=True)
+        async with metrics.bg_slots:
+            with metrics.track("maintenance"):
+                if not current():
+                    raise Revoked()
+                token = agent_metrics.GUARD.set(current)
+                try:
+                    async with asyncio.timeout(max(15, min(180, int(timeout or 90)))):
+                        # No web_search, no tools, no personal chat history.
+                        raw = await client.complete(
+                            messages,
+                            max_tokens=call.max_tokens,
+                            temperature=call.temperature,
+                            reasoning_effort=reasoning_effort,
+                        )
+                finally:
+                    agent_metrics.GUARD.reset(token)
+                if not authorized():
+                    raise Revoked()
+                try:
+                    result = call.decode(raw)
+                except (TypeError, ValueError, RecursionError, json.JSONDecodeError):
+                    raise RelayAIError(_INVALID) from None
+                samples = agent_metrics.TRACE.get()[3]
+                in_vals = [inp for _, st, _, _, inp, _, _ in samples if st == "gpt" and inp is not None]
+                out_vals = [out for _, st, _, _, _, out, _ in samples if st == "gpt" and out is not None]
+                return result, {
+                    "ms": round((time.monotonic() - started) * 1000, 1),
+                    "input_tokens": sum(in_vals) if in_vals else None,
+                    "output_tokens": sum(out_vals) if out_vals else None,
+                    "model_version": getattr(client, "model", None) or "configured-model",
+                }
+
+    async def evaluate_intake(
+        self,
+        model,
+        rows,
+        allowed,
+        *,
+        standard="",
+        vision=True,
+        image_ocr=True,
+        preview_limit=5,
+        preferences="",
+        reasoning_effort="medium",
+        timeout=90,
+        prompt_version="relay-v2.0",
+    ):
+        """Stage-1 intake: returns full independent assessment dict for every item."""
+        from .relay_prompts_v2 import build_intake_request
+
+        if model not in ("qwen", "gpt"):
+            raise RelayAIError("不支持的入库模型。")
+        metrics = self.metrics
+        if not metrics:
+            raise RelayAIError("后台计量服务不可用。")
+        identity = self._qwen() if model == "qwen" else None
+        if model == "qwen" and (not identity or (vision and self._vision != identity)):
+            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True)
+        model_version = identity[1] if identity else (getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
+
+        def auth():
+            if not allowed() or self.metrics is not metrics:
+                return False
+            if model == "qwen":
+                return identity == self._qwen() and (not vision or self._vision == identity)
+            return self.app.db.get_state("features", "gpt", self.app.settings.chatgpt_chat_enabled)
+
+        def ready():
+            if not auth():
+                raise Revoked()
+            if metrics.foreground or metrics.bg_slots.locked():
+                raise RelayAIError(_BUSY, deferred=True)
+            if model == "qwen" and (wait := self._qwen_wait("relay")):
+                raise wait
+
+        try:
+            ready()
+            call, messages, fmt, keys, rejected, total_views = await asyncio.to_thread(
+                build_intake_request,
+                self.app,
+                self.cache,
+                rows,
+                model=model,
+                model_version=model_version,
+                prompt_version=prompt_version,
+                standard=standard,
+                vision=vision,
+                image_ocr=image_ocr,
+                preview_limit=preview_limit,
+                preferences=preferences,
+            )
+            ready()
+            if not keys:
+                return {}, rejected, {"views": 0, "ms": 0.0, "input_tokens": 0, "output_tokens": 0, "model_version": model_version}
+            result, meta = await self._run_v2_call(
+                model=model,
+                gid=int(rows[0]["gid"]),
+                call=call,
+                messages=messages,
+                fmt=fmt,
+                authorized=auth,
+                reasoning_effort=reasoning_effort,
+                timeout=timeout,
+                priority="intake",
+            )
+            meta["views"] = total_views
+            return result, rejected, meta
+        except RelayAIError:
+            raise
+        except agent_metrics.BudgetExceeded:
+            raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True) from None
+        except Revoked:
+            raise RelayAIError(_REVOKED, deferred=True) from None
+        except Exception:
+            raise RelayAIError(_UNAVAILABLE) from None
+
+    async def evaluate_outbound(
+        self,
+        model,
+        rows,
+        allowed,
+        *,
+        lane="fun",
+        standard="",
+        vision=True,
+        image_ocr=True,
+        preview_limit=5,
+        preferences="",
+        reasoning_effort="medium",
+        timeout=90,
+        prompt_version="relay-v2.0",
+        intake_hints=None,
+    ):
+        """Stage-2 outbound: independent evaluation without anchoring by default."""
+        from .relay_prompts_v2 import build_outbound_request
+
+        if model not in ("qwen", "gpt"):
+            raise RelayAIError("不支持的出库模型。")
+        metrics = self.metrics
+        if not metrics:
+            raise RelayAIError("后台计量服务不可用。")
+        identity = self._qwen() if model == "qwen" else None
+        if model == "qwen" and (not identity or (vision and self._vision != identity)):
+            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True)
+        model_version = identity[1] if identity else (getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
+
+        def auth():
+            if not allowed() or self.metrics is not metrics:
+                return False
+            if model == "qwen":
+                return identity == self._qwen() and (not vision or self._vision == identity)
+            return self.app.db.get_state("features", "gpt", self.app.settings.chatgpt_chat_enabled)
+
+        def ready():
+            if not auth():
+                raise Revoked()
+            if metrics.foreground or metrics.bg_slots.locked():
+                raise RelayAIError(_BUSY, deferred=True)
+            if model == "qwen" and (wait := self._qwen_wait("relay")):
+                raise wait
+
+        try:
+            ready()
+            call, messages, fmt, keys, rejected, total_views = await asyncio.to_thread(
+                build_outbound_request,
+                self.app,
+                self.cache,
+                rows,
+                model=model,
+                model_version=model_version,
+                prompt_version=prompt_version,
+                lane=lane,
+                standard=standard,
+                vision=vision,
+                image_ocr=image_ocr,
+                preview_limit=preview_limit,
+                preferences=preferences,
+                intake_hints=intake_hints,
+            )
+            ready()
+            if not keys:
+                return {}, rejected, {"views": 0, "ms": 0.0, "input_tokens": 0, "output_tokens": 0, "model_version": model_version}
+            result, meta = await self._run_v2_call(
+                model=model,
+                gid=int(rows[0]["gid"]),
+                call=call,
+                messages=messages,
+                fmt=fmt,
+                authorized=auth,
+                reasoning_effort=reasoning_effort,
+                timeout=timeout,
+                priority="outbound",
+            )
+            meta["views"] = total_views
+            return result, rejected, meta
+        except RelayAIError:
+            raise
+        except agent_metrics.BudgetExceeded:
+            raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True) from None
+        except Revoked:
+            raise RelayAIError(_REVOKED, deferred=True) from None
+        except Exception:
+            raise RelayAIError(_UNAVAILABLE) from None
 
     async def pick(
         self, model, groups, standard, vision, allowed, *, compare=None, lane="fun", image_ocr=True

@@ -3,9 +3,32 @@ window.KurisuRelay = (() => {
   const U = window.KurisuUI;
   const {node, link, button, card, field, select, badge, empty, stamp, api, live} = U;
   const pages = [
-    ['', '概览'], ['sources', '来源群'], ['library', '素材库'], ['rules', '转发规则'],
-    ['picks', 'AI 精选'], ['blind', '模型盲测'], ['deliveries', '投递记录']
+    ['', '概览'], ['sources', '来源群'], ['library', '素材库'], ['review', '待审核'],
+    ['rules', '转发规则'], ['models', '模型与额度'], ['preferences', '审美偏好'],
+    ['compare', '模型对照'], ['queue', '处理队列'], ['deliveries', '投递记录'],
+    ['picks', 'AI 精选'], ['blind', '模型盲测']
   ];
+  const outboundModels = {gpt:'GPT 独立复评', qwen:'Qwen 独立复评', local:'本地规则', manual:'人工审核'};
+  const intakeModels = {qwen:'Qwen（默认）', gpt:'GPT', paused:'暂停评分'};
+  const queueLabels = {
+    collected:'已采集', pending_intake:'等待初评', intake_done:'初评完成',
+    pending_context:'等待上下文', pending_outbound:'等待复评', outbound_done:'复评完成',
+    pending_delivery:'等待投递', in_outbox:'已进入 Outbox', sending:'发送中',
+    sent:'已确认发送', partial_sent:'部分成功', intake_below:'初评未达标',
+    category_mismatch:'分类不匹配', missing_context:'缺少上下文', outbound_below:'复评未达标',
+    duplicate:'重复素材', waiting_quota:'等待额度',
+    waiting_intake_quota:'等待入库额度', waiting_outbound_quota:'等待复评额度',
+    waiting_delivery_quota:'等待目标群限流恢复', waiting_vision:'等待视觉恢复',
+    model_unavailable:'模型暂不可用',
+    excluded:'人工排除', revoked:'授权已撤销', expired:'素材已过期',
+    delivery_failed:'投递失败', delivery_uncertain:'投递结果不确定',
+    review_only:'仅供审阅', waiting_manual:'待人工审核', cancelled:'已取消'
+  };
+  const signalLabels = {
+    like:'喜欢', dislike:'不喜欢', top_tier:'顶级好屎', not_funny:'不好笑',
+    wrong_category:'分类错误', needs_context:'缺少上下文', manual_score:'人工评分', exclude:'排除'
+  };
+  const allCats = data => Object.values(data.categories || {}).flat();
   const href = key => '#groups/relay' + (key ? '/' + key : '');
   const kinds = {forward:'合并转发', image:'图片'};
   const supported = item => Object.hasOwn(kinds,item.kind);
@@ -165,29 +188,57 @@ window.KurisuRelay = (() => {
   }
   function overview(data) {
     const stats = data.stats, blind = data.blind;
+    const funnel = data.funnel || {}, quota = data.quota || {}, gptQ = quota.gpt || {};
+    const v2 = data.v2 || {};
     const metrics = box('relay-metrics');
     for (const [label,value,key] of [
-      ['今日采集',stats.today_collected,'library'], ['今日筛选',stats.today_scored,'picks'],
-      ['今日发送',stats.today_sent,'deliveries'], ['今日跳过',stats.today_skipped,'']
+      ['今日采集',stats.today_collected,'library'],
+      ['初评完成',funnel.intake_completed ?? stats.today_scored,'library'],
+      ['初筛通过率',(funnel.intake_pass_rate ?? 0)+'%','queue'],
+      ['复评完成',funnel.outbound_completed ?? 0,'compare'],
+      ['等待复评',funnel.pending_outbound ?? 0,'queue'],
+      ['今日发送',stats.today_sent,'deliveries'],
+      ['今日跳过',stats.today_skipped ?? 0,''],
+      ['GPT 用量',(gptQ.requests ?? 0)+' / '+(gptQ.daily_limit ?? 30),'models'],
+      ['Qwen 状态',data.probe?.available ? '在线' : '待检测','models']
     ]) {
       const metric = key ? link('',href(key),'') : node('button');
       if (!key) {
         metric.type = 'button';
         metric.onclick = () => decisionHistory(data);
       }
-      metric.append(node('span',label,'relay-note'),node('strong',Number(value).toLocaleString('zh-CN')));
+      metric.append(node('span',label,'relay-note'),node('strong',typeof value === 'number' ? value.toLocaleString('zh-CN') : value));
       metrics.append(metric);
     }
-    metrics.append(note('本地预筛跳过 '+Number(stats.prefiltered ?? 0).toLocaleString('zh-CN')+' 条候选'));
+    const storage = stats.bytes<1048576 ? Math.ceil(stats.bytes/1024)+' KB' : (stats.bytes/1048576).toFixed(1)+' MB';
+    metrics.append(note('本地预筛跳过 '+Number(stats.prefiltered ?? 0).toLocaleString('zh-CN')+' 条候选 · 今日跳过 '+Number(stats.today_skipped ?? 0).toLocaleString('zh-CN')+' · 素材库容量 '+storage+' / 2 GiB · 模式 '+(v2.enabled?'V2 双阶段':'V1 兼容')));
+    const funnelCard = card('');
+    funnelCard.classList.add('relay-stack');
+    funnelCard.append(head('素材处理漏斗',more('queue','查看队列')));
+    const jc = funnel.job_counts || {};
+    const stages = [
+      ['等待初评',jc.pending_intake || 0],['等待上下文',jc.pending_context || 0],
+      ['等待复评',funnel.pending_outbound || 0],['待人工审核',funnel.pending_manual || 0],
+      ['初评未达标',jc.intake_below || 0],['分类不匹配',jc.category_mismatch || 0],
+      ['缺少上下文',jc.missing_context || 0],['复评未达标',jc.outbound_below || 0],
+      ['等待额度',jc.waiting_quota || 0],['仅供审阅',funnel.review_only || 0]
+    ];
+    const grid = box('relay-funnel');
+    for (const [label,cnt] of stages) grid.append(box('relay-funnel-cell',node('span',label,'relay-note'),node('strong',String(cnt))));
+    funnelCard.append(grid);
+    if (funnel.skip_reasons?.length) {
+      const reasons = box('relay-actions');
+      for (const r of funnel.skip_reasons.slice(0,6)) reasons.append(badge(r.reason+' ('+r.count+')'));
+      funnelCard.append(reasons);
+    }
     const sources = data.sources.filter(s => s.enabled).length;
     const rules = data.rules.filter(r => r.enabled).length;
     const setup = card('');
-    setup.append(head('跨群转发',badge(!available(data)?'禁止发送':rules?'自动转发已开启':'自动转发已关闭',!!rules && available(data))),note(scope));
-    const storage = stats.bytes<1048576 ? Math.ceil(stats.bytes/1024)+' KB' : (stats.bytes/1048576).toFixed(1)+' MB';
+    setup.append(head('跨群转发',badge(!available(data) && !v2.enabled?'禁止发送':rules?'自动转发已开启':'自动转发已关闭',!!rules && (available(data) || v2.enabled))),note(scope));
     const steps = [
       ['sources','来源群',sources ? sources+' 个群已开启采集' : '确认群成员知情并授权后开启采集'],
       ['library','素材库','已暂存 '+stats.count+' 件候选 · '+storage+' · 入库不代表入选'],
-      ['blind','模型盲测',available(data)?'已选择 '+models[blind.model]:'盲选 Qwen 与 GPT 的精选结果后再选模型'],
+      ['models','模型与额度','入库 '+(intakeModels[v2.intake_model]||'Qwen')+' · 默认出库 '+(outboundModels[v2.default_outbound_model]||'GPT')],
       ['rules','转发规则',rules?rules+' 条规则已启用':'试运行只看效果，手动启用后才会正式筛选']
     ];
     for (const [key,title,description] of steps) {
@@ -199,7 +250,7 @@ window.KurisuRelay = (() => {
     test.classList.add('relay-stack');
     test.append(head('Qwen 与 GPT',more('blind','查看盲测')),progress(blind),
       note(blind.report || '盲测期间仅比较结果，不向任何群发送。'));
-    return box('relay-stack',metrics,box('relay-columns',setup,box('relay-stack',test,deliveries(data,3))),jobs(data));
+    return box('relay-stack',metrics,funnelCard,box('relay-columns',setup,box('relay-stack',test,deliveries(data,3))),jobs(data));
   }
 
   function sourceEditor(data,gid,s) {
@@ -313,40 +364,141 @@ window.KurisuRelay = (() => {
     }
     return line;
   }
+  function scoreBar(label, score, reason='', modelLabel='') {
+    const wrap = box('relay-score-row');
+    const valid = Number.isInteger(score);
+    const bar = node('div', undefined, 'relay-bar');
+    const fill = node('div', undefined, 'relay-bar-fill');
+    fill.style.width = valid ? Math.max(0, Math.min(100, score))+'%' : '0%';
+    bar.append(fill);
+    wrap.append(
+      node('span', (modelLabel ? modelLabel+' ' : '')+label, 'relay-note'),
+      node('strong', valid ? score+' 分' : '未评分'),
+      bar,
+      reason ? note(reason) : node('span','')
+    );
+    return wrap;
+  }
+  function itemDetailModal(data, item) {
+    const d = modal('素材评分详情');
+    const meta = box('relay-stack');
+    if (item.intake) {
+      meta.append(node('strong','入库初评 · '+(models[item.intake.model]||item.intake.model)+(item.intake.legacy?'（旧版）':'')),
+        note([item.intake.category,item.intake.primary_category,'置信度 '+(item.intake.confidence??'—'),'提示词 '+item.intake.prompt_version].filter(Boolean).join(' · ')),
+        note('描述：'+(item.intake.description||'—')),
+        note('搞笑 '+item.intake.humor_score+' / 插画 '+item.intake.art_score+' / 质量 '+item.intake.quality_score),
+        note('理由：'+(item.intake.reason||item.intake.error||'—')));
+      if (item.intake.tags?.length) meta.append(actions(...item.intake.tags.map(t => badge(t))));
+    }
+    if (item.outbound) {
+      meta.append(node('strong','出库复评 · '+(models[item.outbound.model]||item.outbound.model)),
+        note([item.outbound.category,item.outbound.score+' 分',item.outbound.recommend?'推荐转发':'不推荐','置信度 '+(item.outbound.confidence??'—')].join(' · ')),
+        note('理由：'+(item.outbound.reason||item.outbound.error||'—')));
+    }
+    if (item.queue) {
+      meta.append(note('队列状态：'+(queueLabels[item.queue.status]||item.queue.status)+(item.queue.skip_reason?' · '+item.queue.skip_reason:'')+(item.queue.error?' · '+item.queue.error:'')));
+    }
+    d.body.append(meta, content(item));
+  }
+  function feedbackScoreDialog(data, item) {
+    const d = modal('人工评分');
+    const score = field(d.body,'人工评分（0-100 整数）','manual_score',item.manual_score ?? '80','number');
+    score.min = 0; score.max = 100;
+    const reason = field(d.body,'备注（可选，最多 100 字）','note','');
+    reason.maxLength = 100;
+    d.action('保存人工评分',() => {
+      const val = Number(score.value);
+      if (!Number.isInteger(val) || val<0 || val>100) throw new Error('请输入 0 至 100 的整数。');
+      return data.act('feedback',{item_id:item.id,signal:'manual_score',manual_score:val,note:reason.value.trim()},d);
+    },primary);
+  }
+  function rescoreDialog(data, item) {
+    const d = modal('重新评分');
+    const v2 = data.v2 || {};
+    const curOut = v2.default_outbound_model === 'qwen' ? 'qwen' : 'gpt';
+    const mode = select(d.body,'选择重评方式','mode',[
+      ['qwen_intake','Qwen 重新评分（不消耗 GPT 额度）'],
+      ['gpt_intake','GPT 重新评分（预估 1 次 GPT 请求）'],
+      ['outbound','使用当前出库模型复评（'+(models[curOut]||curOut)+'，预估 1 次请求）'],
+      ['compare','Qwen 与 GPT 对照评分（预估 Qwen 1 次 + GPT 1 次）']
+    ],'qwen_intake');
+    const estNote = note('');
+    const updateEst = () => {
+      const m = mode.value;
+      estNote.textContent = m === 'qwen_intake' ? '预计请求：Qwen 1 次 · GPT 0 次。仅更新评分，不会自动发送。'
+        : m === 'gpt_intake' ? '预计请求：GPT 1 次（计入独立额度）。仅更新评分，不会自动发送。'
+        : m === 'outbound' ? '预计请求：'+(models[curOut]||curOut)+' 1 次。仅更新评分，不会自动发送。'
+        : '预计请求：Qwen 1 次 + GPT 1 次（GPT 计入独立额度）。仅更新评分，不会自动发送。';
+    };
+    mode.onchange = updateEst;
+    updateEst();
+    d.body.append(estNote);
+    d.action('确认入队',() => {
+      const m = mode.value;
+      const payload = m === 'qwen_intake' ? {ids:[item.id],stage:'intake',model:'qwen',confirmed:true}
+        : m === 'gpt_intake' ? {ids:[item.id],stage:'intake',model:'gpt',confirmed:true}
+        : m === 'outbound' ? {ids:[item.id],stage:'outbound',model:curOut,confirmed:true}
+        : {ids:[item.id],stage:'compare',model:'gpt',confirmed:true};
+      return data.act('rescore',payload,d);
+    },primary);
+  }
+  function fixCategoryDialog(data, item) {
+    const d = modal('修正素材分类');
+    const opts = allCats(data).map(c => [c,c]);
+    const cat = select(d.body,'正确分类','category',opts.length?opts:[['抽象梗图','抽象梗图']],item.intake?.category || '');
+    const reason = field(d.body,'备注（可选）','note','');
+    reason.maxLength = 100;
+    d.action('保存分类修正',() => data.act('feedback',{item_id:item.id,signal:'wrong_category',corrected_category:cat.value,note:reason.value.trim()},d),primary);
+  }
   async function library(data) {
     const filters = card('');
     filters.classList.add('relay-stack');
     const controls = box('relay-filters');
     const gid = select(controls,'来源群','gid',[['','全部来源'],...data.sources.map(s => [s.gid,groupLabel(data,s.gid)])]);
     const kind = select(controls,'消息类型','kind',[['','全部类型'],...Object.entries(kinds)]);
-    const categories = ['聊天截图','梗图','上下文截图','插画','反应表情','普通图片','合并转发'];
-    const category = select(controls,'评分分类','category',[['','全部分类'],...categories.map(c => [c,c])]);
+    const catList = [...new Set(['聊天截图','梗图','抽象梗图','神评论','搞笑新闻','长图','漫画','整活拼图','动态梗图','上下文截图','事件截图','通知截图','文书截图','插画','二次元插画','普通图片','普通照片','普通截图','反应表情','合并转发',...allCats(data)])];
+    const category = select(controls,'评分分类','category',[['','全部分类'],...catList.map(c => [c,c])]);
+    const intakeModel = select(controls,'入库模型','intake_model',[['','全部'],['qwen','Qwen'],['gpt','GPT']]);
+    const outboundModel = select(controls,'出库模型','outbound_model',[['','全部'],['gpt','GPT'],['qwen','Qwen'],['local','本地规则'],['manual','人工审核']]);
+    const divFilter = select(controls,'状态/分歧','special',[
+      ['','全部素材'],['high','评分分歧 ≥20'],['qwen_high','Qwen 高 / GPT 低'],['gpt_high','GPT 高 / Qwen 低'],
+      ['sent','已发送'],['unsent','未发送'],['context','需要上下文'],['excluded','已人工排除'],['failed','失败/异常']
+    ]);
     const query = field(controls,'关键词','query','','search');
     query.maxLength = 80;
     query.placeholder = '内容或昵称';
     const sort = select(controls,'排序','sort',[
-      ['recent','最新优先'],['score_desc','分数从高到低'],['score_asc','分数从低到高']
+      ['recent','最新入库'],['intake_desc','初评最高'],['outbound_desc','复评最高'],
+      ['manual_desc','人工评分最高'],['divergence_desc','评分分歧最大'],
+      ['score_desc','旧版分数高→低'],['score_asc','旧版分数低→高']
     ],'recent');
     const summary = node('strong');
     summary.setAttribute('role','status');
-    const panel = box('relay-list');
+    const panel = box('relay-grid');
     const tools = box('relay-tools');
     const nav = box('relay-head');
     let seq = 0;
     async function load(offset) {
       const request = ++seq;
       const params = new URLSearchParams({
-        gid:gid.value,kind:kind.value,category:category.value,query:query.value.trim(),sort:sort.value,offset,limit:40
+        gid:gid.value,kind:kind.value,category:category.value,
+        intake_model:intakeModel.value,outbound_model:outboundModel.value,
+        query:query.value.trim(),sort:sort.value,offset,limit:40
       });
+      if (['high','qwen_high','gpt_high'].includes(divFilter.value)) params.set('divergence',divFilter.value);
+      if (['sent','unsent'].includes(divFilter.value)) params.set('delivery_status',divFilter.value);
+      if (divFilter.value==='context') params.set('context_only','true');
+      if (divFilter.value==='excluded') params.set('excluded_only','true');
+      if (divFilter.value==='failed') params.set('failed_only','true');
       const {items:rows,total,reviewed=0} = await api('relay/items?'+params);
       const items = rows.filter(supported);
       if (!live(data.token) || request!==seq) return;
       if (offset && !items.length) return load(0);
-      summary.textContent = 'Qwen 已评分 '+reviewed+' / '+total+' 条';
+      summary.textContent = (data.v2?.enabled ? '已评分 ' : 'Qwen 已评分 ')+reviewed+' / '+total+' 条';
       panel.replaceChildren();
       let anchor = -1;
       const boxes = items.map((item,index) => {
-        const row = node('article',undefined,'relay-item');
+        const row = node('article',undefined,'relay-item relay-card');
         const meta = actions();
         const input = check(meta,'第 '+(index+1)+' 条');
         meta.append(badge(kinds[item.kind]),node('strong',groupName(data,item.gid)),
@@ -354,12 +506,36 @@ window.KurisuRelay = (() => {
         if (item.historical) meta.append(badge('历史'));
         if (item.excluded) meta.append(badge('已排除',false,true));
         if (item.incomplete) meta.append(badge('内容不全，仅预览',false,true));
+        if (item.queue?.status) meta.append(badge(queueLabels[item.queue.status]||item.queue.status,item.queue.status==='sent',['model_unavailable','delivery_failed','delivery_uncertain','missing_context'].includes(item.queue.status)));
         input.onclick = e => {
           if (e.shiftKey && anchor>=0) range(anchor,index);
           anchor = index;
           update();
         };
-        row.append(meta,reviewLine(item.review),content(item));
+        const scores = box('relay-scores');
+        const ia = item.intake, oa = item.outbound;
+        if (ia) {
+          const tagLine = [ia.category,...(ia.tags||[])].filter(Boolean).join(' · ');
+          if (tagLine) scores.append(node('strong',tagLine));
+          scores.append(scoreBar('初评'+(ia.legacy?'(旧)':''),ia.score,ia.reason||ia.error,models[ia.model]||ia.model));
+        } else {
+          scores.append(reviewLine(item.review));
+        }
+        if (oa) scores.append(scoreBar('复评',oa.score,oa.reason||oa.error,models[oa.model]||oa.model));
+        scores.append(scoreBar('人工',item.manual_score ?? null,item.feedback?.map(f=>signalLabels[f.signal]||f.signal).join('、')||''));
+        const quick = actions(
+          button('喜欢',() => data.act('feedback',{item_id:item.id,signal:'like'})),
+          button('不喜欢',() => data.act('feedback',{item_id:item.id,signal:'dislike'})),
+          button('顶级好屎',() => data.act('feedback',{item_id:item.id,signal:'top_tier'})),
+          button('不好笑',() => data.act('feedback',{item_id:item.id,signal:'not_funny'})),
+          button('修正分类',() => fixCategoryDialog(data,item)),
+          button('缺少上下文',() => data.act('feedback',{item_id:item.id,signal:'needs_context'})),
+          button('人工评分',() => feedbackScoreDialog(data,item)),
+          button('重新评分',() => rescoreDialog(data,item)),
+          button('详情',() => itemDetailModal(data,item)),
+          button('手动发送',() => preview(data,item),{disabled:!canSend(data,[item])})
+        );
+        row.append(meta,content(item),scores,quick);
         panel.append(row);
         return input;
       });
@@ -395,10 +571,17 @@ window.KurisuRelay = (() => {
     controls.append(search,button('重新加载',() => data.reload()));
     sort.onchange = () => load(0).catch(e => { if (live(data.token)) U.notice(e.message,true); });
     query.onkeydown = e => { if (e.key==='Enter' && !e.isComposing) search.click(); };
+    const v2On = !!data.v2?.enabled;
+    const dynAutoReview = v2On
+      ? '当前已启用 V2 双阶段筛选：入库模型为 '+(intakeModels[data.v2?.intake_model]||'Qwen')+'，默认出库模型为 '+(outboundModels[data.v2?.default_outbound_model]||'GPT')+'。GPT 调用计入独立额度上限。'
+      : autoReview;
+    const dynReviewScope = v2On
+      ? '初评结果由启用规则共享使用；历史补拉与人工重评仅更新评分，不会触发自动发送。'
+      : reviewScope;
     const help = node('details');
-    help.append(node('summary','自动评分与素材管理说明'),box('relay-stack',note(autoReview),note(reviewPolicy),
+    help.append(node('summary','自动评分与素材管理说明'),box('relay-stack',note(dynAutoReview),note(reviewPolicy),
       note(staging),note('一次只能预览发送一件素材。勾选首尾后点「连续选择」可批量排除、恢复或删除。')));
-    filters.append(head('素材库',more('sources','管理来源群')),controls,actions(summary,note(reviewScope)),help);
+    filters.append(head('素材库',more('sources','管理来源群')),controls,actions(summary,note(dynReviewScope)),help);
     if (!available(data)) filters.append(more('blind','完成盲测并选定模型后可发送'));
     await load(0);
     return box('relay-stack',filters,tools,panel,nav);
@@ -426,7 +609,14 @@ window.KurisuRelay = (() => {
     }
     const scoring = pair();
     const model = select(scoring,'筛选模型','model',Object.entries(models),r.model || data.blind.model);
-    number(scoring,'最低评分','threshold',75,1,100);
+    const outModel = select(scoring,'出库方式（V2）','outbound_model',Object.entries(outboundModels),r.outbound_model || data.v2?.default_outbound_model || 'gpt');
+    const thrRow = pair();
+    number(thrRow,'入库初筛门槛','intake_threshold',50,0,100);
+    number(thrRow,'最终发送门槛','threshold',75,1,100);
+    const v2Opts = pair();
+    number(v2Opts,'自动发送最大素材年龄（小时）','max_auto_age_hours',6,1,72);
+    const ctxOn = check(form,'启用上下文补充（需关联讨论的截图）',r.context_enabled ?? true);
+    const prefOn = check(form,'允许使用主人审美偏好样例',r.preferences_enabled ?? true);
     const ocr = check(form,'启用图片 OCR（本地识别图中文字）',r.image_ocr ?? true);
     const ocrNote = note('');
     form.append(ocrNote,note('多图和动图每次最多向模型提供 5 张预览。入选后整组发送原素材，包括模型没有看到的图片和动图帧。'));
@@ -495,12 +685,15 @@ window.KurisuRelay = (() => {
       if (!form.reportValidity()) return;
       const rule = {...Object.fromEntries(new FormData(form)),id:r.id || '',rev:r.rev || 0,
         enabled:enabled.checked,image_ocr:ocr.checked,gpt_images:model.value==='qwen' && ocr.checked && fallback.checked,
+        outbound_model:outModel.value,context_enabled:ctxOn.checked,preferences_enabled:prefOn.checked,
         sources:from(),targets:to(),kinds:lane.value==='art'?['image']:types()};
       if (!rule.sources.length || !rule.targets.length) throw new Error('请勾选来源群和目标群。');
       if (rule.lane==='art' && !imagesAllowed(data,rule.sources)) throw new Error('请先为所选来源群授权模型筛选及图片外发。');
       if (rule.sources.some(id => rule.targets.includes(id))) throw new Error('来源群和目标群不能重叠。');
       for (const [,,key] of lists) rule[key] = rule[key].split(/[,，\n]/).map(v => v.trim()).filter(Boolean);
-      for (const key of ['threshold','repeats','delay','hourly']) rule[key] = Number(rule[key]);
+      for (const key of ['threshold','intake_threshold','max_auto_age_hours','repeats','delay','hourly']) {
+        if (rule[key]!=='' && rule[key]!=null) rule[key] = Number(rule[key]);
+      }
       return data.act('rule',{rule,confirmed:true},d);
     },primary);
   }
@@ -758,8 +951,291 @@ window.KurisuRelay = (() => {
     return sections;
   }
 
+  async function reviewQueue(data) {
+    const panel = card('');
+    panel.classList.add('relay-stack');
+    const summary = note('');
+    summary.setAttribute('role','status');
+    const list = box('relay-stack');
+    const nav = box('relay-head');
+    const pageSize = 20;
+    async function load(offset) {
+      const params = new URLSearchParams({offset:String(offset),limit:String(pageSize)});
+      const res = await api('relay/review-queue?'+params);
+      if (!live(data.token)) return;
+      const rows = res.items || [];
+      const total = res.total || 0;
+      summary.textContent = '待审核候选共 '+total+' 项（按「素材 × 规则」独立展示与审批）';
+      list.replaceChildren();
+      for (const row of rows) {
+        const item = row.item;
+        const tMap = row.target_statuses || {};
+        const tList = row.targets || [];
+        const sentCount = Object.values(tMap).filter(v => v==='sent').length;
+        const statusText = row.status==='partial_sent'
+          ? '部分成功 · '+sentCount+' / '+Math.max(tList.length, Object.keys(tMap).length)
+          : (queueLabels[row.status]||row.status||'待审阅');
+        const cardRow = box('relay-item relay-stack');
+        const meta = actions(
+          badge(kinds[item.kind]),
+          node('strong','规则：'+row.rule_name),
+          badge(statusText, row.status==='sent', ['partial_sent','delivery_failed','delivery_uncertain','missing_context'].includes(row.status))
+        );
+        if (row.intake_score != null) meta.append(badge((models[row.intake_model]||row.intake_model||'初评')+' '+row.intake_score+'分'));
+        cardRow.append(
+          meta,
+          note('来源群：'+groupName(data,row.gid)+'　目标群：'+(tList.map(t => row.target_names?.[t] || groupName(data,t)).join('、') || '未配置')),
+          content(item)
+        );
+        if (row.intake_reason) cardRow.append(note('初评理由：'+row.intake_reason));
+        if (row.skip_reason) cardRow.append(note('状态说明：'+row.skip_reason));
+        if (Object.keys(tMap).length) {
+          const perTargetBox = box('relay-stack');
+          for (const [tid, tst] of Object.entries(tMap)) {
+            const tRow = actions(
+              node('span', row.target_names?.[tid] || groupName(data,tid)),
+              badge(queueLabels[tst]||tst, tst==='sent', ['delivery_failed','delivery_uncertain'].includes(tst))
+            );
+            if (tst === 'delivery_failed') {
+              tRow.append(button('仅重试此群', async () => {
+                if (!row.delivery_job_id) {
+                  U.notice('未找到对应的投递任务，请刷新待审核页后重试。', true);
+                  return;
+                }
+                await data.act('queue_action',{id:row.delivery_job_id,op:'retry',target:tid});
+              }));
+            }
+            perTargetBox.append(tRow);
+          }
+          cardRow.append(perTargetBox);
+        }
+        cardRow.append(actions(
+          button('批准发送',() => confirmAction(
+            '批准发送至指定规则',
+            '规则「'+row.rule_name+'」→ 目标群：'+(tList.map(t => row.target_names?.[t] || t).join('、') || '无')+'。确认加入发送队列？',
+            '确认批准',
+            d => data.act('manual_decision',{
+              item_id:row.item_id,
+              rule_id:row.rule_id,
+              rule_rev:row.rule_rev,
+              candidate_version:row.candidate_version,
+              targets:tList,
+              decision:'approve_send'
+            },d)
+          ),primary,{disabled:!row.rule_enabled || !tList.length}),
+          button('仅喜欢',() => data.act('feedback',{item_id:row.item_id,signal:'like'})),
+          button('预览发送',() => preview(data,item),{disabled:!canSend(data,[item])}),
+          button('重新评分',() => rescoreDialog(data,item)),
+          button('拒绝本规则',() => data.act('manual_decision',{item_id:row.item_id,rule_id:row.rule_id,decision:'reject'}),dangerous),
+          button('全局排除',() => confirmAction('全局排除素材','这将排除该素材在全部规则下的候选并取消所有待发送记录，确认继续？','确认全局排除',d => data.act('manual_decision',{item_id:row.item_id,decision:'exclude_global'},d),dangerous),dangerous)
+        ));
+        list.append(cardRow);
+      }
+      if (!rows.length) empty(list,'当前没有待人工审核的候选。');
+      nav.replaceChildren(
+        button('上一页',() => load(Math.max(0,offset-pageSize)),{disabled:!offset}),
+        note('第 '+(Math.floor(offset/pageSize)+1)+' 页 · 共 '+total+' 项'),
+        button('下一页',() => load(offset+pageSize),{disabled:offset+pageSize>=total})
+      );
+      data.reload = () => load(offset);
+    }
+    panel.append(head('待审核队列',more('library','打开素材库')),note('每张卡片严格绑定一条转发规则及其目标群，禁止跨规则自动猜测审批目标。'),summary,list,nav);
+    await load(0);
+    return panel;
+  }
+
+  function modelsPanel(data) {
+    const v2 = data.v2 || {}, quota = data.quota || {}, gptQ = quota.gpt || {}, qwenQ = quota.qwen || {};
+    const panel = card('');
+    const form = node('form',undefined,'relay-stack');
+    form.onsubmit = e => e.preventDefault();
+    const enabled = check(form,'启用 V2 双阶段智能筛选流水线（关闭则保持 V1 兼容模式）',!!v2.enabled);
+    const inSec = box('relay-fields');
+    form.append(inSec);
+    const inModel = select(inSec,'入库模型','intake_model',Object.entries(intakeModels),v2.intake_model || 'qwen');
+    const inPrev = field(inSec,'入库图片预览上限','intake_preview_limit',v2.intake_preview_limit ?? 5,'number');
+    inPrev.min = 1; inPrev.max = 5;
+    const inBatchRow = box('relay-fields');
+    form.append(inBatchRow);
+    const inBatch = field(inBatchRow,'入库单批素材数量','intake_batch_size',v2.intake_batch_size ?? 4,'number');
+    inBatch.min = 1; inBatch.max = 4;
+
+    const outSec = box('relay-fields');
+    form.append(outSec);
+    const outModel = select(outSec,'默认出库模型','default_outbound_model',Object.entries(outboundModels),v2.default_outbound_model || 'gpt');
+    const effort = select(outSec,'GPT 推理强度','gpt_reasoning_effort',[['low','Low'],['medium','Medium'],['high','High']],v2.gpt_reasoning_effort || 'medium');
+    const outPrevRow = box('relay-fields');
+    form.append(outPrevRow);
+    const outPrev = field(outPrevRow,'出库图片预览上限','outbound_preview_limit',v2.outbound_preview_limit ?? 5,'number');
+    outPrev.min = 1; outPrev.max = 5;
+
+    const limSec = box('relay-fields');
+    form.append(limSec);
+    const dailyLim = field(limSec,'GPT 每日请求上限（北京时间）','gpt_daily_limit',v2.gpt_daily_limit ?? 30,'number');
+    dailyLim.min = 0; dailyLim.max = 1000;
+    const hourlyLim = field(limSec,'GPT 每小时请求上限','gpt_hourly_limit',v2.gpt_hourly_limit ?? 6,'number');
+    hourlyLim.min = 0; hourlyLim.max = 100;
+    const maxAgeRow = box('relay-fields');
+    form.append(maxAgeRow);
+    const maxAge = field(maxAgeRow,'自动投递最大素材年龄（小时）','max_auto_age_hours',v2.max_auto_age_hours ?? 6,'number');
+    maxAge.min = 1; maxAge.max = 72;
+
+    const indep = check(form,'独立复评，隐藏初评分数和理由',v2.independent_review ?? true);
+    const usePref = check(form,'允许使用主人审美偏好（最多 2 正 2 负样例）',v2.use_preferences ?? true);
+    const fallback = check(form,'模型不可用时自动降级（默认关闭）',!!v2.auto_fallback);
+
+    const srcOverride = box('relay-stack');
+    const ovSelects = {};
+    if (data.sources.length) {
+      srcOverride.append(node('strong','来源群入库模型覆盖'));
+      for (const s of data.sources) {
+        ovSelects[s.gid] = select(srcOverride,groupLabel(data,s.gid),'ov_'+s.gid,[['','跟随全局'],...Object.entries(intakeModels)],(v2.source_intake_models||{})[s.gid]||'');
+      }
+    }
+
+    form.append(srcOverride,actions(
+      button('测试模型连接',() => data.act('probe',{})),
+      button(v2.paused?'恢复评分':'暂停评分',() => data.act('pause_scoring',{paused:!v2.paused})),
+      button('保存设置',() => confirmAction('保存模型与额度设置','保存后配置版本将更新，在途旧任务会在提交前重新校验。','确认保存',d => {
+        const ov = {};
+        for (const [g,sel] of Object.entries(ovSelects)) if (sel.value) ov[g] = sel.value;
+        return data.act('v2_settings',{
+          confirmed:true,
+          settings:{
+            enabled:enabled.checked,
+            intake_model:inModel.value,
+            intake_preview_limit:Number(inPrev.value),
+            intake_batch_size:Number(inBatch.value),
+            default_outbound_model:outModel.value,
+            gpt_reasoning_effort:effort.value,
+            outbound_preview_limit:Number(outPrev.value),
+            gpt_daily_limit:Number(dailyLim.value),
+            gpt_hourly_limit:Number(hourlyLim.value),
+            max_auto_age_hours:Number(maxAge.value),
+            independent_review:indep.checked,
+            use_preferences:usePref.checked,
+            auto_fallback:fallback.checked,
+            source_intake_models:ov
+          }
+        },d);
+      }),primary)
+    ));
+    const usageCard = card('');
+    usageCard.classList.add('relay-stack');
+    usageCard.append(head('今日额度与遥测（北京时间 '+(quota.day||'—')+'）',badge(v2.paused?'评分已暂停':'配置 v'+(v2.config_version||1),!v2.paused)));
+    const rows = box('relay-funnel');
+    for (const [label,val] of [
+      ['今日 GPT 请求',(gptQ.requests||0)+' / '+(gptQ.daily_limit??30)],
+      ['本小时 GPT 请求',(gptQ.hourly_requests||0)+' / '+(gptQ.hourly_limit??6)],
+      ['GPT 输入/输出 Token',(gptQ.input_tokens||0)+' / '+(gptQ.output_tokens||0)],
+      ['GPT 平均耗时',(gptQ.avg_ms||0)+' ms'],
+      ['GPT 失败次数',gptQ.failures||0],
+      ['今日 Qwen 请求',qwenQ.requests||0],
+      ['缓存命中',quota.total_cache_hits||0],
+      ['等待复评积压',quota.pending_outbound||0]
+    ]) rows.append(box('relay-funnel-cell',node('span',label,'relay-note'),node('strong',String(val))));
+    usageCard.append(rows);
+    if (gptQ.recover_at) usageCard.append(note('达到额度上限，预计恢复时间（北京时间）：'+stamp(gptQ.recover_at)));
+    usageCard.append(note('账号真实剩余额度不可由本地获取，不展示虚构百分比。'));
+    panel.classList.add('relay-stack');
+    panel.append(head('模型与额度'),form);
+    return box('relay-stack',usageCard,panel);
+  }
+
+  function preferencesPanel(data) {
+    const prefs = data.preferences || {};
+    const panel = card('');
+    panel.classList.add('relay-stack');
+    panel.append(head('审美偏好与反馈统计'),note('仅通过历史反馈统计与相似正反例检索辅助评分，不额外调用 GPT，原图到期后自动清理正文仅保留匿名统计。'));
+    const t = prefs.totals || {};
+    const grid = box('relay-funnel');
+    for (const [label,val] of [
+      ['喜欢 / 顶级好屎',(t.positive||0)+' / '+(t.top_tier||0)],
+      ['不喜欢',t.negative||0],['人工评分条数',t.manual_scored||0],
+      ['分类纠错',t.wrong_category||0],
+      ['入库平均误差',prefs.intake_mae==null?'—':prefs.intake_mae],
+      ['出库平均误差',prefs.outbound_mae==null?'—':prefs.outbound_mae]
+    ]) grid.append(box('relay-funnel-cell',node('span',label,'relay-note'),node('strong',String(val))));
+    panel.append(grid);
+    if (prefs.by_category?.length) {
+      const catCard = card('分类偏好比例');
+      for (const c of prefs.by_category) {
+        catCard.append(box('relay-row',box('',node('strong',c.category),note('喜欢 '+c.positive+' · 不喜欢 '+c.negative+(c.manual_avg!=null?' · 人工均分 '+c.manual_avg:''))),badge(c.like_rate==null?'暂无':c.like_rate+'%',c.like_rate>=60)));
+      }
+      panel.append(catCard);
+    }
+    if (prefs.recent?.length) {
+      const rec = card('最近反馈');
+      for (const r of prefs.recent.slice(0,20)) {
+        rec.append(box('relay-row',box('',node('strong',signalLabels[r.signal]||r.signal),note([stamp(r.at),r.corrected_category||r.category,r.manual_score!=null?r.manual_score+' 分':'',r.note].filter(Boolean).join(' · '))),button('撤销',() => data.act('remove_feedback',{id:r.id}))));
+      }
+      panel.append(rec);
+    }
+    return panel;
+  }
+
+  function comparePanel(data) {
+    const cmp = data.compare || {};
+    const panel = card('');
+    panel.classList.add('relay-stack');
+    panel.append(head('模型对照（Qwen vs GPT）'),note('不会自动对所有低分素材调用 GPT。如需补评，请在素材库选择指定条目并确认预估请求次数。'));
+    const grid = box('relay-funnel');
+    for (const [label,val] of [
+      ['配对素材数',cmp.paired_count||0],
+      ['Qwen 平均分',cmp.qwen_avg==null?'—':cmp.qwen_avg],
+      ['GPT 平均分',cmp.gpt_avg==null?'—':cmp.gpt_avg],
+      ['Qwen 人工一致率',cmp.qwen_agreement==null?'—':cmp.qwen_agreement+'%'],
+      ['GPT 人工一致率',cmp.gpt_agreement==null?'—':cmp.gpt_agreement+'%']
+    ]) grid.append(box('relay-funnel-cell',node('span',label,'relay-note'),node('strong',String(val))));
+    panel.append(grid);
+    const bins = cmp.diff_bins || {};
+    const hist = box('relay-actions');
+    for (const [k,v] of Object.entries(bins)) hist.append(badge('GPT-Qwen '+k+'：'+v));
+    panel.append(node('strong','评分差值分布（GPT − Qwen）'),hist);
+    for (const [title,list] of [['Qwen 高分 / GPT 低分',cmp.qwen_high_gpt_low||[]],['GPT 高分 / Qwen 低分',cmp.gpt_high_qwen_low||[]]]) {
+      const sub = card(title);
+      for (const e of list.slice(0,10)) {
+        sub.append(box('relay-row',box('',node('strong',e.qwen_cat+' → '+e.gpt_cat),note('Qwen '+e.qwen_score+' 分（'+e.qwen_reason+'） · GPT '+e.gpt_score+' 分（'+e.gpt_reason+'）')),badge('差值 '+(e.diff>0?'+':'')+e.diff)));
+      }
+      if (!list.length) sub.append(note('暂无显著分歧样本。'));
+      panel.append(sub);
+    }
+    if (cmp.category_mismatches?.length) {
+      const errCard = card('常见分类差异');
+      for (const c of cmp.category_mismatches) errCard.append(box('relay-row',node('strong',c.pair),badge(c.count+' 次')));
+      panel.append(errCard);
+    }
+    return panel;
+  }
+
+  function queuePanel(data) {
+    const q = data.queue || {counts:{},items:[]};
+    const panel = card('');
+    panel.classList.add('relay-stack');
+    panel.append(head('持久化处理队列'),note('移除 15 分钟回看窗口，服务重启后自动恢复租约并继续未完成任务。'));
+    const chips = box('relay-actions');
+    for (const [st,cnt] of Object.entries(q.counts || {})) chips.append(badge((queueLabels[st]||st)+' '+cnt,st==='sent',['model_unavailable','delivery_failed','delivery_uncertain','missing_context'].includes(st)));
+    panel.append(chips);
+    const list = card('任务明细');
+    for (const j of (q.items || [])) {
+      const info = [j.stage,j.model?models[j.model]||j.model:'',groupName(data,j.gid),'尝试 '+j.attempts+'/'+j.max_attempts,stamp(j.updated_at)].filter(Boolean).join(' · ');
+      const body = box('',node('strong',(queueLabels[j.status]||j.status)+' · '+(j.skip_reason||j.error||'正常')),note(info));
+      const btns = actions();
+      if (['model_unavailable','waiting_quota','waiting_intake_quota','waiting_outbound_quota','waiting_delivery_quota','waiting_vision','missing_context','delivery_failed','cancelled'].includes(j.status)) {
+        btns.append(button('重试',() => data.act('queue_action',{id:j.id,op:'retry'})));
+      }
+      if (['pending_intake','pending_context','pending_outbound','pending_delivery','waiting_quota','waiting_intake_quota','waiting_outbound_quota','waiting_delivery_quota','waiting_vision'].includes(j.status)) {
+        btns.append(button('取消',() => data.act('queue_action',{id:j.id,op:'cancel'}),dangerous));
+      }
+      list.append(box('relay-row',body,btns));
+    }
+    if (!q.items?.length) empty(list,'暂无队列任务。');
+    panel.append(list);
+    return panel;
+  }
+
   async function render(target,page,token) {
-    const label = pages.find(([key]) => key===page)[1];
+    const label = (pages.find(([key]) => key===page) || pages[0])[1];
     U.heading('搬屎中心','跨群转发 · '+label,button('刷新状态',U.render));
     const data = await api('relay');
     if (!live(token)) return;
@@ -776,9 +1252,13 @@ window.KurisuRelay = (() => {
       U.notice(result.message);
       await (data.reload || U.render)();
     };
-    const renderPage = new Map([['',overview],['sources',sources],['library',library],['rules',rules],
-      ['picks',picks],['blind',blind],['deliveries',deliveries]]);
-    const content = await renderPage.get(page)(data);
+    const renderPage = new Map([
+      ['',overview],['sources',sources],['library',library],['review',reviewQueue],
+      ['rules',rules],['models',modelsPanel],['preferences',preferencesPanel],
+      ['compare',comparePanel],['queue',queuePanel],
+      ['picks',picks],['blind',blind],['deliveries',deliveries]
+    ]);
+    const content = await (renderPage.get(page) || overview)(data);
     if (!live(token)) return;
     const root = box('relay',content);
     target.replaceChildren(root);

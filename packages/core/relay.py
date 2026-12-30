@@ -12,6 +12,17 @@ from .relay_cache import RelayCache
 from .relay_decisions import prefiltered_count, recent
 from .relay_pool import totals
 from .relay_delivery import active, anonymous, enqueue, fingerprint, material
+from .relay_preferences import RelayPreferences
+from .relay_quota import RelayQuota
+from .relay_v2 import (
+    ALL_CATEGORIES,
+    CATEGORY_TREE,
+    FEEDBACK_SIGNALS,
+    INTAKE_MODELS,
+    OUTBOUND_MODELS,
+    REASONING_EFFORTS,
+    normalize_v2_config,
+)
 from .relay_state import (
     BJ,
     KINDS,
@@ -75,6 +86,8 @@ class RelayStore:
         self.s, self.db, self.clock = settings, db, clock
         self.key = scope(settings)
         self.cache = RelayCache(settings, clock=clock)
+        self.quota = RelayQuota(self.cache, clock=clock)
+        self.prefs = RelayPreferences(self.cache, clock=clock)
         GroupReplyBlacklist(db, settings.bot_qq)
         db.execute_script(SCHEMA)
 
@@ -94,8 +107,36 @@ class RelayStore:
             detach(c, self.s, cfg, str(gid), remove=True)
             save(c, self.s, cfg)
 
-    def items(self, gid="", kind="", query="", offset=0, limit=40, sort="recent", category=""):
-        require(sort in ("recent", "score_desc", "score_asc"))
+    def items(
+        self,
+        gid="",
+        kind="",
+        query="",
+        offset=0,
+        limit=40,
+        sort="recent",
+        category="",
+        intake_model="",
+        outbound_model="",
+        intake_min=None,
+        intake_max=None,
+        outbound_min=None,
+        outbound_max=None,
+        manual_status="",
+        divergence="",
+        queue_status="",
+        queue_statuses=None,
+        context_only=False,
+        excluded_only=False,
+        failed_only=False,
+        delivery_status="",
+    ):
+        require(
+            sort in (
+                "recent", "score_desc", "score_asc",
+                "intake_desc", "outbound_desc", "manual_desc", "divergence_desc",
+            )
+        )
         require(kind in KINDS or not kind)
         require(0 <= offset <= 10000000 and 1 <= limit <= 80)
         cfg = self.db.get_state("relay", self.key, {})
@@ -104,6 +145,15 @@ class RelayStore:
             require(gid in sources, "未登记的来源。", 403)
         if not sources:
             return {"items": [], "total": 0}
+        sent_ids = None
+        if delivery_status in ("sent", "unsent"):
+            with closing(self.db.connect()) as c:
+                rows_sent = c.execute(
+                    "SELECT d.ids FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id "
+                    "WHERE d.scope=? AND o.status='sent'",
+                    (self.key,),
+                ).fetchall()
+                sent_ids = [iid for r in rows_sent for iid in json.loads(r[0] or "[]")]
         rows, total, reviewed = self.cache.review_items(
             [gid] if gid else sources,
             query=text(query, 80),
@@ -111,11 +161,55 @@ class RelayStore:
             offset=offset,
             limit=limit,
             sort=sort,
-            category=text(category, 12),
+            category=text(category, 24),
+            intake_model=intake_model if intake_model in ("qwen", "gpt", "manual") else "",
+            outbound_model=outbound_model if outbound_model in ("qwen", "gpt", "local", "manual") else "",
+            intake_min=intake_min if isinstance(intake_min, int) and 0 <= intake_min <= 100 else None,
+            intake_max=intake_max if isinstance(intake_max, int) and 0 <= intake_max <= 100 else None,
+            outbound_min=outbound_min if isinstance(outbound_min, int) and 0 <= outbound_min <= 100 else None,
+            outbound_max=outbound_max if isinstance(outbound_max, int) and 0 <= outbound_max <= 100 else None,
+            manual_status=manual_status if manual_status in ("scored", "unscored") else "",
+            divergence=divergence if divergence in ("high", "qwen_high", "gpt_high") else "",
+            queue_status=text(queue_status, 32),
+            queue_statuses=queue_statuses,
+            context_only=bool(context_only),
+            excluded_only=bool(excluded_only),
+            failed_only=bool(failed_only),
+            sent_ids=sent_ids,
+            delivery_status=delivery_status if delivery_status in ("sent", "unsent") else "",
         )
         if not total:
             return {"items": [], "total": 0}
         return dict(items=rows, total=total, reviewed=reviewed)
+
+    def review_queue(self, offset=0, limit=20):
+        """P1-1: Exact `item x rule` pending review queue with rule name, rev & target snapshot."""
+        require(0 <= offset <= 10000000 and 1 <= limit <= 80)
+        with closing(self.db.connect()) as c:
+            cfg = config(c, self.s)
+            names = directory(c, self.s)
+        sources = cfg.get("sources", {})
+        if not sources:
+            return {"items": [], "total": 0}
+        from .relay_v2 import QUOTA_WAIT_STATUSES
+        statuses = ("waiting_manual", "review_only", "missing_context", *QUOTA_WAIT_STATUSES, "waiting_vision", "partial_sent", "delivery_failed")
+        rows, total = self.cache.review_candidates(list(sources), statuses=statuses, offset=offset, limit=limit)
+        rules = cfg.get("rules", {})
+        enriched = []
+        for row in rows:
+            rule = rules.get(row["rule_id"], {})
+            tlist = [str(t) for t in rule.get("targets", [])]
+            enriched.append(
+                {
+                    **row,
+                    "rule_name": rule.get("name", "已移除规则"),
+                    "rule_rev": int(rule.get("rev", 0) or 0),
+                    "rule_enabled": bool(rule.get("enabled")),
+                    "targets": tlist,
+                    "target_names": {t: names.get(t, f"群 {t}") for t in tlist},
+                }
+            )
+        return {"items": enriched, "total": total}
 
     def image(self, gid, key):
         require(self.configured(gid), "来源已移除。", 403)
@@ -244,6 +338,14 @@ class RelayStore:
                         status=row["status"],
                     )
                 )
+            from .relay_pipeline import sync_delivery_statuses
+            sync_delivery_statuses(self.db, self.cache, self.key)
+            v2 = normalize_v2_config(cfg.get("v2"))
+            quota = self.quota.summary(v2)
+            funnel = self.cache.funnel_stats(since=today)
+            queue = self.cache.queue_summary(limit=40)
+            prefs = self.prefs.summary()
+            compare = self.cache.compare_stats()
             return dict(
                 groups=groups,
                 sources=list(cfg["sources"].values()),
@@ -255,6 +357,13 @@ class RelayStore:
                 stats=stats,
                 blind=self._blind(c, cfg, now),
                 probe=cfg["probe"] or dict(available=False, vision=False, detail="尚未验证 Qwen 能力。"),
+                v2=v2,
+                categories={k: list(v) for k, v in CATEGORY_TREE.items()},
+                quota=quota,
+                funnel=funnel,
+                queue=queue,
+                preferences=prefs,
+                compare=compare,
             )
 
     def action(self, action, data):
@@ -279,7 +388,7 @@ class RelayStore:
                 require(prior["digest"] == digest, "操作编号不匹配。", 409)
                 return {"message": prior["message"]}
             cfg = config(c, self.s)
-            if action in ("source", "clear", "rule", "remove", "select_model", "send", "delete"):
+            if action in ("source", "clear", "rule", "remove", "select_model", "send", "delete", "v2_settings", "rescore"):
                 require(data.get("confirmed") is True, "请确认本次操作。", 409)
             status, params = "done", {}
             msg = "已保存。"
@@ -322,6 +431,10 @@ class RelayStore:
                             report="",
                             since=now,
                         )
+                        if not enabled or not models:
+                            self.cache.cancel_source_jobs(gid, images_only=False)
+                        elif not images:
+                            self.cache.cancel_source_jobs(gid, images_only=True)
                         msg = ("来源已启用。" if enabled else "来源已暂停。") + "相关自动规则需手动启用。"
             elif action in ("probe", "trial"):
                 if action == "trial":
@@ -329,16 +442,414 @@ class RelayStore:
                     require(r and r["rev"] == data.get("rev"), "规则已变更。", 409)
                     params = dict(id=r["id"], rev=r["rev"])
                 status, msg = "queued", "任务已排队，请稍后查看结果。"
-            elif action in ("rule", "remove"):
+            elif action == "rule" or action == "remove":
+                local_changed = False
                 if action == "rule":
+                    old_rule = cfg["rules"].get(text((data.get("rule") or {}).get("id", ""), 64))
                     r = rule_config(data.get("rule"), cfg, targets(c, self.s), now)
                     cfg["rules"][r["id"]] = r
+                    if old_rule:
+                        local_changed = any(
+                            old_rule.get(k) != r.get(k)
+                            for k in ("threshold", "intake_threshold", "hourly", "targets", "start", "end", "delay")
+                        )
                 else:
                     r = cfg["rules"].get(text(data.get("id"), 64))
                     require(r and r["rev"] == data.get("rev"), "规则已变更。", 409)
                     cfg["rules"].pop(r["id"])
                     msg = "已删除规则。"
                 invalidate(c, self.s, rule_id=r["id"])
+                if local_changed:
+                    extra["local_re_evaluated"] = True
+            elif action == "v2_settings":
+                cur_v2 = normalize_v2_config(cfg.get("v2"))
+                patch = data.get("settings")
+                require(isinstance(patch, dict), "设置格式无效。")
+                if "enabled" in patch:
+                    require(type(patch["enabled"]) is bool)
+                    cur_v2["enabled"] = patch["enabled"]
+                if "intake_model" in patch:
+                    require(patch["intake_model"] in INTAKE_MODELS, "入库模型选项无效。")
+                    cur_v2["intake_model"] = patch["intake_model"]
+                if "default_outbound_model" in patch:
+                    require(patch["default_outbound_model"] in OUTBOUND_MODELS, "默认出库模型选项无效。")
+                    cur_v2["default_outbound_model"] = patch["default_outbound_model"]
+                if "gpt_reasoning_effort" in patch:
+                    require(patch["gpt_reasoning_effort"] in REASONING_EFFORTS, "推理强度无效。")
+                    cur_v2["gpt_reasoning_effort"] = patch["gpt_reasoning_effort"]
+                if "source_intake_models" in patch:
+                    src_ov = patch["source_intake_models"]
+                    require(isinstance(src_ov, dict))
+                    cleaned = {}
+                    for k, v in src_ov.items():
+                        if v in ("", None):
+                            continue
+                        require(str(k) in cfg["sources"] and v in INTAKE_MODELS, "来源群覆盖配置无效。")
+                        cleaned[str(k)] = v
+                    cur_v2["source_intake_models"] = cleaned
+                for key, low, high in (
+                    ("intake_batch_size", 1, 4),
+                    ("intake_preview_limit", 1, 5),
+                    ("outbound_batch_size", 1, 4),
+                    ("outbound_preview_limit", 1, 5),
+                    ("gpt_timeout", 15, 180),
+                    ("gpt_daily_limit", 0, 1000),
+                    ("gpt_hourly_limit", 0, 100),
+                    ("max_auto_age_hours", 1, 72),
+                    ("max_retries", 0, 6),
+                ):
+                    if key in patch:
+                        val = patch[key]
+                        require(type(val) is int and low <= val <= high, f"{key} 超出允许范围。")
+                        cur_v2[key] = val
+                for bkey in ("independent_review", "use_preferences", "auto_fallback", "paused"):
+                    if bkey in patch:
+                        require(type(patch[bkey]) is bool)
+                        cur_v2[bkey] = patch[bkey]
+                for map_key in ("intake_thresholds", "outbound_thresholds"):
+                    if isinstance(patch.get(map_key), dict):
+                        for k, v in patch[map_key].items():
+                            if k in cur_v2[map_key]:
+                                require(type(v) is int and 0 <= v <= 100, "门槛应为 0 至 100 的整数。")
+                                cur_v2[map_key][k] = v
+                old_v2 = normalize_v2_config(cfg.get("v2"))
+                # P1-1: Refresh cutover boundary on EVERY False -> True transition!
+                if cur_v2["enabled"] and not old_v2.get("enabled"):
+                    cur_v2["enabled_at"] = now
+                elif old_v2.get("enabled_at"):
+                    cur_v2["enabled_at"] = old_v2["enabled_at"]
+                bump = any(
+                    old_v2.get(k) != cur_v2.get(k)
+                    for k in (
+                        "intake_model", "source_intake_models", "default_outbound_model",
+                        "intake_preview_limit", "outbound_preview_limit",
+                        "gpt_reasoning_effort", "independent_review", "use_preferences",
+                        "auto_fallback", "paused", "prompt_version",
+                    )
+                )
+                if bump:
+                    cur_v2["config_version"] = int(old_v2.get("config_version", 1)) + 1
+                cfg["v2"] = cur_v2
+                msg = "V2 模型与额度设置已保存。" + ("已更新配置版本，在途旧任务将重新校验。" if bump else "")
+                extra["config_version"] = cur_v2["config_version"]
+            elif action == "pause_scoring":
+                cur_v2 = normalize_v2_config(cfg.get("v2"))
+                paused = bool_field(data, "paused")
+                cur_v2["paused"] = paused
+                cur_v2["config_version"] = int(cur_v2.get("config_version", 1)) + 1
+                cfg["v2"] = cur_v2
+                msg = "已暂停自动评分。" if paused else "已恢复自动评分。"
+            elif action == "feedback":
+                item_id = text(data.get("item_id"), 64)
+                item = self.cache.get(item_id)
+                require(item and item["gid"] in cfg["sources"], "素材不存在或来源未登记。", 404)
+                signal = data.get("signal")
+                require(signal in FEEDBACK_SIGNALS, "反馈类型无效。")
+                corrected = text(data.get("corrected_category", ""), 24)
+                if corrected:
+                    require(corrected in ALL_CATEGORIES, "修正分类不在固定枚举内。")
+                manual_score = data.get("manual_score")
+                if manual_score is not None:
+                    require(type(manual_score) is int and 0 <= manual_score <= 100, "人工评分应为 0 至 100 整数。")
+                intake = self.cache.latest_assessment(item_id, "intake")
+                outbound = self.cache.latest_assessment(item_id, "outbound")
+                fb = self.prefs.record(
+                    item_id=item_id,
+                    gid=item["gid"],
+                    signal=signal,
+                    category=(intake or {}).get("category") or "",
+                    corrected_category=corrected,
+                    manual_score=manual_score,
+                    note=text(data.get("note", ""), 100),
+                    tags=(intake or {}).get("tags", []),
+                    intake_score=(intake or {}).get("score"),
+                    outbound_score=(outbound or {}).get("score"),
+                    sample_summary=(intake or {}).get("description", ""),
+                )
+                cur_v2 = normalize_v2_config(cfg.get("v2"))
+                cur_v2["preference_version"] = int(cur_v2.get("preference_version", 0)) + 1
+                cfg["v2"] = cur_v2
+                if signal == "exclude":
+                    c.execute(
+                        "UPDATE outbox SET status='cancelled' WHERE status='pending' AND dedupe_key IN "
+                        "(SELECT 'relay:'||d.id FROM relay_deliveries d,json_each(d.ids) i "
+                        "WHERE d.scope=? AND i.value=?)",
+                        (self.key, item_id),
+                    )
+                elif signal == "needs_context":
+                    self.cache.enqueue_job(
+                        item_id, item["gid"], "context", status="pending_context",
+                        context_required=True, config_version=cur_v2["config_version"],
+                    )
+                msg = "已记录主人反馈，不会触发历史自动发送。"
+                extra["feedback"] = fb
+            elif action == "remove_feedback":
+                fid = text(data.get("id"), 64)
+                require(self.prefs.remove(fid), "反馈记录不存在。", 404)
+                cur_v2 = normalize_v2_config(cfg.get("v2"))
+                cur_v2["preference_version"] = int(cur_v2.get("preference_version", 0)) + 1
+                cfg["v2"] = cur_v2
+                msg = "已移除该条反馈。"
+            elif action == "rescore":
+                keys = list(dict.fromkeys(ids(data.get("ids"), 20)))
+                stage = data.get("stage", "intake")
+                model = data.get("model", "qwen")
+                require(stage in ("intake", "outbound", "compare") and model in ("qwen", "gpt"), "重评参数无效。")
+                cur_v2 = normalize_v2_config(cfg.get("v2"))
+                queued_n = 0
+                for key in keys:
+                    item = self.cache.get(key)
+                    require(item and item["gid"] in cfg["sources"], "包含已失效素材。", 409)
+                    src = cfg["sources"][item["gid"]]
+                    require(src["enabled"] and src["models"], "来源群尚未授权模型筛选。", 403)
+                    has_img = any(n.get("images") for n in item.get("nodes", []))
+                    require(not has_img or src["images"], "来源群未授权图片外发，无法重评图片素材。", 403)
+                    if stage == "compare":
+                        self.cache.enqueue_job(key, item["gid"], "intake", rule_id="manual:compare:qwen", model="qwen", status="pending_intake", config_version=cur_v2["config_version"])
+                        self.cache.enqueue_job(key, item["gid"], "outbound", rule_id="manual:compare:gpt", model="gpt", status="pending_outbound", config_version=cur_v2["config_version"])
+                    else:
+                        st = "pending_intake" if stage == "intake" else "pending_outbound"
+                        jid = self.cache.enqueue_job(key, item["gid"], stage, rule_id=f"manual:{stage}:{model}", model=model, status=st, config_version=cur_v2["config_version"])
+                        if jid:
+                            self.cache.update_job(jid, model=model, status=st, attempts=0, next_attempt_at=now, lease_owner="", lease_until=0, config_version=cur_v2["config_version"], skip_reason="", error="")
+                    queued_n += 1
+                msg = f"已排队 {queued_n} 件素材重新评分（仅更新评分，不会自动发送）。"
+                extra["queued"] = queued_n
+            elif action == "manual_decision":
+                item_id = text(data.get("item_id"), 64)
+                rule_id = text(data.get("rule_id", ""), 64)
+                decision = data.get("decision")
+                require(decision in ("approve", "approve_send", "reject", "exclude_global"), "审核操作无效。")
+                item = self.cache.get(item_id)
+                require(item and item["gid"] in cfg["sources"], "素材不存在。", 404)
+                if decision == "approve_send":
+                    require(not item.get("excluded"), "已排除的素材不能批准发送。", 409)
+                    # P1-2: ALL 4 snapshot fields are strictly required!
+                    require(rule_id, "请明确指定要批准的转发规则（禁止自动猜测目标群）。", 422)
+                    require(type(data.get("rule_rev")) is int, "缺少规则版本号 rule_rev。", 422)
+                    require(type(data.get("candidate_version")) is int, "缺少候选版本号 candidate_version。", 422)
+                    require(
+                        isinstance(data.get("targets"), list)
+                        and bool(data["targets"])
+                        and all(isinstance(t, str) and t.strip() for t in data["targets"]),
+                        "缺少目标群快照 targets。",
+                        422,
+                    )
+                    rule = cfg["rules"].get(rule_id)
+                    require(rule and rule["enabled"] and item["gid"] in rule["sources"], "指定的规则无效或已停用。", 409)
+                    from .relay_v2 import effective_outbound_model
+                    require(
+                        effective_outbound_model(rule, normalize_v2_config(cfg.get("v2"))) == "manual",
+                        "只有人工审核模式的规则支持直接批准发送。",
+                        409,
+                    )
+                    require(
+                        data["rule_rev"] == int(rule.get("rev", 0)),
+                        "规则已更新，请刷新待审核页后重新确认。",
+                        409,
+                    )
+                    require(
+                        sorted(str(x) for x in data["targets"]) == sorted(str(x) for x in rule.get("targets", [])),
+                        "目标群配置已变化，请刷新后重新确认。",
+                        409,
+                    )
+                    # Atomic state & version check: only waiting_manual candidates may be approved once.
+                    require(
+                        self.cache.approve_manual_candidate(item_id, rule_id, data["candidate_version"]),
+                        "候选不存在、已处理或版本已变化，请刷新后重试。",
+                        409,
+                    )
+                    dj = self.cache.enqueue_job(
+                        item_id, item["gid"], "delivery", rule_id=rule_id, rule_rev=rule.get("rev", 0),
+                        status="pending_delivery", manual_boost=1,
+                    )
+                    if dj:
+                        self.cache.update_job(dj, status="pending_delivery", manual_boost=1, lease_owner="", lease_until=0, skip_reason="人工已批准发送")
+                    msg = f"已按规则「{rule['name']}」批准并加入待发送队列。"
+                elif decision == "approve":
+                    with self.cache._db(write=True) as cc:
+                        if rule_id:
+                            cc.execute(
+                                "UPDATE relay_candidates SET manual_boost=1, updated_at=? WHERE owner=? AND item_id=? AND rule_id=?",
+                                (now, self.cache.owner, item_id, rule_id),
+                            )
+                            cc.execute(
+                                "UPDATE relay_evaluation_jobs SET manual_boost=1, status=CASE WHEN status='waiting_manual' THEN 'review_only' ELSE status END, updated_at=? WHERE owner=? AND item_id=? AND rule_id=?",
+                                (now, self.cache.owner, item_id, rule_id),
+                            )
+                        else:
+                            cc.execute(
+                                "UPDATE relay_candidates SET manual_boost=1, updated_at=? WHERE owner=? AND item_id=?",
+                                (now, self.cache.owner, item_id),
+                            )
+                            cc.execute(
+                                "UPDATE relay_evaluation_jobs SET manual_boost=1, status=CASE WHEN status='waiting_manual' THEN 'review_only' ELSE status END, updated_at=? WHERE owner=? AND item_id=?",
+                                (now, self.cache.owner, item_id),
+                            )
+                    msg = "已标记优先审阅（不会自动入队发送）。"
+                elif decision == "reject":
+                    # P1: reject REQUIRES an explicit valid rule_id (NEVER falls through to global exclude!).
+                    require(rule_id, "请指定要拒绝的规则编号。", 422)
+                    with self.cache._db(write=True) as cc:
+                        crow = cc.execute(
+                            "SELECT target_statuses FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
+                            (self.cache.owner, item_id, rule_id),
+                        ).fetchone()
+                        require(crow, "未找到该规则对应的候选记录。", 404)
+                        ts = json.loads(crow["target_statuses"] or "{}")
+                        if not isinstance(ts, dict):
+                            ts = {}
+                        for tk, tv in list(ts.items()):
+                            if tv not in ("sent", "delivery_uncertain"):
+                                ts[tk] = "excluded"
+                        ts_json = json.dumps(ts, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                        cc.execute(
+                            "UPDATE relay_candidates SET status='excluded', manual_approved=0, "
+                            "target_statuses=?, next_attempt_at=0, candidate_version=candidate_version+1, "
+                            "skip_reason='人工拒绝本规则', updated_at=? "
+                            "WHERE owner=? AND item_id=? AND rule_id=?",
+                            (ts_json, now, self.cache.owner, item_id, rule_id),
+                        )
+                        cc.execute(
+                            "UPDATE relay_evaluation_jobs SET status='excluded', cancel_generation=cancel_generation+1, "
+                            "lease_owner='', lease_until=0, skip_reason='人工拒绝本规则', updated_at=? "
+                            "WHERE owner=? AND item_id=? AND rule_id=? AND status NOT IN ('sent','delivery_uncertain')",
+                            (now, self.cache.owner, item_id, rule_id),
+                        )
+                    c.execute(
+                        "UPDATE outbox SET status='cancelled' WHERE status='pending' AND dedupe_key IN "
+                        "(SELECT 'relay:'||d.id FROM relay_deliveries d,json_each(d.ids) i "
+                        "WHERE d.scope=? AND i.value=? AND d.rule=?)",
+                        (self.key, item_id, rule_id),
+                    )
+                    msg = "已拒绝当前规则的候选（不影响其他规则）。"
+                elif decision == "exclude_global":
+                    # Explicit global exclude cancels all rules' pending jobs/candidates/outbox and sets items.excluded=1.
+                    c.execute(
+                        "UPDATE outbox SET status='cancelled' WHERE status='pending' AND dedupe_key IN "
+                        "(SELECT 'relay:'||d.id FROM relay_deliveries d,json_each(d.ids) i "
+                        "WHERE d.scope=? AND i.value=?)",
+                        (self.key, item_id),
+                    )
+                    with self.cache._db(write=True) as cc:
+                        crows = cc.execute(
+                            "SELECT id, target_statuses FROM relay_candidates WHERE owner=? AND item_id=?",
+                            (self.cache.owner, item_id),
+                        ).fetchall()
+                        for crow in crows:
+                            ts = json.loads(crow["target_statuses"] or "{}")
+                            if isinstance(ts, dict):
+                                for tk, tv in list(ts.items()):
+                                    if tv not in ("sent", "delivery_uncertain"):
+                                        ts[tk] = "excluded"
+                                ts_json = json.dumps(ts, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                            else:
+                                ts_json = "{}"
+                            cc.execute(
+                                "UPDATE relay_candidates SET status='excluded', manual_approved=0, "
+                                "target_statuses=?, next_attempt_at=0, candidate_version=candidate_version+1, "
+                                "skip_reason='人工全局排除', updated_at=? WHERE id=?",
+                                (ts_json, now, crow["id"]),
+                            )
+                        cc.execute(
+                            "UPDATE relay_evaluation_jobs SET status='excluded', cancel_generation=cancel_generation+1, "
+                            "lease_owner='', lease_until=0, skip_reason='人工全局排除', updated_at=? "
+                            "WHERE owner=? AND item_id=? AND status NOT IN ('sent','delivery_uncertain')",
+                            (now, self.cache.owner, item_id),
+                        )
+                        cc.execute("UPDATE items SET excluded=1 WHERE id=?", (item_id,))
+                    msg = "已全局排除该素材（已同步取消全部规则待发任务）。"
+            elif action == "queue_action":
+                jid = text(data.get("id"), 64)
+                op_kind = data.get("op")
+                require(op_kind in ("retry", "cancel"), "队列操作无效。")
+                if op_kind == "retry":
+                    with self.cache._db() as cc:
+                        jrow = cc.execute(
+                            "SELECT id,stage,status,item_id,rule_id FROM relay_evaluation_jobs WHERE id=? AND owner=?",
+                            (jid, self.cache.owner),
+                        ).fetchone()
+                    require(jrow, "任务不存在。", 404)
+                    require(
+                        jrow["status"] not in ("sent", "delivery_uncertain", "excluded", "revoked"),
+                        "已发送、不确定、已拒绝或已撤权的任务禁止直接重试。",
+                        409,
+                    )
+                    if jrow["stage"] == "delivery" and jrow["rule_id"]:
+                        with self.cache._db() as cc:
+                            crow_chk = cc.execute(
+                                "SELECT status FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
+                                (self.cache.owner, jrow["item_id"], jrow["rule_id"]),
+                            ).fetchone()
+                        require(
+                            not crow_chk or crow_chk["status"] not in ("excluded", "revoked", "cancelled"),
+                            "候选已人工拒绝、取消或撤权，禁止直接重试。",
+                            409,
+                        )
+                    if jrow["stage"] == "delivery":
+                        req_target = text(data.get("target", ""), 32)
+                        if req_target:
+                            uncertain = c.execute(
+                                "SELECT 1 FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id, json_each(d.ids) i "
+                                "WHERE d.scope=? AND i.value=? AND d.rule=? AND d.target=? AND o.status IN ('sent','uncertain') LIMIT 1",
+                                (self.key, jrow["item_id"], jrow["rule_id"], req_target),
+                            ).fetchone()
+                        else:
+                            uncertain = c.execute(
+                                "SELECT 1 FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id, json_each(d.ids) i "
+                                "WHERE d.scope=? AND i.value=? AND d.rule=? AND o.status IN ('sent','uncertain') LIMIT 1",
+                                (self.key, jrow["item_id"], jrow["rule_id"]),
+                            ).fetchone()
+                        require(not uncertain, "原投递已发送或结果不确定，禁止重试。", 409)
+                    stage_status = {
+                        "intake": "pending_intake",
+                        "context": "pending_context",
+                        "outbound": "pending_outbound",
+                        "delivery": "pending_delivery",
+                        "rescore": "pending_intake",
+                        "compare": "pending_intake",
+                    }.get(jrow["stage"], "pending_intake")
+                    self.cache.update_job(
+                        jid, status=stage_status, attempts=0, next_attempt_at=now,
+                        lease_owner="", lease_until=0, error="", skip_reason="",
+                        batch_group="", batch_limit=0, split_depth=0, truncation_count=0,
+                    )
+                    if jrow["stage"] == "delivery" and jrow["rule_id"]:
+                        req_target = text(data.get("target", ""), 32)
+                        with self.cache._db(write=True) as cc:
+                            crow = cc.execute(
+                                "SELECT target_statuses, status FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
+                                (self.cache.owner, jrow["item_id"], jrow["rule_id"]),
+                            ).fetchone()
+                            if crow and crow["status"] not in ("sent", "delivery_uncertain"):
+                                ts = json.loads(crow["target_statuses"] or "{}")
+                                if req_target:
+                                    require(ts.get(req_target) not in ("sent", "delivery_uncertain", "duplicate"), "该目标群已发送、重复或状态不确定，禁止重试。", 409)
+                                    ts[req_target] = "pending_delivery"
+                                else:
+                                    for tk, tv in list(ts.items()):
+                                        if tv == "delivery_failed":
+                                            ts[tk] = "pending_delivery"
+                                cc.execute(
+                                    "UPDATE relay_candidates SET status='pending_delivery', target_statuses=?, "
+                                    "delivery_attempt=delivery_attempt+1, retry_after_at=?, next_attempt_at=0, "
+                                    "candidate_version=candidate_version+1, skip_reason='人工触发投递重试', updated_at=? "
+                                    "WHERE owner=? AND item_id=? AND rule_id=?",
+                                    (json.dumps(ts, ensure_ascii=False, sort_keys=True, separators=(",", ":")), now, now, self.cache.owner, jrow["item_id"], jrow["rule_id"]),
+                                )
+                    msg = f"已重新加入待处理队列（{stage_status}）。"
+                else:
+                    res = self.cache.cancel_job_cascade(jid, reason="人工取消")
+                    require(res is not None, "任务不存在。", 404)
+                    require(not res.get("blocked"), "已发送或投递结果不确定的任务无法取消。", 409)
+                    # Also cancel any pending Outbox entries (never touch sent/uncertain!).
+                    c.execute(
+                        "UPDATE outbox SET status='cancelled' WHERE status='pending' AND dedupe_key IN "
+                        "(SELECT 'relay:'||d.id FROM relay_deliveries d,json_each(d.ids) i "
+                        "WHERE d.scope=? AND i.value=? AND (?='' OR d.rule=?))",
+                        (self.key, res["item_id"], res["rule_id"], res["rule_id"]),
+                    )
+                    msg = "已同步取消任务、候选与待发送 Outbox 记录。"
             elif action == "blind_start":
                 blind = cfg["blind"]
                 require(not blind.get("model") and not blind_stats(c, self.s, now), "已完成本轮对比。", 409)
@@ -468,4 +979,14 @@ class RelayStore:
             )
         if clear:
             self.cache.clear(clear)
+        if extra.get("local_re_evaluated") and action == "rule":
+            from types import SimpleNamespace
+            from .relay_pipeline import RelayPipelineV2
+            with closing(self.db.connect()) as c:
+                fresh_cfg = config(c, self.s)
+            saved_rule = fresh_cfg["rules"].get(r["id"])
+            if saved_rule:
+                extra["re_evaluated_count"] = RelayPipelineV2(
+                    SimpleNamespace(s=self.s, db=self.db, cache=self.cache, clock=self.clock)
+                ).re_evaluate_local(saved_rule, fresh_cfg)
         return dict(message=msg, **extra)

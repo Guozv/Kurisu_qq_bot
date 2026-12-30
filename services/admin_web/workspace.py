@@ -56,10 +56,68 @@ def install(app, settings, db, authenticated):
         limit: int = 40,
         sort: str = "recent",
         category: str = "",
+        intake_model: str = "",
+        outbound_model: str = "",
+        intake_min: int | None = None,
+        intake_max: int | None = None,
+        outbound_min: int | None = None,
+        outbound_max: int | None = None,
+        manual_status: str = "",
+        divergence: str = "",
+        queue_status: str = "",
+        queue_statuses: str = "",
+        context_only: bool = False,
+        excluded_only: bool = False,
+        failed_only: bool = False,
+        delivery_status: str = "",
     ):
-        result = call(relay.items, gid, kind, query, offset, limit, sort, category)
+        q_list = [x.strip() for x in queue_statuses.split(",") if x.strip()][:20] if queue_statuses else None
+        result = call(
+            relay.items,
+            gid,
+            kind,
+            query,
+            offset,
+            limit,
+            sort,
+            category,
+            intake_model=intake_model,
+            outbound_model=outbound_model,
+            intake_min=intake_min,
+            intake_max=intake_max,
+            outbound_min=outbound_min,
+            outbound_max=outbound_max,
+            manual_status=manual_status,
+            divergence=divergence,
+            queue_status=queue_status,
+            queue_statuses=q_list,
+            context_only=context_only,
+            excluded_only=excluded_only,
+            failed_only=failed_only,
+            delivery_status=delivery_status,
+        )
         result.setdefault("reviewed", 0)
         return result
+
+    @app.get("/api/workspace/relay/rescore-estimate", dependencies=[Depends(authenticated)])
+    def relay_rescore_estimate(ids: str = "", stage: str = "intake", model: str = "qwen"):
+        item_ids = list(dict.fromkeys(x.strip() for x in ids.split(",") if x.strip()))[:20]
+        batch_size = (relay.view().get("v2") or {}).get("outbound_batch_size" if stage != "intake" else "intake_batch_size", 4)
+        batches = (len(item_ids) + max(1, batch_size) - 1) // max(1, batch_size) if item_ids else 0
+        if stage == "compare":
+            return {"items": len(item_ids), "stage": stage, "estimated_requests": batches * 2, "qwen_requests": batches, "gpt_requests": batches}
+        return {
+            "items": len(item_ids),
+            "stage": stage,
+            "model": model,
+            "estimated_requests": batches,
+            "qwen_requests": batches if model == "qwen" else 0,
+            "gpt_requests": batches if model == "gpt" else 0,
+        }
+
+    @app.get("/api/workspace/relay/review-queue", dependencies=[Depends(authenticated)])
+    def relay_review_queue(offset: int = 0, limit: int = 20):
+        return call(relay.review_queue, offset, limit)
 
     @app.get("/api/workspace/relay/image/{gid}/{key}", dependencies=[Depends(authenticated)])
     def relay_image(gid: str, key: str):

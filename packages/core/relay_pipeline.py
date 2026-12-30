@@ -1,0 +1,1519 @@
+"""Relay V2 dual-stage persistent evaluation pipeline (Parts B, C, D, E, F).
+
+Round-2 hardened implementation:
+- P0-1: Strict image consent (`src["images"]`), blacklist & excluded re-checks before call and commit.
+- P0-2: Persistent V2 `enabled_at` + `relay_cutover` + `rule["since"]` guard against old-material auto-send.
+- P1-1: Automatic Qwen vision probe & recovery (`waiting_vision` vs permanent `revoked`).
+- P1-2: Automatic recovery from GPT intake/outbound quota limits & target hourly limits (`waiting_quota`).
+- P1-3: Authoritative Outbox receipt -> V2 state sync (`in_outbox` -> `sending` -> `sent`/`delivery_failed`/`delivery_uncertain`).
+- P1-4: Manual rescore honors exact selected model, deduplicates items, never auto-sends.
+- P1-5: Full legacy filter parity (`domains`, `repeats`, `in_hours`) & `rule_rev` validation.
+- Truncation recovery: detects Qwen truncation and auto-splits multi-item batches in half.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections import Counter
+from contextlib import closing
+from urllib.parse import urlsplit
+
+from .memory_privacy import _PRIVACY_URL_RE
+from .profile_memory import ProfileError
+from .relay_ai import RelayAIError
+from .relay_context import related
+from .relay_delivery import active, available, enqueue, material
+from .relay_preferences import RelayPreferences
+from .relay_quota import RelayQuota
+from .relay_state import config, in_hours, scope, targets
+from .relay_topics import eligible
+from .relay_v2 import (
+    CATEGORY_TO_PRIMARY,
+    PROMPT_VERSION,
+    STOPPED_CANDIDATE_STATUSES,
+    build_cache_key,
+    can_reuse_intake_as_outbound,
+    category_matches_lane,
+    context_fingerprint,
+    effective_intake_model,
+    effective_outbound_model,
+    intake_threshold_for,
+    normalize_v2_config,
+    outbound_threshold_for,
+    primary_score_for,
+    standard_version,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _item_body(row: dict) -> str:
+    return " ".join(n.get("text", "") for n in row.get("nodes", [])).casefold()
+
+
+def _has_image(row: dict) -> bool:
+    return any(n.get("images") for n in row.get("nodes", []))
+
+
+def _is_truncated_error(msg: str) -> bool:
+    lower = (msg or "").casefold()
+    return any(k in lower for k in ("内容不完整", "truncated", "thinking_limit", "incomplete_stream", "截断"))
+
+
+def _rule_local_filter(row: dict, rule: dict, *, repeat_counts: Counter | None = None, check_hours: bool = True) -> str:
+    """Full parity with V1 `_eligible()` + `_triggers()`. Returns skip code or empty string."""
+    if check_hours and not in_hours(rule, row["at"]):
+        return "outside_hours"
+    if rule.get("include") and row["uid"] not in rule["include"]:
+        return "sender"
+    if row["uid"] in rule.get("exclude", []):
+        return "sender"
+    if rule.get("kinds") and row["kind"] not in rule["kinds"]:
+        return "kind"
+    if rule.get("lane") == "art" and row["kind"] != "image":
+        return "kind"
+    body = _item_body(row)
+    if any(w.casefold() in body for w in rule.get("blocked", [])):
+        return "blocked"
+    if int(rule.get("repeats", 0) or 0) > 0 and repeat_counts is not None:
+        if repeat_counts.get(row.get("fingerprint", ""), 0) < int(rule["repeats"]):
+            return "trigger"
+    if rule.get("keywords") and not any(w.casefold() in body for w in rule["keywords"]):
+        return "trigger"
+    if rule.get("domains"):
+        hosts = [urlsplit(m[0]).hostname or "" for m in _PRIVACY_URL_RE.finditer(body)]
+        if not any(
+            h == d.casefold() or h.endswith("." + d.casefold())
+            for h in hosts
+            for d in rule["domains"]
+        ):
+            return "trigger"
+    return ""
+
+
+def _needs_context(item: dict, assessment: dict) -> bool:
+    if item.get("context_required"):
+        return True
+    if assessment.get("context_required"):
+        return True
+    if CATEGORY_TO_PRIMARY.get(assessment.get("category", "")) == "上下文依赖":
+        return True
+    humor = assessment.get("humor_score")
+    if type(humor) is int and humor >= 30 and (assessment.get("context_reason") or "").strip():
+        return True
+    return False
+
+
+def _retry_delay(attempts: int, backoff: list[int]) -> int:
+    if not backoff:
+        backoff = [60, 300, 900]
+    return int(backoff[min(max(0, attempts - 1), len(backoff) - 1)])
+
+
+def _aggregate_outbox_status(per_target: dict[str, str]) -> str:
+    """Derive a truthful aggregate status across multiple target groups (P1-4)."""
+    if not per_target:
+        return "in_outbox"
+    vals = set(per_target.values())
+    if "pending_delivery" in vals:
+        return "pending_delivery"
+    if "waiting_delivery_quota" in vals:
+        return "waiting_delivery_quota"
+    if "delivery_uncertain" in vals:
+        return "delivery_uncertain"
+    if "sending" in vals:
+        return "sending"
+    if "in_outbox" in vals:
+        return "in_outbox"
+    if "sent" in vals:
+        if vals & {"delivery_failed", "cancelled"}:
+            return "partial_sent"
+        return "sent"
+    if "delivery_failed" in vals:
+        return "delivery_failed"
+    if vals == {"duplicate"}:
+        return "duplicate"
+    if "cancelled" in vals:
+        return "cancelled"
+    return "in_outbox"
+
+
+def sync_delivery_statuses(db, cache, owner_key: str) -> int:
+    """Synchronize authoritative Outbox / relay_deliveries receipts back into V2 tables.
+
+    P1-2: Honors `retry_after_at` so stale `failed`/`cancelled` rows from an earlier
+          attempt never overwrite a fresh retry, while ALWAYS honoring `sent` and
+          `uncertain` so we never double-send.
+    P2-1: Skips unchanged rows to avoid unnecessary SQLite writes.
+    """
+    with closing(db.connect()) as c:
+        rows = c.execute(
+            """SELECT d.id, d.target, d.ids, d.rule, d.receipt, d.at, o.status, o.last_error
+               FROM relay_deliveries d
+               JOIN outbox o ON o.dedupe_key='relay:'||d.id
+               WHERE d.scope=? AND d.rule!=''
+               ORDER BY d.at DESC, o.id DESC LIMIT 300""",
+            (owner_key,),
+        ).fetchall()
+    if not rows:
+        return 0
+    # Latest record per (item_id, rule, target), plus any historical sent/uncertain lock.
+    records: dict[tuple[str, str, str], list[tuple[float, str, str]]] = {}
+    for row in rows:
+        try:
+            item_ids = json.loads(row["ids"] or "[]")
+        except (TypeError, ValueError):
+            continue
+        ost = row["status"]
+        if ost == "sent" and row["receipt"]:
+            mapped = "sent"
+        elif ost == "sending":
+            mapped = "sending"
+        elif ost == "pending":
+            mapped = "in_outbox"
+        elif ost == "uncertain":
+            mapped = "delivery_uncertain"
+        elif ost == "cancelled":
+            mapped = "cancelled"
+        else:
+            mapped = "delivery_failed"
+        err = str(row["last_error"] or "")[:100]
+        at = float(row["at"] or 0.0)
+        for iid in item_ids:
+            records.setdefault((iid, row["rule"], str(row["target"])), []).append((at, mapped, err))
+
+    pairs = {(iid, rule_id) for iid, rule_id, _ in records}
+    updated = 0
+    with cache._db(write=True) as conn:
+        for iid, rule_id in pairs:
+            cand = conn.execute(
+                "SELECT status, target_statuses, skip_reason, retry_after_at FROM relay_candidates "
+                "WHERE owner=? AND item_id=? AND rule_id=?",
+                (cache.owner, iid, rule_id),
+            ).fetchone()
+            if not cand:
+                continue
+            retry_after = float(cand["retry_after_at"] or 0.0)
+            try:
+                existing_ts = json.loads(cand["target_statuses"] or "{}")
+                if not isinstance(existing_ts, dict):
+                    existing_ts = {}
+            except (TypeError, ValueError):
+                existing_ts = {}
+            merged_ts = dict(existing_ts)
+            err = ""
+            for (r_iid, r_rule, target), entries in records.items():
+                if r_iid != iid or r_rule != rule_id:
+                    continue
+                # Always respect any authoritative sent / uncertain row regardless of retry_after.
+                locked = next((m for _, m, _ in entries if m in ("sent", "delivery_uncertain")), None)
+                if locked:
+                    merged_ts[target] = locked
+                    continue
+                # Otherwise only apply attempts at or after retry_after_at (if a retry is active!).
+                latest_at, latest_status, latest_err = entries[0]
+                if retry_after > 0 and latest_at < retry_after and existing_ts.get(target) in ("pending_delivery", "waiting_delivery_quota"):
+                    continue
+                merged_ts[target] = latest_status
+                if latest_err:
+                    err = latest_err
+            agg = _aggregate_outbox_status(merged_ts)
+            ts_json = json.dumps(merged_ts, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            # P0: Manual/consent stop states (cancelled, excluded, revoked) MUST NOT be
+            # overwritten by receipt sync! Preserve authoritative sent/uncertain receipts
+            # in target_statuses ONLY, while keeping the candidate locked as stopped.
+            if cand["status"] in STOPPED_CANDIDATE_STATUSES:
+                if cand["target_statuses"] != ts_json:
+                    conn.execute(
+                        "UPDATE relay_candidates SET target_statuses=? WHERE owner=? AND item_id=? AND rule_id=?",
+                        (ts_json, cache.owner, iid, rule_id),
+                    )
+                    updated += 1
+                continue
+            if cand["status"] == agg and cand["target_statuses"] == ts_json and (not err or cand["skip_reason"] == err):
+                continue
+            conn.execute(
+                """UPDATE relay_candidates
+                   SET status=?, target_statuses=?, skip_reason=CASE WHEN ?!='' THEN ? ELSE skip_reason END
+                   WHERE owner=? AND item_id=? AND rule_id=?""",
+                (agg, ts_json, err, err, cache.owner, iid, rule_id),
+            )
+            conn.execute(
+                """UPDATE relay_evaluation_jobs
+                   SET status=?, skip_reason=CASE WHEN ?!='' THEN ? ELSE skip_reason END
+                   WHERE owner=? AND item_id=? AND rule_id=? AND stage IN ('delivery','outbound')
+                     AND status NOT IN ('cancelled','excluded','revoked')
+                     AND (status!=? OR (? != '' AND skip_reason!=?))""",
+                (agg, err, err, cache.owner, iid, rule_id, agg, err, err),
+            )
+            updated += 1
+    return updated
+
+
+class RelayPipelineV2:
+    """Orchestrates V2 persistent queue steps using existing RelayRuntime components."""
+
+    def __init__(self, runtime):
+        self.rt = runtime
+        self.cache = runtime.cache
+        self.quota = RelayQuota(runtime.cache, clock=runtime.clock)
+        self.prefs = RelayPreferences(runtime.cache, clock=runtime.clock)
+        self.key = scope(runtime.s)
+
+    def _v2(self, cfg: dict) -> dict:
+        return normalize_v2_config(cfg.get("v2"))
+
+    def _ocr_policy(self, cfg: dict, gid: str) -> bool:
+        rules = [r for r in cfg["rules"].values() if r["enabled"] and gid in r["sources"]]
+        return not rules or any(r.get("image_ocr", True) is not False for r in rules)
+
+    def _auth_scope(self, gid: str) -> str:
+        return f"{self.key}:{gid}"
+
+    def _auto_boundary(self, v2: dict, rule: dict | None = None) -> float:
+        """P0-2: Old material collected before cutover, V2 enable, or rule creation is review_only."""
+        auto_since = float(getattr(self.rt, "_auto_since", 0.0) or 0.0)
+        enabled_at = float(v2.get("enabled_at", 0.0) or 0.0)
+        rule_since = float((rule or {}).get("since", 0.0) or 0.0)
+        return max(auto_since, enabled_at, rule_since)
+
+    def _is_too_old_for_auto(self, item: dict, v2: dict, rule: dict | None, now: float) -> bool:
+        at = float(item.get("at", 0))
+        if at < self._auto_boundary(v2, rule):
+            return True
+        max_hours = int((rule or {}).get("max_auto_age_hours") or v2.get("max_auto_age_hours", 6))
+        return (now - at) > max_hours * 3600
+
+    def _repeat_counts(self, gid: str) -> Counter:
+        rows, _ = self.cache.list(int(gid), limit=500)
+        return Counter(r.get("fingerprint", "") for r in rows)
+
+    def _check_source_auth(self, gid: str, rev: int | None = None, *, model: str = "", require_images: bool = False) -> bool:
+        with closing(self.rt.db.connect()) as c:
+            cfg = config(c, self.rt.s)
+            if not active(c, self.rt.s, cfg, gid, rev=rev):
+                return False
+            src = cfg["sources"].get(gid, {})
+            if not src.get("models"):
+                return False
+            if require_images and not src.get("images"):
+                return False
+            if model == "gpt" and not self.rt.db.get_state("features", "gpt", self.rt.s.chatgpt_chat_enabled):
+                return False
+            return True
+
+    def _maybe_probe_vision(self, model: str, src: dict) -> bool:
+        """P1-1: Auto-probe Qwen vision capability when authorized and due."""
+        return bool(
+            model == "qwen"
+            and src.get("images")
+            and not self.rt.ai.vision_ready
+            and self.rt.clock() >= getattr(self.rt, "next_probe", 0)
+        )
+
+    def _split_truncated_batch(self, items_to_eval: list, *, stage: str, v2: dict) -> bool:
+        """P1-3: Persistently split a truncated multi-item batch into halves (4 -> 2 -> 1).
+
+        Persists `batch_group` and `batch_limit` so scheduler delays NEVER re-merge
+        halves back into an oversized batch. Single-item truncation uses finite retries.
+        """
+        if len(items_to_eval) < 2:
+            return False
+        import secrets
+
+        now = self.rt.clock()
+        mid = len(items_to_eval) // 2
+        left = items_to_eval[:mid]
+        right = items_to_eval[mid:]
+        left_group = f"split:{secrets.token_hex(4)}"
+        right_group = f"split:{secrets.token_hex(4)}"
+        status = "pending_intake" if stage == "intake" else "pending_outbound"
+        for sub, grp in ((left, left_group), (right, right_group)):
+            lim = len(sub)
+            for pair in sub:
+                j = pair[0]
+                self.cache.update_job(
+                    j["id"],
+                    status=status,
+                    next_attempt_at=now + 1.0,
+                    lease_owner="",
+                    lease_until=0,
+                    batch_group=grp,
+                    batch_limit=lim,
+                    split_depth=int(j.get("split_depth", 0) or 0) + 1,
+                    truncation_count=int(j.get("truncation_count", 0) or 0) + 1,
+                    error=f"输出截断，已持久化拆分为 {lim} 条子批",
+                )
+        return True
+
+    def _verify_delivery_credential(self, cand: dict, item: dict, rule: dict, v2: dict) -> str:
+        """P0-1: Verify an authoritative outbound approval before allowing Outbox enqueue.
+
+        Returns empty string if authorized to send, otherwise clear skip reason.
+        """
+        out_model = effective_outbound_model(rule, v2)
+        lane = rule.get("lane", "fun")
+        needs_ctx = bool(item.get("context_required"))
+        if out_model == "manual":
+            if not int(cand.get("manual_approved") or 0):
+                return "尚未获得人工批准发送"
+            return ""
+        if out_model == "local":
+            intake = self.cache.latest_assessment(item["id"], "intake")
+            if not intake or intake.get("status") != "completed":
+                return "缺少有效的初评结果"
+            score = primary_score_for(intake, lane)
+            threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
+            if not category_matches_lane(intake.get("category", ""), lane, context_required=needs_ctx):
+                return "初评分类与规则不匹配"
+            if score is None or score < threshold:
+                return f"初评 {score} 分低于门槛 {threshold} 分"
+            return ""
+        # gpt / qwen outbound mode: require a completed outbound assessment (or exact same-model reuse)
+        outbound = self.cache.latest_assessment(item["id"], "outbound", rule_id=rule["id"])
+        if outbound and outbound.get("status") == "completed" and outbound.get("model") == out_model:
+            if not outbound.get("recommend"):
+                return "出库模型未推荐转发"
+            score = outbound.get("score")
+            threshold = outbound_threshold_for(outbound.get("category", ""), lane, v2, rule)
+            if not category_matches_lane(outbound.get("category", ""), lane, context_required=needs_ctx):
+                return "复评分类与规则不匹配"
+            if type(score) is not int or score < threshold:
+                return f"复评 {score} 分低于门槛 {threshold} 分"
+            return ""
+        # Allow explicit same-model reuse ONLY when intake was scored by the exact same model & prompt!
+        intake = self.cache.latest_assessment(item["id"], "intake")
+        if intake and intake.get("status") == "completed" and intake.get("model") == out_model and intake.get("prompt_version") == v2["prompt_version"]:
+            score = primary_score_for(intake, lane)
+            threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
+            if category_matches_lane(intake.get("category", ""), lane, context_required=needs_ctx) and score is not None and score >= threshold:
+                return ""
+        return f"缺少有效的 {out_model.upper()} 出库复评结果"
+
+    def _handle_model_failure(self, job: dict, item: dict, model: str, v2: dict, error: str, *, deferred: bool = False, retry_at: float = 0.0, invalid: bool = False):
+        now = self.rt.clock()
+        attempts = int(job["attempts"])
+        max_attempts = int(v2.get("max_retries", 3))
+        if deferred:
+            q_status = (
+                ("waiting_intake_quota" if job["stage"] == "intake" else "waiting_outbound_quota")
+                if ("额度" in error or "限额" in error)
+                else job["status"]
+            )
+            self.cache.update_job(
+                job["id"],
+                status=q_status,
+                next_attempt_at=max(now + 15, retry_at),
+                lease_owner="",
+                lease_until=0,
+                error=error[:180],
+            )
+            return
+        attempts += 1
+        # NEVER convert a model failure or invalid JSON into a zero score!
+        self.cache.save_assessment(
+            item["id"],
+            item["gid"],
+            {
+                "stage": job["stage"] if job["stage"] in ("intake", "outbound", "compare") else "intake",
+                "model": model,
+                "prompt_version": v2.get("prompt_version", PROMPT_VERSION),
+                "status": "invalid_output" if invalid else "failed",
+                "score": None,
+                "humor_score": None,
+                "art_score": None,
+                "quality_score": None,
+                "error": error[:180],
+                "reason": error[:100],
+            },
+            rule_id=job.get("rule_id", ""),
+            config_version=int(v2.get("config_version", 1)),
+            allow_excluded=bool(item.get("excluded")),
+        )
+        if attempts < max_attempts:
+            delay = _retry_delay(attempts, v2.get("retry_backoff", [60, 300, 900]))
+            self.cache.update_job(
+                job["id"],
+                attempts=attempts,
+                next_attempt_at=now + delay,
+                lease_owner="",
+                lease_until=0,
+                error=error[:180],
+            )
+        else:
+            self.cache.update_job(
+                job["id"],
+                status="model_unavailable",
+                attempts=attempts,
+                lease_owner="",
+                lease_until=0,
+                skip_reason=error[:120],
+                error=error[:180],
+            )
+
+    def _route_after_intake(self, item: dict, assessment: dict, intake_id: str, cfg: dict, v2: dict, intake_cache_key: str):
+        """Evaluate all enabled rules locally using ONE shared intake assessment."""
+        now = self.rt.clock()
+        gid = item["gid"]
+        intake_job_id = self.cache.enqueue_job(item["id"], gid, "intake")
+        if item.get("excluded"):
+            self.cache.update_job(intake_job_id, status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
+            return
+        needs_ctx = _needs_context(item, assessment)
+        self.cache.update_job(
+            intake_job_id,
+            status="intake_done",
+            lease_owner="",
+            lease_until=0,
+            context_required=int(needs_ctx),
+            priority_score=int(assessment.get("score") or 0),
+        )
+        # Historical backfill OR pre-cutover/pre-V2 items stay review_only!
+        if item.get("historical"):
+            self.cache.update_job(intake_job_id, status="review_only", skip_reason="历史补拉仅供审阅")
+            return
+        if float(item.get("at", 0)) < self._auto_boundary(v2, None):
+            self.cache.update_job(intake_job_id, status="review_only", skip_reason="V2 启用前采集，仅供审阅")
+            return
+
+        rules = [r for r in cfg["rules"].values() if r["enabled"] and gid in r["sources"]]
+        if not rules:
+            if needs_ctx:
+                self.cache.enqueue_job(
+                    item["id"], gid, "context", status="pending_context", context_required=True,
+                    config_version=v2["config_version"],
+                )
+            else:
+                self.cache.update_job(intake_job_id, status="review_only", skip_reason="无启用规则")
+            return
+
+        repeats = self._repeat_counts(gid)
+        matched_any = False
+        best_skip = "category_mismatch"
+        for rule in rules:
+            if self._is_too_old_for_auto(item, v2, rule, now):
+                best_skip = "review_only"
+                reason = "规则或 V2 启用前采集，仅供审阅" if float(item.get("at", 0)) < self._auto_boundary(v2, rule) else "超过自动投递时限，仅供审阅"
+                self.cache.upsert_candidate(
+                    item["id"], gid, rule["id"], status="review_only",
+                    intake_assessment_id=intake_id, skip_reason=reason,
+                    priority_score=int(primary_score_for(assessment, rule["lane"]) or 0),
+                )
+                continue
+            local_skip = _rule_local_filter(item, rule, repeat_counts=repeats)
+            if local_skip:
+                best_skip = local_skip
+                self.cache.upsert_candidate(
+                    item["id"], gid, rule["id"], status="category_mismatch",
+                    intake_assessment_id=intake_id, skip_reason=f"本地过滤：{local_skip}",
+                )
+                continue
+            lane = rule.get("lane", "fun")
+            if needs_ctx and rule.get("context_enabled", True) and item["kind"] == "image" and lane != "art":
+                matched_any = True
+                self.cache.upsert_candidate(
+                    item["id"], gid, rule["id"], status="pending_context",
+                    intake_assessment_id=intake_id, context_status="pending",
+                    context_reason=assessment.get("context_reason", "") or "需要关联讨论",
+                    priority_score=int(assessment.get("humor_score") or 0),
+                )
+                self.cache.enqueue_job(
+                    item["id"], gid, "context", rule_id=rule["id"], rule_rev=rule["rev"],
+                    status="pending_context", context_required=True,
+                    config_version=v2["config_version"],
+                    priority_score=int(assessment.get("humor_score") or 0),
+                )
+                continue
+
+            if not category_matches_lane(assessment["category"], lane, context_required=needs_ctx):
+                best_skip = "category_mismatch"
+                self.cache.upsert_candidate(
+                    item["id"], gid, rule["id"], status="category_mismatch",
+                    intake_assessment_id=intake_id,
+                    skip_reason=f"分类不匹配：{assessment['category']}",
+                )
+                continue
+            score = primary_score_for(assessment, lane)
+            threshold = intake_threshold_for(assessment["category"], lane, v2, rule)
+            if score is None or score < threshold:
+                best_skip = "intake_below"
+                self.cache.upsert_candidate(
+                    item["id"], gid, rule["id"], status="intake_below",
+                    intake_assessment_id=intake_id,
+                    priority_score=int(score or 0),
+                    skip_reason=f"初评 {score} 分低于门槛 {threshold} 分",
+                )
+                continue
+            matched_any = True
+            out_model = effective_outbound_model(rule, v2)
+            out_status = "waiting_manual" if out_model == "manual" else "pending_outbound"
+            self.cache.upsert_candidate(
+                item["id"], gid, rule["id"], status=out_status,
+                intake_assessment_id=intake_id, priority_score=int(score),
+            )
+            self.cache.enqueue_job(
+                item["id"], gid, "outbound", rule_id=rule["id"], rule_rev=rule["rev"],
+                model=out_model, status=out_status, config_version=v2["config_version"],
+                priority_score=int(score),
+            )
+        if not matched_any:
+            final_status = "review_only" if best_skip == "review_only" else (
+                "intake_below" if best_skip == "intake_below" else "category_mismatch"
+            )
+            self.cache.update_job(intake_job_id, status=final_status, skip_reason=best_skip)
+
+    async def step_intake(self) -> bool:
+        """Process one Stage-1 intake batch across pending, quota-recovered, and vision-recovered items."""
+        with closing(self.rt.db.connect()) as c:
+            cfg = config(c, self.rt.s)
+        v2 = self._v2(cfg)
+        if v2.get("paused"):
+            return False
+        sources = [
+            gid for gid, src in cfg["sources"].items()
+            if src["enabled"] and src["models"] and effective_intake_model(v2, gid) != "paused"
+        ]
+        if not sources:
+            return False
+        await asyncio.to_thread(
+            self.cache.seed_untracked_items,
+            sources,
+            model=v2["intake_model"],
+            config_version=v2["config_version"],
+        )
+        # P0-1 & P1-1 & P1-2: Lease distinct intake quota/vision recovery states!
+        jobs = await asyncio.to_thread(
+            self.cache.lease_jobs,
+            "intake",
+            ("pending_intake", "waiting_intake_quota", "waiting_quota", "waiting_vision"),
+            limit=v2["intake_batch_size"],
+            lease_owner="intake",
+        )
+        if not jobs:
+            return False
+        gid = jobs[0]["gid"]
+        is_manual = str(jobs[0].get("rule_id", "")).startswith("manual:")
+        src = cfg["sources"].get(gid)
+        if not src or not src["enabled"] or not src["models"]:
+            for j in jobs:
+                self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="来源授权已撤销")
+            return True
+        # P1-4: Manual rescore honors the exact model stored on the job!
+        model = jobs[0]["model"] if (is_manual and jobs[0]["model"] in ("qwen", "gpt")) else effective_intake_model(v2, gid)
+        if model == "paused":
+            for j in jobs:
+                self.cache.update_job(j["id"], lease_owner="", lease_until=0)
+            return False
+        # P1-1: Auto-probe Qwen vision capability if due!
+        if self._maybe_probe_vision(model, src):
+            await self.rt._probe()
+        rev = src["rev"]
+        ocr = self._ocr_policy(cfg, gid)
+        preview_limit = int(v2.get("intake_preview_limit", 5))
+        has_img_consent = bool(src.get("images"))
+        vision = has_img_consent and (model == "gpt" or self.rt.ai.vision_ready)
+
+        items_to_eval = []
+        cache_keys = {}
+        seen_item_ids = set()
+        now = self.rt.clock()
+        for j in jobs:
+            if j["item_id"] in seen_item_ids:
+                self.cache.update_job(j["id"], status="duplicate", lease_owner="", lease_until=0, skip_reason="同批去重")
+                continue
+            seen_item_ids.add(j["item_id"])
+            item = self.cache.get(j["item_id"])
+            if not item:
+                self.cache.update_job(j["id"], status="expired", lease_owner="", lease_until=0)
+                continue
+            if item.get("excluded"):
+                self.cache.update_job(j["id"], status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
+                continue
+            if not eligible(item):
+                self.cache.update_job(j["id"], status="category_mismatch", lease_owner="", lease_until=0, skip_reason="素材不完整")
+                continue
+            # P0-1 vs P1-1: distinguish unauthorized images (`revoked`) vs temporary vision wait (`waiting_vision`)!
+            if _has_image(item):
+                if not has_img_consent:
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="来源未授权图片外发")
+                    continue
+                if not vision:
+                    next_try = max(now + 30, getattr(self.rt, "next_probe", 0))
+                    self.cache.update_job(j["id"], status="waiting_vision", next_attempt_at=next_try, lease_owner="", lease_until=0, skip_reason="等待 Qwen 视觉探测恢复")
+                    continue
+            with closing(self.rt.db.connect()) as c:
+                if not available(c, self.rt.s, gid, item["uid"]):
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="发言人被屏蔽")
+                    continue
+            pref_ver = int(v2.get("preference_version", 0)) if v2.get("use_preferences", True) else 0
+            ckey = build_cache_key(
+                content_fp=item.get("fingerprint", ""),
+                model=model,
+                stage="intake",
+                prompt_version=v2["prompt_version"],
+                rule_standard_ver=standard_version("intake", ""),
+                preview_limit=preview_limit,
+                image_ocr=ocr,
+                context_fp=context_fingerprint(item.get("context")),
+                preference_version=pref_ver,
+                auth_scope=self._auth_scope(gid),
+            )
+            cached = None if is_manual else self.cache.lookup_assessment_cache(ckey, gid=gid)
+            if cached:
+                self.quota.record_cache_hit(model=model, stage="intake", gid=gid)
+                self._route_after_intake(item, cached, cached["id"], cfg, v2, ckey)
+                continue
+            cache_keys[item["id"]] = ckey
+            items_to_eval.append((j, item))
+
+        if not items_to_eval:
+            return True
+
+        if model == "gpt":
+            async with self.quota.gpt_semaphore:
+                decision = self.quota.reserve(model="gpt", stage="intake", gid=gid, v2=v2)
+                if not decision.allowed:
+                    for j, _ in items_to_eval:
+                        self.cache.update_job(
+                            j["id"], status="waiting_intake_quota", next_attempt_at=decision.recover_at,
+                            lease_owner="", lease_until=0, skip_reason=decision.reason,
+                        )
+                    return True
+                return await self._exec_intake_batch(gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys)
+
+        self.quota.reserve(model=model, stage="intake", gid=gid, v2=v2)
+        return await self._exec_intake_batch(gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys)
+
+    async def _exec_intake_batch(self, gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys):
+        rows = [item for _, item in items_to_eval]
+        batch_has_images = any(_has_image(r) for r in rows)
+        reserved_at = self.rt.clock()
+        pref_text = self.prefs.retrieve_examples(gid=gid) if v2.get("use_preferences", True) else ""
+        expected_cfg_ver = v2["config_version"]
+
+        def allowed():
+            with closing(self.rt.db.connect()) as c:
+                current = config(c, self.rt.s)
+            cur_v2 = self._v2(current)
+            return (
+                cur_v2["config_version"] == expected_cfg_ver
+                and not cur_v2.get("paused")
+                and self._check_source_auth(gid, rev, model=model, require_images=batch_has_images)
+            )
+
+        try:
+            results, rejected, meta = await self.rt.ai.evaluate_intake(
+                model,
+                rows,
+                allowed,
+                vision=vision,
+                image_ocr=ocr,
+                preview_limit=preview_limit,
+                preferences=pref_text,
+                reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
+                timeout=int(v2.get("gpt_timeout", 90)),
+                prompt_version=v2["prompt_version"],
+            )
+        except RelayAIError as exc:
+            msg = str(exc)
+            invalid = "格式无效" in msg
+            self.quota.complete(
+                model=model, stage="intake", gid=gid, failed=not exc.deferred, error=msg, reserved_at=reserved_at
+            )
+            if _is_truncated_error(msg) and self._split_truncated_batch(items_to_eval, stage="intake", v2=v2):
+                return True
+            for j, item in items_to_eval:
+                if _is_truncated_error(msg):
+                    self.cache.update_job(j["id"], truncation_count=int(j.get("truncation_count", 0) or 0) + 1)
+                    msg_eff = "单件输出仍被截断" if len(items_to_eval) == 1 else msg
+                else:
+                    msg_eff = msg
+                self._handle_model_failure(j, item, model, v2, msg_eff, deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid)
+            return True
+
+        self.quota.complete(
+            model=model, stage="intake", gid=gid,
+            ms=meta.get("ms", 0.0),
+            input_tokens=meta.get("input_tokens"),
+            output_tokens=meta.get("output_tokens"),
+            reserved_at=reserved_at,
+        )
+        if not allowed():
+            for j, _ in items_to_eval:
+                self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="配置或授权已变更，结果作废")
+            return True
+        with closing(self.rt.db.connect()) as c:
+            fresh_cfg = config(c, self.rt.s)
+        for j, item in items_to_eval:
+            iid = item["id"]
+            # P0-2: Guard against in-flight cancellation!
+            if not self.cache.job_not_cancelled(j["id"], j.get("cancel_generation", 0)):
+                continue
+            # Re-verify item exclusion & sender blacklist before committing!
+            fresh_item = self.cache.get(iid)
+            if not fresh_item or fresh_item.get("excluded"):
+                self.cache.update_job(j["id"], status="excluded" if fresh_item else "expired", lease_owner="", lease_until=0, skip_reason="提交前复检已排除")
+                continue
+            with closing(self.rt.db.connect()) as c:
+                if not available(c, self.rt.s, gid, fresh_item["uid"]):
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="提交前复检发言人被屏蔽")
+                    continue
+            if iid in results:
+                res = results[iid]
+                ckey = cache_keys[iid]
+                ctx_fp = context_fingerprint(item.get("context"))
+                aid = self.cache.save_assessment(
+                    iid, gid, res, allowed=allowed, cache_key=ckey,
+                    rule_id=j.get("rule_id", ""),
+                    config_version=expected_cfg_ver, context_fp=ctx_fp,
+                    views=res.get("views", 0),
+                    input_tokens=meta.get("input_tokens"),
+                    output_tokens=meta.get("output_tokens"),
+                    ms=meta.get("ms"),
+                )
+                if aid:
+                    if str(j.get("rule_id", "")).startswith("manual:"):
+                        self.cache.update_job(j["id"], status="intake_done", lease_owner="", lease_until=0, skip_reason="人工重评完成（不自动发送）")
+                    else:
+                        self._route_after_intake(item, {**res, "context_fp": ctx_fp}, aid, fresh_cfg, v2, ckey)
+                else:
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="授权或素材变化")
+            elif iid in rejected:
+                self.cache.update_job(
+                    j["id"], status="category_mismatch", lease_owner="", lease_until=0,
+                    skip_reason=f"本地安全检查未通过：{rejected[iid]}",
+                )
+            else:
+                self.cache.update_job(j["id"], lease_owner="", lease_until=0)
+        return True
+
+    def _is_job_valid(self, job: dict, gid: str, rev: int | None = None, *, rule_id: str = "", rule_rev: int = 0, model: str = "", require_images: bool = False) -> bool:
+        """Unified validity check across intake, context, outbound & delivery (P0-1)."""
+        if not self.cache.job_not_cancelled(job["id"], job.get("cancel_generation", 0)):
+            return False
+        if not self._check_source_auth(gid, rev, model=model, require_images=require_images):
+            return False
+        if rule_id and not str(rule_id).startswith("manual:"):
+            with closing(self.rt.db.connect()) as c:
+                cur_rule = config(c, self.rt.s)["rules"].get(rule_id)
+            if not cur_rule or not cur_rule["enabled"] or (rule_rev and cur_rule["rev"] != rule_rev):
+                return False
+            with self.cache._db() as conn:
+                cand = conn.execute(
+                    "SELECT status FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
+                    (self.cache.owner, job["item_id"], rule_id),
+                ).fetchone()
+            if cand and cand["status"] in ("cancelled", "revoked", "excluded"):
+                return False
+        return True
+
+    async def step_context(self) -> bool:
+        """Stage-1.5: enrich context-required screenshots with unified cancel guard (P0-1)."""
+        jobs = await asyncio.to_thread(
+            self.cache.lease_jobs, "context", ("pending_context",), limit=1, lease_owner="context"
+        )
+        if not jobs:
+            return False
+        job = jobs[0]
+        gid = job["gid"]
+        with closing(self.rt.db.connect()) as c:
+            cfg = config(c, self.rt.s)
+            is_active = active(c, self.rt.s, cfg, gid)
+        v2 = self._v2(cfg)
+        rule = cfg["rules"].get(job["rule_id"])
+        item = self.cache.get(job["item_id"])
+        if not item or item.get("excluded"):
+            self.cache.update_job(job["id"], status="excluded" if item else "expired", lease_owner="", lease_until=0)
+            return True
+        if not rule or not rule["enabled"] or not is_active:
+            self.cache.update_job(job["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更")
+            return True
+        src_rev = cfg["sources"][gid]["rev"]
+        rule_id = rule["id"]
+        rule_rev = int(rule.get("rev", 0) or 0)
+
+        def guard():
+            return self._is_job_valid(job, gid, src_rev, rule_id=rule_id, rule_rev=rule_rev)
+
+        if not guard():
+            self.cache.update_job(job["id"], lease_owner="", lease_until=0)
+            return True
+
+        ctx = await related(self.rt.capture, item, guard, rule=rule)
+        # Re-verify cancellation, consent, and rule_rev immediately AFTER async related() returns!
+        if not guard():
+            if self.cache.job_not_cancelled(job["id"], job.get("cancel_generation", 0)):
+                self.cache.update_job(job["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="授权或规则已变更")
+            return True
+        attached = await asyncio.to_thread(self.cache.attach_context, item, ctx) if ctx else False
+        # Re-verify once more before creating downstream outbound candidate/job!
+        if not guard():
+            return True
+        if not attached:
+            reason = "未找到可核验的同群关联讨论，跳过自动转发"
+            self.cache.update_job(job["id"], status="missing_context", lease_owner="", lease_until=0, skip_reason=reason)
+            self.cache.upsert_candidate(
+                item["id"], gid, rule_id, status="missing_context",
+                context_status="missing", context_reason=reason, skip_reason=reason,
+            )
+            return True
+        self.cache.update_job(job["id"], status="intake_done", lease_owner="", lease_until=0, skip_reason="")
+        out_model = effective_outbound_model(rule, v2)
+        out_status = "waiting_manual" if out_model == "manual" else "pending_outbound"
+        self.cache.upsert_candidate(
+            item["id"], gid, rule_id, status=out_status,
+            context_status="attached", context_reason="已附加匿名关联讨论",
+        )
+        self.cache.enqueue_job(
+            item["id"], gid, "outbound", rule_id=rule_id, rule_rev=rule_rev,
+            model=out_model, status=out_status, config_version=v2["config_version"],
+            priority_score=int(job.get("priority_score", 0)),
+        )
+        return True
+
+    async def step_outbound(self) -> bool:
+        """Stage-2: independent outbound evaluation with strict image consent, quota & caching."""
+        with closing(self.rt.db.connect()) as c:
+            cfg = config(c, self.rt.s)
+        v2 = self._v2(cfg)
+        if v2.get("paused"):
+            return False
+        jobs = await asyncio.to_thread(
+            self.cache.lease_jobs,
+            "outbound",
+            ("pending_outbound", "waiting_outbound_quota", "waiting_quota", "waiting_vision"),
+            limit=v2["outbound_batch_size"],
+            lease_owner="outbound",
+        )
+        if not jobs:
+            return False
+        gid, rule_id = jobs[0]["gid"], jobs[0]["rule_id"]
+        is_manual_job = str(rule_id).startswith("manual:")
+        same = jobs
+        rule = (
+            {
+                "id": rule_id,
+                "rev": 0,
+                "lane": "fun",
+                "standard": "",
+                "enabled": True,
+                "image_ocr": True,
+                "preferences_enabled": True,
+                "outbound_model": jobs[0]["model"] or "gpt",
+                "threshold": 75,
+                "targets": [],
+                "sources": [gid],
+            }
+            if is_manual_job
+            else cfg["rules"].get(rule_id)
+        )
+        src = cfg["sources"].get(gid)
+        if not rule or not rule["enabled"] or not src or not src["enabled"] or not src["models"]:
+            for j in same:
+                self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更")
+            return True
+        if not is_manual_job and any(j.get("rule_rev") and j["rule_rev"] != rule["rev"] for j in same):
+            for j in same:
+                if j.get("rule_rev") and j["rule_rev"] != rule["rev"]:
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="规则版本已变更")
+            same = [j for j in same if not (j.get("rule_rev") and j["rule_rev"] != rule["rev"])]
+            if not same:
+                return True
+
+        out_model = (jobs[0]["model"] if (is_manual_job and jobs[0]["model"] in ("qwen", "gpt")) else effective_outbound_model(rule, v2))
+        if out_model == "manual":
+            for j in same:
+                self.cache.update_job(j["id"], status="waiting_manual", lease_owner="", lease_until=0)
+                self.cache.upsert_candidate(j["item_id"], gid, rule_id, status="waiting_manual")
+            return True
+
+        if self._maybe_probe_vision(out_model, src):
+            await self.rt._probe()
+
+        now = self.rt.clock()
+        lane = rule.get("lane", "fun")
+        standard = rule.get("standard", "")
+        ocr = rule.get("image_ocr", True) is not False
+        preview_limit = int(v2.get("outbound_preview_limit", 5))
+        has_img_consent = bool(src.get("images"))
+        vision = has_img_consent and (out_model == "gpt" or self.rt.ai.vision_ready)
+        pref_ver = int(v2.get("preference_version", 0)) if (v2.get("use_preferences", True) and rule.get("preferences_enabled", True)) else 0
+        rev = src["rev"]
+
+        items_to_eval = []
+        cache_keys = {}
+        seen_ids = set()
+        for j in same:
+            if j["item_id"] in seen_ids:
+                self.cache.update_job(j["id"], status="duplicate", lease_owner="", lease_until=0, skip_reason="同批去重")
+                continue
+            seen_ids.add(j["item_id"])
+            item = self.cache.get(j["item_id"])
+            if not item:
+                self.cache.update_job(j["id"], status="expired", lease_owner="", lease_until=0)
+                continue
+            if item.get("excluded"):
+                self.cache.update_job(j["id"], status="excluded", lease_owner="", lease_until=0, skip_reason="人工排除")
+                if not is_manual_job:
+                    self.cache.upsert_candidate(item["id"], gid, rule_id, status="excluded", skip_reason="人工排除")
+                continue
+            with closing(self.rt.db.connect()) as c:
+                if not available(c, self.rt.s, gid, item["uid"]):
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="发言人被屏蔽")
+                    continue
+            # P0-1: NEVER send images to GPT OR Qwen without explicit source image consent!
+            if _has_image(item) and out_model != "local":
+                if not has_img_consent:
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="来源未授权图片外发")
+                    if not is_manual_job:
+                        self.cache.upsert_candidate(item["id"], gid, rule_id, status="revoked", skip_reason="来源未授权图片外发")
+                    continue
+                if not vision:
+                    next_try = max(now + 30, getattr(self.rt, "next_probe", 0))
+                    self.cache.update_job(j["id"], status="waiting_vision", next_attempt_at=next_try, lease_owner="", lease_until=0, skip_reason="等待 Qwen 视觉探测恢复")
+                    continue
+            if not is_manual_job and (item.get("historical") or self._is_too_old_for_auto(item, v2, rule, now)):
+                reason = (
+                    "历史补拉仅供审阅" if item.get("historical")
+                    else ("规则或 V2 启用前采集，仅供审阅" if float(item.get("at", 0)) < self._auto_boundary(v2, rule) else "超过自动投递时限，仅供审阅")
+                )
+                self.cache.update_job(j["id"], status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
+                self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
+                continue
+            intake = self.cache.latest_assessment(item["id"], "intake")
+            ctx_fp = context_fingerprint(item.get("context"))
+            ckey = build_cache_key(
+                content_fp=item.get("fingerprint", ""),
+                model=out_model,
+                stage="outbound",
+                prompt_version=v2["prompt_version"],
+                rule_standard_ver=standard_version(lane, standard),
+                preview_limit=preview_limit,
+                image_ocr=ocr,
+                context_fp=ctx_fp,
+                preference_version=pref_ver,
+                auth_scope=self._auth_scope(gid),
+            )
+            if not is_manual_job and (
+                out_model == "local"
+                or (
+                    intake
+                    and can_reuse_intake_as_outbound(
+                        intake,
+                        outbound_model=out_model,
+                        prompt_version=v2["prompt_version"],
+                        input_cache_key=ckey,
+                        intake_cache_key=intake.get("cache_key", ""),
+                        context_fp=ctx_fp,
+                    )
+                )
+            ):
+                self._apply_local_outbound(j, item, intake, rule, v2, reuse_reason="本地规则判定" if out_model == "local" else "同模型同输入复用初评")
+                continue
+            cached = None if is_manual_job else self.cache.lookup_assessment_cache(ckey, gid=gid)
+            if cached:
+                self.quota.record_cache_hit(model=out_model, stage="outbound", gid=gid)
+                self._apply_outbound_verdict(j, item, cached, cached["id"], rule, v2)
+                continue
+            cache_keys[item["id"]] = ckey
+            items_to_eval.append((j, item, intake))
+
+        if not items_to_eval:
+            return True
+
+        if out_model == "gpt":
+            async with self.quota.gpt_semaphore:
+                decision = self.quota.reserve(model="gpt", stage="outbound", gid=gid, v2=v2)
+                if not decision.allowed:
+                    for j, item, _ in items_to_eval:
+                        self.cache.update_job(
+                            j["id"], status="waiting_outbound_quota", next_attempt_at=decision.recover_at,
+                            lease_owner="", lease_until=0, skip_reason=decision.reason,
+                        )
+                        if not is_manual_job:
+                            self.cache.upsert_candidate(
+                                item["id"], gid, rule_id, status="waiting_outbound_quota",
+                                skip_reason="GPT 复评额度达到上限，等待恢复",
+                                next_attempt_at=decision.recover_at,
+                            )
+                    return True
+                return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
+
+        self.quota.reserve(model=out_model, stage="outbound", gid=gid, v2=v2)
+        return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
+
+    async def _exec_outbound_batch(self, gid, rev, model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys):
+        rows = [item for _, item, _ in items_to_eval]
+        batch_has_images = any(_has_image(r) for r in rows)
+        reserved_at = self.rt.clock()
+        lane = rule.get("lane", "fun")
+        standard = rule.get("standard", "")
+        pref_text = (
+            self.prefs.retrieve_examples(gid=gid)
+            if (v2.get("use_preferences", True) and rule.get("preferences_enabled", True))
+            else ""
+        )
+        hints = None
+        if not v2.get("independent_review", True):
+            hints = {
+                item["id"]: {
+                    "category": intake["category"],
+                    "humor_score": intake["humor_score"],
+                    "art_score": intake["art_score"],
+                    "reason": intake["reason"],
+                }
+                for _, item, intake in items_to_eval
+                if intake and intake.get("status") == "completed"
+            }
+        expected_cfg_ver = v2["config_version"]
+        rule_id = rule["id"]
+        expected_rule_rev = int(rule.get("rev", 0) or 0)
+        is_manual_job = str(rule_id).startswith("manual:")
+
+        def allowed():
+            with closing(self.rt.db.connect()) as c:
+                current = config(c, self.rt.s)
+            cur_v2 = self._v2(current)
+            cur_rule = current["rules"].get(rule_id)
+            rule_ok = is_manual_job or bool(
+                cur_rule and cur_rule["enabled"] and (not expected_rule_rev or cur_rule["rev"] == expected_rule_rev)
+            )
+            return (
+                cur_v2["config_version"] == expected_cfg_ver
+                and not cur_v2.get("paused")
+                and rule_ok
+                and self._check_source_auth(gid, rev, model=model, require_images=batch_has_images)
+            )
+
+        try:
+            results, rejected, meta = await self.rt.ai.evaluate_outbound(
+                model,
+                rows,
+                allowed,
+                lane=lane,
+                standard=standard,
+                vision=vision,
+                image_ocr=ocr,
+                preview_limit=preview_limit,
+                preferences=pref_text,
+                reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
+                timeout=int(v2.get("gpt_timeout", 90)),
+                prompt_version=v2["prompt_version"],
+                intake_hints=hints,
+            )
+        except RelayAIError as exc:
+            msg = str(exc)
+            invalid = "格式无效" in msg
+            self.quota.complete(
+                model=model, stage="outbound", gid=gid, failed=not exc.deferred, error=msg, reserved_at=reserved_at
+            )
+            if _is_truncated_error(msg) and self._split_truncated_batch(items_to_eval, stage="outbound", v2=v2):
+                return True
+            if v2.get("auto_fallback") and not invalid and not exc.deferred:
+                alt = "qwen" if model == "gpt" else "gpt"
+                for j, _item, _ in items_to_eval:
+                    self.cache.update_job(j["id"], model=alt, lease_owner="", lease_until=0, error=f"降级自 {model}: {msg}")
+                return True
+            for j, item, _ in items_to_eval:
+                if _is_truncated_error(msg):
+                    self.cache.update_job(j["id"], truncation_count=int(j.get("truncation_count", 0) or 0) + 1)
+                    msg_eff = "单件输出仍被截断" if len(items_to_eval) == 1 else msg
+                else:
+                    msg_eff = msg
+                self._handle_model_failure(j, item, model, v2, msg_eff, deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid)
+            return True
+
+        self.quota.complete(
+            model=model, stage="outbound", gid=gid,
+            ms=meta.get("ms", 0.0),
+            input_tokens=meta.get("input_tokens"),
+            output_tokens=meta.get("output_tokens"),
+            reserved_at=reserved_at,
+        )
+        if not allowed():
+            for j, _, _ in items_to_eval:
+                self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="配置/规则或授权已变更，结果作废")
+            return True
+
+        for j, item, _ in items_to_eval:
+            iid = item["id"]
+            # P0-2: Guard against in-flight cancellation!
+            if not self.cache.job_not_cancelled(j["id"], j.get("cancel_generation", 0)):
+                continue
+            fresh_item = self.cache.get(iid)
+            if not fresh_item or fresh_item.get("excluded"):
+                self.cache.update_job(j["id"], status="excluded" if fresh_item else "expired", lease_owner="", lease_until=0, skip_reason="提交前复检已排除")
+                continue
+            with closing(self.rt.db.connect()) as c:
+                if not available(c, self.rt.s, gid, fresh_item["uid"]):
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="提交前复检发言人被屏蔽")
+                    continue
+            if iid in results:
+                res = results[iid]
+                aid = self.cache.save_assessment(
+                    iid, gid, res, allowed=allowed, cache_key=cache_keys[iid],
+                    rule_id=rule_id, config_version=expected_cfg_ver,
+                    context_fp=context_fingerprint(item.get("context")),
+                    views=res.get("views", 0),
+                    input_tokens=meta.get("input_tokens"),
+                    output_tokens=meta.get("output_tokens"),
+                    ms=meta.get("ms"),
+                )
+                if aid:
+                    if is_manual_job:
+                        self.cache.update_job(j["id"], status="outbound_done", lease_owner="", lease_until=0, skip_reason="人工复评完成（不自动发送）")
+                    else:
+                        self._apply_outbound_verdict(j, item, res, aid, rule, v2)
+                else:
+                    self.cache.update_job(j["id"], status="revoked", lease_owner="", lease_until=0, skip_reason="授权或素材变化")
+            elif iid in rejected:
+                self.cache.update_job(
+                    j["id"], status="category_mismatch", lease_owner="", lease_until=0,
+                    skip_reason=f"本地安全检查未通过：{rejected[iid]}",
+                )
+            else:
+                self.cache.update_job(j["id"], lease_owner="", lease_until=0)
+        return True
+
+    def _apply_local_outbound(self, job: dict, item: dict, intake: dict | None, rule: dict, v2: dict, *, reuse_reason: str):
+        if not intake or intake.get("status") != "completed":
+            self.cache.update_job(job["id"], status="model_unavailable", lease_owner="", lease_until=0, skip_reason="缺少初评结果")
+            return
+        lane = rule.get("lane", "fun")
+        score = primary_score_for(intake, lane)
+        threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
+        cat_ok = category_matches_lane(intake.get("category", ""), lane, context_required=bool(item.get("context_required")))
+        recommend = bool(cat_ok and score is not None and score >= threshold)
+        verdict = {
+            "category": intake.get("category", "无法分类"),
+            "score": int(score or 0),
+            "recommend": recommend,
+            "reason": f"{reuse_reason}：{intake.get('reason', '')}"[:100],
+            "confidence": intake.get("confidence", 0.5),
+        }
+        self._apply_outbound_verdict(job, item, verdict, intake.get("id", ""), rule, v2)
+
+    def _apply_outbound_verdict(self, job: dict, item: dict, verdict: dict, out_id: str, rule: dict, v2: dict):
+        gid, rule_id = item["gid"], rule["id"]
+        lane = rule.get("lane", "fun")
+        needs_ctx = bool(item.get("context_required"))
+        score = verdict.get("score")
+        threshold = outbound_threshold_for(verdict.get("category", ""), lane, v2, rule)
+        if not category_matches_lane(verdict.get("category", ""), lane, context_required=needs_ctx):
+            reason = f"复评分类不匹配：{verdict.get('category', '')}"
+            self.cache.update_job(job["id"], status="category_mismatch", lease_owner="", lease_until=0, skip_reason=reason)
+            self.cache.upsert_candidate(item["id"], gid, rule_id, status="category_mismatch", outbound_assessment_id=out_id, skip_reason=reason)
+            return
+        if not verdict.get("recommend") or score is None or score < threshold:
+            reason = verdict.get("reason") or f"复评 {score} 分低于门槛 {threshold} 分"
+            self.cache.update_job(job["id"], status="outbound_below", lease_owner="", lease_until=0, skip_reason=reason[:120], priority_score=int(score or 0))
+            self.cache.upsert_candidate(item["id"], gid, rule_id, status="outbound_below", outbound_assessment_id=out_id, priority_score=int(score or 0), skip_reason=reason[:120])
+            return
+        if needs_ctx and not item.get("context"):
+            reason = "缺少可核验的关联讨论"
+            self.cache.update_job(job["id"], status="missing_context", lease_owner="", lease_until=0, skip_reason=reason)
+            self.cache.upsert_candidate(item["id"], gid, rule_id, status="missing_context", outbound_assessment_id=out_id, skip_reason=reason)
+            return
+        self.cache.update_job(job["id"], status="pending_delivery", lease_owner="", lease_until=0, priority_score=int(score), skip_reason="")
+        self.cache.upsert_candidate(item["id"], gid, rule_id, status="pending_delivery", outbound_assessment_id=out_id, priority_score=int(score), skip_reason="")
+        self.cache.enqueue_job(
+            item["id"], gid, "delivery", rule_id=rule_id, rule_rev=rule.get("rev", 0),
+            status="pending_delivery", priority_score=int(score),
+            manual_boost=int(job.get("manual_boost", 0)), config_version=v2["config_version"],
+        )
+
+    def _next_target_slot(self, c, target_list: list[str], now: float) -> float:
+        """Estimate earliest time a rolling 3600s target quota frees up."""
+        earliest = 0.0
+        for t in target_list:
+            row = c.execute(
+                "SELECT min(coalesce(d.attempted,d.at)) FROM relay_deliveries d "
+                "JOIN outbox o ON o.dedupe_key='relay:'||d.id "
+                "WHERE d.scope=? AND d.target=? AND o.status IN ('pending','sending','sent','uncertain') "
+                "AND coalesce(d.attempted,d.at)>?",
+                (self.key, str(t), now - 3600),
+            ).fetchone()
+            if row and row[0]:
+                candidate_at = float(row[0]) + 3600.0 + 1.0
+                earliest = min(earliest or candidate_at, candidate_at)
+        return max(now + 60.0, earliest)
+
+    async def step_delivery(self) -> bool:
+        """Priority-queue dispatch with strict credential check & per-target states (P0-1, P0-2, P1-5)."""
+        sync_delivery_statuses(self.rt.db, self.cache, self.key)
+        now = self.rt.clock()
+        with closing(self.rt.db.connect()) as c:
+            cfg = config(c, self.rt.s)
+        v2 = self._v2(cfg)
+        with self.cache._db() as conn:
+            # P0-1: ONLY lease delivery-stage candidates, NEVER waiting_outbound_quota / waiting_intake_quota!
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM relay_candidates WHERE owner=? "
+                    "AND status IN ('pending_delivery','waiting_delivery_quota') "
+                    "AND (next_attempt_at<=? OR next_attempt_at=0) "
+                    "ORDER BY manual_boost DESC, priority_score DESC, enqueued_at ASC LIMIT 20",
+                    (self.cache.owner, now),
+                ).fetchall()
+            ]
+        if not rows:
+            return False
+        for cand in rows:
+            rule = cfg["rules"].get(cand["rule_id"])
+            if not rule or not rule["enabled"]:
+                continue
+            if not in_hours(rule, now):
+                continue
+            # P0: Final hard check for cancelled, excluded, or revoked associated jobs!
+            if cand["status"] in STOPPED_CANDIDATE_STATUSES:
+                continue
+            with self.cache._db() as conn:
+                stopped_job = conn.execute(
+                    "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? AND rule_id=? "
+                    "AND stage IN ('context','outbound','delivery') AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                    (self.cache.owner, cand["item_id"], cand["rule_id"]),
+                ).fetchone()
+            if stopped_job:
+                self.cache.upsert_candidate(
+                    cand["item_id"], cand["gid"], cand["rule_id"],
+                    status=stopped_job["status"], skip_reason="任务已停止",
+                )
+                continue
+            item = self.cache.get(cand["item_id"])
+            if not item:
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="expired", skip_reason="素材已过期")
+                continue
+            if item.get("excluded"):
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="excluded", skip_reason="人工排除")
+                continue
+            # P0-2: Final hard guard against historical or pre-cutover/pre-rule material!
+            if item.get("historical") or self._is_too_old_for_auto(item, v2, rule, now):
+                reason = "规则或 V2 启用前采集，停止自动投递" if float(item.get("at", 0)) < self._auto_boundary(v2, rule) else "超过自动投递时限，停止自动投递"
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="review_only", skip_reason=reason)
+                dj = self.cache.enqueue_job(item["id"], cand["gid"], "delivery", rule_id=rule["id"])
+                if dj:
+                    self.cache.update_job(dj, status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
+                continue
+            # P0-1: Mandatory outbound credential check! NEVER send without valid approval.
+            cred_err = self._verify_delivery_credential(cand, item, rule, v2)
+            if cred_err:
+                out_model = effective_outbound_model(rule, v2)
+                wait_st = "waiting_manual" if out_model == "manual" else "waiting_outbound_quota"
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status=wait_st, skip_reason=cred_err)
+                continue
+            if now - float(item["at"]) < rule.get("delay", 60):
+                continue
+            # P1-5: Determine exact remaining targets (skip targets already in_outbox / sent / duplicate / uncertain).
+            try:
+                per_target = json.loads(cand.get("target_statuses") or "{}")
+                if not isinstance(per_target, dict):
+                    per_target = {}
+            except (TypeError, ValueError):
+                per_target = {}
+            # P0-1: Explicit allow-list! Only dispatch targets never tried, explicitly
+            # marked pending_delivery, or waiting for rolling hourly quota recovery.
+            # Never re-send delivery_failed, cancelled, in_outbox, sent, duplicate, or uncertain.
+            remaining_targets = [
+                str(t) for t in rule["targets"]
+                if per_target.get(str(t)) in (None, "", "pending_delivery", "waiting_delivery_quota")
+            ]
+            if not remaining_targets:
+                agg = _aggregate_outbox_status(per_target)
+                self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status=agg, target_statuses=per_target)
+                continue
+            expected_cand_ver = int(cand.get("candidate_version") or 1)
+            expected_cancel_gen = int(cand.get("cancel_generation") or 0)
+            expected_rule_rev = int(rule.get("rev", 0) or 0)
+            dispatched = []
+            outcomes: dict[str, str] = {}
+            retry_at = 0.0
+            with self.rt.db.transaction() as c:
+                # P0 race fix: AFTER acquiring BEGIN IMMEDIATE on bot.sqlite3
+                # (same global lock order as RelayStore.action: bot.sqlite3 -> relay_cache),
+                # re-read authoritative candidate, jobs, rule version & consent before enqueue()!
+                fresh = config(c, self.rt.s)
+                fresh_rule = fresh["rules"].get(cand["rule_id"])
+                if not fresh_rule or not fresh_rule["enabled"] or int(fresh_rule.get("rev", 0) or 0) != expected_rule_rev:
+                    continue
+                if not active(c, self.rt.s, fresh, cand["gid"]):
+                    self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="revoked", skip_reason="来源授权已撤销")
+                    continue
+                with self.cache._db() as rc:
+                    fresh_cand = rc.execute(
+                        "SELECT status, target_statuses, candidate_version, cancel_generation "
+                        "FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
+                        (self.cache.owner, cand["item_id"], cand["rule_id"]),
+                    ).fetchone()
+                    fresh_stopped = rc.execute(
+                        "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? AND rule_id=? "
+                        "AND stage IN ('context','outbound','delivery') AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                        (self.cache.owner, cand["item_id"], cand["rule_id"]),
+                    ).fetchone()
+                if (
+                    not fresh_cand
+                    or fresh_cand["status"] in STOPPED_CANDIDATE_STATUSES
+                    or fresh_stopped is not None
+                    or int(fresh_cand["candidate_version"] or 1) != expected_cand_ver
+                    or int(fresh_cand["cancel_generation"] or 0) != expected_cancel_gen
+                ):
+                    continue
+                try:
+                    fresh_ts = json.loads(fresh_cand["target_statuses"] or "{}")
+                    if not isinstance(fresh_ts, dict):
+                        fresh_ts = {}
+                except (TypeError, ValueError):
+                    fresh_ts = {}
+                per_target = fresh_ts
+                remaining_targets = [
+                    str(t) for t in fresh_rule["targets"]
+                    if per_target.get(str(t)) in (None, "", "pending_delivery", "waiting_delivery_quota")
+                ]
+                if not remaining_targets:
+                    continue
+                if not set(remaining_targets) <= targets(c, self.rt.s):
+                    self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="revoked", skip_reason="目标群未授权")
+                    continue
+                try:
+                    selected = material(c, self.rt.s, self.cache, [item["id"]], automatic=True)
+                except ProfileError as exc:
+                    self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="revoked", skip_reason=str(exc)[:100])
+                    continue
+                skips = set()
+                gate_cfg = fresh
+                if v2.get("enabled") and not fresh["blind"].get("model"):
+                    gate_cfg = {**fresh, "blind": {**fresh["blind"], "model": effective_outbound_model(fresh_rule, v2)}}
+                dispatched = enqueue(
+                    c, self.rt.s, self.rt.db, gate_cfg, selected, remaining_targets, now,
+                    rule=fresh_rule, skipped=skips, outcomes=outcomes,
+                )
+                quota_targets = [t for t, o in outcomes.items() if o == "hourly_limit"]
+                retry_at = self._next_target_slot(c, quota_targets, now) if quota_targets else 0.0
+            for t, outcome in outcomes.items():
+                if outcome == "queued":
+                    per_target[t] = "in_outbox"
+                elif outcome == "hourly_limit":
+                    per_target[t] = "waiting_delivery_quota"
+                elif outcome == "duplicate":
+                    per_target[t] = "duplicate"
+            agg = _aggregate_outbox_status(per_target)
+            reason = (
+                "部分目标群达到每小时发送上限，等待恢复" if retry_at
+                else ("目标群近七天已有相同或相似内容" if agg == "duplicate" else ("已进入 Outbox，等待发送回执" if dispatched else ""))
+            )
+            ts_json = json.dumps(per_target, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            # Guard post-enqueue writeback: NEVER overwrite a stop state or newer cancel_generation!
+            with self.cache._db(write=True) as wc:
+                wc.execute(
+                    """UPDATE relay_candidates
+                       SET status=?, target_statuses=?, skip_reason=?, next_attempt_at=?,
+                           candidate_version=candidate_version+1, updated_at=?
+                       WHERE owner=? AND item_id=? AND rule_id=?
+                         AND status NOT IN ('cancelled','excluded','revoked')
+                         AND cancel_generation=?""",
+                    (agg, ts_json, reason[:120], retry_at, now, self.cache.owner, item["id"], cand["rule_id"], expected_cancel_gen),
+                )
+                wc.execute(
+                    """UPDATE relay_evaluation_jobs
+                       SET status=?, next_attempt_at=?, lease_owner='', lease_until=0,
+                           skip_reason=?, updated_at=?
+                       WHERE owner=? AND item_id=? AND rule_id=? AND stage IN ('outbound','delivery')
+                         AND status NOT IN ('cancelled','excluded','revoked')
+                         AND cancel_generation=?""",
+                    (agg, retry_at, reason[:120], now, self.cache.owner, item["id"], cand["rule_id"], expected_cancel_gen),
+                )
+            if dispatched:
+                return True
+        return False
+
+    def re_evaluate_local(self, rule: dict, cfg: dict) -> int:
+        """Re-apply updated local threshold/targets/schedule WITHOUT calling any model or auto-sending."""
+        v2 = self._v2(cfg)
+        updated = 0
+        with self.cache._db() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT item_id, gid FROM relay_assessments "
+                "WHERE owner=? AND stage='intake' AND status='completed'",
+                (self.cache.owner,),
+            ).fetchall()
+        repeats_by_gid: dict[str, Counter] = {}
+        for row in rows:
+            if row["gid"] not in rule.get("sources", []):
+                continue
+            item = self.cache.get(row["item_id"])
+            if not item or item.get("excluded") or item.get("historical"):
+                continue
+            if self._is_too_old_for_auto(item, v2, rule, self.rt.clock()):
+                continue
+            intake = self.cache.latest_assessment(item["id"], "intake")
+            if not intake:
+                continue
+            repeats = repeats_by_gid.setdefault(item["gid"], self._repeat_counts(item["gid"]))
+            local_skip = _rule_local_filter(item, rule, repeat_counts=repeats)
+            lane = rule.get("lane", "fun")
+            if local_skip:
+                self.cache.upsert_candidate(item["id"], item["gid"], rule["id"], status="category_mismatch", skip_reason=f"本地过滤：{local_skip}")
+                updated += 1
+                continue
+            score = primary_score_for(intake, lane)
+            threshold = intake_threshold_for(intake.get("category", ""), lane, v2, rule)
+            if not category_matches_lane(intake.get("category", ""), lane, context_required=bool(item.get("context_required"))):
+                self.cache.upsert_candidate(item["id"], item["gid"], rule["id"], status="category_mismatch", skip_reason="分类不匹配")
+            elif score is not None and score >= threshold:
+                self.cache.upsert_candidate(
+                    item["id"], item["gid"], rule["id"], status="review_only",
+                    intake_assessment_id=intake["id"], priority_score=int(score),
+                    skip_reason="规则门槛已更新（仅本地重判，不自动补发旧素材）",
+                )
+            else:
+                self.cache.upsert_candidate(
+                    item["id"], item["gid"], rule["id"], status="intake_below",
+                    intake_assessment_id=intake["id"], priority_score=int(score or 0),
+                    skip_reason=f"本地重判：初评 {score} 分低于新门槛 {threshold} 分",
+                )
+            updated += 1
+        return updated
+
+    def estimate_rescore(self, item_ids: list[str], *, stage: str = "intake", model: str = "qwen", batch_size: int = 4) -> dict:
+        valid = [k for k in dict.fromkeys(item_ids) if self.cache.get(k) is not None]
+        batches = (len(valid) + max(1, batch_size) - 1) // max(1, batch_size) if valid else 0
+        if stage == "compare":
+            return {"items": len(valid), "stage": stage, "estimated_requests": batches * 2, "qwen_requests": batches, "gpt_requests": batches}
+        return {
+            "items": len(valid),
+            "stage": stage,
+            "model": model,
+            "estimated_requests": batches,
+            "qwen_requests": batches if model == "qwen" else 0,
+            "gpt_requests": batches if model == "gpt" else 0,
+        }
+
+    def enqueue_rescore(self, item_ids: list[str], *, stage: str = "intake", model: str = "qwen", config_version: int = 1) -> int:
+        count = 0
+        for iid in dict.fromkeys(item_ids):
+            item = self.cache.get(iid)
+            if not item:
+                continue
+            self.cache.enqueue_job(
+                iid, item["gid"], stage if stage in ("intake", "outbound", "rescore", "compare") else "rescore",
+                rule_id=f"manual:{stage}:{model}",
+                model=model,
+                status="pending_intake" if stage == "intake" else "pending_outbound",
+                config_version=config_version,
+            )
+            count += 1
+        return count
+
+    async def tick(self) -> bool:
+        """Priority order (Part E 7.3): delivery -> outbound -> context -> intake."""
+        if await self.step_delivery():
+            return True
+        if await self.step_outbound():
+            return True
+        if await self.step_context():
+            return True
+        if await self.step_intake():
+            return True
+        return False

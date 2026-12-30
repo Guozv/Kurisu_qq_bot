@@ -1,0 +1,531 @@
+"""Shared constants, fixed taxonomy, strict validators and config helpers for Relay V2."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from datetime import datetime, timedelta, timezone
+
+BJ = timezone(timedelta(hours=8))
+PROMPT_VERSION = "relay-v2.0"
+
+# Fixed two-level taxonomy (Part B 4.3).
+CATEGORY_TREE: dict[str, tuple[str, ...]] = {
+    "聊天记录": ("合并转发", "聊天截图"),
+    "搞笑图片": ("抽象梗图", "神评论", "搞笑新闻"),
+    "叙事图片": ("长图", "漫画", "整活拼图"),
+    "动态图片": ("动态梗图", "反应动图"),
+    "上下文依赖": ("通知截图", "事件截图", "文书截图"),
+    "插画": ("二次元插画", "艺术创作"),
+    "普通内容": ("普通照片", "普通截图", "壁纸"),
+    "表情": ("反应表情", "单纯情绪表达"),
+    "其他": ("无法辨认", "无法分类"),
+}
+
+CATEGORY_TO_PRIMARY: dict[str, str] = {
+    sub: primary for primary, subs in CATEGORY_TREE.items() for sub in subs
+}
+ALL_CATEGORIES: tuple[str, ...] = tuple(CATEGORY_TO_PRIMARY)
+
+# Compatibility mapping from V1 labels to V2 taxonomy.
+LEGACY_CATEGORY_MAP: dict[str, str] = {
+    "原生记录": "合并转发",
+    "合并转发": "合并转发",
+    "聊天截图": "聊天截图",
+    "梗图": "抽象梗图",
+    "抽象梗图": "抽象梗图",
+    "帖子神评论": "神评论",
+    "神评论": "神评论",
+    "搞笑新闻": "搞笑新闻",
+    "搞笑长图": "长图",
+    "长图": "长图",
+    "漫画": "漫画",
+    "整活拼图": "整活拼图",
+    "动态梗图": "动态梗图",
+    "反应动图": "反应动图",
+    "上下文截图": "事件截图",
+    "通知截图": "通知截图",
+    "事件截图": "事件截图",
+    "文书截图": "文书截图",
+    "插画": "二次元插画",
+    "二次元插画": "二次元插画",
+    "艺术创作": "艺术创作",
+    "普通图片": "普通截图",
+    "普通照片": "普通照片",
+    "普通截图": "普通截图",
+    "壁纸": "壁纸",
+    "反应表情": "反应表情",
+    "单纯情绪表达": "单纯情绪表达",
+    "未评分": "无法分类",
+}
+
+INTAKE_MODELS = ("qwen", "gpt", "paused")
+OUTBOUND_MODELS = ("gpt", "qwen", "local", "manual")
+REASONING_EFFORTS = ("low", "medium", "high")
+FEEDBACK_SIGNALS = (
+    "like",
+    "dislike",
+    "top_tier",
+    "not_funny",
+    "wrong_category",
+    "needs_context",
+    "manual_score",
+    "exclude",
+)
+
+# Persistent evaluation job statuses (Part C 5.3).
+JOB_STATUSES = (
+    "collected",
+    "pending_intake",
+    "intake_done",
+    "pending_context",
+    "pending_outbound",
+    "outbound_done",
+    "pending_delivery",
+    "sent",
+    "intake_below",
+    "category_mismatch",
+    "missing_context",
+    "outbound_below",
+    "duplicate",
+    "waiting_quota",
+    "waiting_intake_quota",
+    "waiting_outbound_quota",
+    "waiting_delivery_quota",
+    "waiting_vision",
+    "model_unavailable",
+    "excluded",
+    "revoked",
+    "expired",
+    "in_outbox",
+    "sending",
+    "partial_sent",
+    "delivery_failed",
+    "delivery_uncertain",
+    "review_only",
+    "waiting_manual",
+    "cancelled",
+)
+
+# Centralized lifecycle status sets (P1-3): reused across cancellation, revocation & UI.
+QUOTA_WAIT_STATUSES = (
+    "waiting_quota",
+    "waiting_intake_quota",
+    "waiting_outbound_quota",
+    "waiting_delivery_quota",
+)
+CANCELLABLE_JOB_STATUSES = (
+    "pending_intake",
+    "pending_context",
+    "pending_outbound",
+    "pending_delivery",
+    *QUOTA_WAIT_STATUSES,
+    "waiting_vision",
+    "waiting_manual",
+)
+CANCELLABLE_CANDIDATE_STATUSES = (
+    "pending_context",
+    "pending_outbound",
+    "pending_delivery",
+    *QUOTA_WAIT_STATUSES,
+    "waiting_vision",
+    "waiting_manual",
+)
+TERMINAL_DELIVERY_STATUSES = frozenset(("sent", "delivery_uncertain"))
+# Manual/consent stop states that MUST NOT be overwritten by Outbox receipt sync.
+STOPPED_CANDIDATE_STATUSES = frozenset(("cancelled", "excluded", "revoked"))
+
+ASSESSMENT_STATUSES = (
+    "completed",
+    "failed",
+    "unavailable",
+    "invalid_output",
+    "excluded",
+    "legacy",
+)
+
+FUN_PRIMARIES = frozenset(("聊天记录", "搞笑图片", "叙事图片", "动态图片"))
+ART_PRIMARIES = frozenset(("插画",))
+CONTEXT_PRIMARIES = frozenset(("上下文依赖",))
+
+DEFAULT_INTAKE_THRESHOLDS = {
+    "聊天记录": 50,
+    "搞笑图片": 50,
+    "叙事图片": 50,
+    "动态图片": 50,
+    "搞笑长图": 50,
+    "动态梗图": 50,
+    "插画": 55,
+}
+DEFAULT_OUTBOUND_THRESHOLDS = {
+    "聊天记录": 75,
+    "搞笑图片": 75,
+    "叙事图片": 75,
+    "动态图片": 75,
+    "搞笑长图": 75,
+    "动态梗图": 75,
+    "插画": 70,
+    "需要上下文": 75,
+}
+
+
+def default_v2_config() -> dict:
+    return {
+        "enabled": False,  # Safe rollout Phase 1: compat mode until owner enables V2.
+        "enabled_at": 0.0,  # Persisted once on first enable to block old-material backfill.
+        "intake_model": "qwen",
+        "source_intake_models": {},
+        "default_outbound_model": "gpt",
+        "intake_batch_size": 4,
+        "intake_preview_limit": 5,
+        "outbound_batch_size": 4,
+        "outbound_preview_limit": 5,
+        "gpt_reasoning_effort": "medium",
+        "gpt_timeout": 90,
+        "gpt_concurrency": 1,
+        "gpt_daily_limit": 30,
+        "gpt_hourly_limit": 6,
+        "independent_review": True,
+        "use_preferences": True,
+        "auto_fallback": False,
+        "max_auto_age_hours": 6,
+        "max_retries": 3,
+        "retry_backoff": [60, 300, 900],
+        "intake_thresholds": dict(DEFAULT_INTAKE_THRESHOLDS),
+        "outbound_thresholds": dict(DEFAULT_OUTBOUND_THRESHOLDS),
+        "prompt_version": PROMPT_VERSION,
+        "config_version": 1,
+        "preference_version": 0,
+        "paused": False,
+    }
+
+
+def normalize_v2_config(raw: dict | None) -> dict:
+    base = default_v2_config()
+    if not isinstance(raw, dict):
+        return base
+    for key in (
+        "enabled",
+        "independent_review",
+        "use_preferences",
+        "auto_fallback",
+        "paused",
+    ):
+        if type(raw.get(key)) is bool:
+            base[key] = raw[key]
+    if raw.get("intake_model") in INTAKE_MODELS:
+        base["intake_model"] = raw["intake_model"]
+    if type(raw.get("enabled_at")) in (int, float) and math.isfinite(raw["enabled_at"]) and raw["enabled_at"] >= 0:
+        base["enabled_at"] = float(raw["enabled_at"])
+    if raw.get("default_outbound_model") in OUTBOUND_MODELS:
+        base["default_outbound_model"] = raw["default_outbound_model"]
+    if raw.get("gpt_reasoning_effort") in REASONING_EFFORTS:
+        base["gpt_reasoning_effort"] = raw["gpt_reasoning_effort"]
+    if isinstance(raw.get("source_intake_models"), dict):
+        base["source_intake_models"] = {
+            str(k): v for k, v in raw["source_intake_models"].items() if v in INTAKE_MODELS
+        }
+    for key, low, high in (
+        ("intake_batch_size", 1, 4),
+        ("intake_preview_limit", 1, 5),
+        ("outbound_batch_size", 1, 4),
+        ("outbound_preview_limit", 1, 5),
+        ("gpt_timeout", 15, 180),
+        ("gpt_concurrency", 1, 1),
+        ("gpt_daily_limit", 0, 1000),
+        ("gpt_hourly_limit", 0, 100),
+        ("max_auto_age_hours", 1, 72),
+        ("max_retries", 0, 6),
+        ("config_version", 1, 10**9),
+        ("preference_version", 0, 10**9),
+    ):
+        val = raw.get(key)
+        if type(val) is int and low <= val <= high:
+            base[key] = val
+    for map_key, defaults in (
+        ("intake_thresholds", DEFAULT_INTAKE_THRESHOLDS),
+        ("outbound_thresholds", DEFAULT_OUTBOUND_THRESHOLDS),
+    ):
+        incoming = raw.get(map_key)
+        if isinstance(incoming, dict):
+            for k in defaults:
+                v = incoming.get(k)
+                if type(v) is int and 0 <= v <= 100:
+                    base[map_key][k] = v
+    if isinstance(raw.get("retry_backoff"), list) and all(
+        type(x) is int and 1 <= x <= 86400 for x in raw["retry_backoff"]
+    ):
+        if raw["retry_backoff"]:
+            base["retry_backoff"] = list(raw["retry_backoff"][:6])
+    if isinstance(raw.get("prompt_version"), str) and 1 <= len(raw["prompt_version"]) <= 32:
+        base["prompt_version"] = raw["prompt_version"]
+    return base
+
+
+def effective_intake_model(v2: dict, gid: str) -> str:
+    if v2.get("paused"):
+        return "paused"
+    return v2.get("source_intake_models", {}).get(str(gid), v2.get("intake_model", "qwen"))
+
+
+def effective_outbound_model(rule: dict, v2: dict) -> str:
+    chosen = rule.get("outbound_model")
+    if chosen in OUTBOUND_MODELS:
+        return chosen
+    if rule.get("model") in ("qwen", "gpt"):
+        return rule["model"]
+    return v2.get("default_outbound_model", "gpt")
+
+
+def intake_threshold_for(category: str, lane: str, v2: dict, rule: dict | None = None) -> int:
+    if rule and type(rule.get("intake_threshold")) is int and 0 <= rule["intake_threshold"] <= 100:
+        return rule["intake_threshold"]
+    thresholds = v2.get("intake_thresholds", DEFAULT_INTAKE_THRESHOLDS)
+    if lane == "art":
+        return thresholds.get("插画", 55)
+    primary = CATEGORY_TO_PRIMARY.get(category, "")
+    if category == "长图":
+        return thresholds.get("搞笑长图", thresholds.get("叙事图片", 50))
+    if category == "动态梗图":
+        return thresholds.get("动态梗图", thresholds.get("动态图片", 50))
+    return thresholds.get(primary, 50)
+
+
+def outbound_threshold_for(category: str, lane: str, v2: dict, rule: dict | None = None) -> int:
+    if rule and type(rule.get("threshold")) is int and 1 <= rule["threshold"] <= 100:
+        return rule["threshold"]
+    thresholds = v2.get("outbound_thresholds", DEFAULT_OUTBOUND_THRESHOLDS)
+    if lane == "art":
+        return thresholds.get("插画", 70)
+    primary = CATEGORY_TO_PRIMARY.get(category, "")
+    if primary == "上下文依赖":
+        return thresholds.get("需要上下文", 75)
+    if category == "长图":
+        return thresholds.get("搞笑长图", thresholds.get("叙事图片", 75))
+    if category == "动态梗图":
+        return thresholds.get("动态梗图", thresholds.get("动态图片", 75))
+    return thresholds.get(primary, 75)
+
+
+def category_matches_lane(category: str, lane: str, *, context_required: bool = False) -> bool:
+    if context_required:
+        return lane != "art"
+    primary = CATEGORY_TO_PRIMARY.get(category)
+    if not primary:
+        return False
+    if lane == "art":
+        return primary in ART_PRIMARIES
+    if lane == "fun":
+        return primary in FUN_PRIMARIES or primary in CONTEXT_PRIMARIES
+    return False
+
+
+def primary_score_for(assessment: dict, lane: str) -> int | None:
+    key = "art_score" if lane == "art" else "humor_score"
+    value = assessment.get(key)
+    if type(value) is int and 0 <= value <= 100:
+        return value
+    score = assessment.get("score")
+    if type(score) is int and 0 <= score <= 100:
+        return score
+    return None
+
+
+def bj_day_and_hour(now: float) -> tuple[str, str]:
+    dt = datetime.fromtimestamp(now, BJ)
+    return dt.strftime("%Y-%m-%d"), dt.strftime("%Y-%m-%dT%H")
+
+
+def next_bj_midnight(now: float) -> float:
+    dt = datetime.fromtimestamp(now, BJ)
+    nxt = (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return nxt.timestamp()
+
+
+def next_bj_hour(now: float) -> float:
+    dt = datetime.fromtimestamp(now, BJ)
+    nxt = (dt + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+    return nxt.timestamp()
+
+
+def _strict_score(value, name: str) -> int:
+    if type(value) is not int or not 0 <= value <= 100:
+        raise ValueError(f"{name} must be an integer in 0..100")
+    return value
+
+
+def _strict_confidence(value) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0.0 <= float(value) <= 1.0:
+        raise ValueError("confidence must be a number in 0..1")
+    return round(float(value), 4)
+
+
+def _strict_str(value, max_len: int, name: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    cleaned = value.strip()
+    if not allow_empty and not cleaned:
+        raise ValueError(f"{name} must not be empty")
+    if len(cleaned) > max_len:
+        raise ValueError(f"{name} exceeds {max_len} characters")
+    return cleaned
+
+
+def validate_intake_assessment(
+    raw: dict,
+    *,
+    model: str,
+    model_version: str = "configured-model",
+    prompt_version: str = PROMPT_VERSION,
+) -> dict:
+    """Strictly validate a single Stage-1 intake model JSON object (Part A 3.2)."""
+    if not isinstance(raw, dict):
+        raise ValueError("intake item must be an object")
+    if model not in ("qwen", "gpt", "manual"):
+        raise ValueError("invalid model")
+    category = raw.get("category")
+    if not isinstance(category, str) or category not in CATEGORY_TO_PRIMARY:
+        raise ValueError(f"invalid category: {category!r}")
+    description = _strict_str(raw.get("description"), 150, "description")
+    humor_score = _strict_score(raw.get("humor_score"), "humor_score")
+    art_score = _strict_score(raw.get("art_score"), "art_score")
+    quality_score = _strict_score(raw.get("quality_score"), "quality_score")
+    context_required = raw.get("context_required")
+    if type(context_required) is not bool:
+        raise ValueError("context_required must be boolean")
+    context_reason = _strict_str(raw.get("context_reason", ""), 100, "context_reason", allow_empty=True)
+    tags = raw.get("tags")
+    if not isinstance(tags, list) or len(tags) > 5:
+        raise ValueError("tags must be a list of at most 5 strings")
+    clean_tags = [_strict_str(t, 24, "tag") for t in tags]
+    reason = _strict_str(raw.get("reason"), 100, "reason")
+    confidence = _strict_confidence(raw.get("confidence"))
+    return {
+        "stage": "intake",
+        "model": model,
+        "model_version": str(model_version or "configured-model")[:64],
+        "prompt_version": str(prompt_version or PROMPT_VERSION)[:32],
+        "category": category,
+        "primary_category": CATEGORY_TO_PRIMARY[category],
+        "description": description,
+        "humor_score": humor_score,
+        "art_score": art_score,
+        "quality_score": quality_score,
+        "score": max(humor_score, art_score),
+        "context_required": context_required,
+        "context_reason": context_reason,
+        "tags": clean_tags,
+        "reason": reason,
+        "confidence": confidence,
+        "status": "completed",
+    }
+
+
+def validate_outbound_assessment(
+    raw: dict,
+    *,
+    model: str,
+    model_version: str = "configured-model",
+    prompt_version: str = PROMPT_VERSION,
+) -> dict:
+    """Strictly validate a single Stage-2 outbound model JSON object (Part D 6.5)."""
+    if not isinstance(raw, dict):
+        raise ValueError("outbound item must be an object")
+    if model not in ("qwen", "gpt", "local", "manual"):
+        raise ValueError("invalid model")
+    category = raw.get("category")
+    if not isinstance(category, str) or category not in CATEGORY_TO_PRIMARY:
+        raise ValueError(f"invalid category: {category!r}")
+    score = _strict_score(raw.get("score"), "score")
+    recommend = raw.get("recommend")
+    if type(recommend) is not bool:
+        raise ValueError("recommend must be boolean")
+    reason = _strict_str(raw.get("reason"), 100, "reason")
+    confidence = _strict_confidence(raw.get("confidence"))
+    return {
+        "stage": "outbound",
+        "model": model,
+        "model_version": str(model_version or "configured-model")[:64],
+        "prompt_version": str(prompt_version or PROMPT_VERSION)[:32],
+        "category": category,
+        "primary_category": CATEGORY_TO_PRIMARY[category],
+        "score": score,
+        "recommend": recommend,
+        "reason": reason,
+        "confidence": confidence,
+        "status": "completed",
+    }
+
+
+def context_fingerprint(context: dict | None) -> str:
+    if not context:
+        return ""
+    canonical = json.dumps(context, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+def standard_version(lane: str, standard: str) -> str:
+    payload = json.dumps({"lane": lane, "standard": (standard or "").strip()}, ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def build_cache_key(
+    *,
+    content_fp: str,
+    model: str,
+    stage: str,
+    prompt_version: str = PROMPT_VERSION,
+    rule_standard_ver: str = "",
+    preview_limit: int = 5,
+    image_ocr: bool = True,
+    context_fp: str = "",
+    preference_version: int = 0,
+    auth_scope: str = "",
+    model_version: str = "",
+) -> str:
+    """Deterministic assessment cache key (Part E 7.5).
+
+    Excludes threshold, hourly limit, targets, send hours, and delay so editing
+    those local delivery settings never triggers redundant model calls.
+    Includes auth_scope (bot:owner:gid) so different sources/owners never share
+    private evaluations.
+    """
+    body = {
+        "fp": content_fp,
+        "m": model,
+        "mv": model_version,
+        "s": stage,
+        "pv": prompt_version,
+        "rv": rule_standard_ver,
+        "pl": int(preview_limit),
+        "ocr": bool(image_ocr),
+        "cfp": context_fp,
+        "pref": int(preference_version),
+        "as": auth_scope,
+    }
+    raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def can_reuse_intake_as_outbound(
+    intake: dict | None,
+    *,
+    outbound_model: str,
+    prompt_version: str,
+    input_cache_key: str,
+    intake_cache_key: str,
+    context_fp: str = "",
+) -> bool:
+    """Part D 6.2: Reuse stage-1 result only when model, prompt, input and criteria match."""
+    if not intake or intake.get("status") != "completed":
+        return False
+    if outbound_model == "local":
+        return True
+    if intake.get("model") != outbound_model:
+        return False
+    if intake.get("prompt_version") != prompt_version:
+        return False
+    if context_fp and not intake.get("context_fp"):
+        return False
+    return bool(input_cache_key and intake_cache_key and input_cache_key == intake_cache_key)

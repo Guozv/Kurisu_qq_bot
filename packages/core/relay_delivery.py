@@ -126,7 +126,7 @@ def _quota(c, s, target, limit, now, *, omit=""):
     return count < limit
 
 
-def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None):
+def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, outcomes=None):
     require(len(rows) == 1 and eligible(rows[0]), "一次只能发送一份原生合并转发或一条纯图片消息。")
     source = rows[0]["gid"]
     require(active(c, s, cfg, source), "请先启用采集。", 409)
@@ -153,6 +153,8 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None):
                 raise ProfileError("目标群已达每小时发送上限。", 409)
             if skipped is not None:
                 skipped.add("hourly_limit")
+            if outcomes is not None:
+                outcomes[str(target)] = "hourly_limit"
             continue
         previous = c.execute(
             "SELECT d.hashes FROM relay_deliveries d JOIN outbox o ON o.dedupe_key='relay:'||d.id "
@@ -164,6 +166,8 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None):
                 raise ProfileError("目标群近七天已有相同或相似内容。", 409)
             if skipped is not None:
                 skipped.add("duplicate")
+            if outcomes is not None:
+                outcomes[str(target)] = "duplicate"
             continue
         key = ident()
         c.execute(
@@ -185,6 +189,8 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None):
         )
         db.enqueue("relay:" + key, "group", int(target), key, now + 900, c, message_format="image_forward")
         queued.append(key)
+        if outcomes is not None:
+            outcomes[str(target)] = "queued"
     return queued
 
 
@@ -223,6 +229,34 @@ def _fetch(c, s, cache, row, now):
         len(rows) == 1 and rows[0]["gid"] == data["gid"] and fingerprint(rows) == data["fingerprint"],
         "内容已变化。",
     )
+    # P0 final send-time guard: check V2 candidate/job stop states regardless of whether
+    # V2 is currently enabled, so disabling V2 can never lift an existing reject/cancel/revoke.
+    # V1 deliveries without V2 candidate/job rows and manual sends (no rule) stay compatible.
+    if data["rule"] and cache.owner:
+        from .relay_v2 import STOPPED_CANDIDATE_STATUSES
+
+        item_id = rows[0]["id"]
+        with cache._db() as rc:
+            cand_row = rc.execute(
+                "SELECT status, target_statuses FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
+                (cache.owner, item_id, data["rule"]),
+            ).fetchone()
+            stopped_job = rc.execute(
+                "SELECT 1 FROM relay_evaluation_jobs WHERE owner=? AND item_id=? AND rule_id=? "
+                "AND stage IN ('context','outbound','delivery') AND status IN ('cancelled','excluded','revoked') LIMIT 1",
+                (cache.owner, item_id, data["rule"]),
+            ).fetchone()
+        require(stopped_job is None, "任务已取消、拒绝或撤权。")
+        if cand_row is not None:
+            require(cand_row["status"] not in STOPPED_CANDIDATE_STATUSES, "候选已取消、拒绝或撤权。")
+            try:
+                ts = json.loads(cand_row["target_statuses"] or "{}")
+            except (TypeError, ValueError):
+                ts = {}
+            require(
+                not isinstance(ts, dict) or ts.get(str(data["target"])) not in STOPPED_CANDIDATE_STATUSES,
+                "该目标群投递已停止。",
+            )
     return anonymous(rows)
 
 

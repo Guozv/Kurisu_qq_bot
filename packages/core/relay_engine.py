@@ -18,6 +18,7 @@ from .relay_capture import RelayCapture
 from .relay_context import related
 from .relay_decisions import MODEL_SKIPS, record_details
 from .relay_delivery import WEEK, active, available, enqueue, material
+from .relay_pipeline import RelayPipelineV2
 from .relay_state import config, ident, in_hours, require, save, targets
 from .relay_pool import pool
 from .relay_topics import cluster, eligible
@@ -124,6 +125,9 @@ class RelayRuntime(RelayStore):
         self.cursor = 0
         self.review_cursor = self.review_after = 0
         self._first_pick = None
+        self.v2 = RelayPipelineV2(self)
+        # Release any expired leases left over from a prior process crash/restart.
+        self.cache.recover_stale_leases()
 
     def _report(self, message, *, retry_at=0):
         with self.db.transaction() as c:
@@ -729,6 +733,13 @@ class RelayRuntime(RelayStore):
         if self._first_pick and (not cfg["blind"].get("running") or now >= self._first_pick[1]):
             self._first_pick = None
         if now < self.blocked_until:
+            return
+        if cfg.get("v2", {}).get("enabled") and not cfg["blind"].get("running"):
+            try:
+                await self.v2.tick()
+            except Exception as exc:
+                logger.warning("Relay V2 pipeline tick deferred (%s)", type(exc).__name__)
+                self.blocked_until = self.clock() + 30
             return
         blind = cfg["blind"].get("running") and blind_count < 20
         if blind:

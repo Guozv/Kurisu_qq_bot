@@ -13,19 +13,13 @@ window.KurisuConnections=(()=>{
   const post=async payload=>(await request('/api/workspace/connections',{method:'POST',timeoutMs:65000,
     headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})).json();
   async function render(root,live){
-    if(U.state.route.page==='xhs')return window.KurisuXhs.render(root,live);
     let epoch=0,timer=null;
     const links=new Map();
-    const intro=U.card('账号与连接','QQ、HUB 和小红书使用扫码登录。其他账号由本机助手打开，授权后电脑可以关机。');
+    const intro=U.card('账号与连接','QQ 和 HUB 使用扫码登录。其他账号由本机助手打开，授权后电脑可以关机。');
     const qq=U.row('QQ','QQ 客户端与扫码');
     qq.actions.append(U.link('状态与扫码','#global/status'));intro.append(qq.element);
     const site=U.row('华科 HUB','企业微信扫码 · 教务通知、课表、考试、成绩和学分');
     site.actions.append(U.link('登录与检查','#global/agent/sites'));intro.append(site.element);
-    const xhs=U.row('小红书','扫码连接 · 使用登录态补充读取公开笔记和可见评论');
-    xhs.actions.append(U.link('登录与验证','#global/connections/xhs'));
-    xhs.element.classList.add('xhs-panel');
-    intro.append(xhs.element);
-    window.KurisuXhs.summary(xhs,live);
     const cards=U.node('div');
     const guide=U.card('本机登录助手','首次在 Windows + WSL 安装一次。点击「在本机登录」后允许浏览器打开 Kurisu，核对服务与目标服务器。');
     guide.append(U.node('p','没有弹窗时请检查浏览器是否允许打开外部应用，或运行本机 KurisuLogin.exe --doctor。关掉登录窗口后可在此点「取消」。请求最长有效 10 分钟，手机可继续使用扫码入口。','muted'));

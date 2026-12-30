@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from xml.etree import ElementTree
 
 from packages.core.link_intent import LinkIntentError, normalize_link_url
+from packages.core.memory_privacy import is_private_link_url, redact_private_links
 
 SHARE_CARD_TYPES = frozenset({"json", "xml", "share"})
 MAX_CARD_BYTES = 64_000
@@ -27,7 +28,6 @@ class ShareCard:
 def _text(value, limit):
     if not isinstance(value, str):
         return ""
-    from .memory_privacy import redact_private_links
     value = redact_private_links(value)
     return " ".join("".join(c for c in value[:limit * 4]
                             if not unicodedata.category(c).startswith("C") or c.isspace()).split())[:limit]
@@ -35,7 +35,10 @@ def _text(value, limit):
 
 def _card(url, title="", summary="", source=""):
     try:
-        public_url = normalize_link_url(url)
+        # Inspect a fragment before normalization drops it. A signed share
+        # must not become an ordinary link to a different (base) page.
+        private_fragment = isinstance(url, str) and "#" in url and is_private_link_url(url)
+        public_url = "" if private_fragment else normalize_link_url(url)
     except LinkIntentError:
         public_url = ""
     title, summary, source = _text(title, 200), _text(summary, 300), _text(source, 60)

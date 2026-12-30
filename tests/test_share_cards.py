@@ -55,7 +55,11 @@ def test_xml_web_share_and_standard_share_segment():
     assert parse_share_card({"type":"share","data":{"url":URL,"title":"标题","content":"简介","image":"https://example.org/cover.png"}}) == ShareCard(URL,"标题","简介")
 
 
-@pytest.mark.parametrize("url", ["pages/detail?id=1", "weixin://app", "http://127.0.0.1/", "https://example.org/?access_token=SYNTHETIC-SECRET"])
+@pytest.mark.parametrize("url", [
+    "pages/detail?id=1", "weixin://app", "http://127.0.0.1/",
+    "https://example.org/?access_token=SYNTHETIC-SECRET",
+    "https://example.org/post#access_token=SYNTHETIC-SECRET",
+])
 def test_nonpublic_targets_are_omitted_but_preview_is_distinct_from_article(url):
     card = parse_share_card(news_card(url))
     assert card.url == "" and card.title
@@ -97,3 +101,59 @@ def test_card_instructions_stay_quoted_metadata():
     rendered = render_share_cards((card,))
     assert rendered.startswith(CARD_HEADER)
     assert json.loads(rendered[len(CARD_HEADER):])[0]["title"].startswith("#feature autoreply off")
+
+
+# Shared links that embed a short code or a signature must stay private even
+# when there is no platform-specific reader.
+PERMALINK = "https://www.xiaohongshu.com/explore/1234567890abcdef01234567"
+TOKEN = "shareVALUE"
+SIGNED = PERMALINK + "?xsec_source=pc_share&xsec_token=" + TOKEN
+SHORT = "https://xhslink.com/a/abcdef"
+RED = PERMALINK.replace("xiaohongshu.com", "rednote.com")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        SIGNED,
+        SIGNED.replace("xsec_token", "%78sec%5Ftoken"),
+        SIGNED.replace("?", "#"),
+        SHORT,
+        SHORT + "?shareUserId=" + TOKEN,
+        PERMALINK + "?xsec_source=pc_share",
+        RED + "?xsec_token=" + TOKEN,
+        "https://example.org/next?to=https%3A%2F%2Fxhslink.com%2Fa%2Fabcdef",
+    ],
+)
+def test_generic_parsers_never_cache_or_return_transient_share_targets(raw):
+    from urllib.parse import urlsplit
+
+    from packages.core.link_intent import LinkIntentError, normalize_link_url
+    from packages.core.memory_privacy import contains_private_link, is_private_link_url, redact_private_links
+
+    before = urlsplit.cache_info() if hasattr(urlsplit, "cache_info") else None
+    with pytest.raises(LinkIntentError, match="私人参数"):
+        normalize_link_url(raw)
+    assert is_private_link_url(raw) and contains_private_link("prefix" + raw)
+    assert redact_private_links("标题" + raw + "，正文") == "标题[已隐藏私密链接]，正文"
+    card = parse_share_card({"type": "share", "data": {"url": raw, "title": "分享标题"}})
+    assert card.title == "分享标题" and not card.url
+    if before is not None:
+        assert urlsplit.cache_info() == before
+
+
+@pytest.mark.parametrize("raw", [SIGNED, SHORT, PERMALINK + "?xsec_token=secret%3D"])
+def test_adjacent_share_text_keeps_question_without_short_code_or_token(raw):
+    from packages.core.memory_privacy import redact_private_links
+
+    assert redact_private_links("麻烦看看" + raw + "讲了什么？") == "麻烦看看[已隐藏私密链接]讲了什么？"
+
+
+def test_normal_public_titles_and_unsigned_permalinks_unchanged():
+    from packages.core.link_intent import normalize_link_url
+    from packages.core.memory_privacy import redact_private_links
+
+    for url in (PERMALINK, "https://example.org/news?topic=xhslink.com", "https://xhslink.com.example.org/public"):
+        assert normalize_link_url(url) == url and redact_private_links(url) == url
+        card = parse_share_card({"type": "share", "data": {"url": url, "title": "公开标题"}})
+        assert card.title == "公开标题" and card.url == url

@@ -12,8 +12,8 @@ from packages.core.network import destination_allowed
 # urlsplit normally retains the last 128 input strings, including secrets from
 # rejected requests. Use the same parser without its process-wide cache.
 _split_untrusted = getattr(urlsplit, "__wrapped__", urlsplit)
-# Only the dedicated, transient note reader handles these navigation targets.
-# A short code may itself resolve to a signed share. Keep bare permalinks public.
+# A short code may itself resolve to a signed share. Keep transient share
+# credentials out of ordinary web reads and history, but allow public permalinks.
 _XHS_SHARE = re.compile(
     r"https?://(?:www\.)?(?:xhslink\.com\.?(?=[:/?#]|$)|"
     r"(?:xiaohongshu|rednote)\.com\.?(?=[:/?#])[^?#]*[?#])", re.I,

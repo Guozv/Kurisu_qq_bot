@@ -7,11 +7,11 @@ window.KurisuSections = (() => {
     stickers: ['sticker-notes.css','sticker-notes'],
   };
   const group = {
-    ...shared, member: ['profiles'], subscriptions: ['workspace-global'], settings: ['workspace-hybrid','xhs.css','xhs'], tasks: ['workspace-global'],
+    ...shared, member: ['profiles'], subscriptions: ['workspace-global'], settings: ['workspace-hybrid'], tasks: ['workspace-global'],
     interaction: ['workspace-interaction'], memories: ['workspace-memories'], quiz: ['quiz.css','quiz'],
   };
   const global = {
-    ...shared, models: ['workspace-hybrid'], connections: ['xhs.css','xhs','connections'],
+    ...shared, models: ['workspace-hybrid'], connections: ['connections'],
     devices: ['devices.css','devices'], quality: ['quality-trends','workspace-quality'],
     gemini: ['gemini-mail'], projects: ['workspace-project-hub'], documents: ['workspace-documents'],
     'private-memory': ['workspace-private-memory'], mail: ['workspace-digest'], briefing: ['workspace-digest'],
@@ -28,7 +28,7 @@ window.KurisuSections = (() => {
   function asset(key) {
     if (loaded.has(key)) return loaded.get(key);
     const css = key.endsWith('.css');
-    const url = '/static/' + key + (css ? '' : '.js') + '?v=615';
+    const url = '/static/' + key + (css ? '' : '.js') + '?v=616';
     const promise = new Promise((resolve, reject) => {
       const item = document.createElement(css ? 'link' : 'script');
       if (css) {

@@ -119,10 +119,8 @@ def main():
                 except Exception as exc:
                     logger.warning("URL auto-summary stats flush error: {}", type(exc).__name__)
 
-        from packages.core import post_preview
         tasks.append(asyncio.create_task(router.hybrid.detect_llama(), name="hybrid-probe"))
         for name, factory in (
-            ("preview", partial(post_preview.serve, router)),
             ("group-maintenance", router.turns.maintain),
             ("dispatcher", background),
             ("relay-capture", router.relay.capture.run),

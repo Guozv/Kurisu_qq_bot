@@ -27,8 +27,10 @@ def observe_group(app, req):
         or has_private_link(req)
     ):
         return
-    if req.reply_message_id is not None and app.db.get_state("features", "chat", app.settings.chat_enabled):
-        req.feedback = app.chat.interactions.feedback(req)
+    if (req.reply_message_id is not None or req.addressed) and app.db.get_state("features", "chat", app.settings.chat_enabled):
+        from packages.core import memory_feedback
+        req.feedback = memory_feedback.receive(app.chat,req) or (
+            app.chat.interactions.feedback(req) if req.reply_message_id is not None else None)
         if req.feedback:
             # feedback() verified the quoted receipt belongs to this bot and this group.
             req.addressed = True

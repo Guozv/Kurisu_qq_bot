@@ -220,6 +220,8 @@ async def run_deepseek(
             records = group_view.line(GroupLine(user_id, name, turn.supplied))
             dialogue = archived = attachment = ""
         elif not ctx.image_only and group_context and getattr(group_context, "earlier_summary", ""):
+            from packages.core import memory_trace
+            memory_trace.earlier(group_context)
             request_messages.append(
                 {
                     "role": "user",

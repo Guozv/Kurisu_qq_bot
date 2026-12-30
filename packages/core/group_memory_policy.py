@@ -8,7 +8,7 @@ import unicodedata
 DAY = 86400
 IMPORTANCE = {"fact": .8, "decision": .9, "event": .75, "knowledge": .8, "meme": .55, "discussion": .35}
 _JOKE = re.compile(r"开(?:个)?玩笑|开玩笑的|说着玩|玩梗|整活|狗头|反串|仅供娱乐|别当真|just kidding|/s\b", re.I)
-_CHANGE = re.compile(r"更正|订正|纠正|改(?:为|成|到|在|期|至)|调整(?:为|到|至)|取消|作废|推迟|延期|说错|实际是|以.+为准")
+_CHANGE = re.compile(r"更正|订正|纠正|改(?:为|成|到|在|期|至)|换(?:到|成|为)|调整(?:为|到|至)|取消|作废|推迟|延期|说错|实际是|以.+为准")
 _TIME = (
     re.compile(r"(?:星期|礼拜|周)[一二三四五六日天]"),
     re.compile(r"\d{1,2}月\d{1,2}[日号]"),
@@ -115,7 +115,10 @@ def extracted_fields(item, *, transcript, seq_to_uid, labels, bot, end_at) -> di
     if type(publisher_seq) is not int or publisher_seq not in seqs:
         publisher_seq = None
     text = transcript[publisher_seq - 1]["text"] if publisher_seq else ""
-    requested_change = item.get("correction") is True
+    from . import memory_events
+    requested_change = item.get("correction") is True or (
+        item.get("category") in memory_events.CATEGORIES and memory_events.changed(text)
+    )
     explicit = supports_correction(text, item["summary"])
     validity = item.get("valid_days")
     return {
@@ -126,6 +129,7 @@ def extracted_fields(item, *, transcript, seq_to_uid, labels, bot, end_at) -> di
         "publisher": seq_to_uid.get(publisher_seq),
         "event_key": item.get("event_key"),
         "correction": requested_change and explicit,
+        "uncertainty":item.get("_uncertain",""),
         "joke": item.get("joke") is True or any(is_joke(transcript[s - 1]["text"]) for s in seqs),
         "conflict": item.get("conflict") is True or (requested_change and not explicit),
         "importance": item.get("importance"),

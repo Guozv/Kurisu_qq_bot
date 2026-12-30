@@ -362,7 +362,8 @@ class GroupProfileStore:
         """Render active, alias-mentioned, and compact background group member profiles."""
         if not self.feature_enabled():
             return ""
-        group = self.memory.rendered_group(self.get_group(group_id), query=text, compact=compact)
+        revisions = {}
+        group = self.memory.rendered_group(self.get_group(group_id), query=text, compact=compact, revisions=revisions)
         if not group["enabled"] or not group["members"]:
             return ""
 
@@ -398,6 +399,9 @@ class GroupProfileStore:
 
         bio_limit = 90 if compact else MAX_BIO_LEN
         lines: list[str] = []
+        if not compact and selected_uids:
+            from . import memory_trace
+            memory_trace.profile(self.memory, group_id, {uid: revisions[uid] for uid in selected_uids})
         selected_set = set(selected_uids)
         for uid in selected_uids:
             entry = group["members"][str(uid)]

@@ -2,7 +2,7 @@
 
 import json
 
-from . import chat_runtime
+from . import chat_runtime, memory_evidence
 
 MAX_ATTEMPTS = 2
 
@@ -47,6 +47,9 @@ def retain(conn, bot, gid, rows, batch, now, lifetime, *, quiet, rejected, speak
         deps = json.dumps([s["last_id"] for s in segments if s.get("last_id")])
         for failure in rejected:
             count(conn, *scope, now, "reason." + failure.reason)
+            if failure.reason in memory_evidence.TERMINAL:
+                count(conn, *scope, now, "discarded")
+                continue
             if not failure.topic:
                 count(conn, *scope, now, "unrepairable")
                 continue
@@ -140,12 +143,13 @@ def finish(conn, job, now, success, reason):
     attempts = conn.execute(
         "SELECT attempts FROM group_memory_candidates WHERE bot=? AND gid=? AND batch=? AND slot=?", key
     ).fetchone()[0]
-    if success or attempts >= MAX_ATTEMPTS:
-        count(conn, bot, gid, now, "recovered" if success else "exhausted")
+    terminal = reason in memory_evidence.TERMINAL
+    if success or terminal or attempts >= MAX_ATTEMPTS:
+        count(conn, bot, gid, now, "recovered" if success else "discarded" if terminal else "exhausted")
         conn.execute("DELETE FROM group_memory_candidates WHERE bot=? AND gid=? AND batch=? AND slot=?", key)
         release(conn, bot, gid, batch)
     else:
         conn.execute(
             "UPDATE group_memory_candidates SET reason=?,due=? WHERE bot=? AND gid=? AND batch=? AND slot=?",
-            (reason, now + min(480, (job["expires"] - now) / 2), *key),
+            (reason, now + min(120 if reason in {"timeout", "provider_error"} else 480, (job["expires"] - now) / 2), *key),
         )

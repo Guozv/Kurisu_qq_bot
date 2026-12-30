@@ -39,7 +39,7 @@ from packages.core.ddl_tool import (
     ensure_ddl_receipt,
     format_ddl_receipt,
 )
-from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, SEARCH_GROUP_MEMORY, GroupMemoryTool
+from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, MEMORY_NAMES, GroupMemoryTool
 from packages.core.group_images import IMAGE_TOOL_NAMES
 from packages.core.vision_window import add_images
 from packages.core.webpage_tool import READ_WEBPAGE, READ_WEBPAGE_POLICY, WebpageTool
@@ -274,7 +274,7 @@ async def _generate(chat, scope, request_messages, *, auto_reply, tier, authoriz
             if webpage.available and not ddl_tainted and not private_used:
                 turn_tools.append(READ_WEBPAGE)
             if group_memory_tool is not None and group_memory_tool.available:
-                turn_tools.append(SEARCH_GROUP_MEMORY)
+                turn_tools.extend(group_memory_tool.schemas())
             if ddl_tool is not None and ddl_tool.available and not private_used:
                 turn_tools.append(MANAGE_DDL)
             if still_authorized and not ddl_tainted:
@@ -354,7 +354,7 @@ async def _generate(chat, scope, request_messages, *, auto_reply, tier, authoriz
                 operation = (fn_name, json.dumps(args, sort_keys=True, ensure_ascii=False))
                 if not (authorize_tools is None or authorize_tools()):
                     tool_output = "工具权限已失效。"
-                elif tier.upgraded and operation in before_upgrade and fn_name not in IMAGE_TOOL_NAMES:
+                elif tier.upgraded and operation in before_upgrade and fn_name not in IMAGE_TOOL_NAMES | MEMORY_NAMES:
                     tool_output = before_upgrade[operation]
                 elif not auto_reply and remaining(request_seconds, 45) <= 0:
                     tool_output = "本轮研究时间已用完，请依据已有结果完成回答，不要猜测缺失事实。"
@@ -389,9 +389,9 @@ async def _generate(chat, scope, request_messages, *, auto_reply, tier, authoriz
                 elif fn_name in IMAGE_TOOL_NAMES and image_tool is not None:
                     with span("tool"):
                         tool_output = json.dumps(await image_tool.call(args, name=fn_name), ensure_ascii=False)
-                elif fn_name == "search_group_memory" and group_memory_tool is not None:
+                elif fn_name in MEMORY_NAMES and group_memory_tool is not None:
                     with span("tool"):
-                        tool_output = json.dumps(group_memory_tool.call(args), ensure_ascii=False)
+                        tool_output = json.dumps(group_memory_tool.call(args,name=fn_name), ensure_ascii=False)
                 elif fn_name not in allowed_tool_names:
                     tool_output = f"不允许调用工具：{fn_name}"
                 else:
@@ -547,7 +547,7 @@ async def run_gpt_chat(
         forbidden=forbidden or image_only or ddl_clarification_turn or pure_ddl or private_only,
     )
     group_memory_tool = (
-        GroupMemoryTool(chat, scope, authorize=authorize_tools)
+        GroupMemoryTool(chat, scope, authorize=authorize_tools,question=owner_text or effective,sender=user_id)
         if scope.kind == "group" and not image_only
         else None
     )
@@ -657,6 +657,9 @@ async def run_gpt_chat(
             if (not image_only and group_context and getattr(group_context, "earlier_summary", ""))
             else ""
         )
+        if short_archive:
+            from packages.core import memory_trace
+            memory_trace.earlier(group_context)
         background = getattr(group_context, "background", "") if not image_only else ""
         for ctx in (background, short_archive, earlier_block, timeline_block, quoted_block, archived, attachment):
             if ctx:

@@ -9,7 +9,7 @@ from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import memory_candidates
+from . import memory_candidates, memory_conflicts, memory_events, memory_lifecycle, memory_ranking, memory_trace
 
 from packages.core import group_memory_policy as policy
 from packages.core.group_context import suspect_summary
@@ -76,6 +76,9 @@ _COLUMNS = {
     "direct_participants_json": "TEXT NOT NULL DEFAULT '[]'",
     "publisher": "INTEGER",
     "event_key": "TEXT NOT NULL DEFAULT ''",
+    "event_json": "TEXT NOT NULL DEFAULT ''",
+    "proofs_json": "TEXT NOT NULL DEFAULT '[]'",
+    "origin": "TEXT NOT NULL DEFAULT 'legacy'",
     "conflict": "INTEGER NOT NULL DEFAULT 0",
     "conflict_until": "REAL",
     "parent_id": "INTEGER REFERENCES group_long_term_memories(id) ON DELETE CASCADE",
@@ -226,7 +229,7 @@ class GroupMemoryStore:
         self.clock = clock
         self.bot = int(settings.bot_qq)
         self.timezone = "Asia/Shanghai"
-        db.execute_script(SCHEMA)
+        db.execute_script(SCHEMA + memory_trace.SCHEMA)
         with self.db.transaction() as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(group_long_term_meta)").fetchall()}
             if "revision" not in cols:
@@ -323,6 +326,7 @@ class GroupMemoryStore:
             "parent_id": row["parent_id"],
             "importance": row["importance"],
             "confidence": row["confidence"],
+            "origin": row["origin"] if row["origin"] in memory_lifecycle.ORIGINS else "legacy",
             "expires_at": row["expires_at"],
             "confirmed_at": row["confirmed_at"],
             "access_count": row["access_count"],
@@ -331,6 +335,7 @@ class GroupMemoryStore:
             "topic": topic,
             "category": cat,
             "category_label": CATEGORY_LABELS[cat],
+            "event": memory_events.public(row,status,conflict),
             "summary": summary,
             "keywords": keywords,
             "participants": names,
@@ -371,7 +376,8 @@ class GroupMemoryStore:
                 cat = "discussion"
             keywords = redact_list(raw.get("keywords"), known_ids=known_ids, limit=_MAX_KEYWORDS, item_len=32)
             speaker_names = _safe_names(raw.get("speaker_names"), known_ids=known_ids, limit=_MAX_NAMES, item_len=40)
-            start_at = policy.number(raw.get("start_at"), now)
+            # A delayed claim with only an end timestamp must not acquire today's timestamp.
+            start_at = policy.number(raw.get("start_at"), policy.number(raw.get("end_at"),now))
             end_at = policy.number(raw.get("end_at"), start_at)
             if not 0 < start_at < 253402214400:
                 start_at = now
@@ -409,15 +415,24 @@ class GroupMemoryStore:
                 "source_segments_json": json.dumps(segments),
                 "support_count": len(evidence_ids) or len(relations["evidence_speakers"]),
             }
+            memory_lifecycle.initialize(values,raw)
+            merge_window=365*86400 if cat=="meme" else _MERGE_WINDOW_SECONDS
             rows = conn.execute(
                 "SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND parent_id IS NULL "
                 "AND (end_at>=? OR ?) ORDER BY end_at DESC, id DESC",
-                (self.bot, gid, start_at - _MERGE_WINDOW_SECONDS, correction),
+                (self.bot, gid, start_at - merge_window, correction),
             )
-            previous = next((r for r in rows if policy.same_event(
-                r, topic=topic, key=key, recent=abs(r["end_at"] - start_at) <= _MERGE_WINDOW_SECONDS,
-                correction=correction) and _same_subject(r, cat, relations["subjects"], publisher)), None)
-            disputed = raw.get("conflict") is True
+            uncertainty = raw.get("uncertainty") or ""
+            event = (memory_events.extract(
+                summary,topic,policy.number(raw.get("event_reference"),end_at),
+                uncertainty=uncertainty,trusted=bool(publisher)
+            ) if cat in memory_events.CATEGORIES else {})
+            previous, ambiguous = memory_conflicts.select(
+                rows,topic=topic,key=key,correction=correction,at=start_at,
+                window=merge_window,event=event,
+                match_subject=lambda r: _same_subject(r, cat, relations["subjects"], publisher))
+            disputed = raw.get("conflict") is True or ambiguous
+            memory_events.write(values,event)
             if previous is None:
                 if disputed or correction and not publisher:
                     values.update(status="pending", conflict=1)
@@ -430,11 +445,21 @@ class GroupMemoryStore:
             else:
                 owner = getattr(self.settings, "owner_qq", 0)
                 authorized = publisher and publisher in (previous["publisher"], owner)
-                replace = correction and authorized and not (joke or disputed or cat == "meme")
+                adoption = (previous["status"]=="pending" and memory_events.load(previous).get("state")=="proposed"
+                            and event.get("state")=="confirmed")
+                replace = (correction or adoption) and authorized and not (joke or disputed or cat == "meme")
                 conflict = (correction or disputed or previous["status"] == "pending" or
-                            policy.possible_conflict(previous["summary"], summary))
+                            policy.possible_conflict(previous["summary"], summary) or
+                            memory_events.conflict(previous,event,summary))
                 combined = _unique_ints([*json.loads(previous["speakers_json"]), *speakers])
                 values["speakers_json"] = json.dumps(combined)
+                if not replace and memory_lifecycle.duplicate(previous,values):
+                    # Retain conservative erasure membership, never increase support or lifetime for echoes.
+                    if len(combined)>len(json.loads(previous["speakers_json"])):
+                        conn.execute("UPDATE group_long_term_memories SET speakers_json=? "
+                                     "WHERE bot=? AND gid=? AND id=?",(values["speakers_json"],self.bot,gid,previous["id"]))
+                    memory_candidates.count(conn,self.bot,gid,now,"duplicate")
+                    continue
                 known = self._base_known_ids(gid, combined)
                 values["summary"] = redact_privacy(summary, known_ids=known, limit=_MAX_SUMMARY_LEN)
                 values["event_key"] = previous["event_key"] or key
@@ -442,10 +467,12 @@ class GroupMemoryStore:
                 renewed = (expired and not conflict and authorized and previous["summary"] == summary and
                            (values["expires_at"] is None or values["expires_at"] > now))
                 if replace or renewed:
+                    memory_conflicts.fields(previous,values,event,preserve=True)
                     self._close_pending(conn, previous)
                     values.update(status="active", conflict=0, conflict_until=None, publisher=previous["publisher"] or publisher)
                     self._change(conn, previous, values)
                 elif conflict and previous["summary"] != summary:
+                    memory_conflicts.fields(previous,values,event)
                     values.update(status="pending", conflict=1, parent_id=previous["id"])
                     # Never mix disputed evidence into confirmed identity or text fields.
                     pending = conn.execute(
@@ -458,7 +485,14 @@ class GroupMemoryStore:
                         self._insert(conn, gid, values)
                     self._change(conn, previous, {"speakers_json": values["speakers_json"],
                                                  **self._dispute_state(conn, previous["id"])})
+                elif disputed or previous["status"]=="pending":
+                    # Receiving an unverified duplicate must not upgrade an existing record.
+                    continue
                 else:
+                    if event:
+                        memory_events.write(values,event,previous=previous)
+                    elif previous["event_json"]:
+                        values["event_json"] = previous["event_json"]
                     for field, ids in relations.items():
                         column = field + "_json"
                         values[column] = json.dumps(_unique_ints([*json.loads(previous[column]), *ids]))
@@ -481,6 +515,7 @@ class GroupMemoryStore:
                         importance=max(previous["importance"], values["importance"]),
                         support_count=len(evidence_ids) or len(json.loads(values["evidence_speakers_json"])),
                     )
+                    memory_lifecycle.combine(previous,values,model=raw.get("confidence"))
                     self._change(conn, previous, values)
             saved += 1
 
@@ -568,22 +603,31 @@ class GroupMemoryStore:
                 self._refresh_conflict(conn, row)
             else:
                 values = {"status": "active", "conflict": 0, "conflict_until": None, "confidence": 1., "confirmed_at": self.clock()}
-                if row["expires_at"] and row["expires_at"] <= self.clock():
+                values["origin"]="owner"
+                if row["category"]=="fact" or (row["expires_at"] and row["expires_at"] <= self.clock()):
                     values["expires_at"] = None
+                if data := memory_events.load(row):
+                    if data["state"] in {"proposed","disputed"}:
+                        data["state"]="confirmed"
+                    data.update(revised=True,trusted=True)
+                    values["event_json"]=json.dumps(data,ensure_ascii=False)
                 if row["parent_id"]:
                     # Accept the reviewed alternative on the stable original id.
                     parent = self._lookup(conn, gid, row["parent_id"])
                     values.update({key: row[key] for key in (
                         "topic", "category", "summary", "keywords_json", "speaker_names_json",
                         "evidence_speakers_json", "subjects_json", "direct_participants_json",
-                        "evidence_ids_json", "source_segments_json",
+                        "evidence_ids_json", "source_segments_json","proofs_json",
                         "start_at", "end_at", "importance", "support_count",
                     )})
-                    values["expires_at"] = row["expires_at"] if (row["expires_at"] or 0) > self.clock() else None
+                    values["expires_at"] = row["expires_at"] if row["category"]!="fact" and (row["expires_at"] or 0) > self.clock() else None
                     row = parent
                 self._close_pending(conn, row)
                 self._change(conn, row, values)
-            self._bump_revision(gid, conn)
+            if action in ("confirm", "invalidate"):
+                self._bump_epoch(gid, conn)
+            else:
+                self._bump_revision(gid, conn)
             return True
 
     def _enforce_cap(self, gid: int, conn) -> int:
@@ -643,6 +687,7 @@ class GroupMemoryStore:
         q_lower = q.casefold()
         q_terms = _terms(q_lower)
         scored: list[tuple[float, dict]] = []
+        adjust = memory_ranking.intent(q,now)
         for row in rows:
             pub = self._public_row(row)
             summary = pub["summary"]
@@ -650,7 +695,7 @@ class GroupMemoryStore:
             if not summary or not topic or suspect_summary(summary) or suspect_summary(topic):
                 continue
             topic_l = topic.casefold()
-            summary_l = summary.casefold()
+            summary_l = (summary + " " + memory_events.render(pub["event"])).casefold()
             kw_l = [str(k).casefold() for k in pub["keywords"]]
             name_l = [str(n).casefold() for n in pub["participants"]]
 
@@ -676,9 +721,12 @@ class GroupMemoryStore:
 
             if score <= 0:
                 continue
+            modifier=adjust(pub)
+            if modifier is None:
+                continue
             age_days = max(0.0, (now - float(row["end_at"])) / 86400.0)
             recency_factor = 1.0 / (1.0 + age_days / 90.0)
-            final_score = score * (0.75 + 0.25 * recency_factor)
+            final_score = score * (0.66 + 0.16 * recency_factor + .18 * memory_ranking.trust(row,now) + modifier)
             scored.append((final_score, pub))
 
         scored.sort(key=lambda item: (-item[0], -item[1]["end_at"], -item[1]["id"]))
@@ -689,8 +737,8 @@ class GroupMemoryStore:
 
     @staticmethod
     def _search_result(pub: dict) -> dict:
-        return {k: pub[k] for k in ("id", "topic", "category", "category_label", "time_range", "summary",
-                                     "participants", "conflict", "conflict_note")}
+        return {k: pub[k] for k in ("id", "version", "topic", "category", "category_label", "time_range", "summary",
+                                     "participants", "conflict", "conflict_note", "event")}
 
     def record_access(self, gid: int, item_ids, *, conn=None) -> None:
         """Count a delivered item at most once and ignore stale versions."""
@@ -782,6 +830,7 @@ class GroupMemoryStore:
             "DELETE FROM group_long_term_memories WHERE bot=? AND gid=?",
             (self.bot, int(gid)),
         )
+        memory_trace.forget(conn, self.bot, int(gid))
         memory_candidates.purge(conn, self.bot, int(gid))
         self._bump_epoch(int(gid), conn)
         return cur.rowcount
@@ -804,6 +853,7 @@ class GroupMemoryStore:
                     (row["id"], self.bot, gid),
                 )
                 removed += 1
+        memory_trace.forget(conn, self.bot, gid, uid)
         memory_candidates.purge(conn, self.bot, gid, uid)
         self._bump_epoch(gid, conn)
         return removed

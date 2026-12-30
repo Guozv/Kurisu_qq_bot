@@ -1133,10 +1133,10 @@ class RelayCache:
             groups = json.loads(scheduler["groups_json"]) if scheduler else {}
             if PRIORITY_MANUAL in tiers:
                 chosen_tier = PRIORITY_MANUAL
-            elif PRIORITY_HISTORY in tiers and (prefer_history or nonhistory >= 4):
-                chosen_tier = PRIORITY_HISTORY
             elif PRIORITY_RETRY in tiers and live >= 3:
                 chosen_tier = PRIORITY_RETRY
+            elif PRIORITY_HISTORY in tiers and (prefer_history or nonhistory >= 4):
+                chosen_tier = PRIORITY_HISTORY
             else:
                 chosen_tier = min(tiers)
             tier_where = f"{where} AND priority_tier=?"
@@ -1432,7 +1432,7 @@ class RelayCache:
             else:
                 img_clause = ""
             n1 = conn.execute(
-                f"UPDATE relay_evaluation_jobs SET status='revoked', cancel_generation=cancel_generation+1, "
+                f"UPDATE relay_evaluation_jobs SET status='revoked', paused=0, cancel_generation=cancel_generation+1, "
                 f"lease_owner='', lease_until=0, skip_reason='来源授权已关闭', updated_at=? "
                 f"WHERE owner=? AND gid=? AND status IN ({j_ph}) {img_clause}",
                 (now, self.owner, str(gid), *CANCELLABLE_JOB_STATUSES),
@@ -1625,7 +1625,8 @@ class RelayCache:
         with self._db() as conn:
             counts = dict(
                 conn.execute(
-                    "SELECT status, count(*) FROM relay_evaluation_jobs WHERE owner=? GROUP BY status",
+                    "SELECT CASE WHEN paused THEN 'paused' ELSE status END AS display_status, count(*) "
+                    "FROM relay_evaluation_jobs WHERE owner=? GROUP BY display_status",
                     (self.owner,),
                 ).fetchall()
             )
@@ -1688,7 +1689,12 @@ class RelayCache:
                         count(*) FILTER (WHERE stage='intake' AND status IN ('pending_intake','waiting_intake_quota','waiting_vision') AND priority_tier IN (0,1)) AS live_waiting,
                         count(*) FILTER (WHERE stage='intake' AND status IN ('pending_intake','waiting_intake_quota','waiting_vision') AND priority_tier=2) AS retry_waiting,
                         count(*) FILTER (WHERE stage='intake' AND status IN ('pending_intake','waiting_intake_quota','waiting_vision') AND priority_tier=3) AS history_waiting
-                       FROM relay_evaluation_jobs WHERE owner=? AND gid=?""",
+                       FROM (
+                           SELECT stage, priority_tier,
+                                  CASE WHEN status='model_unavailable' AND qwen_retry=1
+                                       THEN 'pending_'||stage ELSE status END AS status
+                           FROM relay_evaluation_jobs WHERE owner=? AND gid=? AND paused=0
+                       )""",
                     (self.owner, g),
                 ).fetchone()
                 out.append(
@@ -1815,7 +1821,8 @@ class RelayCache:
                            priority_tier=?, source_kind='retry', skip_reason='', updated_at=?
                        WHERE owner=? AND stage=? AND paused=0 AND (lease_owner='' OR lease_until<=?)
                          AND (status IN ('model_unavailable','missing_context') OR
-                              (status IN ('pending_intake','pending_outbound') AND qwen_retry=1))
+                              (status IN ('pending_intake','pending_outbound') AND qwen_retry=1
+                               AND (attempts>0 OR last_error_code!='')))
                          AND EXISTS(SELECT 1 FROM items i WHERE i.id=relay_evaluation_jobs.item_id
                                     AND i.excluded=0 AND i.archived=0 AND i.at>?)""",
                     (target_st, now, PRIORITY_RETRY, now, self.owner, stage, now, now - TTL),
@@ -1836,6 +1843,14 @@ class RelayCache:
                                     'waiting_quota','waiting_vision','model_unavailable')""",
                 (PRIORITY_MANUAL, now, now, job_id, self.owner),
             )
+            if cur.rowcount:
+                conn.execute(
+                    """UPDATE relay_candidates SET manual_boost=1, updated_at=?
+                       WHERE owner=? AND status IN ('pending_delivery','waiting_delivery_quota')
+                         AND (item_id,rule_id) IN
+                             (SELECT item_id,rule_id FROM relay_evaluation_jobs WHERE id=? AND owner=?)""",
+                    (now, self.owner, job_id, self.owner),
+                )
             return cur.rowcount == 1
 
     def archive_reaction_item(self, item_id, *, reason="reaction"):

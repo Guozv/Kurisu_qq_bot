@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from contextlib import closing
 
-from ..relay_state import config
 from ..relay_ai import RelayAIError
+from ..relay_delivery import available
+from ..relay_state import config
 from ..relay_v2 import (
     OFFLINE_BACKOFF,
     PRIORITY_LIVE,
@@ -135,12 +136,18 @@ class ScoringStage:
             v2 = config(c, self.rt.s)["v2"]
         if v2.get(stage + "_paused") or not allowed():
             for job in jobs:
-                self.cache.update_leased_job(job, lease_owner="", lease_until=0, next_attempt_at=self.rt.clock()+1)
+                self.cache.update_leased_job(job, lease_owner="", lease_until=0, next_attempt_at=self.rt.clock() + 1)
             return False
         return True
 
     def _batch_active(self, items):
-        return all(self.cache.job_not_cancelled(j["id"], j["cancel_generation"]) for j, *_ in items)
+        with closing(self.rt.db.connect()) as c:
+            return all(
+                self.cache.job_not_cancelled(j["id"], j["cancel_generation"])
+                and available(c, self.rt.s, j["gid"], item["uid"])
+                and self.rt.clock() < item["at"] + 72 * 3600
+                for j, item, *_ in items
+            )
 
     def _split_truncated_batch(self, items_to_eval: list, *, stage: str, v2: dict, error_code: str = "truncated") -> bool:
         """Persist both halves in one transaction. Never merge a child batch back into its siblings."""

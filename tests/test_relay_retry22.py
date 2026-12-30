@@ -70,6 +70,8 @@ async def test_qwen_keeps_retrying_after_restart_without_switch_or_zero(lab, sta
         rec = job(lab, iid, stage)
         assert rec["attempts"] == n and rec["model"] == "qwen" and rec["qwen_retry"]
         assert rec["next_attempt_at"] == lab.now + seconds
+        if stage == "intake":
+            assert lab.rt.queue_view()["workers"]["intake"]["retry_waiting"] == 1
         result = lab.rt.cache.latest_assessment(iid, stage)
         assert result["status"] == "invalid_output" and result["score"] is None
         assert not lab.outbox()
@@ -146,7 +148,7 @@ async def test_fairness_sticks_across_restart_and_skips_not_due(lab):
         assert await lab.rt.v2.step_intake(seed=False)
     calls = [call["ids"][0] for call in lab.ai.intake_calls]
     assert calls[0] == manual and set(calls[1:4]) <= live
-    assert set(calls[4:6]) == {retry, history}
+    assert calls[4:6] == [retry, history]
     assert later not in calls
 
 
@@ -164,6 +166,7 @@ async def test_lease_rollover_pause_cancel_and_immediate_retry(lab):
     lab.act("queue_action", id=old["id"], op="pause")
     lab.restart()
     assert lab.rt.queue_view(status="paused")["items"][0]["attempts"] == 1
+    assert lab.rt.queue_view()["counts"] == {"paused": 1}
     assert lab.act("queue_control", op="retry_failed")["retried"] == 0
     with pytest.raises(ProfileError):
         lab.act("queue_action", id=old["id"], op="retry")
@@ -178,6 +181,20 @@ async def test_lease_rollover_pause_cancel_and_immediate_retry(lab):
     lab.now += 3600
     assert not await lab.rt.v2.step_intake()
     assert job(lab, iid)["status"] == "cancelled"
+
+
+async def test_revoking_a_paused_job_is_final(lab):
+    iid = lab.add_item("先暂停后撤权")
+    jid = job(lab, iid)["id"]
+    lab.act("queue_action", id=jid, op="pause")
+    lab.add_source(models=False, images=False)
+    lab.restart()
+    assert not lab.rt.queue_view(status="paused")["items"]
+    assert job(lab, iid)["status"] == "revoked"
+    for op in ("retry", "resume"):
+        with pytest.raises(ProfileError):
+            lab.act("queue_action", id=jid, op=op)
+    assert not await lab.rt.v2.step_intake()
 
 
 @pytest.mark.parametrize("action", ["pause", "exclude", "cancel", "revoke"])

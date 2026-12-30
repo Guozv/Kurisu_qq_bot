@@ -329,7 +329,7 @@ function queuePanel(data) {
     // 6. Status counts chips
     const chips = box('relay-actions');
     for (const [st, cnt] of Object.entries(q.counts || {})) {
-      chips.append(badge((queueLabels[st] || st) + ' ' + cnt, st === 'sent', ['model_unavailable', 'delivery_failed', 'delivery_uncertain', 'missing_context'].includes(st)));
+      chips.append(badge(labelFor(st) + ' ' + cnt, st === 'sent', ['model_unavailable', 'delivery_failed', 'delivery_uncertain', 'missing_context'].includes(st)));
     }
     summaryCard.replaceChildren(
       head('持久化处理队列', note('自动刷新间隔 5 秒')),

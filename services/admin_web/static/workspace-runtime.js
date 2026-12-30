@@ -24,7 +24,9 @@ window.KurisuRuntime = (() => {
     missing_human_evidence:'缺少群友发言证据', invalid_evidence_index:'证据编号越界或类型错误',
     ambiguous_quote:'摘录无法唯一定位', unmatched_quote:'原文与摘录不符',
     nonhuman_evidence:'引用机器人或空白发言',
-    empty_compaction_summary:'摘要为空',
+    empty_compaction_summary:'摘要为空', contradiction:'原文与结论相反', value_mismatch:'时间、地点或数值不符',
+    actor_mismatch:'人物归属不符', unsupported_joke:'玩笑不能作事实', duplicate_claim:'重复说法',
+    no_support:'原文缺少依据', superseded:'已被新消息更正',
   };
   const percent = value => value == null ? '—' : value+'%';
   const timing = stats => stats.samples ? stats.p50+' / '+stats.p95+' ms' : '未上报';
@@ -111,7 +113,7 @@ window.KurisuRuntime = (() => {
       ['短期批次成功率',percent(data.short_rate)],['长期首次入库 / 候选',data.accepted+' / '+data.proposed],
       ['首次入库率',percent(data.first_rate)],['本地纠正引用',data.realigned],
       ['模型重试次数',data.repair_attempts],['已恢复候选',data.recovered],
-      ['已结束候选的恢复率',percent(data.recovery_rate)],['耗尽 / 到期',data.exhausted+' / '+data.expired],
+      ['已结束候选的恢复率',percent(data.recovery_rate)],['核验后排除',data.discarded||0],['耗尽 / 到期',data.exhausted+' / '+data.expired],
       ['缺少有效主题',data.unrepairable],['跳过纯占位消息',data.placeholder_messages],
     ]));
     const issues = Object.entries(data.reasons).map(([reason,n])=>(reasons[reason]||'其他')+' '+n);

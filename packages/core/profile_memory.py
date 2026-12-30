@@ -336,7 +336,7 @@ class ProfileMemory:
         base = self._base(conn,gid,uid)
         active_facts_count = sum(1 for f in doc["facts"] if f.get("status") != "deleted")
         return {"group_id":str(gid),"user_id":str(uid),"base":{**base,"user_id":str(uid)},
-                "document":doc,"effective":{**self.effective(base,doc,gid=gid,corrections=memory_events.rules(conn,self.bot,gid)),"user_id":str(uid)},
+                "document":doc,"effective":{**self.effective(base,doc,gid=gid,corrections=memory_events.rules(conn, self.bot, gid, now=self.clock())),"user_id":str(uid)},
                 "active_facts_count":active_facts_count,"max_facts":MAX_DYNAMIC_FACTS,
                 "learning_active":bool(self.learning(conn,gid,uid))}
 
@@ -593,7 +593,7 @@ class ProfileMemory:
         gid = group["group_id"]
         with closing(self.db.connect()) as conn:
             conn.execute("BEGIN")
-            corrections=memory_events.rules(conn,self.bot,gid)
+            corrections=memory_events.rules(conn, self.bot, gid, now=self.clock())
             members={}
             for uid,base in group["members"].items():
                 doc=self._doc(conn,gid,int(uid))

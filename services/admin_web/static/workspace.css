@@ -43,6 +43,34 @@
 .memory-view .workspace-card:focus-visible{outline:2px solid var(--focus)}
 .memory-view .workspace-select{width:auto;flex:0 1 155px}
 .memory-view .control-actions:not(:empty){margin:12px 0}
+.memory-long .entity-actions{flex:0 1 340px}
+.memory-metrics{grid-template-columns:repeat(auto-fit,minmax(min(155px,100%),1fr))}
+.memory-metrics dd{margin-bottom:6px}
+.memory-health,.memory-merge:not(:empty){display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.memory-merge:not(:empty){border-left:3px solid var(--accent);padding:12px;background:var(--raised);justify-content:space-between}
+.memory-editor{display:grid;gap:12px;margin-top:16px;min-width:0}
+.memory-editor label,.memory-editor input,.memory-editor select,.memory-editor textarea{min-width:0;box-sizing:border-box;width:100%}
+.memory-editor textarea{resize:vertical}
+.memory-edit{margin-top:10px}
+.memory-edit summary,.memory-center summary{cursor:pointer;color:var(--accent);padding:8px 0}
+.memory-center .memory-panels{margin:0}
+.memory-center .control-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}
+.memory-center .control-actions .button{white-space:normal;overflow-wrap:anywhere}
+.memory-center .workspace-select[hidden]{display:none}
+.memory-center .memory-heading .control-actions{margin:0;flex-wrap:nowrap}
+.memory-center .memory-heading .workspace-select{width:112px;flex:none}
+.memory-health{margin-bottom:12px}
+.memory-center p{line-height:1.6}
+@media(max-width:980px){.memory-long .entity-actions{flex:1 1 100%}}
+@media(max-width:600px){
+  .memory-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .memory-panels{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));width:100%;gap:6px}
+  .memory-panels button{grid-column:span 2;padding:9px 3px}
+  .memory-panels button:nth-child(n+4){grid-column:span 3}
+  .memory-health{display:grid;grid-template-columns:1fr 1fr}
+  .memory-health .status-tag{text-align:center}
+  .memory-long .entity-actions .button{flex:1 1 110px}
+}
 .memory-directory{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:12px}
 .memory-directory .memory-person{display:grid;align-content:start;gap:6px;padding:16px;border:1px solid var(--line);border-radius:10px;background:var(--raised);text-decoration:none;color:var(--text)}
 .memory-directory .memory-person:hover,.memory-directory .memory-person:focus-visible{border-color:var(--accent);background:var(--accent-soft)}

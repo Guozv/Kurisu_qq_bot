@@ -84,7 +84,7 @@ def report(conn, bot, groups, now, days, single):
                     "due": due,
                 }
             )
-    resolved = counts["recovered"] + counts["exhausted"] + counts["expired"]
+    resolved = counts["recovered"] + counts["exhausted"] + counts["expired"] + counts["discarded"]
     return {
         "pending": pending,
         "urgent": urgent,
@@ -108,6 +108,7 @@ def report(conn, bot, groups, now, days, single):
                 "expired",
                 "realigned",
                 "placeholder_messages",
+                "discarded",
             )
         },
     }

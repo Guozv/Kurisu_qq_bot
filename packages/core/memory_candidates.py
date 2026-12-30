@@ -39,10 +39,12 @@ def retain(conn, bot, gid, rows, batch, now, lifetime, *, quiet, rejected, speak
     expires = min([rows[0]["at"], *(s.get("start_at", s["end_at"]) for s in segments)]) + lifetime
     keys = [(bot, gid, r["message_id"]) for r in rows]
     conn.executemany("DELETE FROM group_compaction_retry WHERE bot=? AND gid=? AND message_id=?", keys)
-    conn.executemany(
+    processed = conn.executemany(
         "INSERT OR IGNORE INTO group_memory_processing VALUES(?,?,?,?,0,?)",
         [(*key, batch, row["at"] + lifetime) for key, row in zip(keys, rows)],
     )
+    # The same message can first be seen in a quiet window, then slide out later.
+    count(conn, *scope, now, "processed", processed.rowcount)
     if rejected and expires > now:
         deps = json.dumps([s["last_id"] for s in segments if s.get("last_id")])
         for failure in rejected:

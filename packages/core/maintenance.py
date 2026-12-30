@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from packages.core import memory_candidates, vision_diagnostics
+from packages.core import compaction_queue, memory_candidates, memory_trace, vision_diagnostics
 from packages.core.config import Settings
 from packages.core.worker import serve
 
@@ -30,7 +30,8 @@ def backup(db, directory, day):
                 ).rowcount
             for table in ("mail_reads", "owner_artifacts", "workflow_inputs", "patrol_requests", "patrol_pending_events",
                           "vision_diagnostics", "group_summary_pending", "group_compaction_stages",
-                          "group_memory_candidates", "group_memory_processing", "group_context_buffer"):
+                          "group_memory_candidates", "group_memory_processing", "group_topic_edges",
+                          "group_memory_traces", "group_memory_reviews", "group_context_buffer"):
                 if table in tables:
                     removed += target.execute(f"DELETE FROM {table}").rowcount
             if "private_documents" in tables:
@@ -55,8 +56,15 @@ def task(settings, db):
         day = local.date().isoformat()
         with db.transaction() as c:
             vision_diagnostics.purge(c, local.timestamp())
-            if c.execute("SELECT 1 FROM sqlite_master WHERE name='group_context_buffer'").fetchone():
-                memory_candidates.expire(c, settings.bot_qq, local.timestamp())
+            tables = {row[0] for row in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "group_context_buffer" in tables:
+                now = local.timestamp()
+                memory_candidates.expire(c, settings.bot_qq, now)
+                if {"chat_events", "group_compaction_retry", "group_quiet_extracted"} <= tables:
+                    ttl = min(24, getattr(settings, "group_context_short_ttl_hours", 24)) * 3600
+                    compaction_queue.expire(c, settings.bot_qq, now - ttl, now)
+            if {"group_memory_traces", "group_memory_reviews"} <= tables:
+                memory_trace.sweep(c, settings.bot_qq, local.timestamp())
             # Also enforce the queue lifetime when the QQ summary worker is disabled.
             c.execute("DELETE FROM group_summary_pending WHERE queued_at<=?", (local.timestamp()-86400,))
             c.execute(

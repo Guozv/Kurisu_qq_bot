@@ -113,4 +113,26 @@ async def test_new_contract_requires_human_evidence_before_acknowledging_batch(e
     await env.archive.tick()
     assert not env.store.has_memories(101)
     assert env.archive.status(101)["buffered_count"] == 41
-    assert env.archive.status(101)["error"] == "invalid_ltm_entry"
+    expected = "invalid_evidence_index" if seqs else "missing_human_evidence"
+    assert env.archive.status(101)["error"] == expected
+
+
+async def test_evidence_whitelist_skips_bot_and_repairs_only_valid_references(env):
+    from packages.core.chat import ConversationScope
+    env.archive.offer_bot_reply(ConversationScope(800, "group", 101), "bot", "机器人说法", at=env.now[0]-920)
+    add(env, 100, 41, "周五有讲座")
+    claim = dict(category="event", topic="讲座", summary="周五有讲座", evidence_seqs=[1])
+    def answer():
+        return json.dumps(dict(kind="segment", segment_summary="讨论讲座", long_term_memories=[claim]))
+    env.llm.complete.return_value = answer()
+    await env.archive.tick()
+    prompt = env.llm.complete.await_args.args[0][0]["content"]
+    assert "群友消息编号仅有 [2]" in prompt
+    assert env.archive.status(101)["error"] == "nonhuman_evidence"
+    assert not env.store.has_memories(101)
+    env.now[0] += 121
+    claim["evidence_seqs"] = [2]
+    env.llm.complete.return_value = answer()
+    await env.archive.tick()
+    assert env.store.has_memories(101)
+    assert metrics(env)["lifecycle"]["recovered"] == 1

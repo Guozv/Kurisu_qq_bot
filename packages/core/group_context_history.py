@@ -127,12 +127,13 @@ class GroupContextArchive:
     ) -> tuple[str, str, list, bool]:
         stage = "quiet" if payload.get("quiet_memory") else ("segment" if require_segment_summary else "merge")
         extract = payload["extract_long_term"]
-        prompt = compaction_protocol.instructions(stage, extract, retry_reason)
+        human_seqs = {r["seq"] for r in payload["messages"] if r["text"] and speaker_aliases[r["seq"]] != "机器人"}
+        prompt = compaction_protocol.instructions(stage, extract, retry_reason, human_seqs)
 
         def parse(raw):
             return compaction_protocol.parse(
                 raw, stage, extract, known_ids, MAX_SEGMENT_LEN, self.short_max_chars,
-                {r["seq"] for r in payload["messages"] if r["text"] and speaker_aliases[r["seq"]] != "机器人"},
+                human_seqs, len(payload["messages"]),
             )
 
         async def original():

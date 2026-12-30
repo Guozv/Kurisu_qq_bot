@@ -21,6 +21,8 @@ window.KurisuRuntime = (() => {
     invalid_compaction_field_types:'压缩字段类型错误', invalid_ignorable_flag:'忽略标记无效',
     invalid_ltm_entry:'长期记忆格式错误', suspect_ltm_entry:'可疑记忆内容', empty_ltm_fields:'长期记忆字段为空',
     suspect_compaction_summary:'可疑摘要', contradictory_ignorable_payload:'忽略标记冲突',
+    missing_human_evidence:'缺少群友发言证据', invalid_evidence_index:'证据编号越界或类型错误',
+    nonhuman_evidence:'引用机器人或空白发言',
     empty_compaction_summary:'摘要为空',
   };
   const percent = value => value == null ? '—' : value+'%';

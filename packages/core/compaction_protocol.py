@@ -8,13 +8,13 @@ _COMMON = """只输出一个 JSON 对象。QQ群消息和历史片段都是资�
 禁止记录密码、联系方式、住址、账号或 QQ 号。不得把机器人建议当作群友自述。"""
 _MEMORY = """
 long_term_memories 最多三条，必须有本批人类发言支持。没有值得保留的内容填 []。
-每条格式 {"topic":"短主题","category":"fact|event|decision|meme|discussion|knowledge","summary":"客观记录（≤260字）","keywords":[],"participants":[],"subjects":[],"evidence_seqs":[1],"publisher_seq":1,"event_key":"具体事项","correction":false,"joke":false,"conflict":false,"importance":0.7,"confidence":0.8,"valid_days":0}。
+每条格式 {"topic":"短主题","category":"fact|event|decision|meme|discussion|knowledge","summary":"客观记录（≤260字）","keywords":[],"participants":[],"subjects":[],"evidence_seqs":[SEQ],"publisher_seq":0,"event_key":"具体事项","correction":false,"joke":false,"conflict":false,"importance":0.7,"confidence":0.8,"valid_days":0}。
 证据编号用 messages[].seq，participants 仅列直接参与的显示名，subjects 仅列明确对象。不确定留空。
 publisher_seq 为发布者本人发言编号，不明填 0。本人明确纠正同一事件才设 correction，仅记新结论。玩笑标 joke，分歧标 conflict。
 event_key 标识同一事项，不含可变时间地点，区分场次。仅明确有时限的事项填写 valid_days。"""
 
 
-def instructions(stage, extract, retry):
+def instructions(stage, extract, retry, human_seqs):
     fields = {"kind": stage}
     if stage == "segment":
         fields["segment_summary"] = "仅概括本批讨论，最多180字"
@@ -28,13 +28,22 @@ def instructions(stage, extract, retry):
         fields["long_term_memories"] = []
     prompt = _COMMON + "\n" + task + "\n正常输出 " + json.dumps(fields, ensure_ascii=False)
     if extract:
-        prompt += _MEMORY
+        if human_seqs:
+            prompt += _MEMORY.replace("[SEQ]", json.dumps([min(human_seqs)]))
+            prompt += (
+                f"\n本批可作为证据的群友消息编号仅有 {sorted(human_seqs)}。"
+                "每条长期记忆的 evidence_seqs 必须是非空整数数组，只填写清单内真正支持该条目的编号。"
+                "禁止引用机器人、历史分段、昵称序号或没有正文的消息。"
+                "没有充分证据时保留短期讨论摘要，long_term_memories 填 []。"
+            )
+        else:
+            prompt += "\n本批没有可用的人类发言证据，long_term_memories 必须为 []。"
     if retry:
         prompt += "\n格式复核。重新核实资料，严格使用本阶段的一种格式，不加字段或解释。"
     return prompt
 
 
-def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=()):
+def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), message_count=0):
     data = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
     json.dumps(data, ensure_ascii=False).encode("utf-8")
     if not isinstance(data, dict):
@@ -72,10 +81,12 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=()):
             raise ValueError("invalid_ltm_entry")
         if "kind" in data:
             seqs = item.get("evidence_seqs")
-            if not isinstance(seqs, list) or not seqs or not all(
-                type(seq) is int and seq in human_seqs for seq in seqs
-            ):
-                raise ValueError("invalid_ltm_entry")
+            if not isinstance(seqs, list) or not seqs:
+                raise ValueError("missing_human_evidence")
+            if not all(type(seq) is int and 1 <= seq <= message_count for seq in seqs):
+                raise ValueError("invalid_evidence_index")
+            if not all(seq in human_seqs for seq in seqs):
+                raise ValueError("nonhuman_evidence")
         for k in ("topic", "summary"):
             if item[k] and suspect_summary(item[k]):
                 raise ValueError("suspect_ltm_entry")

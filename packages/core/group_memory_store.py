@@ -9,6 +9,8 @@ from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from . import memory_candidates
+
 from packages.core import group_memory_policy as policy
 from packages.core.group_context import suspect_summary
 from packages.core.memory_privacy import redact_list, redact_privacy, safe_display_name
@@ -777,6 +779,7 @@ class GroupMemoryStore:
             "DELETE FROM group_long_term_memories WHERE bot=? AND gid=?",
             (self.bot, int(gid)),
         )
+        memory_candidates.purge(conn, self.bot, int(gid))
         self._bump_epoch(int(gid), conn)
         return cur.rowcount
 
@@ -798,5 +801,6 @@ class GroupMemoryStore:
                     (row["id"], self.bot, gid),
                 )
                 removed += 1
+        memory_candidates.purge(conn, self.bot, gid, uid)
         self._bump_epoch(gid, conn)
         return removed

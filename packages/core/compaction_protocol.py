@@ -1,5 +1,6 @@
 """Separate the three model contracts. Only validated data reaches the archive."""
 import json
+from dataclasses import dataclass
 
 from .group_context import suspect_summary
 from .memory_privacy import redact_privacy
@@ -16,7 +17,9 @@ event_key 标识同一事项，不含可变时间地点，区分场次。仅明�
 
 def instructions(stage, extract, retry, human_seqs):
     fields = {"kind": stage}
-    if stage == "segment":
+    if stage == "repair":
+        task = "只核对 repair_topic 指定的一条候选，主题须原样返回。证据不足填 []，不新增其他主题。"
+    elif stage == "segment":
         fields["segment_summary"] = "仅概括本批讨论，最多180字"
         task = '若整批只有寒暄、无意义碎片或占位符，只返回 {"kind":"ignore"}。有讨论但没有长期事实也要概括。'
     elif stage == "merge":
@@ -43,7 +46,7 @@ def instructions(stage, extract, retry, human_seqs):
     return prompt
 
 
-def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), message_count=0):
+def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), message_count=0, *, isolate=False):
     data = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
     json.dumps(data, ensure_ascii=False).encode("utf-8")
     if not isinstance(data, dict):
@@ -54,7 +57,11 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), mes
                 raise ValueError("contradictory_ignorable_payload")
             return "", "", [], True
         required = {"kind"}
-        if stage != "quiet":
+        # Accept the old segment envelope from a provider still using the previous format.
+        if stage == "repair" and data["kind"] == "segment":
+            data.pop("segment_summary", None)
+            data["kind"] = "repair"
+        if stage not in ("quiet", "repair"):
             required.add("segment_summary" if stage == "segment" else "rolling_summary")
         if extract:
             required.add("long_term_memories")
@@ -76,22 +83,14 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), mes
         raise ValueError("invalid_ignorable_flag")
     if ignored and (entries or segment.strip() or rolling.strip() or stage == "merge"):
         raise ValueError("contradictory_ignorable_payload")
-    for item in entries:
-        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ("topic", "summary")):
-            raise ValueError("invalid_ltm_entry")
-        if "kind" in data:
-            seqs = item.get("evidence_seqs")
-            if not isinstance(seqs, list) or not seqs:
-                raise ValueError("missing_human_evidence")
-            if not all(type(seq) is int and 1 <= seq <= message_count for seq in seqs):
-                raise ValueError("invalid_evidence_index")
-            if not all(seq in human_seqs for seq in seqs):
-                raise ValueError("nonhuman_evidence")
-        for k in ("topic", "summary"):
-            if item[k] and suspect_summary(item[k]):
-                raise ValueError("suspect_ltm_entry")
-            if not redact_privacy(item[k], known_ids=ids, limit=60 if k == "topic" else 360):
-                raise ValueError("empty_ltm_fields")
+    for index, item in enumerate(entries):
+        try:
+            validate_entry(item, "kind" in data, ids, human_seqs, message_count)
+        except ValueError as error:
+            if not isolate or ("kind" not in data and len(entries) == 1):
+                raise
+            # A bad item cannot discard independent, valid segments or siblings.
+            entries[index] = rejected(item, ids, str(error), index)
     if (segment and suspect_summary(segment)) or (rolling and suspect_summary(rolling)):
         raise ValueError("suspect_compaction_summary")
     segment = redact_privacy(segment, known_ids=ids, limit=max_segment)
@@ -99,3 +98,34 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), mes
     if (stage == "segment" and not segment and not ignored) or (stage == "merge" and not rolling):
         raise ValueError("empty_compaction_summary")
     return segment, rolling, entries, ignored
+
+
+@dataclass(frozen=True)
+class Rejected:
+    topic: str
+    reason: str
+    slot: int
+
+
+def rejected(item, ids, reason, slot):
+    topic = item.get("topic") if isinstance(item, dict) else ""
+    safe = topic if isinstance(topic, str) and not suspect_summary(topic) else ""
+    return Rejected(redact_privacy(safe, known_ids=ids, limit=60), reason, slot)
+
+
+def validate_entry(item, strict, ids, human_seqs, message_count):
+    if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ("topic", "summary")):
+        raise ValueError("invalid_ltm_entry")
+    if strict:
+        seqs = item.get("evidence_seqs")
+        if not isinstance(seqs, list) or not seqs:
+            raise ValueError("missing_human_evidence")
+        if not all(type(seq) is int and 1 <= seq <= message_count for seq in seqs):
+            raise ValueError("invalid_evidence_index")
+        if not all(seq in human_seqs for seq in seqs):
+            raise ValueError("nonhuman_evidence")
+    for k in ("topic", "summary"):
+        if item[k] and suspect_summary(item[k]):
+            raise ValueError("suspect_ltm_entry")
+        if not redact_privacy(item[k], known_ids=ids, limit=60 if k == "topic" else 360):
+            raise ValueError("empty_ltm_fields")

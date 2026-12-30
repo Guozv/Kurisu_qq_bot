@@ -29,7 +29,8 @@ def backup(db, directory, day):
                     "DELETE FROM state WHERE namespace IN ('private_file_focus','private_action_previews')"
                 ).rowcount
             for table in ("mail_reads", "owner_artifacts", "workflow_inputs", "patrol_requests", "patrol_pending_events",
-                          "vision_diagnostics", "group_summary_pending", "group_compaction_stages"):
+                          "vision_diagnostics", "group_summary_pending", "group_compaction_stages",
+                          "group_memory_candidates", "group_memory_processing", "group_context_buffer"):
                 if table in tables:
                     removed += target.execute(f"DELETE FROM {table}").rowcount
             if "private_documents" in tables:

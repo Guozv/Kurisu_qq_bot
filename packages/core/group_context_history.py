@@ -12,11 +12,12 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from packages.core import chat_runtime, compaction_protocol, compaction_queue, group_memory_policy
+from packages.core import chat_runtime, compaction_protocol, compaction_queue, compaction_repair, memory_candidates
+from packages.core.compaction_source import Source
 from packages.core.group_context import normalize_group_reply, suspect_summary
 from packages.core.group_memory_store import CATEGORY_SET, GroupMemoryStore
 from packages.core.hybrid import LocalCall, auxiliary
-from packages.core.memory_privacy import redact_list, redact_private_links, redact_privacy, safe_display_name
+from packages.core.memory_privacy import redact_private_links, redact_privacy, safe_display_name
 from packages.core.qq_commands import split_command
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,8 @@ class GroupContextArchive:
         retry_reason: str = "",
     ) -> tuple[str, str, list, bool]:
         stage = "quiet" if payload.get("quiet_memory") else ("segment" if require_segment_summary else "merge")
+        if "repair_topic" in payload:
+            stage = "repair"
         extract = payload["extract_long_term"]
         human_seqs = {r["seq"] for r in payload["messages"] if r["text"] and speaker_aliases[r["seq"]] != "机器人"}
         prompt = compaction_protocol.instructions(stage, extract, retry_reason, human_seqs)
@@ -133,7 +136,7 @@ class GroupContextArchive:
         def parse(raw):
             return compaction_protocol.parse(
                 raw, stage, extract, known_ids, MAX_SEGMENT_LEN, self.short_max_chars,
-                human_seqs, len(payload["messages"]),
+                human_seqs, len(payload["messages"]), isolate=True,
             )
 
         async def original():
@@ -168,6 +171,9 @@ class GroupContextArchive:
                 ],
             }
 
+            if stage == "repair":
+                projected["repair_topic"] = privacy.text(payload["repair_topic"], 60)
+
             def decode(raw):
                 parsed = parse(raw)
                 segment, rolling, entries, ignorable = parsed
@@ -176,6 +182,8 @@ class GroupContextArchive:
                 if not require_segment_summary and ignorable and not payload.get("quiet_memory"):
                     raise ValueError("invalid synthesis")
                 for item in entries:
+                    if isinstance(item, compaction_protocol.Rejected):
+                        continue
                     seqs = item.get("evidence_seqs")
                     if not isinstance(seqs, list) or not seqs or not all(
                         type(seq) is int and seq in speaker_aliases and messages[seq-1]["text"] for seq in seqs
@@ -338,6 +346,8 @@ class GroupContextArchive:
             member_reset = _state_value(conn, "group_member_reset", f"{scope_key}:{int(req.user_id)}", {}) or {}
             if member_reset.get("at") and at <= float(member_reset["at"]):
                 return
+            if memory_candidates.seen(conn, self.bot, gid, req.message_id, now):
+                return
             archive = self._archive_row(conn, gid)
             conn.execute(
                 "INSERT OR IGNORE INTO group_context_buffer"
@@ -370,6 +380,8 @@ class GroupContextArchive:
                 return
             if gid not in self._allowed_groups(conn):
                 return
+            if memory_candidates.seen(conn, self.bot, gid, message_id, now):
+                return
             archive = self._archive_row(conn, gid)
             conn.execute(
                 "INSERT OR IGNORE INTO group_context_buffer"
@@ -379,10 +391,12 @@ class GroupContextArchive:
             self._trim_buffer(conn, gid, now)
 
     def _trim_buffer(self, conn, gid: int, now: float) -> None:
+        memory_candidates.expire(conn, self.bot, now, gid)
         compaction_queue.expire(conn, self.bot, now - min(self.short_ttl_seconds, BUFFER_TTL_SECONDS), now, gid)
         overflow = conn.execute(
             "SELECT b.message_id,b.role,r.reason,r.attempts,q.message_id IS NOT NULL AS extracted "
-            "FROM (SELECT * FROM group_context_buffer WHERE bot=? AND gid=? "
+            "FROM (SELECT b.* FROM group_context_buffer b LEFT JOIN group_memory_processing p USING(bot,gid,message_id) "
+            "WHERE b.bot=? AND b.gid=? AND coalesce(p.held,0)=0 "
             "ORDER BY at DESC,message_id DESC LIMIT -1 OFFSET ?) b "
             "LEFT JOIN group_compaction_retry r USING(bot,gid,message_id) "
             "LEFT JOIN group_quiet_extracted q USING(bot,gid,message_id) WHERE r.chunk IS NULL",
@@ -469,6 +483,7 @@ class GroupContextArchive:
             now = self.clock()
             with self.db.transaction() as conn:
                 lifetime = min(BUFFER_TTL_SECONDS, self.short_ttl_seconds)
+                memory_candidates.expire(conn, self.bot, now)
                 compaction_queue.expire(conn, self.bot, now - lifetime, now)
                 conn.execute("DELETE FROM chat_events WHERE bot=? AND at<?", (self.bot, now - 30 * 86400))
                 conn.execute("DELETE FROM chat_progress WHERE bot=? AND created<?", (self.bot, now - 7 * 86400))
@@ -483,14 +498,18 @@ class GroupContextArchive:
                     for r in conn.execute(
                         "SELECT b.gid FROM group_context_buffer b "
                         "LEFT JOIN group_quiet_extracted q USING(bot,gid,message_id) "
-                        "WHERE b.bot=? GROUP BY b.gid HAVING COUNT(*)>? OR "
+                        "LEFT JOIN group_memory_processing p USING(bot,gid,message_id) "
+                        "WHERE b.bot=? AND coalesce(p.held,0)=0 GROUP BY b.gid HAVING COUNT(*)>? OR "
                         "MIN(CASE WHEN q.message_id IS NULL AND b.role='user' THEN b.at END)<=?",
                         (self.bot, window, now - QUIET_MEMORY_AGE),
                     ).fetchall()
                 ]
-            for gid in groups:
+                due = [r[0] for r in conn.execute(
+                    "SELECT DISTINCT gid FROM group_memory_candidates WHERE bot=? AND due<=?", (self.bot, now))]
+            for gid in dict.fromkeys(groups + due):
                 try:
-                    await self._compact_group(gid)
+                    if gid not in due or not await compaction_repair.repair(self, gid):
+                        await self._compact_group(gid)
                 except Exception as exc:
                     logger.warning("Group compression aborted: %s", type(exc).__name__)
 
@@ -516,7 +535,8 @@ class GroupContextArchive:
                     "SELECT b.*,r.chunk,r.depth,r.attempts,r.retry_at,r.reason,q.message_id IS NOT NULL AS extracted "
                     "FROM group_context_buffer b LEFT JOIN group_quiet_extracted q USING(bot,gid,message_id) "
                     "LEFT JOIN group_compaction_retry r USING(bot,gid,message_id) "
-                    "WHERE b.bot=? AND b.gid=? ORDER BY b.at ASC,b.message_id ASC",
+                    "LEFT JOIN group_memory_processing p USING(bot,gid,message_id) "
+                    "WHERE b.bot=? AND b.gid=? AND coalesce(p.held,0)=0 ORDER BY b.at ASC,b.message_id ASC",
                     (self.bot, gid),
                 ).fetchall()
             ]
@@ -595,54 +615,10 @@ class GroupContextArchive:
                 (self.bot, gid, batch[0]["chunk"], signature),
             ).fetchone() if batch[0]["chunk"] else None
 
-        batch_speakers: list[int] = []
-        for r in usable:
-            uid = int(r["speaker_id"])
-            if uid != self.bot and uid > 0 and uid not in batch_speakers:
-                batch_speakers.append(uid)
-        old_speakers = [uid for seg in valid_old for uid in (seg.get("speakers") or [])]
-        known_ids = self._base_known_ids(gid, (*batch_speakers, *old_speakers))
-
-        anon_labels: dict[int, str] = {}
-        label_to_uid: dict[str, set[int]] = {}
-        uid_to_display_name: dict[int, str] = {}
-        batch_names: list[str] = []
-        seen_names: set[str] = set()
-        speaker_label_by_uid: dict[int, str] = {}
-
-        for uid in batch_speakers:
-            anon_labels[uid] = f"群友{len(anon_labels) + 1}"
-            label_to_uid.setdefault(anon_labels[uid].casefold(), set()).add(uid)
-
-        for r in usable:
-            uid = int(r["speaker_id"])
-            if uid == self.bot or uid <= 0:
-                continue
-            sname = safe_display_name(r["speaker_name"], uid, known_ids=known_ids, limit=40)
-            if sname:
-                label_to_uid.setdefault(sname.casefold(), set()).add(uid)
-                speaker_label_by_uid.setdefault(uid, sname)
-                uid_to_display_name.setdefault(uid, sname)
-                if sname.casefold() not in seen_names:
-                    seen_names.add(sname.casefold())
-                    batch_names.append(sname)
-            else:
-                speaker_label_by_uid.setdefault(uid, anon_labels[uid])
-
+        source = Source(self, gid, usable, valid_old)
+        known_ids, transcript = source.known_ids, source.transcript
+        batch_speakers, batch_names = source.speakers, source.names
         zone = ZoneInfo("Asia/Shanghai")
-        seq_to_uid: dict[int, int] = {}
-        transcript = []
-        for seq_idx, r in enumerate(usable, 1):
-            uid = int(r["speaker_id"])
-            seq_to_uid[seq_idx] = uid
-            transcript.append(
-                {
-                    "seq": seq_idx,
-                    "time": datetime.fromtimestamp(float(r["at"]), tz=zone).strftime("%m-%d %H:%M"),
-                    "speaker": "机器人" if r["role"] == "assistant" else speaker_label_by_uid.get(uid, "群友"),
-                    "text": redact_privacy(r["text"], known_ids=known_ids, limit=500),
-                }
-            )
         # Strict TTL + MAX_SEGMENTS bound: only pass surviving segments that will stay in window.
         first_key = (usable[0]["at"], usable[0]["message_id"])
         valid_old = [seg for seg in valid_old if (seg["end_at"], seg.get("last_id", "")) < first_key]
@@ -664,8 +640,7 @@ class GroupContextArchive:
 
         routing = {
             "gid": gid, "allowed": current_batch, "retry_reason": batch[0]["reason"] or "",
-            "speaker_aliases": {seq: anon_labels.get(uid, "机器人") for seq, uid in seq_to_uid.items()},
-            "speaker_names": {anon_labels[uid]: name for uid, name in uid_to_display_name.items()},
+            **source.routing,
         }
         started = time.monotonic()
         checkpoint = None
@@ -789,71 +764,22 @@ class GroupContextArchive:
         start_at = float(usable[0]["at"])
         end_at = float(usable[-1]["at"])
         cutoff_mid = str(usable[-1]["message_id"])
-        anon_set = {v.casefold() for v in anon_labels.values()}
+        rejected = [e for e in ltm_raw if isinstance(e, compaction_protocol.Rejected)]
+        ltm_entries, dependencies = source.resolve(ltm_raw, quiet, synthesis_old)
 
-        ltm_source_speakers: list[int] = list(batch_speakers)
-        for seg in synthesis_old:
-            for uid in seg.get("speakers") or []:
-                if isinstance(uid, int) and not isinstance(uid, bool) and uid != self.bot and uid > 0 and uid not in ltm_source_speakers:
-                    ltm_source_speakers.append(uid)
-
-        ltm_entries = []
-        if extract_ltm:
-            for item in ltm_raw[:3]:
-                if not isinstance(item, dict):
-                    continue
-                cat = str(item.get("category") or "discussion").strip().casefold()
-                if cat not in CATEGORY_SET:
-                    cat = "discussion"
-                if quiet and cat not in {"fact", "event", "decision"}:
-                    continue
-                relations = group_memory_policy.extracted_fields(
-                    item, transcript=transcript, seq_to_uid=seq_to_uid, labels=label_to_uid,
-                    bot=self.bot, end_at=end_at,
-                )
-                seqs = relations.pop("evidence_seqs")
-                if not seqs and (quiet or item.get("evidence_seqs")):
-                    # Legacy summaries without pointers retain conservative erasure only.
-                    # Bot-only citations never add support to an existing claim.
-                    continue
-                topic_clean = redact_privacy(item.get("topic", ""), known_ids=known_ids, limit=60)
-                summary_clean = redact_privacy(item.get("summary", ""), known_ids=known_ids, limit=360)
-                keywords_clean = redact_list(item.get("keywords", []), known_ids=known_ids, limit=12, item_len=32)
-
-                # Reset linkage ALWAYS uses the complete untruncated human speaker set of the
-                # current source batch plus the historical segments actually sent to the model
-                # (`surviving_old`) so `#memory reset me` never leaks cross-batch inherited,
-                # pronoun-referenced, or omitted members. Display names strictly reflect
-                # model-confirmed participants only.
-                display_names: list[str] = []
-                seen_disp: set[str] = set()
-                raw_participants = item.get("participants")
-                if isinstance(raw_participants, list) and raw_participants:
-                    for pname in raw_participants:
-                        if not isinstance(pname, str):
-                            continue
-                        cleaned = safe_display_name(pname, known_ids=known_ids, limit=40)
-                        if not cleaned or cleaned == "机器人":
-                            continue
-                        hits = label_to_uid.get(cleaned.casefold())
-                        if hits and cleaned.casefold() not in anon_set and cleaned.casefold() not in seen_disp:
-                            seen_disp.add(cleaned.casefold())
-                            display_names.append(cleaned)
-                ltm_entries.append(
-                    {
-                        "topic": topic_clean,
-                        "category": cat,
-                        "summary": summary_clean,
-                        "keywords": keywords_clean,
-                        "speakers": list(ltm_source_speakers),
-                        "speaker_names": display_names[:12],
-                        **relations,
-                        "evidence_ids": [usable[seq-1]["message_id"] for seq in seqs],
-                        "source_segments": [s["last_id"] for s in synthesis_old if s.get("last_id")],
-                        "start_at": start_at,
-                        "end_at": end_at,
-                    }
-                )
+        def persist(conn, now):
+            may_save = (self._ltm_enabled(conn) and extract_ltm and
+                        self.memory_store.get_epoch(gid, conn=conn) == ltm_epoch)
+            written = 0
+            if may_save:
+                written = self.memory_store.upsert_memories(
+                    gid, ltm_entries, epoch=group_epoch, expected_epoch=ltm_epoch, conn=conn)
+                for metric, n in (("proposed", len(ltm_raw)), ("accepted", written), ("rejected", len(rejected))):
+                    memory_candidates.count(conn, self.bot, gid, now, metric, n)
+            memory_candidates.retain(conn, self.bot, gid, usable, signature, now, lifetime,
+                                     quiet=quiet, rejected=rejected if may_save else [],
+                                     speakers=dependencies, segments=synthesis_old)
+            return written
 
         with self.db.transaction() as conn:
             if not self._archive_enabled(conn):
@@ -896,11 +822,7 @@ class GroupContextArchive:
                     return
                 if is_retry:
                     chat_runtime.record(conn, self.bot, gid, "compression_retry", "recovered", now=commit_now)
-                saved = self.memory_store.upsert_memories(
-                    gid, ltm_entries, epoch=group_epoch, expected_epoch=ltm_epoch, conn=conn)
-                keys = [(self.bot, gid, row["message_id"]) for row in usable]
-                conn.executemany("INSERT OR IGNORE INTO group_quiet_extracted VALUES(?,?,?)", keys)
-                conn.executemany("DELETE FROM group_compaction_retry WHERE bot=? AND gid=? AND message_id=?", keys)
+                saved = persist(conn, commit_now)
                 chat_runtime.record(conn, self.bot, gid, "compression", "quiet_saved" if saved else "quiet_ignored",
                                     n=len(usable), now=commit_now, ms=(time.monotonic() - started) * 1000)
                 return
@@ -955,25 +877,18 @@ class GroupContextArchive:
             )
             chat_runtime.record(conn, self.bot, gid, "compression", "done" if segment_summary else "ignored",
                                 n=len(batch), now=commit_now, ms=(time.monotonic() - started) * 1000)
-            if ltm_entries and self._ltm_enabled(conn):
-                self.memory_store.upsert_memories(
-                    gid,
-                    ltm_entries,
-                    epoch=group_epoch,
-                    expected_epoch=ltm_epoch,
-                    conn=conn,
-                )
-            for row in batch:
-                conn.execute(
-                    "DELETE FROM group_context_buffer WHERE bot=? AND gid=? AND message_id=?",
-                    (self.bot, gid, row["message_id"]),
-                )
+            persist(conn, commit_now)
+            used = {row["message_id"] for row in usable}
+            conn.executemany("DELETE FROM group_context_buffer WHERE bot=? AND gid=? AND message_id=?",
+                             [(self.bot, gid, r["message_id"]) for r in batch if r["message_id"] not in used])
 
     def reset_group(self, gid: int, *, conn=None, clear_long_term: bool = True) -> None:
         if conn is None:
             with self.db.transaction() as tx:
                 return self.reset_group(gid, conn=tx, clear_long_term=clear_long_term)
         gid = int(gid)
+        memory_candidates.purge(conn, self.bot, gid)
+        conn.execute("DELETE FROM group_memory_processing WHERE bot=? AND gid=?", (self.bot, gid))
         conn.execute("DELETE FROM group_context_buffer WHERE bot=? AND gid=?", (self.bot, gid))
         conn.execute("INSERT OR IGNORE INTO group_context_archives(bot,gid) VALUES(?,?)", (self.bot, gid))
         conn.execute(
@@ -1025,4 +940,6 @@ class GroupContextArchive:
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM group_context_buffer WHERE bot=? AND gid=?", (self.bot, gid))
             conn.execute("DELETE FROM group_context_archives WHERE bot=? AND gid=?", (self.bot, gid))
+            conn.execute("DELETE FROM group_memory_processing WHERE bot=? AND gid=?", (self.bot, gid))
+            conn.execute("DELETE FROM group_memory_metrics_daily WHERE bot=? AND gid=?", (self.bot, gid))
             self.memory_store.reset_group(gid, conn=conn)

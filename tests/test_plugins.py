@@ -32,8 +32,9 @@ async def test_registered_background_task_stops_work_when_feature_disabled(tmp_p
         await asyncio.gather(running, return_exceptions=True)
 
 
-def test_example_registers_help_commands_and_background_job():
+def test_ping_needs_no_idle_job():
     plugins = {p.name: p for p in load_plugins()}
     assert "ping" in plugins["example"].commands
-    assert plugins["example"].background_tasks
+    assert not plugins["example"].background_tasks
+    assert plugins["management"].background_tasks
     assert plugins["ddl"].owner_only and plugins["ddl"].private_only

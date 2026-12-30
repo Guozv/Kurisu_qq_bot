@@ -10,7 +10,7 @@ window.KurisuShell=(()=>{
   const aliases={
     vision:'看图 视觉 图片诊断 缓存',stickers:'表情包 贴图',settings:'全局开关',models:'GPT Qwen 千问 DeepSeek 混合 分流',
     sites:'HUB 华中大 教务 成绩 课表',mail:'Gmail 邮箱',subscriptions:'推送 Steam HLTV Tibo 日报',
-    reminders:'DDL 日程',connections:'账号登录 微信 Pixiv ChatGPT',patrol:'定时 监控 预演 巡检',goals:'长期目标 动态巡查 截止时间',events:'证据 核验 提醒草稿',
+    inventory:'统一任务 研究 监控 巡查 目标 DDL 下载',reminders:'DDL 日程',connections:'账号登录 微信 Pixiv ChatGPT',patrol:'定时 监控 预演 巡检',goals:'长期目标 动态巡查 截止时间',events:'证据 核验 提醒草稿',
     notifications:'投递 回执 重发',network:'网络状态 专线',groups:'消息 管理 群友'
   };
   const symbols={
@@ -177,7 +177,7 @@ window.KurisuShell=(()=>{
       inbox.append(clear);
     }
     const updates=card('最近任务');updates.classList.add('home-updates');
-    updates.querySelector('h2').append(link('全部任务','#global/agent/jobs','control-link'));
+    updates.querySelector('h2').append(link('全部任务','#global/agent/inventory','control-link'));
     for(const job of data.jobs){
       const a=link('',destination(job),'recent-task'),txt=node('span');
       txt.append(node('strong',job.title),node('small',stamp(job.updated)+' · #'+job.id));

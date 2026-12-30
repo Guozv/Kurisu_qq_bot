@@ -62,8 +62,9 @@ def render_safe(*args):
 
 
 class Board:
-    def __init__(self, db):
+    def __init__(self, db, *, remember=True):
         self.db = db
+        self.remember = remember
 
     def published(self):
         with closing(self.db.connect()) as c:
@@ -94,6 +95,8 @@ class Board:
                       (timestamp - 3600,))
 
     def save(self, scope, version, now, payload):
+        if not self.remember:
+            return
         with self.db.transaction() as c:
             c.execute("INSERT INTO steam_selections VALUES(?,?,?,?) ON CONFLICT(scope) DO UPDATE SET "
                       "edition=excluded.edition,expires=excluded.expires,payload=excluded.payload",

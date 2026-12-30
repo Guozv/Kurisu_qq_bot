@@ -16,7 +16,6 @@ from packages.core.search_evidence import network_forbidden, observe, turn_deadl
 from packages.core.cs_results import CsResults
 from packages.core.hltv_mcp_client import hltv_tools
 from packages.core.llm import LLMClient, LLMUnavailable
-from packages.core.webchat import WebChatClient
 from packages.core.qq_probe import supervisor_status
 from packages.core.media import MediaRef, MediaUnavailable, PreparedMedia
 from packages.core.message_images import MessageImageResolver
@@ -115,14 +114,16 @@ class Context:
     db: object = field(init=False)
     reminders: object = field(init=False)
     steam: object = field(init=False)
-    web: object = field(init=False)
     bili: object = field(init=False)
     pixiv: object = field(init=False)
     blacklist: object = field(init=False)
 
     def __post_init__(self):
-        for name in ("settings", "db", "reminders", "steam", "web", "bili", "pixiv", "blacklist"):
+        for name in ("settings", "db", "reminders", "steam", "bili", "pixiv", "blacklist"):
             setattr(self, name, getattr(self.router, name))
+
+    @property
+    def web(self): return self.router.web
 
     @property
     def kind(self): return self.request.kind
@@ -164,7 +165,7 @@ class Router:
         self.pixiv = PixivJobs(settings, db)
         self.blacklist = GroupReplyBlacklist(db, settings.bot_qq)
         self.chat.blacklist = self.blacklist
-        self.web = web or WebChatClient(settings, db)
+        self._web = web
         self.hustrun = HustStore(settings, db)
         self.quiz = QuizStore(settings, db)
         self.plugins = load_plugins()
@@ -207,6 +208,17 @@ class Router:
     @property
     def agent_private(self):
         return self.personal_required or self.personal is not None
+
+    @property
+    def web(self):
+        if self._web is None:
+            from packages.core.webchat import WebChatClient
+            self._web = WebChatClient(self.settings, self.db)
+        return self._web
+
+    @web.setter
+    def web(self, client):
+        self._web = client
 
     @property
     def web_private(self):

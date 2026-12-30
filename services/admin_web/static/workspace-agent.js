@@ -2,7 +2,7 @@
 window.KurisuAgent = (() => {
   const U=window.KurisuUI, stamp=U.stamp;
   const labels={research:'深度研究',read:'网页与 PDF',watch:'变化监控',github:'GitHub 项目',schedule:'定时研究'};
-  const links={home:'今日概览',goals:'长期目标',jobs:'任务中心',pending:'待我确认',query:'网页查询',patrol:'巡查中心',calendar:'定时任务',events:'事件记录',sites:'网站与账号',history:'执行记录',notifications:'通知中心',monitor:'定时与监控',reports:'研究报告',usage:'模型用量',perf:'性能分析',network:'网络健康',tools:'工具与权限'};
+  const links={home:'今日概览',inventory:'全部任务',goals:'长期目标',jobs:'任务中心',pending:'待我确认',query:'网页查询',patrol:'巡查中心',calendar:'定时任务',events:'事件记录',sites:'网站与账号',history:'执行记录',notifications:'通知中心',monitor:'定时与监控',reports:'研究报告',usage:'模型用量',perf:'性能分析',network:'网络健康',tools:'工具与权限'};
   const sourceLabels={private:'主人私聊',direct:'直接提问',auto:'自动接话',agent:'后台研究',monitor:'周期监控',briefing:'个人早报',mail:'邮件',maintenance:'记忆维护',runtime:'运行环境'};
   const stages={turn:'收信至处理结束',send:'QQ 投递',judge:'接话判断',gpt:'GPT 传输尝试',gpt_call:'GPT 模型调用',gpt_attempt:'GPT 请求预留',
     deepseek:'DeepSeek',qwen:'Qwen',prepare:'准备上下文',query:'候选读取与脱敏',encode:'向量编码',rank:'结果排序',recall:'记忆召回',
@@ -237,7 +237,7 @@ window.KurisuAgent = (() => {
       txt(d.body,'最近执行轮 GPT 请求 '+item.requests+' 次（含重试）');
       steps(d,item);
     }
-    function jobView(parent,job){
+    function jobView(parent,job,dialog=null,allowed=null){
       const row=U.row(job.title,describeJob(job));
       txt(row.main,'#'+job.id+' · 更新于 '+stamp(job.updated));
       if(job.kind==='patrol'){
@@ -245,14 +245,15 @@ window.KurisuAgent = (() => {
         parent.append(row.element);
         return;
       }
-      row.actions.append(U.button('查看步骤',()=>showSteps(job.id)));
+      if(!dialog)row.actions.append(U.button('查看步骤',()=>showSteps(job.id)));
       const buttons={awaiting:['approve','edit','cancel'],queued:['pause','edit','cancel'],running:['pause','edit','cancel'],
         paused:['resume','edit','cancel'],failed:['retry','edit','cancel']};
       for (const action of buttons[job.state]||[]){
         if(job.kind==='workflow'&&action==='edit')continue;
+        if(allowed&&!allowed.includes(action))continue;
         row.actions.append(U.button(actions[action],async()=>{
           const fresh=action==='edit'?await api('jobs/'+job.id):job;
-          if(live())await change(fresh,action);
+          if(live()){dialog?.element.close();await change(fresh,action);}
         },{primary:action==='approve',danger:action==='cancel'}));
       }
       parent.append(row.element);
@@ -491,6 +492,86 @@ window.KurisuAgent = (() => {
       }
       content.append(top);
     }
+    let taskScope='0',taskCategory='',taskStage='';
+    async function inventory(generation){
+      const directory=U.state.directory||await U.api('groups');
+      if(!live()||generation!==seq)return;
+      const card=U.card('统一任务列表','按最近更新时间排列，时间均为北京时间。群范围仅显示本群下载任务。');
+      const filters=node('div',undefined,'workspace-form');
+      const scopes=[['0','主人私聊'],...directory.items.filter(g=>g.allowed).map(g=>[g.id,g.name+' · '+g.id])];
+      const scope=U.select(filters,'任务范围','scope',scopes,taskScope);
+      const choices=[['','全部类型'],['research','研究与委托'],['monitor','定时与监控'],['patrol','巡查'],
+        ['goal','长期目标'],['ddl','DDL 提醒'],['download','下载']];
+      const category=U.select(filters,'任务类型','category',choices,taskCategory);
+      const stage=U.select(filters,'任务状态','stage',[['','全部状态'],['active','进行中'],['awaiting','待确认'],
+        ['paused','已暂停'],['failed','失败'],['ended','已结束']],taskStage);
+      const available={...actions,edit:'修改',cancel:'取消',complete:'完成',delete:'删除',check:'立即检查',resend:'重发',resend_file:'以文件重发'};
+      const list=node('div'),bar=group();
+      list.setAttribute('aria-live','polite');
+      filters.append(U.button('刷新任务',()=>load()));
+      card.append(filters,list,bar);
+      content.replaceChildren(card);
+      let request=0;
+      async function load(){
+        const mine=++request;
+        taskScope=scope.value;taskStage=stage.value;
+        category.disabled=taskScope!=='0';
+        if(category.disabled)category.value='download';
+        taskCategory=category.value;
+        list.replaceChildren(node('p','读取中…','muted'));bar.replaceChildren();
+        const params=new URLSearchParams({group:taskScope,category:taskCategory,stage:taskStage,offset});
+        let result;
+        try{result=await api('tasks?'+params);}
+        catch(e){
+          if(!live()||generation!==seq||mine!==request)return;
+          list.replaceChildren(node('p',e.message,'muted'));
+          return;
+        }
+        if(!live()||generation!==seq||mine!==request)return;
+        list.replaceChildren();
+        const names={...labels,workflow:'多步委托',goal:'长期目标',patrol:'巡查',ddl:'DDL 提醒',pixiv:'Pixiv 下载',bili:'B站下载'};
+        for(const task of result.items){
+          const row=U.row(task.title,names[task.kind]+' · #'+task.id+' · '+task.frequency);
+          row.main.style.overflowWrap='anywhere';
+          row.main.append(U.badge(task.label,['queued','running','done','sent','completed'].includes(task.state),!!task.reason||!!task.todo));
+          txt(row.main,'下一次 · '+(task.next_at?stamp(task.next_at):'暂无安排')+(task.ends?'　截止 · '+stamp(task.ends):''));
+          txt(row.main,'最近结果 · '+(task.result||'暂无记录'));
+          if(task.reason)txt(row.main,'异常原因 · '+task.reason);
+          if(task.todo)txt(row.main,'待办 · '+task.todo);
+          txt(row.main,'可用操作 · '+(task.actions.map(key=>available[key]).join('、')||'仅查看'));
+          const id=encodeURIComponent(task.id);
+          if(task.kind==='goal'){
+            row.actions.append(link('目标详情','goals/'+id),link('核对事件','events/'+id));
+          }else if(task.kind==='patrol')row.actions.append(link('查看巡查','patrol/'+id));
+          else if(task.kind==='ddl')row.actions.append(U.link('管理提醒','#global/reminders'));
+          else if(task.category==='download'){
+            row.actions.append(U.link('管理下载',result.group==='0'?'#global/tasks':'#group/'+result.group+'/tasks'));
+          }else row.actions.append(U.button('查看与管理',async()=>{
+            const fresh=await api('jobs/'+id);
+            if(!live()||generation!==seq||mine!==request)return;
+            if(fresh.version!==task.version||fresh.state!==task.state){
+              U.notice('任务已变化，请核对最新状态。');await load();return;
+            }
+            const d=U.dialog(fresh.title);
+            jobView(d.body,fresh,d,task.actions);
+            steps(d,fresh);
+          }));
+          list.append(row.element);
+        }
+        if(!result.items.length)U.empty(list,'当前范围没有符合条件的任务。');
+        if(offset||result.more){
+          const move=delta=>{offset+=delta;return load();};
+          bar.append(U.button('上一页',()=>move(-20),{disabled:!offset}),
+            node('span','第 '+(offset/20+1)+' 页'),
+            U.button('下一页',()=>move(20),{disabled:!result.more}));
+        }
+      }
+      scope.onchange=category.onchange=stage.onchange=event=>{
+        if(event.target===scope)category.value='';
+        offset=0;load().catch(e=>{if(live()&&generation===seq)U.notice(e.message,true);});
+      };
+      await load();
+    }
     async function refresh(){
       if(page==='goals'||page==='events')return window.KurisuGoals.render(content,route,live);
       if(page==='sites')return window.KurisuSites.render(content,live);
@@ -501,6 +582,7 @@ window.KurisuAgent = (() => {
       }
       if(page==='network')return network();
       const generation=++seq;
+      if(page==='inventory')return inventory(generation);
       if(page==='tools')return window.KurisuOwnerTools.render(content,live);
       if(page==='usage'||page==='perf'){
         const stats=await api('metrics?days='+days);

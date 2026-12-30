@@ -24,12 +24,16 @@ class PluginSpec:
     background_tasks: tuple[BackgroundTaskSpec, ...] = ()
     guide: str = ""
     manage_when_disabled: bool = False
+    previews: tuple[tuple[str, object], ...] = ()
+    agent_tools: tuple = ()
 
 
 def load_plugins():
     package = importlib.import_module("apps.qqbot.plugins")
     result = []
     seen = set()
+    previews = set()
+    tools = {"read_private_context", "discover_tools"}
     for module in sorted(pkgutil.iter_modules(package.__path__), key=lambda m: m.name):
         if module.name.startswith("_"):
             continue
@@ -39,5 +43,14 @@ def load_plugins():
                 if command in seen:
                     raise ValueError("Duplicate plugin command")
                 seen.add(command)
+            for kind, callback in spec.previews:
+                if kind in previews or not callable(callback):
+                    raise ValueError("Invalid plugin preview")
+                previews.add(kind)
+            for tool in spec.agent_tools:
+                if tool.name in tools or tool.write or not tool.public:
+                    raise ValueError("Plugin tools must be distinct, public read-only queries")
+                tool.validator.check_schema(tool.schema)
+                tools.add(tool.name)
             result.append(spec)
     return result

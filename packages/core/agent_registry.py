@@ -127,6 +127,12 @@ class Turn:
         self.web_sources = set()
         self.context = ""
         entries = list(tools() if catalog is None else catalog)
+        if catalog is None:
+            for plugin in getattr(getattr(app, "router", None), "plugins", ()):
+                if getattr(plugin, "agent_tools", ()) and app.db.get_state(
+                    "features", plugin.name, getattr(app.settings, plugin.name + "_enabled", True)
+                ):
+                    entries.extend(plugin.agent_tools)
         self.categories = sorted({t.category for t in entries})
         self.catalog = {t.name: t for t in entries}
         if len(entries) != len(self.catalog):

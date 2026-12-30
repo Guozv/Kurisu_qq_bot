@@ -428,122 +428,9 @@ class WorkspaceStore:
         }
 
     def tasks(self, gid=0, query="", provider="", status="", offset=0):
-        if (
-            len(query) > 100
-            or provider not in {"", "bili", "pixiv"}
-            or status not in {"", "active", "failed", "sent", "cancelled", "uncertain"}
-            or not 0 <= offset <= 100000
-        ):
-            raise ProfileError("任务筛选条件无效。")
-        gid = number(gid, zero=True)
-        if gid:
-            self.require_group(gid)
-        scope = f"{self.bot}:group:{gid}" if gid else f"{self.bot}:private:{self.settings.owner_qq}"
-        labels = {
-            "queued": "排队中",
-            "downloading": "下载中",
-            "ready": "文件已就绪",
-            "failed": "失败",
-            "cancelled": "已取消",
-            "expired": "已过期",
-            "pending": "待发送",
-            "sending": "发送中",
-            "sent": "已完成",
-            "uncertain": "发送结果待确认",
-        }
-        result, total = [], 0
-        selected_provider = provider
-        with closing(self.db.connect()) as conn:
-            for provider, table in (("bili", "bili_jobs"), ("pixiv", "pixiv_jobs")):
-                if (selected_provider and selected_provider != provider) or not exists(conn, table):
-                    continue
-                clauses = ["j.bot_id=?", "j.scope=?"]
-                args = [self.bot, scope]
-                if not gid:
-                    clauses.append("j.user_id=?")
-                    args.append(self.settings.owner_qq)
-                title_sql = (
-                    "COALESCE(json_extract(NULLIF(j.metadata,''),'$.title'),'')"
-                    if provider == "pixiv"
-                    else "''"
-                )
-                if provider == "bili":
-                    title_sql = f"COALESCE((SELECT title FROM bili_cache WHERE cache_key=j.cache_key),{title_sql},j.bvid)"
-                if query:
-                    clauses.append(
-                        f"instr(lower({title_sql} || ' ' || j.{'bvid' if provider == 'bili' else 'pid'}), lower(?)) > 0"
-                    )
-                    args.append(query)
-                if status:
-                    display = (
-                        "CASE WHEN j.state='ready' AND o.status IS NOT NULL THEN o.status ELSE j.state END"
-                    )
-                    if status == "active":
-                        clauses.append(display + " IN ('queued','downloading','ready','pending','sending')")
-                    else:
-                        clauses.append(display + "=?")
-                        args.append(status)
-                source_sql = (
-                    f"FROM {table} j LEFT JOIN outbox o ON o.dedupe_key=j.delivery_key WHERE "
-                    + " AND ".join(clauses)
-                )
-                total += conn.execute("SELECT count(*) " + source_sql, args).fetchone()[0]
-                rows = conn.execute(
-                    "SELECT j.*,o.status AS delivery_status,o.last_error AS delivery_error "
-                    + source_sql
-                    + " ORDER BY j.created_at DESC,j.id DESC LIMIT ?",
-                    [*args, offset + 50],
-                ).fetchall()
-                for row in rows:
-                    job = dict(row)
-                    if not gid and job["user_id"] != self.settings.owner_qq:
-                        continue
-                    metadata = json.loads(job.get("metadata") or "{}")
-                    title = (
-                        metadata.get("title") or (job.get("bvid") or "解析中的视频")
-                        if provider == "bili"
-                        else metadata.get("title") or f"Pixiv {job['pid']}"
-                    )
-                    if provider == "bili" and job["cache_key"] and exists(conn, "bili_cache"):
-                        cached = conn.execute(
-                            "SELECT title FROM bili_cache WHERE cache_key=?", (job["cache_key"],)
-                        ).fetchone()
-                        if cached and cached[0]:
-                            title = cached[0]
-                    display = (
-                        job["delivery_status"]
-                        if job["state"] == "ready" and job["delivery_status"]
-                        else job["state"]
-                    )
-                    can_cancel = (
-                        job["state"] in {"queued", "downloading", "ready"}
-                        and job["delivery_status"] not in {"sent", "sending", "uncertain"}
-                        and not job["cancel_requested"]
-                    )
-                    result.append(
-                        {
-                            "id": str(job["id"]),
-                            "provider": provider,
-                            "title": str(title)[:240],
-                            "creator": str(job["user_id"]),
-                            "state": display,
-                            "label": "正在取消"
-                            if job["cancel_requested"] and job["state"] == "downloading"
-                            else labels.get(display, display),
-                            "created_at": job["created_at"],
-                            "error": job["error_code"],
-                            "can_cancel": can_cancel,
-                            "can_resend": job["state"] == "ready"
-                            and job["delivery_status"] not in {"pending", "sending", "uncertain"},
-                        }
-                    )
-        return {
-            "items": sorted(
-                result, key=lambda row: (row["created_at"], row["provider"], int(row["id"])), reverse=True
-            )[offset : offset + 50],
-            "total": total,
-            "offset": offset,
-        }
+        from packages.tasks.downloads import page
+
+        return page(self.db, self.settings, gid, query, provider, status, offset)
 
     def reminders(self):
         with closing(self.db.connect()) as conn:
@@ -1223,7 +1110,6 @@ async def query(app, params, operation_id):
     """A query returns a web preview. Sending it is a separate explicit operation."""
     import base64
     import uuid
-    from apps.qqbot.router import Context, Request
     from packages.core.outbound_media import MediaReply
 
     store = workspace(app)
@@ -1234,95 +1120,22 @@ async def query(app, params, operation_id):
     value = params.get("query", "")
     if not isinstance(value, str) or len(value) > 2000 or "\x00" in value:
         raise ProfileError("查询内容无效。")
-    req = Request(
-        app.settings.bot_qq,
-        app.settings.owner_qq,
-        "private",
-        app.settings.owner_qq,
-        value,
-        message_id="admin-query:" + operation_id,
-    )
-    ctx = Context(app, req)
-    if kind in {"steam_price", "steam_deals", "steam_new"}:
-        from apps.qqbot.plugins.steam import handle
-
-        if not store.flags()["steam"]:
-            raise ProfileError("Steam 功能已关闭。", 409)
-        if kind == "steam_price":
-            argument = "史低 " + checked_text(value, 500)
-        elif kind == "steam_new":
-            argument = "新游"
-        else:
-            parts = ["优惠"]
-            budget = params.get("budget", 0)
-            if type(budget) is not int or not 0 <= budget <= 100000:
-                raise ProfileError("预算无效。")
-            if budget:
-                parts.append(f"预算{budget}")
-            if params.get("language") == "zh":
-                parts.append("中文")
-            if params.get("players") in {"单人", "联机"}:
-                parts.append(params["players"])
-            if params.get("genre"):
-                parts.append(checked_text(params["genre"], 30))
-            argument = " ".join(parts)
-        answer = await handle(ctx, "steam", argument)
-    elif kind.startswith("hltv_") and kind != "hltv_top20":
-        from apps.qqbot.plugins.hltv import handle
-
-        modes = {
-            "hltv_news": "新闻",
-            "hltv_ranking": "排名",
-            "hltv_player": "选手",
-            "hltv_schedule": "赛程",
-            "hltv_results": "赛果",
-            "hltv_stats": "数据",
-            "hltv_veto": "BP",
-        }
-        if kind not in modes:
-            raise ProfileError("查询类型无效。")
-        if not store.flags()["hltv"]:
-            raise ProfileError("HLTV 查询已关闭。", 409)
-        mode = modes[kind]
-        if kind in {"hltv_schedule", "hltv_results", "hltv_stats", "hltv_veto"}:
-            if not gid:
-                raise ProfileError("请先选择目标群。")
-            if not store.subscriptions(gid)["cs"]:
-                raise ProfileError("本群尚未关注赛事或战队，请在订阅页添加。", 409)
-            argument = f"{mode} {gid} {value}"
-        elif kind == "hltv_ranking":
-            limit = params.get("limit", 10)
-            if type(limit) is not int or not 1 <= limit <= 30:
-                raise ProfileError("排名条数无效。")
-            argument = f"{mode} {limit}"
-        else:
-            argument = mode + " " + value
-        answer = await handle(ctx, "hltv", argument.strip())
-    elif kind == "hltv_top20":
-        from apps.qqbot.plugins.cs import handle
-
-        year = params.get("year", "")
-        if year and (not isinstance(year, str) or not year.isdecimal() or len(year) != 4):
-            raise ProfileError("年份无效。")
-        answer = await handle(ctx, "cs", "top20 " + year)
-    elif kind == "read_link":
-        from packages.core.link_intent import extract_link_request
-        from apps.qqbot.plugins.linkreader import reply
-
-        if not store.flags()["linkreader"]:
-            raise ProfileError("链接阅读已关闭。", 409)
-        intent = extract_link_request(checked_text(value), explicit=True)
-        answer = await reply(ctx, intent)
-    elif kind == "image_search":
-        from packages.core.chat import ConversationScope
-
-        if not store.flags()["imagesearch"]:
-            raise ProfileError("搜图功能已关闭。", 409)
-        answer = await app.image_search.reply(
-            ConversationScope(app.settings.bot_qq, "private", app.settings.owner_qq), checked_text(value, 300)
-        )
+    plugin_read = next(((plugin, callback) for plugin in app.plugins
+                        for key, callback in getattr(plugin, "previews", ()) if kind == key), None)
+    if plugin_read is not None:
+        plugin, callback = plugin_read
+        if not store.flags().get(plugin.name, False):
+            raise ProfileError(f"{plugin.description}功能已关闭。", 409)
+        try:
+            answer = await callback(app, params)
+        except ValueError as exc:
+            raise ProfileError(str(exc)) from None
+        if not store.flags().get(plugin.name, False):
+            raise ProfileError("该功能已关闭。", 409)
+        if gid:
+            store.require_group(gid)
     else:
-        raise ProfileError("查询类型无效。")
+        answer = await _legacy_preview(app, params, operation_id, store, kind, value, gid)
     if answer is None:
         raise ProfileError("没有可展示的结果。", 409)
     content = {
@@ -1408,3 +1221,73 @@ async def send_artifact(app, params, operation_id):
         "outcome": outcome,
         "data": {"group_id": str(gid)},
     }
+
+
+async def _legacy_preview(app, params, operation_id, store, kind, value, gid):
+    from apps.qqbot.router import Context, Request
+    req = Request(
+        app.settings.bot_qq,
+        app.settings.owner_qq,
+        "private",
+        app.settings.owner_qq,
+        value,
+        message_id="admin-query:" + operation_id,
+    )
+    ctx = Context(app, req)
+    if kind.startswith("hltv_") and kind != "hltv_top20":
+        from apps.qqbot.plugins.hltv import handle
+
+        modes = {
+            "hltv_news": "新闻",
+            "hltv_ranking": "排名",
+            "hltv_player": "选手",
+            "hltv_schedule": "赛程",
+            "hltv_results": "赛果",
+            "hltv_stats": "数据",
+            "hltv_veto": "BP",
+        }
+        if kind not in modes:
+            raise ProfileError("查询类型无效。")
+        if not store.flags()["hltv"]:
+            raise ProfileError("HLTV 查询已关闭。", 409)
+        mode = modes[kind]
+        if kind in {"hltv_schedule", "hltv_results", "hltv_stats", "hltv_veto"}:
+            if not gid:
+                raise ProfileError("请先选择目标群。")
+            if not store.subscriptions(gid)["cs"]:
+                raise ProfileError("本群尚未关注赛事或战队，请在订阅页添加。", 409)
+            argument = f"{mode} {gid} {value}"
+        elif kind == "hltv_ranking":
+            limit = params.get("limit", 10)
+            if type(limit) is not int or not 1 <= limit <= 30:
+                raise ProfileError("排名条数无效。")
+            argument = f"{mode} {limit}"
+        else:
+            argument = mode + " " + value
+        answer = await handle(ctx, "hltv", argument.strip())
+    elif kind == "hltv_top20":
+        from apps.qqbot.plugins.cs import handle
+
+        year = params.get("year", "")
+        if year and (not isinstance(year, str) or not year.isdecimal() or len(year) != 4):
+            raise ProfileError("年份无效。")
+        answer = await handle(ctx, "cs", "top20 " + year)
+    elif kind == "read_link":
+        from packages.core.link_intent import extract_link_request
+        from apps.qqbot.plugins.linkreader import reply
+
+        if not store.flags()["linkreader"]:
+            raise ProfileError("链接阅读已关闭。", 409)
+        intent = extract_link_request(checked_text(value), explicit=True)
+        answer = await reply(ctx, intent)
+    elif kind == "image_search":
+        from packages.core.chat import ConversationScope
+
+        if not store.flags()["imagesearch"]:
+            raise ProfileError("搜图功能已关闭。", 409)
+        answer = await app.image_search.reply(
+            ConversationScope(app.settings.bot_qq, "private", app.settings.owner_qq), checked_text(value, 300)
+        )
+    else:
+        raise ProfileError("查询类型无效。")
+    return answer

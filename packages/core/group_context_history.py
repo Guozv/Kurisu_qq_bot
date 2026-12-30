@@ -13,6 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from packages.core import chat_runtime, compaction_protocol, compaction_queue, compaction_repair, compaction_schedule, memory_candidates
+from packages.core import memory_events, memory_evidence
 from packages.core.compaction_source import Source
 from packages.core.group_context import normalize_group_reply, suspect_summary
 from packages.core.group_memory_store import CATEGORY_SET, GroupMemoryStore
@@ -133,6 +134,7 @@ class GroupContextArchive:
         require_segment_summary: bool = True,
         retry_reason: str = "",
         before_fallback=None,
+        issues_out=None,
     ) -> tuple[str, str, list, bool]:
         stage = "quiet" if payload.get("quiet_memory") else ("segment" if require_segment_summary else "merge")
         if "repair_topic" in payload or "repair_topics" in payload:
@@ -149,7 +151,7 @@ class GroupContextArchive:
             eligible = {r["seq"] for r in messages if r["text"] and r["seq"] in human_seqs}
             return compaction_protocol.parse(
                 raw, stage, extract, known_ids, MAX_SEGMENT_LEN, self.short_max_chars,
-                eligible, len(messages), isolate=True, messages=messages, segment_only=segment_only,
+                eligible, len(messages), isolate=True, messages=messages, segment_only=segment_only, issues_out=issues_out,
             )
 
         async def original():
@@ -465,6 +467,7 @@ class GroupContextArchive:
                 "SELECT summary, segments_json, cutoff_at FROM group_context_archives WHERE bot=? AND gid=?",
                 (self.bot, gid),
             ).fetchone()
+            corrections = memory_events.rules(conn,self.bot,gid)
             group_reset = _state_value(conn, "group_context_reset", scope_key, {}) or {}
         if not row:
             return ""
@@ -474,11 +477,12 @@ class GroupContextArchive:
             raw_segments = []
         reset_at = float(group_reset["at"]) if group_reset.get("at") else 0.0
         valid_segments = self._filter_segments(raw_segments, now=now, before_at=before_at, reset_at=reset_at, gid=gid)
+        valid_segments = memory_events.filter_segments(valid_segments,corrections)
         if not valid_segments:
             return ""
         has_before = isinstance(before_at, (int, float)) and not isinstance(before_at, bool) and before_at > 0
         cutoff_overlaps = has_before and float(row["cutoff_at"] or 0) >= float(before_at)
-        summary = (row["summary"] or "").strip()
+        summary = memory_events.scrub((row["summary"] or "").strip(),corrections)
         if len(valid_segments) != len(raw_segments) or cutoff_overlaps or not summary:
             summary = self._rebuild_summary(valid_segments)
         all_speakers = [uid for seg in valid_segments for uid in (seg.get("speakers") or [])]
@@ -499,6 +503,7 @@ class GroupContextArchive:
                 "SELECT COUNT(*) FROM group_context_buffer WHERE bot=? AND gid=?",
                 (self.bot, gid),
             ).fetchone()[0]
+            corrections = memory_events.rules(conn,self.bot,gid)
             group_reset = _state_value(conn, "group_context_reset", self._scope_key(gid), {}) or {}
         if not row:
             return {"summary": "", "segments": [], "cutoff_at": 0, "updated_at": 0, "buffered_count": int(buffered), "error": ""}
@@ -507,8 +512,8 @@ class GroupContextArchive:
         except (TypeError, ValueError):
             raw_segments = []
         reset_at = float(group_reset["at"]) if group_reset.get("at") else 0.0
-        valid = self._filter_segments(raw_segments, now=now, reset_at=reset_at, gid=gid)
-        summary = (row["summary"] or "").strip()
+        valid = memory_events.filter_segments(self._filter_segments(raw_segments, now=now, reset_at=reset_at, gid=gid),corrections)
+        summary = memory_events.scrub((row["summary"] or "").strip(),corrections)
         if not valid:
             summary = ""
         elif len(valid) != len(raw_segments) or not summary:
@@ -702,6 +707,7 @@ class GroupContextArchive:
                 old_segments = []
             reset_at = float(group_reset["at"]) if group_reset.get("at") else 0.0
             valid_old = [] if quiet else self._filter_segments(old_segments, now=now, reset_at=reset_at, gid=gid)
+            valid_old = memory_events.filter_segments(valid_old,memory_events.rules(conn,self.bot,gid))
             signature = compaction_queue.signature(usable, archive_version, ltm_epoch, extract_ltm)
             saved = conn.execute(
                 "SELECT segment FROM group_compaction_stages WHERE bot=? AND gid=? AND chunk=? AND signature=?",
@@ -732,7 +738,9 @@ class GroupContextArchive:
                         and (not extract_ltm or (self._ltm_enabled(conn)
                              and self.memory_store.get_epoch(gid, conn=conn) == ltm_epoch)))
 
+        issues = []
         routing = {
+            "issues_out": issues,
             "gid": gid, "allowed": current_batch, "retry_reason": batch[0]["reason"] or "",
             **source.routing,
         }
@@ -846,6 +854,9 @@ class GroupContextArchive:
                             synthesis_old = []
                         if synth_ignorable:
                             raise ValueError("contradictory_ignorable_payload")
+            # An isolated segment can contain a false assertion found only during synthesis.
+            segment_summary = memory_evidence.neutralize(segment_summary,issues)
+            rolling_summary = memory_evidence.neutralize(rolling_summary,issues)
             ltm_raw = raw_ltm if extract_ltm else []
         except Exception as exc:
             error = compaction_queue.reason(exc)
@@ -938,6 +949,7 @@ class GroupContextArchive:
             cur_reset = _state_value(conn, "group_context_reset", scope_key, {}) or {}
             cur_reset_at = float(cur_reset["at"]) if cur_reset.get("at") else 0.0
             segments = self._filter_segments(cur_segments, now=commit_now, reset_at=cur_reset_at, gid=gid)
+            segments = memory_events.filter_segments(segments,memory_events.rules(conn,self.bot,gid))
             new_seg_valid = bool(segment_summary) and start_at >= commit_cutoff and end_at >= commit_cutoff
             expected_old_window = (
                 (segments[-(MAX_SEGMENTS - 1):] if MAX_SEGMENTS > 1 else [])

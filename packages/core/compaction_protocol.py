@@ -14,7 +14,7 @@ _MEMORY = """
 long_term_memories 最多三条，必须有本批人类发言支持。没有值得保留的内容填 []。
 每条格式 {"topic":"短主题","category":"fact|event|decision|meme|discussion|knowledge","summary":"客观记录（≤260字）","keywords":[],"participants":[],"subjects":[],"evidence":[{"id":"MSEQ","quote":"那就改成周六晚上"}],"publisher_id":"","event_key":"具体事项","correction":false,"joke":false,"conflict":false,"importance":0.7,"confidence":0.8,"valid_days":0}。
 证据编号用 messages[].id，quote 从对应正文逐字摘录，不要改写，participants 仅列直接参与的显示名，subjects 仅列明确对象。不确定留空。\n核对完整发言的语气、否定、时间、地点和数量。提议、假设和传闻不能升级为事实。
-publisher_id 为证据中发布者本人发言编号，不明留空。本人明确纠正同一事件才设 correction，仅记新结论。玩笑标 joke，分歧标 conflict。
+publisher_id 为证据中发布者本人发言编号，不明留空。明确更正或取消同一个活动时引用更正者本人发言并设 correction，只写新结论，保留原文时间、地点和场次。玩笑标 joke，分歧标 conflict。
 event_key 标识同一事项，不含可变时间地点，区分场次。仅明确有时限的事项填写 valid_days。"""
 
 
@@ -104,6 +104,7 @@ def parse(
     isolate=False,
     messages=(),
     segment_only=False,
+    issues_out=None,
 ):
     data = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
     json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -181,6 +182,8 @@ def parse(
     rolling = redact_privacy(rolling, known_ids=ids, limit=max_rolling)
     if (stage == "segment" and not segment and not ignored) or (stage == "merge" and not rolling):
         raise ValueError("empty_compaction_summary")
+    if issues_out is not None:
+        issues_out.extend(issues)
     return (
         memory_evidence.neutralize(segment, issues),
         memory_evidence.neutralize(rolling, issues),

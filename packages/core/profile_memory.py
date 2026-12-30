@@ -7,7 +7,7 @@ import time
 import uuid
 from contextlib import closing
 
-from packages.core import profile_policy as policy
+from packages.core import memory_events, profile_policy as policy
 from packages.core.group_context import suspect_summary
 from packages.core.memory_privacy import redact_privacy
 
@@ -288,10 +288,13 @@ class ProfileMemory:
         return [f for f in doc["facts"] if f.get("status")=="active" and
                 ((expiry := policy.expires_at(f)) is None or expiry > now)]
 
-    def effective(self,base,doc,*,gid=0,query="",compact=False):
+    def effective(self,base,doc,*,gid=0,query="",compact=False,corrections=()):
         from packages.core.group_profiles import MAX_ALIASES, MAX_BIO_LEN
         result = dict(base)
         facts = self._visible(doc)
+        if corrections:
+            facts=[f for f in facts if f.get("source")!="auto" or f.get("pinned")
+                   or memory_events.scrub((f.get("topic","")+" "+f["text"]).strip(), corrections)==(f.get("topic","")+" "+f["text"]).strip()]
         omitted = {s for f in facts if f["source"] in {"self","owner"} for s in f.get("replaces",[])}
         bio = base["bio"]
         for fragment in sorted(omitted,key=len,reverse=True):
@@ -319,7 +322,7 @@ class ProfileMemory:
                 joined = redact_privacy("；".join(parts), known_ids=known_ids, limit=200)
                 if joined and not suspect_summary(joined):
                     hist_out = joined
-        result["history_summary"] = hist_out
+        result["history_summary"] = memory_events.scrub(hist_out, corrections)
         return result
 
     def detail(self,gid,uid,*,conn=None):
@@ -333,7 +336,7 @@ class ProfileMemory:
         base = self._base(conn,gid,uid)
         active_facts_count = sum(1 for f in doc["facts"] if f.get("status") != "deleted")
         return {"group_id":str(gid),"user_id":str(uid),"base":{**base,"user_id":str(uid)},
-                "document":doc,"effective":{**self.effective(base,doc,gid=gid),"user_id":str(uid)},
+                "document":doc,"effective":{**self.effective(base,doc,gid=gid,corrections=memory_events.rules(conn,self.bot,gid)),"user_id":str(uid)},
                 "active_facts_count":active_facts_count,"max_facts":MAX_DYNAMIC_FACTS,
                 "learning_active":bool(self.learning(conn,gid,uid))}
 
@@ -588,7 +591,8 @@ class ProfileMemory:
     def rendered_group(self,group,*,query="",compact=False):
         gid = group["group_id"]
         with closing(self.db.connect()) as conn:
-            return {**group,"members":{uid:self.effective(base,self._doc(conn,gid,int(uid)),gid=gid,query=query,compact=compact)
+            corrections=memory_events.rules(conn,self.bot,gid)
+            return {**group,"members":{uid:self.effective(base,self._doc(conn,gid,int(uid)),gid=gid,query=query,compact=compact,corrections=corrections)
                                         for uid,base in group["members"].items()}}
 
     def invalidate_pending(self):

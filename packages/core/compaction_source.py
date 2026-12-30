@@ -163,6 +163,7 @@ class Source:
                         **relations,
                         "evidence_ids": [usable[seq - 1]["message_id"] for seq in seqs],
                         "source_segments": [s["last_id"] for s in synthesis_old if s.get("last_id")],
+                        "event_reference": max((usable[q-1]["at"] for q in seqs),default=end_at),
                         "start_at": start_at,
                         "end_at": end_at,
                     }

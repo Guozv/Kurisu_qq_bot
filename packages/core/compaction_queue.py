@@ -20,6 +20,7 @@ END;
 ERRORS = frozenset({
     "invalid_compaction_payload", "missing_compaction_fields", "invalid_compaction_field_types",
     "missing_human_evidence", "invalid_evidence_index", "nonhuman_evidence",
+    "ambiguous_quote", "unmatched_quote",
     "invalid_ignorable_flag", "invalid_ltm_entry", "suspect_ltm_entry", "empty_ltm_fields",
     "suspect_compaction_summary", "contradictory_ignorable_payload", "empty_compaction_summary",
 })

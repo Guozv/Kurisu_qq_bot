@@ -133,10 +133,11 @@ class GroupContextArchive:
         human_seqs = {r["seq"] for r in payload["messages"] if r["text"] and speaker_aliases[r["seq"]] != "机器人"}
         prompt = compaction_protocol.instructions(stage, extract, retry_reason, human_seqs)
 
-        def parse(raw):
+        def parse(raw, messages):
+            eligible = {r["seq"] for r in messages if r["text"] and r["seq"] in human_seqs}
             return compaction_protocol.parse(
                 raw, stage, extract, known_ids, MAX_SEGMENT_LEN, self.short_max_chars,
-                human_seqs, len(payload["messages"]), isolate=True,
+                eligible, len(messages), isolate=True, messages=messages,
             )
 
         async def original():
@@ -150,13 +151,13 @@ class GroupContextArchive:
                 temperature=0.2,
                 thinking="disabled",
             )
-            return parse(raw)
+            return parse(raw, payload["messages"])
 
         def prepare(privacy):
             privacy.ids.update(known_ids)
             privacy.add(None, *speaker_names.values())
             messages = [
-                {"seq": row["seq"], "speaker": speaker_aliases[row["seq"]],
+                {"seq": row["seq"], "id": row["id"], "speaker": speaker_aliases[row["seq"]],
                  "text": privacy.text(row["text"], 500)}
                 for row in payload["messages"]
             ]
@@ -175,7 +176,7 @@ class GroupContextArchive:
                 projected["repair_topic"] = privacy.text(payload["repair_topic"], 60)
 
             def decode(raw):
-                parsed = parse(raw)
+                parsed = parse(raw, messages)
                 segment, rolling, entries, ignorable = parsed
                 if (entries and not payload["extract_long_term"]) or len(entries) > 3:
                     raise ValueError("invalid memory count")
@@ -774,6 +775,8 @@ class GroupContextArchive:
             if may_save:
                 written = self.memory_store.upsert_memories(
                     gid, ltm_entries, epoch=group_epoch, expected_epoch=ltm_epoch, conn=conn)
+                fixed = sum(isinstance(item, dict) and item.get("_realigned", False) for item in ltm_raw)
+                memory_candidates.count(conn, self.bot, gid, now, "realigned", fixed)
                 for metric, n in (("proposed", len(ltm_raw)), ("accepted", written), ("rejected", len(rejected))):
                     memory_candidates.count(conn, self.bot, gid, now, metric, n)
             memory_candidates.retain(conn, self.bot, gid, usable, signature, now, lifetime,

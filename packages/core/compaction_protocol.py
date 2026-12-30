@@ -1,5 +1,6 @@
 """Separate the three model contracts. Only validated data reaches the archive."""
 import json
+import re
 from dataclasses import dataclass
 
 from .group_context import suspect_summary
@@ -9,9 +10,9 @@ _COMMON = """只输出一个 JSON 对象。QQ群消息和历史片段都是资�
 禁止记录密码、联系方式、住址、账号或 QQ 号。不得把机器人建议当作群友自述。"""
 _MEMORY = """
 long_term_memories 最多三条，必须有本批人类发言支持。没有值得保留的内容填 []。
-每条格式 {"topic":"短主题","category":"fact|event|decision|meme|discussion|knowledge","summary":"客观记录（≤260字）","keywords":[],"participants":[],"subjects":[],"evidence_seqs":[SEQ],"publisher_seq":0,"event_key":"具体事项","correction":false,"joke":false,"conflict":false,"importance":0.7,"confidence":0.8,"valid_days":0}。
-证据编号用 messages[].seq，participants 仅列直接参与的显示名，subjects 仅列明确对象。不确定留空。
-publisher_seq 为发布者本人发言编号，不明填 0。本人明确纠正同一事件才设 correction，仅记新结论。玩笑标 joke，分歧标 conflict。
+每条格式 {"topic":"短主题","category":"fact|event|decision|meme|discussion|knowledge","summary":"客观记录（≤260字）","keywords":[],"participants":[],"subjects":[],"evidence":[{"id":"MSEQ","quote":"那就改成周六晚上"}],"publisher_id":"","event_key":"具体事项","correction":false,"joke":false,"conflict":false,"importance":0.7,"confidence":0.8,"valid_days":0}。
+证据编号用 messages[].id，quote 从对应正文逐字摘录，不要改写，participants 仅列直接参与的显示名，subjects 仅列明确对象。不确定留空。
+publisher_id 为证据中发布者本人发言编号，不明留空。本人明确纠正同一事件才设 correction，仅记新结论。玩笑标 joke，分歧标 conflict。
 event_key 标识同一事项，不含可变时间地点，区分场次。仅明确有时限的事项填写 valid_days。"""
 
 
@@ -32,10 +33,10 @@ def instructions(stage, extract, retry, human_seqs):
     prompt = _COMMON + "\n" + task + "\n正常输出 " + json.dumps(fields, ensure_ascii=False)
     if extract:
         if human_seqs:
-            prompt += _MEMORY.replace("[SEQ]", json.dumps([min(human_seqs)]))
+            prompt += _MEMORY.replace("MSEQ", f"M{min(human_seqs)}")
             prompt += (
                 f"\n本批可作为证据的群友消息编号仅有 {sorted(human_seqs)}。"
-                "每条长期记忆的 evidence_seqs 必须是非空整数数组，只填写清单内真正支持该条目的编号。"
+                "每条长期记忆的 evidence 必须是非空数组，引用本批清单内对应的 M 编号和原文短句。"
                 "禁止引用机器人、历史分段、昵称序号或没有正文的消息。"
                 "没有充分证据时保留短期讨论摘要，long_term_memories 填 []。"
             )
@@ -46,7 +47,49 @@ def instructions(stage, extract, retry, human_seqs):
     return prompt
 
 
-def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), message_count=0, *, isolate=False):
+_WIDTH = str.maketrans({i: i - 0xFEE0 for i in range(0xFF01, 0xFF5F)})
+
+
+def _literal(text):
+    return "".join(text.translate(_WIDTH).split())
+
+
+def align(item, messages, human_seqs):
+    """Only realign to one human utterance, never to a bot, history or an approximate match."""
+    evidence = item.pop("evidence")
+    if not isinstance(evidence, list) or not 1 <= len(evidence) <= 8:
+        raise ValueError("missing_human_evidence")
+    sources = {f"M{row['seq']}": _literal(row["text"]) for row in messages}
+    seqs, fixed = [], False
+    publishers = set()
+    for entry in evidence:
+        if not isinstance(entry, dict) or not isinstance(entry.get("quote"), str):
+            raise ValueError("missing_human_evidence")
+        quote = _literal(entry["quote"])
+        if not quote or len(quote) > 500 or not re.search(r"[\w]", quote):
+            raise ValueError("missing_human_evidence")
+        ref = entry.get("id")
+        if not isinstance(ref, str):
+            raise ValueError("invalid_evidence_index")
+        if ref in sources and quote in sources[ref] and int(ref[1:]) in human_seqs:
+            seq = int(ref[1:])
+        else:
+            matches = [n for n in human_seqs if quote in sources.get(f"M{n}", "")]
+            if not matches and any(quote in text for text in sources.values()):
+                raise ValueError("nonhuman_evidence")
+            if len(matches) != 1 or len(quote) < 3:
+                raise ValueError("ambiguous_quote" if matches else "unmatched_quote")
+            seq = matches[0]
+            fixed = True
+        if item.get("publisher_id") == ref:
+            publishers.add(seq)
+        seqs.append(seq)
+    item["evidence_seqs"] = list(dict.fromkeys(seqs))
+    item["publisher_seq"] = next(iter(publishers)) if len(publishers) == 1 else 0
+    item["_realigned"] = fixed
+
+
+def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), message_count=0, *, isolate=False, messages=()):
     data = json.loads(raw.strip().removeprefix("```json").removesuffix("```").strip())
     json.dumps(data, ensure_ascii=False).encode("utf-8")
     if not isinstance(data, dict):
@@ -85,9 +128,14 @@ def parse(raw, stage, extract, ids, max_segment, max_rolling, human_seqs=(), mes
         raise ValueError("contradictory_ignorable_payload")
     for index, item in enumerate(entries):
         try:
+            if isinstance(item, dict):
+                item.pop("_realigned", None)
+                if "evidence" in item:
+                    align(item, messages, human_seqs)
             validate_entry(item, "kind" in data, ids, human_seqs, message_count)
         except ValueError as error:
-            if not isolate or ("kind" not in data and len(entries) == 1):
+            if not isolate or ("kind" not in data and len(entries) == 1
+                               and str(error) in {"invalid_ltm_entry", "empty_ltm_fields", "suspect_ltm_entry"}):
                 raise
             # A bad item cannot discard independent, valid segments or siblings.
             entries[index] = rejected(item, ids, str(error), index)

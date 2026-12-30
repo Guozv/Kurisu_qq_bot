@@ -53,7 +53,7 @@ class Source:
             seq_to_uid[seq_idx] = uid
             transcript.append(
                 {
-                    "seq": seq_idx,
+                    "seq": seq_idx, "id": f"M{seq_idx}",
                     "time": datetime.fromtimestamp(float(r["at"]), tz=zone).strftime("%m-%d %H:%M"),
                     "speaker": "机器人" if r["role"] == "assistant" else speaker_label_by_uid.get(uid, "群友"),
                     "text": redact_privacy(r["text"], known_ids=known_ids, limit=500),

@@ -184,6 +184,7 @@ def _rate(n, total):
 def _events(conn, bot, gids, since, now):
     stats = {key: _Stats() for key in ("chat", "compression", "progress", "recall", "sticker", "qwen", *TASK_KEYS)}
     expired = blocked = 0
+    lifecycle = Counter()
     auto = dict.fromkeys(("judge_skip", "judge_pass", "retry", "cancel", "sent"), 0)
     rows = conn.execute(
         "SELECT kind,outcome,ms,first_ms,input,output,n FROM chat_events WHERE bot=? AND gid>0 "
@@ -191,6 +192,8 @@ def _events(conn, bot, gids, since, now):
         (bot, packed(gids), since, now),
     )
     for kind, outcome, ms, first, token_in, token_out, n in rows:
+        if kind in {"expiry", "capacity", "exhausted", "compression_retry"} and _numeric(n):
+            lifecycle[kind, outcome] += n
         if kind == "auto" and outcome in auto:
             auto[outcome] += n if _numeric(n) else 1
         if kind == "sticker_review" and outcome == "blocked" and _numeric(n):
@@ -219,7 +222,14 @@ def _events(conn, bot, gids, since, now):
         if kind in TASK_KEYS:
             stats["qwen"].add(outcome, ms, first, token_in, token_out, n)
     auto["judged"] = auto["judge_skip"] + auto["judge_pass"]
-    return stats, expired, auto, blocked
+    recovered = lifecycle["compression_retry", "recovered"]
+    attempts = recovered + lifecycle["compression_retry", "failed"]
+    cleanup = sum(n for (kind, _), n in lifecycle.items() if kind == "expiry")
+    details = dict(recovered=recovered, retries=attempts, recovery_rate=_rate(recovered, attempts),
+                   legacy_expired=expired, expired_unprocessed=lifecycle["expiry", "unprocessed"],
+                   extracted=lifecycle["expiry", "extracted"], exhausted=lifecycle["exhausted", "unprocessed"],
+                   capacity=lifecycle["capacity", "unprocessed"])
+    return stats, expired + cleanup, auto, blocked, details
 
 
 def _deliveries(conn, bot, gids, since, now):
@@ -255,6 +265,7 @@ def _backlog(conn, settings, gids, now):
     result = {"pending": 0, "retry_rows": 0, "retry_batches": 0, "oldest_seconds": None,
               "urgent": 0, "profiles": 0, "window": window}
     params = (bot, packed(gids), now-ttl)
+    result.update(unprocessed=0, urgent_unprocessed=0)
     if _has(conn, "group_context_buffer"):
         for size, oldest, urgent in conn.execute(
             "SELECT count(*),min(at),sum(at<=?) FROM group_context_buffer "
@@ -264,10 +275,19 @@ def _backlog(conn, settings, gids, now):
             result["pending"] += size-window
             result["urgent"] += min(urgent, size-window)
             result["oldest_seconds"] = max(result["oldest_seconds"] or 0, int(now-oldest))
+        if _has(conn, "group_compaction_retry") and _has(conn, "group_quiet_extracted"):
+            result["unprocessed"], result["urgent_unprocessed"] = conn.execute(
+                """SELECT count(*),coalesce(sum(b.at<=?),0) FROM group_context_buffer b
+                LEFT JOIN group_quiet_extracted q USING(bot,gid,message_id)
+                LEFT JOIN group_compaction_retry r USING(bot,gid,message_id)
+                WHERE b.bot=? AND b.gid IN (SELECT value FROM json_each(?)) AND b.at>=?
+                  AND b.role='user' AND q.message_id IS NULL AND coalesce(r.reason,'')!='exhausted'""",
+                (now-ttl+7200, *params),
+            ).fetchone()
         if _has(conn, "group_compaction_retry"):
             result["retry_batches"], result["retry_rows"] = conn.execute(
                 "SELECT count(*),coalesce(sum(n),0) FROM (SELECT count(*) AS n FROM group_compaction_retry "
-                "JOIN group_context_buffer USING(bot,gid,message_id) WHERE bot=? "
+                "JOIN group_context_buffer USING(bot,gid,message_id) WHERE reason!='exhausted' AND bot=? "
                 "AND gid IN (SELECT value FROM json_each(?)) AND at>=? GROUP BY gid,chunk)", params,
             ).fetchone()
     if _has(conn, "profile_inbox"):
@@ -320,14 +340,14 @@ def dashboard(settings, db, gid, days, scope, *, now=None):
         if scope == "group":
             groups = [gid]
         bot = settings.bot_qq
-        stats, expired, auto, blocked = _events(conn, bot, groups, now-days*DAY, now)
+        stats, expired, auto, blocked, lifecycle = _events(conn, bot, groups, now-days*DAY, now)
         delivery = _deliveries(conn, bot, groups, now-days*DAY, now)
         return {
             "group_id": str(gid), "scope": scope, "days": days, "groups": len(groups),
             "start": now-days*DAY, "end": now, "auto": auto, "sticker_blocked": blocked,
             "feedback": _feedback(conn, bot, groups, now-days*DAY, now),
             "index": _index(conn, bot, groups, now),
-            "settings": _settings(conn, bot, gid), "expired": expired, "delivery": delivery,
+            "settings": _settings(conn, bot, gid), "expired": expired, "lifecycle": lifecycle, "delivery": delivery,
             "stats": {k: v.summary(routed=k == "qwen" or k in TASK_KEYS) for k, v in stats.items()},
             "tasks": TASK_KEYS, "backlog": _backlog(conn, settings, groups, now),
         }

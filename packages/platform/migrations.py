@@ -25,9 +25,16 @@ def _usage(c):
     c.execute(SCHEMA)
 
 
+def _compaction(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS group_compaction_stages(
+        bot INTEGER, gid INTEGER, chunk TEXT, signature TEXT NOT NULL, segment TEXT NOT NULL,
+        PRIMARY KEY(bot,gid,chunk)) WITHOUT ROWID""")
+
+
 MIGRATIONS = (
     (1, "owner_operations", _owner_operations),
     (2, "usage_daily", _usage),
+    (3, "group_compaction_stages", _compaction),
 )
 
 

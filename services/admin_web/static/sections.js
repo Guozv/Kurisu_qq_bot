@@ -28,7 +28,7 @@ window.KurisuSections = (() => {
   function asset(key) {
     if (loaded.has(key)) return loaded.get(key);
     const css = key.endsWith('.css');
-    const url = '/static/' + key + (css ? '' : '.js') + '?v=605';
+    const url = '/static/' + key + (css ? '' : '.js') + '?v=611';
     const promise = new Promise((resolve, reject) => {
       const item = document.createElement(css ? 'link' : 'script');
       if (css) {

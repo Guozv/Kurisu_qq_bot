@@ -85,6 +85,16 @@ window.KurisuRuntime = (() => {
     const memory = U.card('记忆压缩','共处理 '+stats.compression.units+' 条次，包含重试。成功批次中有 '+
       stats.compression.ignored+' 批被判定为闲聊。低频群提取成功 '+stats.compression.quiet_saved+' 批。已过期 '+result.expired+' 条。');
     summary(memory,stats.compression,'compression');
+    const life = result.lifecycle;
+    if (life) {
+      memory.append(U.node('h3','压缩重试与消息去向'),metrics([
+        ['重试恢复 / 尝试',life.recovered+' / '+life.retries],['重试恢复率',percent(life.recovery_rate)],
+        ['尚未处理的群友消息',backlog.unprocessed],['其中两小时内到期',backlog.urgent_unprocessed],
+        ['未处理就过期',life.expired_unprocessed],['已提取后过期',life.extracted],
+        ['重试耗尽',life.exhausted],['超容量移除',life.capacity],
+      ]), U.node('p','尚未处理数含最近消息窗口。已完成提取、耗尽重试和机器人发言均不计入未处理过期。'+
+        (life.legacy_expired ? '旧版另有 '+life.legacy_expired+' 条过期记录，无法区分原因。':''),'muted'));
+    }
     const routed = U.card('辅助模型分流','含忙时和暂停时转回原模型的任务。未发出请求的任务不计入时延。');
     summary(routed,stats.qwen,'qwen');
     for (const [key,name] of Object.entries(result.tasks)) {

@@ -19,6 +19,7 @@ from PIL import Image
 from packages.core import agent_metrics, chat_runtime, document_text, llama_tasks
 from packages.core.hybrid import LocalCall, Privacy, Revoked, UnsafePayload
 from packages.core.private_hybrid import clean
+from packages.core.relay_art import ART_GUIDE, PORTRAIT_CATEGORIES, is_art_album
 from packages.core.relay_frames import sample_frames
 from packages.core.relay_topics import eligible, text_candidate
 from packages.core.relay_v2 import PROMPT_VERSION, REACTION_GUIDE, SHARE_CATEGORIES, SHARE_GUIDE
@@ -37,6 +38,7 @@ _CATEGORY_REASONS = {
     **dict.fromkeys(("合并转发", *_IMAGE_CATEGORIES), _REASONS),
     "上下文截图": ("需要上下文",),
     "插画": ("插画",),
+    **{category: (category,) for category in PORTRAIT_CATEGORIES},
     "动态梗图": ("动作反差",),
     "跳过": tuple(_SKIP_CODES),
 }
@@ -76,6 +78,10 @@ _COMMON = (
 _RULES = {
     "fun": _FUN + "不选纯插画。" + _COMMON,
     "art": "只挑插画类。" + _ART + _COMMON,
+    "art_extended": (
+        ART_GUIDE + "只挑插画、成人Cosplay或公开成人写真，reason 必须与 category 相同。"
+        "forward 只允许无对话的图集或带标题署名的图集。不确定则跳过。" + _COMMON
+    ),
     "blind": "本轮仅盲测，好屎精选、上下文截图和插画类均可选，不发送。" + _FUN + _ART + _COMMON,
 }
 _CONTEXT_NOTICE = re.compile(
@@ -209,6 +215,8 @@ def _unique(pairs):
 def _categories(kind, seen, lane, context_only, animated=False):
     if lane not in _RULES:
         return ()
+    if lane == "art_extended":
+        return ("插画", *PORTRAIT_CATEGORIES) if seen and not context_only and kind in ("image", "forward") else ()
     if kind == "forward":
         return ("合并转发",) if lane != "art" and not context_only else ()
     if kind != "image" or not seen:
@@ -408,7 +416,8 @@ def _prepare(
     context = chat_runtime.controls(app.db, app.settings.bot_qq, gid)["context"]
     for item in rows:
         key = item["id"]
-        if not eligible(item) or (lane == "art" and item["kind"] != "image"):
+        if (not eligible(item) or (lane == "art" and item["kind"] != "image")
+                or (lane == "art_extended" and item["kind"] != "image" and not is_art_album(item))):
             rejected[key] = "precheck"
             continue
         total = sum(len(n["images"]) for n in item["nodes"])
@@ -937,6 +946,39 @@ class RelayAI:
         except Exception as exc:
             raise _exception_error(exc) from None
 
+    @staticmethod
+    def _fit_pick(call, index, previews, budget, limit, level):
+        """Keep a whole prefix. The decoder closes over these same groups and index."""
+        groups = call.payload["groups"]
+        del groups[limit:]
+        # Reserve the reply, template and selection schema. Count each crop/GIF frame.
+        fixed = call.max_tokens + 640 + llama_tasks.size(call.system)
+        while groups:
+            views = sum(len(node.get("images", ())) for (record,) in groups for node in record["nodes"])
+            messages = call.messages()
+            cost = fixed + llama_tasks.size(messages[1]["content"])
+            if not budget or cost + views * 1536 * (_PREVIEW_SIDES[level] / 640) ** 2 <= budget:
+                break
+            if len(groups) > 1:
+                groups.pop()
+            elif views and not level:
+                level = 1  # Same photos and frames, smaller previews, no second OCR pass.
+            elif views and level < len(_PREVIEW_SIDES) - 1 and cost < budget:
+                return None, level + 1  # Re-sample this singleton.
+            else:
+                groups.clear()
+        while len(index) > len(groups):
+            index.popitem()
+        if not groups:
+            return [], level
+        del previews[views:]
+        if previews:
+            messages[1]["content"] = [
+                {"type": "text", "text": messages[1]["content"]},
+                *(_preview_part(panel, _PREVIEW_SIDES[level]) for panel in previews),
+            ]
+        return messages, level
+
     async def _pick(self, model, groups, standard, vision, allowed, compare, lane, image_ocr):
         rows = [r for group in groups for r in group]
         if (
@@ -976,83 +1018,146 @@ class RelayAI:
             if model == "qwen" and (wait := self._qwen_wait("relay")):
                 raise wait
 
-        ready()
-        rejected = {}
-        call, messages, index = await asyncio.to_thread(
-            _prepare,
-            self.app,
-            self.cache,
-            gid,
-            rows,
-            standard,
-            vision,
-            lane,
-            rejected=rejected,
-            image_ocr=(image_ocr is not False or lane == "blind"),
-        )
-        if compare is not None:
-            # Keep the trial content-free and reject differences caused by expiry or a failed OCR pass.
-            digest = hashlib.sha256(json.dumps((messages, index), ensure_ascii=False).encode()).digest()
-            if compare.setdefault("projection", digest) != digest:
-                raise RelayAIError("盲测材料已变化，已停止本组对比。")
-            compare["ids"] = [v[0] for v in index.values()]
-            compare["images_omitted"] = any(g[0].get("images_omitted") for g in call.payload["groups"])
-        ready()
-        screening = dict(_screened=[v[0] for v in index.values()], _rejected=rejected)
-        if not call.payload["groups"]:
-            codes = set(rejected.values())
-            code = next(iter(codes)) if len(codes) == 1 else "precheck"
-            return dict(
-                ids=[],
-                score=0,
-                category="跳过",
-                reason="没有可安全筛选的材料",
-                skip_code=code,
-                tokens=0,
-                ms=0,
-                **screening,
-            )
-        async with metrics.bg_slots:
-            started = time.monotonic()
-            with metrics.track("maintenance"):
+        async def submit(call, messages, index):
+            async with metrics.bg_slots:
+                started = time.monotonic()
+                with metrics.track("maintenance"):
 
-                def current():
-                    return not metrics.foreground and authorized()
+                    def current():
+                        return not metrics.foreground and authorized()
 
-                if not current():
-                    raise Revoked()
-                if model == "qwen":
-                    result, usage = await self._request_qwen(
-                        gid,
-                        call,
-                        messages,
-                        _response_format(
-                            index,
-                            lane,
-                            _context_ids(call.payload["groups"]),
-                            _animation_ids(call.payload["groups"]),
-                        ),
-                        current,
-                    )
-                    tokens = sum(usage) if usage else None
-                else:
-                    token = agent_metrics.GUARD.set(current)
-                    try:
-                        async with asyncio.timeout(45):
-                            raw = await client.complete(messages, max_tokens=call.max_tokens, temperature=0.1)
-                    finally:
-                        agent_metrics.GUARD.reset(token)
-                    if not authorized():
+                    if not current():
                         raise Revoked()
-                    result = call.decode(raw)
-                    # Metrics.track owns this task-local sample list, including any provider retries.
-                    samples = agent_metrics.TRACE.get()[3]
-                    usage = [
-                        inp + out
-                        for _, stage, _, _, inp, out, _ in samples
-                        if stage == "gpt" and inp is not None and out is not None
-                    ]
-                    tokens = sum(usage) if usage else None
-                return dict(
-                    **result, **screening, tokens=tokens, ms=round((time.monotonic() - started) * 1000)
+                    if model == "qwen":
+                        result, usage = await self._request_qwen(
+                            gid,
+                            call,
+                            messages,
+                            _response_format(
+                                index,
+                                lane,
+                                _context_ids(call.payload["groups"]),
+                                _animation_ids(call.payload["groups"]),
+                            ),
+                            current,
+                        )
+                        tokens = sum(usage) if usage else None
+                    else:
+                        token = agent_metrics.GUARD.set(current)
+                        try:
+                            async with asyncio.timeout(45):
+                                raw = await client.complete(messages, max_tokens=call.max_tokens, temperature=0.1)
+                        finally:
+                            agent_metrics.GUARD.reset(token)
+                        if not authorized():
+                            raise Revoked()
+                        result = call.decode(raw)
+                        # Metrics.track owns this task-local sample list, including any provider retries.
+                        samples = agent_metrics.TRACE.get()[3]
+                        usage = [
+                            inp + out
+                            for _, stage, _, _, inp, out, _ in samples
+                            if stage == "gpt" and inp is not None and out is not None
+                        ]
+                        tokens = sum(usage) if usage else None
+                    return result, tokens, round((time.monotonic() - started) * 1000)
+
+        # A delayed blind second pass has only this content-free projection in memory.
+        previous = compare.get("projection") if compare is not None else None
+        limit, level = len(rows), 0
+        if previous is not None:
+            if not isinstance(previous, tuple) or len(previous) != 3:
+                raise RelayAIError("盲测材料已变化，已停止本组对比。")
+            limit, level, _ = previous
+        budget = None
+        if model == "qwen" or compare is not None:
+            budget = getattr(self.app.settings, "local_llm_context_tokens", 8192)
+        rejected = {}
+        prepared_level = None
+        first_id = None
+        failed = None
+        failed_size = None
+        while True:
+            ready()
+            # Level 1 resizes the same thumbnails. Only levels 2 and 3 change sampling.
+            sampling = level if level >= 2 else 0
+            if sampling != prepared_level:
+                previews = []
+                call, _, index = await asyncio.to_thread(
+                    _prepare,
+                    self.app,
+                    self.cache,
+                    gid,
+                    rows,
+                    standard,
+                    vision,
+                    lane,
+                    rejected=rejected if prepared_level is None else {},
+                    image_ocr=(image_ocr is not False or lane == "blind"),
+                    input_level=sampling,
+                    previews=previews,
                 )
+                prepared_level = sampling
+                if first_id is not None and (not index or index[1][0] != first_id):
+                    raise RelayAIError("筛选材料已变化，已停止本次筛选。")
+                first_id = index[1][0] if index else None
+            messages, level = await asyncio.to_thread(
+                self._fit_pick, call, index, previews, budget, limit, level
+            )
+            if messages is None:
+                limit = 1
+                continue
+            ready()
+            ids = [v[0] for v in index.values()]
+            if compare is not None:
+                digest = hashlib.sha256(json.dumps((messages, index), ensure_ascii=False).encode()).digest()
+                projection = (len(ids), level, digest)
+                if previous is not None and projection != previous:
+                    raise RelayAIError("盲测材料已变化，已停止本组对比。")
+            if not ids:
+                if failed:
+                    raise failed
+                if first_id is not None:
+                    rejected[first_id] = "input_limit"
+                codes = set(rejected.values())
+                code = next(iter(codes)) if len(codes) == 1 else "precheck"
+                return dict(
+                    ids=[],
+                    score=0,
+                    category="跳过",
+                    reason="没有可安全筛选的材料",
+                    skip_code=code,
+                    tokens=0,
+                    ms=0,
+                    _screened=[],
+                    _rejected=rejected,
+                )
+            # Tiny originals may encode identically at successive preview sizes.
+            # Never resubmit the same (or a larger) body after a gateway rejection.
+            if failed_size is not None and len(json.dumps(messages, ensure_ascii=False).encode()) >= failed_size:
+                if not previews or level == len(_PREVIEW_SIDES) - 1:
+                    raise failed
+                limit, level = 1, level + 1
+                continue
+            try:
+                result, tokens, ms = await submit(call, messages, index)
+            except RelayAIError as exc:
+                if model != "qwen" or exc.error_code != "request_too_large":
+                    raise
+                exc.submitted_ids = frozenset(ids)
+                if previous is not None:
+                    raise
+                if len(ids) > 1:
+                    limit = len(ids) // 2
+                elif previews and level < len(_PREVIEW_SIDES) - 1:
+                    limit, level = 1, level + 1
+                else:
+                    raise
+                failed = exc
+                failed_size = len(json.dumps(messages, ensure_ascii=False).encode())
+                continue
+            if compare is not None:
+                compare["projection"] = projection
+                compare["ids"] = ids
+                compare["images_omitted"] = any(g[0].get("images_omitted") for g in call.payload["groups"])
+            return dict(**result, _screened=ids, _rejected=rejected, tokens=tokens, ms=ms)

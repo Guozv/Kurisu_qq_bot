@@ -29,6 +29,15 @@ const standards: Fields = {
   art: '只选非露骨的二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除真人照片、露骨内容、聊天截图和表情包。',
 }
 
+const portraitStandard =
+  '选非露骨的二次元插画、成人 Cosplay 和公开成人写真。按主体表现、造型、构图、光影和画质评分，无需笑点。排除生活随拍、私人影像、年龄或公开属性存疑的敏感照片、聊天截图和表情包。'
+const artDefaults = new Set([
+  '',
+  standards.art,
+  portraitStandard,
+  '只选二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除聊天截图和表情包。',
+])
+
 function SourceModal({
   gid,
   source,
@@ -257,7 +266,24 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
   const [targets, setTargets] = useState(r?.targets || [])
   const [enabled, setEnabled] = useState(!!r?.enabled)
   const [ocr, setOcr] = useState(r?.image_ocr ?? true)
-  const [drafts, setDrafts] = useState({ ...standards, [r?.lane || 'fun']: r?.standard ?? standard })
+  const [portraits, setPortraits] = useState(r?.lane === 'art' && !!r.art_portraits)
+  const [albums, setAlbums] = useState(portraits && !!r?.art_albums)
+  const [drafts, setDrafts] = useState({
+    ...standards,
+    [r?.lane || 'fun']:
+      r?.lane === 'art' && artDefaults.has(r.standard?.trim() || '')
+        ? portraits
+          ? portraitStandard
+          : standards.art
+        : (r?.standard ?? standard),
+  })
+  function changePortraits(value: boolean) {
+    setPortraits(value)
+    if (!value) setAlbums(false)
+    if (artDefaults.has(drafts.art.trim())) {
+      setDrafts({ ...drafts, art: value ? portraitStandard : standards.art })
+    }
+  }
   const [thresholds, setThresholds] = useState<Fields>({
     fun: '75',
     art: '70',
@@ -296,9 +322,9 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
           const gpt_images = model === 'qwen' && ocr && form.has('gpt_images')
           if (
             (lane === 'art' || gpt_images) &&
-            !sources.every((id) => data.sources.find((s) => s.gid === id)?.images)
+            !sources.every((id) => data.sources.some((s) => s.gid === id && s.models && s.images))
           )
-            return setError('请先为所有来源群授权图片外发。')
+            return setError('请先为所有来源群授权模型筛选及图片外发。')
           const rule = {
             ...Object.fromEntries(form),
             id: r?.id || '',
@@ -312,7 +338,9 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
             gpt_images,
             context_enabled: form.has('context_enabled'),
             preferences_enabled: form.has('preferences_enabled'),
-            kinds: lane === 'art' ? ['image'] : form.getAll('kinds'),
+            art_portraits: lane === 'art' && portraits,
+            art_albums: lane === 'art' && albums,
+            kinds: lane === 'art' ? (albums ? ['image', 'forward'] : ['image']) : form.getAll('kinds'),
             threshold: Number(thresholds[lane]),
             ...Object.fromEntries(
               keys.map((key) => [
@@ -347,7 +375,7 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
               精选分类
               <Choice
                 label="精选分类"
-                options={lanes}
+                options={lanes(portraits)}
                 value={lane}
                 change={(v) => {
                   setLane(v)
@@ -359,7 +387,31 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
               />
             </label>
           </div>
-          <p className="muted">切换分类会清空目标群并关闭自动转发。插画仅收非露骨的二次元图片。</p>
+          <p className="muted">切换分类会清空目标群并关闭自动转发。</p>
+          {lane === 'art' && (
+            <div className="stack">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={portraits}
+                  onChange={(e) => changePortraits(e.target.checked)}
+                />
+                同时接收成人 Cosplay 和公开成人写真
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  disabled={!portraits}
+                  checked={albums}
+                  onChange={(e) => setAlbums(e.target.checked)}
+                />
+                允许合并转发中的纯图集或仅附标题、署名的图集
+              </label>
+              <p className="small muted">
+                默认只收非露骨的二次元插画。扩展后仍排除露骨内容、未成年人、年龄或公开来源不明的敏感照片、生活随拍、表情包和聊天截图。图集不得夹带对话。“写真待核”仅供复核，不能直接投递。请为每个来源群授权图片外发并使用视觉模型。
+              </p>
+            </div>
+          )}
           <div className={css.grid}>
             <Targets
               label="来源群"
@@ -508,7 +560,7 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
 }
 
 function DecisionLine({ row: d }: { row: Decision }) {
-  const { group } = useRelay()
+  const { group, data } = useRelay()
   return (
     <div>
       <div className="row">
@@ -520,7 +572,7 @@ function DecisionLine({ row: d }: { row: Decision }) {
         {[
           stamp(d.at),
           group(d.gid),
-          lanes[d.lane],
+          lanes(data.rules.find((r) => r.id === d.rule_id)?.art_portraits)[d.lane],
           d.count + ' 条',
           modelLabel(d.model),
           d.code === 'legacy' ? '评分未记录' : d.score == null ? '未评分' : d.score + ' 分',
@@ -592,7 +644,12 @@ export function Rules() {
             <div className="between">
               <div className="row">
                 <h3>{r.name}</h3>
-                <Badge>{lanes[r.lane || 'fun']}</Badge>
+                <Badge>
+                  {r.lane === 'art' && r.art_portraits
+                    ? '二次元插画、成人 Cosplay 和公开成人写真'
+                    : lanes()[r.lane || 'fun']}
+                </Badge>
+                {r.lane === 'art' && r.art_portraits && r.art_albums && <Badge>允许打包图集</Badge>}
                 <Badge tone={r.enabled ? 'ok' : 'muted'}>{r.enabled ? '已启用' : '已停用'}</Badge>
               </div>
               <div className="row">
@@ -644,7 +701,7 @@ export function Rules() {
         )
       })}
       {!data.rules.length && (
-        <Empty title="还没有转发规则" detail="可分别为好屎精选、二次元插画指定目标群。" />
+        <Empty title="还没有转发规则" detail="可分别为好屎精选、插画与写真指定目标群。" />
       )}
       {editing !== undefined && (
         <RuleEditor rule={editing || undefined} close={() => setEditing(undefined)} />

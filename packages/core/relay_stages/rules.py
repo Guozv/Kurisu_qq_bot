@@ -6,6 +6,7 @@ from collections import Counter
 from urllib.parse import urlsplit
 
 from ..memory_privacy import _PRIVACY_URL_RE
+from ..relay_art import accepts_art_item
 from ..relay_state import in_hours
 from ..relay_v2 import (
     REACTION_CATEGORIES,
@@ -28,7 +29,7 @@ def _rule_local_filter(row: dict, rule: dict, *, repeat_counts: Counter | None =
         return "sender"
     if rule.get("kinds") and row["kind"] not in rule["kinds"]:
         return "kind"
-    if rule.get("lane") == "art" and row["kind"] != "image":
+    if rule.get("lane") == "art" and not accepts_art_item(rule, row):
         return "kind"
     body = _item_body(row)
     if any(w.casefold() in body for w in rule.get("blocked", [])):
@@ -143,7 +144,7 @@ class RuleStage:
                 )
                 continue
             lane = rule.get("lane", "fun")
-            if not category_matches_lane(assessment["category"], lane, context_required=needs_ctx):
+            if not category_matches_lane(assessment["category"], lane, context_required=needs_ctx, rule=rule, intake=True):
                 best_skip = "category_mismatch"
                 self.cache.upsert_candidate(
                     item["id"], gid, rule["id"], status="category_mismatch",
@@ -211,7 +212,7 @@ class RuleStage:
         lane = rule.get("lane", "fun")
         score = primary_score_for(intake, lane)
         threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
-        cat_ok = category_matches_lane(intake.get("category", ""), lane, context_required=bool(item.get("context_required")))
+        cat_ok = category_matches_lane(intake.get("category", ""), lane, context_required=bool(item.get("context_required")), rule=rule)
         recommend = bool(cat_ok and score is not None and score >= threshold)
         verdict = {
             "category": intake.get("category", "无法分类"),
@@ -244,7 +245,7 @@ class RuleStage:
         needs_ctx = _needs_context(item, verdict)
         score = verdict.get("score")
         threshold = outbound_threshold_for(verdict.get("category", ""), lane, v2, rule)
-        if not category_matches_lane(verdict.get("category", ""), lane, context_required=needs_ctx):
+        if not category_matches_lane(verdict.get("category", ""), lane, context_required=needs_ctx, rule=rule):
             reason = f"复评分类不匹配：{verdict.get('category', '')}"
             self.cache.update_leased_job(job, status="category_mismatch", lease_owner="", lease_until=0, skip_reason=reason)
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="category_mismatch", outbound_assessment_id=out_id, skip_reason=reason)
@@ -300,7 +301,7 @@ class RuleStage:
                 continue
             score = primary_score_for(intake, lane)
             threshold = intake_threshold_for(intake.get("category", ""), lane, v2, rule)
-            if not category_matches_lane(intake.get("category", ""), lane, context_required=bool(item.get("context_required"))):
+            if not category_matches_lane(intake.get("category", ""), lane, context_required=bool(item.get("context_required")), rule=rule):
                 self.cache.upsert_candidate(item["id"], item["gid"], rule["id"], status="category_mismatch", skip_reason="分类不匹配")
             elif score is not None and score >= threshold:
                 self.cache.upsert_candidate(

@@ -66,6 +66,9 @@ const legacy = [
   '文书截图',
   '插画',
   '二次元插画',
+  '写真',
+  '成人Cosplay',
+  '公开成人写真',
   '普通图片',
   '普通照片',
   '普通截图',
@@ -107,6 +110,7 @@ const columns: ColumnDef<Material>[] = [
           <div className="small muted truncate">
             {group(item.gid)} · {stamp(item.at)}
             {item.historical ? ' · 历史' : ''}
+            {intake(item)?.origin === 'manual' && ' · 人工重评'}
           </div>
         </>
       )
@@ -115,7 +119,15 @@ const columns: ColumnDef<Material>[] = [
   {
     id: 'category',
     header: '分类',
-    cell: ({ row }) => <div className={css.category}>{category(row.original)}</div>,
+    cell: ({ row }) => {
+      const art = intake(row.original)?.art_score
+      return (
+        <div className={css.category}>
+          {category(row.original)}
+          {art != null && <div>审美 {art}</div>}
+        </div>
+      )
+    },
   },
   ...['初评', '复评', '人工'].map((header, i): ColumnDef<Material> => ({
     id: header,
@@ -286,6 +298,7 @@ export function Library({
         </button>
         {state.more && (
           <div className="toolbar">
+            {choice('intake_origin', '初评来源', { '': '全部初评来源', manual: '人工重评' })}
             {choice('intake_model', '入库模型', { '': '全部初评模型', ...models })}
             {choice('outbound_model', '出库模型', { '': '全部复评模型', ...outboundModels })}
             {choice('manual_status', '人工评分', {
@@ -349,6 +362,7 @@ export function Library({
           <span className="muted">
             已评分 {query.data?.reviewed ?? 0} · 已选 {picked.length}
           </span>
+          {state.filters.intake_origin === 'manual' && <span>人工重评仅供审阅，不会自动投递。</span>}
           {query.isFetching && <span>更新中…</span>}
         </div>
         <div className="row">

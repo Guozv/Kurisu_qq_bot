@@ -630,6 +630,7 @@ class RelayCache:
         sort="recent",
         category="",
         intake_model="",
+        intake_origin="",
         outbound_model="",
         intake_min=None,
         intake_max=None,
@@ -708,6 +709,9 @@ class RelayCache:
                 "OR oa.category=? OR oa.primary_category=?)"
             )
             args.extend([category] * 5)
+        if intake_origin:
+            where += " AND ia.origin=?"
+            args.append(intake_origin)
         if intake_model:
             where += " AND ia.model=?"
             args.append(intake_model)
@@ -988,10 +992,12 @@ class RelayCache:
                     json.dumps(assessment.get("samples") or {}, separators=(",", ":")),
                 ),
             )
-            if status == "completed":
+            # A manual review is a separate assessment for the library, never
+            # a change to the owner's feedback or to live delivery requirements.
+            if status == "completed" and origin != "manual":
                 relay_ratings.hydrate_feedback(conn, self.owner, item_id)
-            if needs_context and status == "completed":
-                relay_ratings.require_context(conn, item_id)
+                if needs_context:
+                    relay_ratings.require_context(conn, item_id)
             if allowed and not allowed():
                 conn.rollback()
                 return None
@@ -1638,15 +1644,14 @@ class RelayCache:
                 "c.manual_boost, c.manual_approved, c.context_status, c.context_reason, "
                 "c.skip_reason, c.target_statuses, c.candidate_version, c.delivery_attempt, "
                 "c.updated_at, i.payload, i.excluded, a.expires, a.body AS related, "
-                "(SELECT r.score FROM relay_assessments r WHERE r.item_id=i.id AND r.owner=c.owner "
-                " AND r.stage='intake' ORDER BY r.created_at DESC LIMIT 1) AS intake_score, "
-                "(SELECT r.model FROM relay_assessments r WHERE r.item_id=i.id AND r.owner=c.owner "
-                " AND r.stage='intake' ORDER BY r.created_at DESC LIMIT 1) AS intake_model, "
-                "(SELECT r.reason FROM relay_assessments r WHERE r.item_id=i.id AND r.owner=c.owner "
-                " AND r.stage='intake' ORDER BY r.created_at DESC LIMIT 1) AS intake_reason, "
+                "ia.score AS intake_score,ia.art_score AS intake_art_score,ia.category AS intake_category, "
+                "ia.model AS intake_model,ia.reason AS intake_reason, "
                 "(SELECT j.id FROM relay_evaluation_jobs j WHERE j.owner=c.owner AND j.item_id=c.item_id "
                 " AND j.rule_id=c.rule_id AND j.stage='delivery' ORDER BY j.updated_at DESC LIMIT 1) AS delivery_job_id "
                 f"FROM relay_candidates c JOIN items i ON i.id=c.item_id "
+                "LEFT JOIN relay_assessments ia ON ia.id=("
+                " SELECT r.id FROM relay_assessments r WHERE r.item_id=i.id AND r.owner=c.owner "
+                " AND r.stage='intake' ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) "
                 f"LEFT JOIN attachments a ON a.item_id=i.id {where} "
                 "ORDER BY c.priority_score DESC, c.updated_at DESC LIMIT ? OFFSET ?",
                 (*args, max(1, min(limit, 80)), max(0, offset)),
@@ -1671,6 +1676,8 @@ class RelayCache:
                         "candidate_version": int(r["candidate_version"] or 1),
                         "delivery_attempt": int(r["delivery_attempt"] or 0),
                         "intake_score": r["intake_score"],
+                        "intake_art_score": r["intake_art_score"],
+                        "intake_category": r["intake_category"] or "",
                         "intake_model": r["intake_model"] or "",
                         "intake_reason": r["intake_reason"] or "",
                         "delivery_job_id": r["delivery_job_id"] or "",
@@ -2058,6 +2065,7 @@ class RelayCache:
                                 AND a.id=(
                                     SELECT b.id FROM relay_assessments b
                                     WHERE b.item_id=i.id AND b.owner=? AND b.stage=a.stage
+                                      AND b.origin!='manual' AND b.rule_id NOT LIKE 'manual:%'
                                     ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1
                                 )
                                 AND a.category IN ({ph})

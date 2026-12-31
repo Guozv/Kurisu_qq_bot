@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import datetime
 
 from .profile_memory import ProfileError, number, packed, state, text
+from .relay_art import PORTRAIT_CATEGORIES, accepts_art_item, is_art_album
 from .relay_cache import RelayCache
 from .relay_decisions import prefiltered_count, recent
 from .relay_pool import totals
@@ -170,6 +171,7 @@ class RelayStore:
         failed_only=False,
         archived_only=False,
         delivery_status="",
+        intake_origin="",
     ):
         require(
             sort in (
@@ -203,6 +205,7 @@ class RelayStore:
             sort=sort,
             category=text(category, 24),
             intake_model=intake_model if intake_model in ("qwen", "gpt", "manual") else "",
+            intake_origin=intake_origin if intake_origin in ("manual", "live", "history", "repair") else "",
             outbound_model=outbound_model if outbound_model in ("qwen", "gpt", "local", "manual") else "",
             intake_min=intake_min if isinstance(intake_min, int) and 0 <= intake_min <= 100 else None,
             intake_max=intake_max if isinstance(intake_max, int) and 0 <= intake_max <= 100 else None,
@@ -223,6 +226,8 @@ class RelayStore:
             return {"items": [], "total": 0}
         if rows:
             for row in rows:
+                if is_art_album(row):
+                    row["art_album"] = True
                 if row.get("queue"):
                     _show_current_error(row["queue"])
             by_id = {row["id"]: row for row in rows}
@@ -389,7 +394,7 @@ class RelayStore:
             else:
                 skipped["unscored"] += 1
                 continue
-            if cat in REACTION_CATEGORIES or not category_matches_lane(cat, lane, context_required=bool(item.get("context_required"))):
+            if cat in REACTION_CATEGORIES or not category_matches_lane(cat, lane, context_required=bool(item.get("context_required")), rule=rule):
                 skipped["category_mismatch"] += 1
                 continue
             threshold = outbound_threshold_for(cat, lane, v2, rule)
@@ -698,6 +703,10 @@ class RelayStore:
                     continue
                 rule = cfg["rules"].get(row["rule"], {})
                 pick.setdefault("lane", rule.get("lane", "fun"))
+                pick["rule_id"] = row["rule"]
+                for item in rows:
+                    if is_art_album(item):
+                        item["art_album"] = True
                 picks.append(
                     dict(
                         **pick,
@@ -1407,11 +1416,19 @@ class RelayStore:
                 gid = rows[0]["gid"]
                 if "pick_id" in data:
                     selected = c.execute(
-                        "SELECT pick FROM relay_decisions WHERE scope=? AND gid=? AND id=? AND pick!=''",
+                        "SELECT pick,rule FROM relay_decisions WHERE scope=? AND gid=? AND id=? AND pick!=''",
                         (self.key, gid, text(data["pick_id"], 64)),
                     ).fetchone()
                     pick = json.loads(selected["pick"]) if selected else {}
                     require(pick.get("ids") == data["ids"], "精选记录已变化，请刷新。", 409)
+                    if pick.get("lane") == "art" or pick.get("category") in ("插画", *PORTRAIT_CATEGORIES):
+                        current_rule = cfg["rules"].get(selected["rule"], {})
+                        require(
+                            current_rule.get("lane") == "art" and gid in current_rule.get("sources", ())
+                            and accepts_art_item(current_rule, rows[0])
+                            and (pick.get("category") not in PORTRAIT_CATEGORIES or current_rule.get("art_portraits") is True),
+                            "插画或写真规则范围已变化，请重新筛选。", 409,
+                        )
                     if pick.get("category") == "上下文截图":
                         require(rows[0].get("context"), "关联讨论已过期，请重新筛选。", 409)
                 dest = group_ids(data.get("targets"))

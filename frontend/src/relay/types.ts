@@ -14,6 +14,8 @@ export type Rule = {
   rev: number
   enabled: boolean
   lane: string
+  art_portraits?: boolean
+  art_albums?: boolean
   sources: string[]
   targets: string[]
   model: string
@@ -120,6 +122,7 @@ export type Material = {
   name?: string
   at: number
   kind: string
+  art_album?: boolean
   historical?: boolean
   incomplete?: boolean
   archived?: boolean
@@ -151,6 +154,8 @@ export type Candidate = {
   target_statuses: Fields
   status: string
   intake_score: number | null
+  intake_art_score?: number | null
+  intake_category?: string
   intake_model: string
   intake_reason: string
   skip_reason: string
@@ -165,6 +170,7 @@ export type PickRow = {
   items: Material[]
   category?: string
   rule: string
+  rule_id?: string
   at: number
   status: string
   reason: string

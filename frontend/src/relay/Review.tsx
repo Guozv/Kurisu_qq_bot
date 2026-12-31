@@ -133,6 +133,8 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
                   ))}
                   <Content item={selected.item} />
                   <p>
+                    {selected.intake_category && selected.intake_category + ' · '}
+                    {selected.intake_art_score != null && '审美 ' + selected.intake_art_score + ' · '}
                     {modelLabel(selected.intake_model)} 初评 {selected.intake_score ?? '—'} ·{' '}
                     {selected.intake_reason}
                   </p>
@@ -174,18 +176,31 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
 
 export function Picks({ lane, setLane }: { lane: string; setLane: (v: string) => void }) {
   const { data, act, writable } = useRelay()
+  const labels = lanes(data.rules.some((r) => r.lane === 'art' && r.art_portraits))
   const picks = data.picks.filter(
     (p) =>
       (p.lane || 'fun') === lane &&
       p.items.length === 1 &&
       Object.hasOwn(kinds, p.items[0].kind) &&
-      (lane !== 'art' || p.items[0].kind === 'image'),
+      p.category !== '写真待核' &&
+      (lane !== 'art' ||
+        p.items[0].kind === 'image' ||
+        (p.items[0].art_album === true &&
+          data.rules.some(
+            (r) =>
+              r.id === p.rule_id &&
+              r.lane === 'art' &&
+              r.art_portraits &&
+              r.art_albums &&
+              r.kinds.includes('forward') &&
+              r.sources.includes(p.items[0].gid),
+          ))),
   )
   return (
     <>
       <div className="between">
         <div className="row">
-          {Object.entries(lanes).map(([key, label]) => (
+          {Object.entries(labels).map(([key, label]) => (
             <button key={key} aria-pressed={lane === key} onClick={() => setLane(key)}>
               {label}
             </button>
@@ -199,11 +214,12 @@ export function Picks({ lane, setLane }: { lane: string; setLane: (v: string) =>
         {picks.map((p) => (
           <section key={p.id} className="panel stack">
             <div className="between">
-              <strong>{p.rule || lanes[lane]}</strong>
+              <strong>{p.rule || labels[lane]}</strong>
               <Status value={p.status} />
             </div>
             <div className="row">
               <Badge>{p.category || kinds[p.items[0].kind]}</Badge>
+              {p.items[0].art_album && <Badge>打包图集</Badge>}
               {p.score ?? '未评分'} · {stamp(p.at)}
             </div>
             <p>{p.reason}</p>

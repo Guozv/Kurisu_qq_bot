@@ -13,6 +13,7 @@ from uuid import UUID
 import pytest
 from fastapi.testclient import TestClient
 
+from packages.core.relay_art import ART_STANDARD, ILLUSTRATION_STANDARD
 from test_admin_management import ORIGIN, PASSWORD, env as env
 from test_admin_workspace import directory
 
@@ -440,6 +441,10 @@ def test_relay_center(env, width):
         d.get_by_label("精选分类").select_option("art")
         d.get_by_label("选课互助").check()
         d.get_by_label("技术交流").check()
+        portraits = d.get_by_label("同时接收成人 Cosplay")
+        albums = d.get_by_label("允许合并转发中的纯图集")
+        pw.expect(portraits).not_to_be_checked()
+        pw.expect(albums).to_be_disabled()
         fit("art-rule")
         click("保存规则", d)
         pw.expect(app).to_contain_text("画集")
@@ -448,6 +453,32 @@ def test_relay_center(env, width):
         assert first["sources"] == second["sources"] == ["103"]
         assert first["targets"] == ["101", "102"] and second["targets"] == ["102"]
         assert second["kinds"] == ["image"]
+        assert not second["art_portraits"] and not second["art_albums"]
+        pw.expect(app).to_contain_text("瑟图 · 二次元插画")
+        click("编辑", app.locator(".relay-row").filter(has_text="画集"))
+        text = d.get_by_label("自然语言筛选标准")
+        original = text.input_value()
+        portraits.check()
+        expanded = text.input_value()
+        assert expanded == ART_STANDARD and original == ILLUSTRATION_STANDARD
+        albums.check()
+        portraits.uncheck()
+        pw.expect(albums).to_be_disabled()
+        pw.expect(albums).not_to_be_checked()
+        pw.expect(text).to_have_value(original)
+        text.fill("自定义构图标准")
+        portraits.check()
+        pw.expect(text).to_have_value("自定义构图标准")
+        albums.check()
+        fit("art-extended")
+        click("保存规则", d)
+        pw.expect(app).to_contain_text("允许打包图集")
+        updated = state["rules"][1]
+        assert updated["standard"] == "自定义构图标准"
+        assert updated["art_portraits"] and updated["art_albums"]
+        assert updated["kinds"] == ["image", "forward"]
+        for key in ("sources", "targets", "threshold", "intake_threshold", "delay", "hourly", "enabled"):
+            assert updated[key] == second[key]
         state["picks"] += [
             dict(
                 id="ctx",
@@ -464,12 +495,35 @@ def test_relay_center(env, width):
                 id="art",
                 lane="art",
                 category="插画",
-                rule="r2",
+                rule="画集",
+                rule_id="r2",
                 status="trial",
                 ids=["art1"],
                 items=[art_sample],
                 at=1800000000,
                 score=91,
+            ),
+            dict(
+                id="album",
+                lane="art",
+                category="成人Cosplay",
+                rule="画集",
+                rule_id="r2",
+                status="trial",
+                ids=["album1"],
+                items=[dict(art_sample, id="album1", kind="forward", art_album=True)],
+                at=1800000000,
+            ),
+            dict(
+                id="not-album",
+                lane="art",
+                category="普通对话",
+                rule="画集",
+                rule_id="r2",
+                status="trial",
+                ids=["0"],
+                items=[material(0)],
+                at=1800000000,
             ),
         ]
         tab("AI 精选")
@@ -493,14 +547,17 @@ def test_relay_center(env, width):
         ]
         fit("context")
         click("关闭", d)
-        app.get_by_role("tab", name="瑟图 · 二次元插画").click()
+        app.get_by_role("tab", name="瑟图 · 插画与写真").click()
         pw.expect(app).to_contain_text("画集")
         pw.expect(app).not_to_contain_text("上下文截图")
+        pw.expect(app).to_contain_text("成人Cosplay · 打包图集")
+        pw.expect(app).not_to_contain_text("普通对话")
+        pw.expect(app.get_by_role("button", name="预览发送")).to_have_count(2)
         fit("art")
-        click("预览发送")
+        click("预览发送", app.locator(".workspace-card").filter(has_text="插画"))
         d.get_by_label("技术交流").check()
         click("生成预览", d)
-        pw.expect(d).to_contain_text("瑟图 · 二次元插画 · 插画 → 技术交流")
+        pw.expect(d).to_contain_text("瑟图 · 插画与写真 · 插画 → 技术交流")
         click("关闭", d)
         app.get_by_role("tab", name="好屎精选").click()
         pw.expect(app).to_contain_text("上下文截图")
@@ -853,7 +910,13 @@ def test_relay_scoring_v22_sample_and_legacy_details(env):
     common = dict(category="怪图", score=85, views=5, model="qwen", prompt_version="relay-v2.2")
     row = dict(
         material(1),
-        intake=dict(common, share_score=85, art_score=10, samples={"total": 9, "positions": [1, 3, 5, 7, 9]}),
+        intake=dict(
+            common,
+            origin="manual",
+            share_score=85,
+            art_score=10,
+            samples={"total": 9, "positions": [1, 3, 5, 7, 9]},
+        ),
         outbound=dict(common, recommend=True, samples={"total": 9, "positions": [2, 4, 5, 6, 8]}),
     )
     older = dict(material(0), intake=dict(common, legacy=True, humor_score=75, prompt_version="relay-v2.1"))
@@ -861,8 +924,21 @@ def test_relay_scoring_v22_sample_and_legacy_details(env):
         page.evaluate("location.hash = '#groups/relay/library'")
         app.wait_for()
         entries = app.locator(".relay-item")
+        pw.expect(entries.first).to_contain_text("人工重评仅供审阅，不会自动投递")
+        pw.expect(entries.first).to_contain_text("审美 10")
+        app.get_by_label("初评来源").select_option("manual")
+        categories = app.get_by_label("评分分类")
+        for label in ("写真", "成人Cosplay", "公开成人写真"):
+            categories.select_option(label)
+        with page.expect_request("**/relay/items?*") as items_request:
+            click("筛选")
+        params = parse_qs(urlsplit(items_request.value.url).query)
+        assert params["intake_origin"] == ["manual"] and params["category"] == ["公开成人写真"]
+        categories.select_option("")
+        app.get_by_label("初评来源").select_option("")
+        click("筛选")
         click("详情", entries.first)
-        for text in ("分享 85", "第 1、3、5、7、9 张", "第 2、4、5、6、8 张"):
+        for text in ("初评 85", "审美 10", "分享 85", "第 1、3、5、7、9 张", "第 2、4、5、6、8 张"):
             pw.expect(d).to_contain_text(text)
         fit("scoring-details")
         click("关闭", d)

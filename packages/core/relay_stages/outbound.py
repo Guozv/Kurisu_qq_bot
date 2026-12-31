@@ -7,6 +7,7 @@ from contextlib import closing
 
 from ..relay_ratings import batch_origin, origin
 from ..relay_ai import RelayAIError
+from ..relay_art import accepts_art_item, model_lane
 from ..relay_delivery import available
 from ..relay_state import config
 from ..relay_v2 import (
@@ -168,6 +169,12 @@ class OutboundStage:
                 self.cache.update_leased_job(j, status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
                 self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
                 continue
+            if lane == "art" and not accepts_art_item(rule, item):
+                self.cache.update_leased_job(j, status="category_mismatch", lease_owner="", lease_until=0,
+                                             skip_reason="不符合插画或写真图集范围")
+                self.cache.upsert_candidate(item["id"], gid, rule_id, status="category_mismatch",
+                                            skip_reason="不符合插画或写真图集范围")
+                continue
             intake = self.cache.latest_assessment(item["id"], "intake", rule_id="")
             positions = ((intake or {}).get("samples") or {}).get("positions", [])
             if positions:
@@ -180,7 +187,7 @@ class OutboundStage:
                 model=out_model,
                 stage="outbound",
                 prompt_version=v2["prompt_version"],
-                rule_standard_ver=standard_version(lane, standard),
+                rule_standard_ver=standard_version(model_lane(rule), standard),
                 intake_positions=positions,
                 preview_limit=preview_limit,
                 image_ocr=ocr,
@@ -312,7 +319,7 @@ class OutboundStage:
                     model,
                     rows,
                     request_allowed,
-                    lane=lane,
+                    lane=model_lane(rule),
                     standard=standard,
                     vision=vision,
                     image_ocr=ocr,

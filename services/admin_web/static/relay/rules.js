@@ -7,14 +7,22 @@ import {
 import { decisionHistory, decisionRow } from './records.js';
 import { canSend, content, preview } from './materials.js';
 
+const portraitStandard = '选非露骨的二次元插画、成人 Cosplay 和公开成人写真。按主体表现、造型、构图、光影和画质评分，无需笑点。排除生活随拍、私人影像、年龄或公开属性存疑的敏感照片、聊天截图和表情包。';
+const artDefaults = new Set(['',standards.art,portraitStandard,'只选二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除聊天截图和表情包。']);
+
 function ruleEditor(data,r={}) {
   const d = modal(r.id?'编辑规则':'新建规则');
   const form = node('form',undefined,'relay-stack');
   form.onsubmit = e => e.preventDefault();
   d.body.append(form);
   Object.assign(field(form,'规则名称','name',r.name),{required:true,maxLength:48});
-  const lane = select(form,'精选分类','lane',Object.entries(lanes),r.lane || 'fun');
+  const lane = select(form,'精选分类','lane',Object.entries(lanes(r.art_portraits)),r.lane || 'fun');
   form.append(note('同一来源群可分别建两条规则。切换分类会清空目标群并关闭自动转发。'));
+  const artPanel = box('relay-stack');
+  const portraits = check(artPanel,'同时接收成人 Cosplay 和公开成人写真',r.lane==='art' && !!r.art_portraits);
+  const albums = check(artPanel,'允许合并转发中的纯图集或仅附标题、署名的图集',portraits.checked && !!r.art_albums);
+  artPanel.append(note(artScope));
+  form.append(artPanel);
   const src = data.sources.map(s => [s.gid,groupLabel(data,s.gid)+(s.enabled?'':'（暂停）')]);
   const from = multi(form,'来源群',src,r.sources);
   const destinations = box('');
@@ -83,11 +91,19 @@ function ruleEditor(data,r={}) {
   const ocrDrafts = {fun:true,art:false};
   let current = lane.value;
   const displayLane = () => {
-    text.placeholder = standards[lane.value];
-    typePanel.hidden = lane.value==='art';
-    guidance.textContent = lane.value==='art' ? artScope : modelScope;
+    const art = lane.value==='art';
+    lane.querySelector('option[value="art"]').textContent = lanes(portraits.checked).art;
+    artPanel.hidden = !art;
+    albums.disabled = !portraits.checked;
+    if (!portraits.checked) albums.checked = false;
+    text.placeholder = art && portraits.checked ? portraitStandard : standards[lane.value];
+    if (art && artDefaults.has(text.value.trim())) text.value = text.placeholder;
+    typePanel.hidden = art;
+    guidance.hidden = art;
+    guidance.textContent = modelScope;
     gate();
   };
+  portraits.onchange = displayLane;
   lane.onchange = () => {
     thresholdDrafts[current] = threshold.value;
     threshold.value = thresholdDrafts[lane.value];
@@ -110,7 +126,8 @@ function ruleEditor(data,r={}) {
     const rule = {...Object.fromEntries(new FormData(form)),id:r.id || '',rev:r.rev || 0,
       enabled:enabled.checked,image_ocr:ocr.checked,gpt_images:model.value==='qwen' && ocr.checked && fallback.checked,
       outbound_model:outModel.value,context_enabled:ctxOn.checked,preferences_enabled:prefOn.checked,
-      sources:from(),targets:to(),kinds:lane.value==='art'?['image']:types()};
+      art_portraits:lane.value==='art' && portraits.checked,art_albums:lane.value==='art' && albums.checked,
+      sources:from(),targets:to(),kinds:lane.value==='art'?(albums.checked?['image','forward']:['image']):types()};
     if (!rule.sources.length || !rule.targets.length) throw new Error('请勾选来源群和目标群。');
     if (rule.lane==='art' && !imagesAllowed(data,rule.sources)) throw new Error('请先为所选来源群授权模型筛选及图片外发。');
     if (rule.sources.some(id => rule.targets.includes(id))) throw new Error('来源群和目标群不能重叠。');
@@ -130,12 +147,15 @@ function rules(data) {
   const names = ids => ids.map(id => groupName(data,id)).join('、');
   for (const r of data.rules) {
     const ref = {id:r.id,rev:r.rev};
-    const desc = box('',actions(node('h3',r.name),badge(lanes[r.lane || 'fun']),badge(r.enabled?'已开启':'已关闭',r.enabled)),
+    const scope = r.lane==='art' && r.art_portraits
+      ? '二次元插画、成人 Cosplay 和公开成人写真'+(r.art_albums?' · 允许打包图集':'')
+      : lanes()[r.lane || 'fun'];
+    const desc = box('',actions(node('h3',r.name),badge(scope),badge(r.enabled?'已开启':'已关闭',r.enabled)),
       note(names(r.sources)+' → '+names(r.targets)),
       note(models[r.model]+' · 图片 OCR '+(r.image_ocr===false?'关闭':'开启')+' · '+r.threshold+' 分起 · 延迟 '+r.delay+' 秒 · 每小时最多 '+r.hourly+' 批'));
     const run = button('试运行',() => data.act('trial',ref));
     const toggle = button(r.enabled?'停用':'启用',() => confirmAction(r.enabled?'停用规则':'启用自动转发',
-      lanes[r.lane || 'fun']+' · '+r.name+' · '+names(r.sources)+' → '+names(r.targets),r.enabled?'确认停用':'确认启用',
+      scope+' · '+r.name+' · '+names(r.sources)+' → '+names(r.targets),r.enabled?'确认停用':'确认启用',
       d => data.act('rule',{rule:{...r,enabled:!r.enabled},confirmed:true},d)),{
         disabled:!r.enabled && (!available(data) || r.model!==data.blind.model || (r.lane==='art' && !imagesAllowed(data,r.sources)))
       });
@@ -152,6 +172,7 @@ function rules(data) {
 }
 
 function picks(data) {
+  const labels = lanes(data.rules.some(r => r.lane==='art' && r.art_portraits));
   const tabs = box('relay-lanes'), list = box('relay-stack');
   tabs.role = 'tablist';
   tabs.setAttribute('aria-label','精选分类');
@@ -167,14 +188,15 @@ function picks(data) {
     list.setAttribute('aria-labelledby','picks-'+lane);
     list.replaceChildren();
     for (const pick of data.picks) {
-      if ((pick.lane || 'fun')!==lane || pick.items.length!==1 || !supported(pick.items[0])) continue;
+      if (pick.category==='写真待核' || (pick.lane || 'fun')!==lane || pick.items.length!==1 || !supported(pick.items[0])) continue;
       const material = pick.items[0];
-      if (lane==='art' && material.kind!=='image') continue;
+      const rule = data.rules.find(r => r.id===pick.rule_id);
+      if (lane==='art' && material.kind!=='image' &&
+          !(material.art_album===true && rule?.lane==='art' && rule.art_portraits && rule.art_albums && rule.kinds.includes('forward') && rule.sources.includes(material.gid))) continue;
       const item = card('');
       item.classList.add('relay-stack');
-      const rule = data.rules.find(r => r.id===pick.rule);
-      item.append(head(rule?.name || pick.rule || lanes[lane],badge(outcome[pick.status] || statuses[pick.status] || pick.status,pick.status==='queued')),
-        actions(badge(pick.category || kinds[material.kind]),note(stamp(pick.at)+' · '+(pick.score==null?'未评分':pick.score+' 分'))),
+      item.append(head(rule?.name || pick.rule || labels[lane],badge(outcome[pick.status] || statuses[pick.status] || pick.status,pick.status==='queued')),
+        actions(badge((pick.category || kinds[material.kind])+(material.art_album?' · 打包图集':'')),note(stamp(pick.at)+' · '+(pick.score==null?'未评分':pick.score+' 分'))),
         node('p',pick.reason),content(material));
       const controls = actions();
       if (['trial','picked','queued'].includes(pick.status)) controls.append(button('预览发送',() => preview(data,material,pick),
@@ -185,7 +207,7 @@ function picks(data) {
     }
     if (!list.childElementCount) empty(list,lane==='art'?artScope:'暂无好屎精选。可用暂存素材试运行，或启用规则后等待新素材。');
   }
-  for (const [key,label] of Object.entries(lanes)) {
+  for (const [key,label] of Object.entries(labels)) {
     const tab = node('button',label);
     tab.type = 'button';
     tab.role = 'tab';

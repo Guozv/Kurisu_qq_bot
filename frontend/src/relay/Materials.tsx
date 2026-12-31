@@ -135,6 +135,8 @@ function AssessmentBlock({ label, value }: { label: string; value?: Assessment }
         {[
           a.category,
           a.primary_category,
+          a.art_score != null ? '审美 ' + a.art_score : '',
+          a.origin === 'manual' ? '人工重评仅供审阅，不会自动投递' : '',
           a.recommend == null ? '' : a.recommend ? '推荐转发' : '不推荐',
           ...(a.tags || []),
           a.confidence == null ? '' : '置信度 ' + a.confidence,
@@ -166,7 +168,6 @@ function AssessmentBlock({ label, value }: { label: string; value?: Assessment }
               : a.humor_score != null
                 ? '旧版搞笑分 ' + a.humor_score
                 : '',
-            a.art_score != null ? '插画 ' + a.art_score : '',
             a.quality_score != null ? '质量 ' + a.quality_score : '',
           ]
             .filter(Boolean)
@@ -211,7 +212,7 @@ export function ItemDetails({ item }: { item: Material }) {
       <div>
         <div className="row">
           <strong>{group(item.gid)}</strong>
-          <Badge>{kinds[item.kind]}</Badge>
+          <Badge>{item.art_album ? '打包图集' : kinds[item.kind]}</Badge>
           {item.historical && <Badge>历史补拉</Badge>}
           {item.excluded && <Badge tone="warn">已排除</Badge>}
           {item.archived && <Badge tone="warn">归档 · 仅测模型</Badge>}
@@ -375,7 +376,8 @@ function SendModal({ item, pick, close }: { item: Material; pick?: PickRow; clos
       ) : (
         <div className="stack">
           <p>
-            将发送一件{pick?.category || kinds[item.kind]}。请检查图片内昵称与水印，关联截图会附上匿名讨论。
+            将发送一件{pick?.category || kinds[item.kind]}
+            {item.art_album && '（整组图集）'}。请检查图片内昵称与水印，关联截图会附上匿名讨论。
           </p>
           <Targets
             label="已加入且已授权"

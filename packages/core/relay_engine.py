@@ -13,6 +13,7 @@ from .agent_metrics import PREVIEW
 from .memory_privacy import _PRIVACY_URL_RE
 from .profile_memory import ProfileError, packed
 from .relay import RelayStore, _comparison
+from .relay_art import PORTRAIT_CATEGORIES, accepts_art_item, model_lane
 from .relay_ai import RelayAI, RelayAIError
 from .relay_capture import RelayCapture
 from .relay_context import related
@@ -71,7 +72,9 @@ def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered):
             if (rule["include"] and row["uid"] not in rule["include"]) or row["uid"] in rule["exclude"]:
                 filtered[row["id"]] = "sender"
                 continue
-            if rule["kinds"] and row["kind"] not in rule["kinds"]:
+            if (rule["kinds"] and row["kind"] not in rule["kinds"]) or (
+                rule.get("lane") == "art" and not accepts_art_item(rule, row)
+            ):
                 filtered[row["id"]] = "kind"
                 continue
             if any(w.casefold() in _body(row) for w in rule["blocked"]):
@@ -385,7 +388,7 @@ class RelayRuntime(RelayStore):
                         vision,
                         guard,
                         compare=compare,
-                        lane=lane,
+                        lane=lane if blind else model_lane(rule),
                         image_ocr=blind or rule.get("image_ocr", True) is not False,
                     )
                 finally:
@@ -470,11 +473,13 @@ class RelayRuntime(RelayStore):
             score = pick["score"]
             key = pick["ids"][0]
             item = by_id[key]
-            art = pick.get("category") == "插画"
+            art = pick.get("category") in ("插画", *PORTRAIT_CATEGORIES)
             needs = pick.get("category") == "上下文截图" or (not blind and item.get("context_required"))
             if (
                 (not blind and art != (lane == "art"))
-                or ((art or needs) and (item["kind"] != "image" or not vision))
+                or (needs and (item["kind"] != "image" or not vision))
+                or (art and (not vision or not accepts_art_item(rule or {}, item)))
+                or (pick.get("category") in PORTRAIT_CATEGORIES and (blind or not rule.get("art_portraits")))
                 or (art and needs)
             ):
                 code = "category_mismatch"

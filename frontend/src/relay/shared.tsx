@@ -5,7 +5,10 @@ import css from './relay.module.css'
 
 export const root = '/api/workspace/relay'
 export const kinds: Fields = { forward: '合并转发', image: '图片' }
-export const lanes: Fields = { fun: '好屎精选', art: '瑟图 · 二次元插画' }
+export const lanes = (portraits = false): Fields => ({
+  fun: '好屎精选',
+  art: portraits ? '瑟图 · 插画与写真' : '瑟图 · 二次元插画',
+})
 export const models: Fields = { qwen: 'Qwen', gpt: 'GPT' }
 export const intakeModels = { ...models, paused: '暂停评分' }
 export const outboundModels = {

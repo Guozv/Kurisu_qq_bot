@@ -63,7 +63,7 @@ def _upgrade_scoring(cfg):
             rule["standard"] = FUN_STANDARD
             changed = True
     v2 = cfg.get("v2")
-    if isinstance(v2, dict) and v2.get("prompt_version") in ("relay-v2.0", "relay-v2.1"):
+    if isinstance(v2, dict) and v2.get("prompt_version") in ("relay-v2.0", "relay-v2.1", "relay-v2.2"):
         v2["prompt_version"] = PROMPT_VERSION
         changed = True
     return changed
@@ -136,6 +136,8 @@ def bool_field(data, key):
 
 
 def rule_config(raw, cfg, valid_targets, now):
+    from .relay_art import ART_STANDARD, ILLUSTRATION_DEFAULTS, ILLUSTRATION_STANDARD
+
     require(isinstance(raw, dict))
     rule_id = text(raw.get("id", ""), 64)
     old = cfg["rules"].get(rule_id)
@@ -202,7 +204,16 @@ def rule_config(raw, cfg, valid_targets, now):
         require(all(rule[k]))
     if rule["lane"] == "art":
         require(all(cfg["sources"][g]["images"] for g in sources), "插画来源必须单独授权图片筛选。")
-        rule["kinds"] = ["image"]
+        for option in ("art_portraits", "art_albums"):
+            value = raw.get(option, (old or {}).get(option, False))
+            require(type(value) is bool, "请明确选择写真及图集范围。")
+            rule[option] = value
+        require(not rule["art_albums"] or rule["art_portraits"], "打包图集需要先启用写真分类。")
+        rule["kinds"] = ["image", "forward"] if rule["art_albums"] else ["image"]
+        if rule["art_portraits"] and rule["standard"] in ILLUSTRATION_DEFAULTS:
+            rule["standard"] = ART_STANDARD
+        elif not rule["art_portraits"] and rule["standard"] == ART_STANDARD:
+            rule["standard"] = ILLUSTRATION_STANDARD
     require(set(rule["kinds"]) <= KINDS and not set(rule["include"]).intersection(rule["exclude"]))
     require(
         all(re.fullmatch(r"[a-zA-Z0-9.-]+", d) for d in rule["domains"]), "请填写域名，不要包含网址路径。"

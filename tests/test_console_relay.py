@@ -9,6 +9,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from packages.core.relay import RelayStore
+from packages.core.relay_art import ART_STANDARD, ILLUSTRATION_STANDARD
 from test_admin_management import ORIGIN, env as env
 from test_admin_workspace import directory
 from test_console_ui import console_page
@@ -79,6 +80,7 @@ def seed_relay(env):
                 category="聊天截图",
                 description=f"候选素材 {i}",
                 score=90 - i,
+                art_score=0,
                 reason="前文与截图相关",
                 stage="intake",
                 samples=(
@@ -205,6 +207,7 @@ def test_relay_console_scores_retry_and_review_snapshot(env):
         p.get_by_role("button", name="重试", exact=True).click()
         pw.expect(p.locator("tbody tr").first).to_contain_text("等待初评")
         p.get_by_role("navigation", name="搬屎栏目").get_by_text("审核").click()
+        pw.expect(p.locator("aside.detail")).to_contain_text("聊天截图 · 审美 0 · Qwen 初评 89")
         p.get_by_role("button", name="批准发送").click()
         pw.expect(p.get_by_text("当前没有待人工审核的候选")).to_be_visible()
         assert len(requests) == 3
@@ -306,3 +309,129 @@ def test_relay_console_range_keyboard_and_ambiguous_response(env):
         pw.expect(p.get_by_text("已记录主人反馈", exact=False)).to_be_visible()
         assert len(feedback) == 2 and feedback[0] == feedback[1]
         assert len(relay.items()["items"][0]["feedback"]) == 1
+
+
+def test_relay_console_art_scope_and_manual_ratings(env):
+    pw = pytest.importorskip("playwright.sync_api")
+    relay = seed_relay(env)
+    current = relay.view()["rules"][0]
+    relay.action(
+        "rule",
+        operation(
+            confirmed=True,
+            rule=dict(
+                current,
+                lane="art",
+                enabled=False,
+                standard="只选二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除聊天截图和表情包。",
+                threshold=83,
+                intake_threshold=62,
+                delay=130,
+                hourly=3,
+                kinds=["image"],
+            ),
+        ),
+    )
+    previous = relay.view()["rules"][0]
+    item = relay.items()["items"][0]
+    relay.cache.save_assessment(
+        item["id"],
+        item["gid"],
+        dict(
+            model="qwen",
+            stage="intake",
+            category="公开成人写真",
+            primary_category="写真",
+            score=81,
+            art_score=87,
+            reason="审阅样例",
+        ),
+        origin="manual",
+    )
+    with console_page(env, write={"relay"}) as p:
+        p.goto(ORIGIN + "/console/#/relay/rules")
+        edit = p.get_by_role("button", name="编辑", exact=True)
+        edit.click()
+        form = p.get_by_role("dialog", name="编辑规则")
+        portraits = form.get_by_label("同时接收成人 Cosplay")
+        albums = form.get_by_label("允许合并转发中的纯图集")
+        text = form.get_by_label("自然语言筛选标准")
+        pw.expect(text).to_have_value(ILLUSTRATION_STANDARD)
+        pw.expect(portraits).not_to_be_checked()
+        pw.expect(albums).to_be_disabled()
+        portraits.check()
+        standard = text.input_value()
+        assert standard == ART_STANDARD
+        albums.check()
+        form.get_by_role("button", name="保存规则").click()
+        pw.expect(form).not_to_be_visible()
+        saved = relay.view()["rules"][0]
+        assert saved["art_portraits"] and saved["art_albums"]
+        assert saved["kinds"] == ["image", "forward"] and saved["standard"] == standard
+        for key in ("sources", "targets", "threshold", "intake_threshold", "delay", "hourly", "enabled"):
+            assert saved[key] == previous[key]
+        edit.click()
+        pw.expect(albums).to_be_checked()
+        text.fill("自定义构图标准")
+        portraits.uncheck()
+        pw.expect(text).to_have_value("自定义构图标准")
+        pw.expect(albums).to_be_disabled()
+        pw.expect(albums).not_to_be_checked()
+        form.get_by_role("button", name="保存规则").click()
+        pw.expect(form).not_to_be_visible()
+        saved = relay.view()["rules"][0]
+        assert not saved["art_portraits"] and not saved["art_albums"]
+        assert saved["kinds"] == ["image"] and saved["standard"] == "自定义构图标准"
+        p.get_by_role("navigation", name="搬屎栏目").get_by_text("素材库").click()
+        p.get_by_role("button", name="更多", exact=True).click()
+        p.get_by_label("初评来源").select_option("manual")
+        rows = p.locator("tbody tr")
+        pw.expect(rows).to_have_count(1)
+        pw.expect(rows.first).to_contain_text("审美 87")
+        pw.expect(p.locator("aside.detail")).to_contain_text("人工重评仅供审阅，不会自动投递")
+        for label in ("写真", "公开成人写真"):
+            p.get_by_label("评分分类").select_option(label)
+            pw.expect(rows.first).to_contain_text("公开成人写真")
+        p.get_by_role("button", name="修正分类").click()
+        p.get_by_label("正确分类").select_option("成人Cosplay")
+        assert not relay.view()["deliveries"]
+
+
+def test_relay_console_art_picks_require_album_tag_and_current_scope(env):
+    pw = pytest.importorskip("playwright.sync_api")
+    relay = seed_relay(env)
+    state = relay.view()
+    rule = state["rules"][0]
+    rule.update(lane="art", art_portraits=True, art_albums=True, kinds=["image", "forward"])
+    album = dict(relay.items()["items"][0], kind="forward", art_album=True)
+    pick = dict(
+        id="album",
+        lane="art",
+        rule_id=rule["id"],
+        rule=rule["name"],
+        category="成人Cosplay",
+        items=[album],
+        ids=[album["id"]],
+        status="trial",
+        at=album["at"],
+    )
+    state["picks"] = [
+        pick,
+        dict(pick, id="conversation", items=[dict(album, art_album=False)], category="普通对话"),
+        dict(pick, id="old", rule_id="missing", category="已移除规则的图集"),
+        dict(pick, id="uncertain", category="写真待核"),
+    ]
+    with console_page(env, width=375, write={"relay"}) as p:
+        p.route("**/api/workspace/relay", lambda route: route.fulfill(json=state))
+        p.goto(ORIGIN + "/console/#/relay/picks")
+        p.get_by_role("button", name="瑟图 · 插画与写真").click()
+        pw.expect(p.get_by_text("打包图集", exact=True)).to_have_count(1)
+        pw.expect(p.get_by_role("button", name="预览发送")).to_be_enabled()
+        pw.expect(p.get_by_text("普通对话")).to_have_count(0)
+        pw.expect(p.get_by_text("已移除规则的图集")).to_have_count(0)
+        pw.expect(p.get_by_text("写真待核")).to_have_count(0)
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        rule["art_albums"] = False
+        p.get_by_role("button", name="刷新状态").click()
+        pw.expect(p.get_by_text("此分类暂无精选")).to_be_visible()
+        pw.expect(p.get_by_role("button", name="预览发送")).to_have_count(0)

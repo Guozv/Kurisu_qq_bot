@@ -7,8 +7,10 @@ import json
 import math
 from datetime import datetime, timedelta, timezone
 
+from .relay_art import PENDING_PORTRAIT, PORTRAIT_CATEGORIES, intake_subject
+
 BJ = timezone(timedelta(hours=8))
-PROMPT_VERSION = "relay-v2.2"
+PROMPT_VERSION = "relay-v2.3"
 SHARE_CATEGORIES = ("抽象发言", "离谱发言", "逆天发言", "尴尬名场面", "奇葩新闻", "吃瓜材料", "荒诞事件", "怪图")
 SHARE_GUIDE = (
     "好屎精选（fun）有槽点就搬，不要求笑点、铺垫、反转或完整故事。"
@@ -46,6 +48,7 @@ CATEGORY_TREE: dict[str, tuple[str, ...]] = {
     "动态图片": ("动态梗图", "反应动图"),
     "上下文依赖": ("通知截图", "事件截图", "文书截图", "额度提醒"),
     "插画": ("二次元插画", "艺术创作"),
+    "写真": (*PORTRAIT_CATEGORIES, PENDING_PORTRAIT),
     "普通内容": ("普通日常", "普通照片", "普通截图", "壁纸"),
     "表情": ("反应表情", "单纯情绪表达"),
     "其他": ("无法辨认", "无法分类"),
@@ -183,7 +186,7 @@ ASSESSMENT_STATUSES = (
 )
 
 FUN_PRIMARIES = frozenset(("好屎精选", "聊天记录", "搞笑图片", "叙事图片", "动态图片"))
-ART_PRIMARIES = frozenset(("插画",))
+ART_PRIMARIES = frozenset(("插画", "写真"))
 CONTEXT_PRIMARIES = frozenset(("上下文依赖",))
 
 DEFAULT_INTAKE_THRESHOLDS = {
@@ -316,7 +319,7 @@ def normalize_v2_config(raw: dict | None) -> dict:
         if raw["retry_backoff"]:
             base["retry_backoff"] = list(raw["retry_backoff"][:6])
     if (isinstance(raw.get("prompt_version"), str) and 1 <= len(raw["prompt_version"]) <= 32
-            and raw["prompt_version"] not in ("relay-v2.0", "relay-v2.1")):
+            and raw["prompt_version"] not in ("relay-v2.0", "relay-v2.1", "relay-v2.2")):
         base["prompt_version"] = raw["prompt_version"]
     return base
 
@@ -366,13 +369,19 @@ def outbound_threshold_for(category: str, lane: str, v2: dict, rule: dict | None
     return thresholds.get(primary, 75)
 
 
-def category_matches_lane(category: str, lane: str, *, context_required: bool = False) -> bool:
+def category_matches_lane(
+    category: str, lane: str, *, context_required: bool = False, rule: dict | None = None, intake: bool = False,
+) -> bool:
     if category in REACTION_CATEGORIES or (context_required and lane != "fun"):
         return False
     primary = CATEGORY_TO_PRIMARY.get(category)
     if not primary:
         return False
     if lane == "art":
+        if primary == "写真":
+            # Unconfirmed portraits may receive an independent model review.
+            # They never qualify for delivery, including local/reuse/catch-up paths.
+            return bool(rule and rule.get("art_portraits") is True and (intake or category != PENDING_PORTRAIT))
         return primary in ART_PRIMARIES
     if lane == "fun":
         return primary in FUN_PRIMARIES or (context_required and primary in CONTEXT_PRIMARIES)
@@ -461,6 +470,8 @@ def validate_intake_assessment(
     if not isinstance(tags, list) or len(tags) > 5:
         raise ValueError("tags must be a list of at most 5 strings")
     clean_tags = [_strict_str(t, 24, "tag") for t in tags]
+    if model != "manual":
+        category = intake_subject(category, raw.get("art_subject"), description, clean_tags)
     if model != "manual" and category in REACTION_CATEGORIES:
         share_score = min(REACTION_CAP, share_score)
         art_score = min(REACTION_CAP, art_score)
@@ -510,6 +521,8 @@ def validate_outbound_assessment(
         raise ValueError("recommend must be boolean")
     reason = _strict_str(raw.get("reason"), 100, "reason")
     confidence = _strict_confidence(raw.get("confidence"))
+    if category == PENDING_PORTRAIT:
+        recommend = False
     if model != "manual" and category in REACTION_CATEGORIES:
         score, recommend = min(REACTION_CAP, score), False
     return {

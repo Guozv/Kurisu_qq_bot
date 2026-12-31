@@ -52,10 +52,10 @@ function canSend(data,items) {
 }
 function preview(data,item,pick) {
   const d = modal('选择目标群');
-  const heading = pick ? lanes[pick.lane || 'fun']+' · '+(pick.category || kinds[item.kind]) : '素材库 · 未分类';
+  const heading = pick ? lanes(data.rules.find(r => r.id===pick.rule_id)?.art_portraits)[pick.lane || 'fun']+' · '+(pick.category || kinds[item.kind]) : '素材库 · 未分类';
   d.body.append(node('strong',heading));
   const dest = multi(d.body,'已加入且已授权的目标群（最多 10 个）',targets(data).filter(([id]) => id!==item.gid));
-  d.body.append(note('这是手动发送，请自行核对内容和目标群。'),note(item.kind==='forward'?'仅发送这份打包好的聊天记录。':'已标记的上下文截图会附上匿名讨论。请检查图内昵称和水印。'));
+  d.body.append(note('这是手动发送，请自行核对内容和目标群。'),note(item.art_album?'将发送整组图集。请检查图内昵称和水印。':item.kind==='forward'?'仅发送这份打包好的聊天记录。':'已标记的上下文截图会附上匿名讨论。请检查图内昵称和水印。'));
   d.action('生成预览',async () => {
     const groups = dest();
     if (!groups.length || groups.length>10) throw new Error('请选择 1 至 10 个目标群。');
@@ -119,11 +119,11 @@ function itemDetailModal(data, item) {
   const meta = box('relay-stack');
   if (item.intake) {
     meta.append(node('strong','入库初评 · '+(models[item.intake.model]||item.intake.model)+(item.intake.legacy?'（旧版）':'')),
-      note([item.intake.category,item.intake.primary_category,'置信度 '+(item.intake.confidence??'—'),'提示词 '+item.intake.prompt_version].filter(Boolean).join(' · ')),
+      note(['初评 '+(item.intake.score??'—'),item.intake.origin==='manual'?'人工重评仅供审阅，不会自动投递':'',item.intake.category,item.intake.primary_category,'置信度 '+(item.intake.confidence??'—'),'提示词 '+item.intake.prompt_version].filter(Boolean).join(' · ')),
       note('描述：'+(item.intake.description||'—')),
       note((item.intake.share_score!=null ? '分享 '+item.intake.share_score :
         item.intake.humor_score!=null ? '旧版搞笑分 '+item.intake.humor_score : '分享 —')+
-        ' / 插画 '+(item.intake.art_score??'—')+' / 质量 '+(item.intake.quality_score??'—')),
+        ' / 审美 '+(item.intake.art_score??'—')+' / 质量 '+(item.intake.quality_score??'—')),
       samplingDetails(item.intake),
       note('理由：'+(item.intake.reason||item.intake.error||'—')));
     if (item.intake.tags?.length) meta.append(actions(...item.intake.tags.map(t => badge(t))));

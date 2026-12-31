@@ -19,7 +19,7 @@ function catchupDialog(data) {
   const form = box('relay-stack');
   d.body.append(form);
   form.append(note('只补发素材库中尚未发往目标群、且达到规则门槛的合格素材（自动排除已归档表情包、人工排除、缺上下文及近 7 天重复内容）。'));
-  const ruleSel = select(form, '转发规则', 'rule_id', enabledRules.map(r => [r.id, r.name+'（'+(lanes[r.lane]||'好屎精选')+' ≥ '+r.threshold+'）']), enabledRules[0].id);
+  const ruleSel = select(form, '转发规则', 'rule_id', enabledRules.map(r => [r.id, r.name+'（'+(lanes(r.art_portraits)[r.lane]||'好屎精选')+' ≥ '+r.threshold+'）']), enabledRules[0].id);
   const targetWrap = box('');
   form.append(targetWrap);
   let targetSel = select(targetWrap, '目标群', 'target', (enabledRules[0].targets || []).map(t => [String(t), groupLabel(data, t)]));
@@ -44,6 +44,7 @@ function catchupDialog(data) {
     try {
       const res = await api('relay/catchup-preview?' + new URLSearchParams({rule_id: ruleSel.value, target: targetSel.value}));
       if (!live(data.token)) return;
+      const rule = enabledRules.find(r => r.id===res.rule_id) || enabledRules[0];
       curPreview = res;
       const sk = res.skipped || {};
       const skippedLine = [
@@ -57,7 +58,7 @@ function catchupDialog(data) {
       ].filter(Boolean).join(' · ') || '无';
       previewBox.replaceChildren(
         node('strong', '可补发 '+res.count+' 条达标未发素材'),
-        note('目标群：'+groupLabel(data, res.target)+' · 门槛：'+(lanes[res.lane]||'好屎精选')+' ≥ '+res.threshold+' 分'),
+        note('目标群：'+groupLabel(data, res.target)+' · 门槛：'+(lanes(rule.art_portraits)[res.lane]||'好屎精选')+' ≥ '+res.threshold+' 分'),
         note('节奏：每条间隔 60 秒，遵守每小时上限 '+res.hourly+' 批/小时，预计耗时约 '+res.estimated_minutes+' 分钟。'),
         note('已跳过：'+skippedLine),
       );
@@ -101,8 +102,9 @@ async function library(data) {
   const controls = box('relay-filters');
   const gid = select(controls,'来源群','gid',[['','全部来源'],...data.sources.map(s => [s.gid,groupLabel(data,s.gid)])]);
   const kind = select(controls,'消息类型','kind',[['','全部类型'],...Object.entries(kinds)]);
-  const catList = [...new Set(['聊天截图','梗图','抽象梗图','神评论','搞笑新闻','长图','漫画','整活拼图','动态梗图','上下文截图','事件截图','通知截图','文书截图','插画','二次元插画','普通图片','普通照片','普通截图','反应表情','合并转发',...allCats(data)])];
+  const catList = [...new Set(['聊天截图','梗图','抽象梗图','神评论','搞笑新闻','长图','漫画','整活拼图','动态梗图','上下文截图','事件截图','通知截图','文书截图','插画','二次元插画','写真','成人Cosplay','公开成人写真','普通图片','普通照片','普通截图','反应表情','合并转发',...allCats(data)])];
   const category = select(controls,'评分分类','category',[['','全部分类'],...catList.map(c => [c,c])]);
+  const intakeOrigin = select(controls,'初评来源','intake_origin',[['','全部初评来源'],['manual','人工重评']]);
   const intakeModel = select(controls,'入库模型','intake_model',[['','全部'],['qwen','Qwen'],['gpt','GPT']]);
   const outboundModel = select(controls,'出库模型','outbound_model',[['','全部'],['gpt','GPT'],['qwen','Qwen'],['local','本地规则'],['manual','人工审核']]);
   const divFilter = select(controls,'状态/分歧','special',[
@@ -131,6 +133,7 @@ async function library(data) {
       intake_model:intakeModel.value,outbound_model:outboundModel.value,
       query:query.value.trim(),sort:sort.value,offset,limit:40
     });
+    if (intakeOrigin.value) params.set('intake_origin',intakeOrigin.value);
     if (['high','qwen_high','gpt_high'].includes(divFilter.value)) params.set('divergence',divFilter.value);
     if (['sent','unsent'].includes(divFilter.value)) params.set('delivery_status',divFilter.value);
     if (divFilter.value==='context') params.set('context_only','true');
@@ -148,7 +151,7 @@ async function library(data) {
       const row = node('article',undefined,'relay-item relay-card');
       const meta = actions();
       const input = check(meta,'第 '+(index+1)+' 条');
-      meta.append(badge(kinds[item.kind]),node('strong',groupName(data,item.gid)),
+      meta.append(badge(item.art_album?'打包图集':kinds[item.kind]),node('strong',groupName(data,item.gid)),
         note([item.name,stamp(item.at)].filter(Boolean).join(' · ')));
       if (item.historical) meta.append(badge('历史'));
       if (item.archived) meta.append(badge('已归档 · 仅测模型',false,true));
@@ -163,7 +166,7 @@ async function library(data) {
       const scores = box('relay-scores');
       const ia = item.intake, oa = item.outbound;
       if (ia) {
-        const tagLine = [ia.category,...(ia.tags||[])].filter(Boolean).join(' · ');
+        const tagLine = [ia.category,ia.art_score!=null?'审美 '+ia.art_score:'',...(ia.tags||[])].filter(Boolean).join(' · ');
         if (tagLine) scores.append(node('strong',tagLine));
         scores.append(scoreBar('初评'+(ia.legacy?'（旧版）':''),ia.score,ia.reason||ia.error,models[ia.model]||ia.model));
       } else {
@@ -175,8 +178,8 @@ async function library(data) {
         if (!a) continue;
         const tags = [];
         if (a.origin==='repair') tags.push('历史补分，仅供审阅');
-        else if (a.cached_from) tags.push('缓存复用');
-        else if (a.origin==='manual') tags.push('人工发起');
+        else if (a.origin==='manual') tags.push('人工重评仅供审阅，不会自动投递');
+        if (a.cached_from) tags.push('缓存复用');
         if (a.preference_used) tags.push('已参考偏好');
         if (tags.length) scores.append(note(label+' · '+tags.join(' · ')));
         if (a.last_error && Number.isInteger(a.score)) scores.append(note(label+'最近一次失败，保留上次有效分 · '+a.last_error));
@@ -222,8 +225,8 @@ async function library(data) {
         button('预览发送',() => preview(data,picked[0]),{primary:true,disabled:!canSend(data,picked)}));
     }
     update();
-    if (!items.length) empty(panel,gid.value || kind.value || category.value || query.value.trim()
-      ? '没有匹配的素材。请更改来源群、类型、评分分类或关键词。'
+    if (!items.length) empty(panel,gid.value || kind.value || category.value || intakeOrigin.value || query.value.trim()
+      ? '没有匹配的素材。请更改筛选条件。'
       : '暂无暂存素材。请先在来源群开启采集，等待新的合并转发或图片，也可手动补拉。');
     nav.replaceChildren(button('上一页',() => load(offset-40),{disabled:!offset}),
       note('第 '+(offset/40+1)+' 页 · 共 '+total+' 条'),button('下一页',() => load(offset+40),{disabled:offset+40>=total}));
@@ -281,7 +284,9 @@ async function reviewQueue(data) {
         node('strong','规则：'+row.rule_name),
         badge(statusText, row.status==='sent', ['partial_sent','delivery_failed','delivery_uncertain','missing_context'].includes(row.status))
       );
-      if (row.intake_score != null) meta.append(badge((models[row.intake_model]||row.intake_model||'初评')+' '+row.intake_score+'分'));
+      if (row.intake_category) meta.append(badge(row.intake_category));
+      if (row.intake_score != null) meta.append(badge((models[row.intake_model]||row.intake_model||'')+' 初评 '+row.intake_score+' 分'));
+      if (row.intake_art_score != null) meta.append(badge('审美 '+row.intake_art_score));
       cardRow.append(
         meta,
         note('来源群：'+groupName(data,row.gid)+'　目标群：'+(tList.map(t => row.target_names?.[t] || groupName(data,t)).join('、') || '未配置')),

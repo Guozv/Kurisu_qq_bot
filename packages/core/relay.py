@@ -8,7 +8,7 @@ from contextlib import closing
 from datetime import datetime
 
 from .profile_memory import ProfileError, number, packed, state, text
-from .relay_art import PORTRAIT_CATEGORIES, accepts_art_item, is_art_album
+from .relay_art import accepts_art_item, is_art_album
 from .relay_cache import RelayCache
 from .relay_decisions import prefiltered_count, recent
 from .relay_pool import totals
@@ -17,6 +17,12 @@ from .relay_preferences import RelayPreferences
 from .relay_quota import RelayQuota
 from .relay_v2 import (
     ALL_CATEGORIES,
+    ART,
+    REVIEW_STATUSES,
+    assessment_matches,
+    display_category,
+    is_portrait,
+    review_status_for,
     CATEGORY_TREE,
     FEEDBACK_SIGNALS,
     INTAKE_MODELS,
@@ -70,8 +76,11 @@ def _snapshot(item, *, with_context=False):
 
 def _selection(rows, result):
     category = result.get("category", "")
-    items = [_snapshot(i, with_context=category == "上下文截图") for i in rows if i["id"] in result["ids"]]
-    return {"ids": result["ids"], "category": category, "items": items}
+    needs_context = bool(result.get("context_required") or category == "上下文截图")
+    items = [_snapshot(i, with_context=needs_context) for i in rows if i["id"] in result["ids"]]
+    return {"ids": result["ids"], "category": display_category(category), "items": items,
+            "context_required": needs_context, "review_status": review_status_for(result),
+            "is_portrait": is_portrait(result)}
 
 
 def _comparison(c, s, cache, trial):
@@ -79,7 +88,7 @@ def _comparison(c, s, cache, trial):
     a, b = json.loads(trial["first"]), json.loads(trial["second"])
     if not trial["vote"]:
         for pick in (a, b):
-            if pick.get("category") == "上下文截图":
+            if pick.get("context_required") or pick.get("category") == "上下文截图":
                 require(
                     any(r.get("context") and r["id"] in pick["ids"] for r in rows),
                     "关联讨论已失效，系统会自动补充样本。",
@@ -172,7 +181,9 @@ class RelayStore:
         archived_only=False,
         delivery_status="",
         intake_origin="",
+        review_status="",
     ):
+        require(review_status in REVIEW_STATUSES, "审核状态无效。")
         require(
             sort in (
                 "recent", "score_desc", "score_asc",
@@ -204,6 +215,7 @@ class RelayStore:
             limit=limit,
             sort=sort,
             category=text(category, 24),
+            review_status=review_status,
             intake_model=intake_model if intake_model in ("qwen", "gpt", "manual") else "",
             intake_origin=intake_origin if intake_origin in ("manual", "live", "history", "repair") else "",
             outbound_model=outbound_model if outbound_model in ("qwen", "gpt", "local", "manual") else "",
@@ -230,6 +242,8 @@ class RelayStore:
                     row["art_album"] = True
                 if row.get("queue"):
                     _show_current_error(row["queue"])
+                    if row.get("review_reason") and row["queue"]["status"] == "category_mismatch":
+                        row["queue"]["skip_reason"] = row["review_reason"]
             by_id = {row["id"]: row for row in rows}
             seen = set()
             marks = ",".join("?" for _ in rows)
@@ -255,10 +269,8 @@ class RelayStore:
         from .relay_topics import eligible
         from .relay_v2 import (
             LEGACY_CATEGORY_MAP,
-            REACTION_CATEGORIES,
             STOPPED_CANDIDATE_STATUSES,
             context_fingerprint,
-            category_matches_lane,
             outbound_threshold_for,
             primary_score_for,
         )
@@ -322,7 +334,8 @@ class RelayStore:
             # Preload latest assessments & V1 reviews per item.
             out_map = {}
             for r in rc.execute(
-                "SELECT item_id, category, score, recommend, status, context_required, context_fp FROM relay_assessments "
+                "SELECT item_id, category, score, recommend, status, context_required, context_fp, "
+                "review_status, is_portrait, is_reaction, prompt_version FROM relay_assessments "
                 "WHERE owner=? AND stage='outbound' AND rule_id=? AND status='completed' "
                 "AND origin NOT IN ('manual','repair') "
                 "ORDER BY created_at ASC, rowid ASC",
@@ -331,7 +344,8 @@ class RelayStore:
                 out_map[r["item_id"]] = dict(r)
             in_map = {}
             for r in rc.execute(
-                "SELECT item_id, category, share_score, humor_score, art_score, score, context_required, status FROM relay_assessments "
+                "SELECT item_id, stage, category, share_score, humor_score, art_score, score, context_required, "
+                "status, review_status, is_portrait, is_reaction FROM relay_assessments "
                 "WHERE owner=? AND stage IN ('intake','legacy') AND status IN ('completed','legacy') "
                 "AND rule_id NOT LIKE 'manual:%' AND origin NOT IN ('manual','repair') "
                 "ORDER BY (stage='legacy') DESC, created_at ASC, rowid ASC",
@@ -375,6 +389,9 @@ class RelayStore:
             ia = in_map.get(iid)
             v1 = v1_map.get(iid)
             ctx = context_fingerprint(item.get("context"))
+            if review_status_for(v1) or (oa and oa["category"] in ALL_CATEGORIES and (not ia or ia["stage"] != "intake")):
+                skipped["category_mismatch"] += 1
+                continue
             if oa:
                 if (oa.get("context_required") and not ctx) or (oa.get("context_fp") or "") != ctx:
                     skipped["missing_context"] += 1
@@ -394,7 +411,9 @@ class RelayStore:
             else:
                 skipped["unscored"] += 1
                 continue
-            if cat in REACTION_CATEGORIES or not category_matches_lane(cat, lane, context_required=bool(item.get("context_required")), rule=rule):
+            sources_to_check = [x for x in (ia, oa) if x] or [dict(v1, category=cat)]
+            if not all(assessment_matches(x, rule, context_required=bool(item.get("context_required")))
+                       for x in sources_to_check):
                 skipped["category_mismatch"] += 1
                 continue
             threshold = outbound_threshold_for(cat, lane, v2, rule)
@@ -458,7 +477,7 @@ class RelayStore:
         if not sources:
             return {"items": [], "total": 0}
         from .relay_v2 import QUOTA_WAIT_STATUSES
-        statuses = ("waiting_manual", "review_only", "missing_context", *QUOTA_WAIT_STATUSES, "waiting_vision", "partial_sent", "delivery_failed")
+        statuses = ("waiting_manual", "review_pending", "review_only", "missing_context", *QUOTA_WAIT_STATUSES, "waiting_vision", "partial_sent", "delivery_failed")
         rows, total = self.cache.review_candidates(list(sources), statuses=statuses, offset=offset, limit=limit)
         rules = cfg.get("rules", {})
         enriched = []
@@ -704,6 +723,9 @@ class RelayStore:
                 rule = cfg["rules"].get(row["rule"], {})
                 pick.setdefault("lane", rule.get("lane", "fun"))
                 pick["rule_id"] = row["rule"]
+                pick.update(context_required=bool(pick.get("context_required") or pick.get("category") == "上下文截图"),
+                            is_portrait=is_portrait(pick), review_status=review_status_for(pick),
+                            category=display_category(pick.get("category", "")))
                 for item in rows:
                     if is_art_album(item):
                         item["art_album"] = True
@@ -972,7 +994,7 @@ class RelayStore:
                         require(type(val) is int and low <= val <= high, f"{key} 超出允许范围。")
                         cur_v2[key] = val
                 for bkey in (
-                    "independent_review", "use_preferences", "auto_fallback",
+                    "use_preferences", "auto_fallback",
                     "paused", "intake_paused", "outbound_paused", "history_paused",
                 ):
                     if bkey in patch:
@@ -1107,7 +1129,8 @@ class RelayStore:
                 require(signal in FEEDBACK_SIGNALS, "反馈类型无效。")
                 corrected = text(data.get("corrected_category", ""), 24)
                 if corrected:
-                    require(corrected in ALL_CATEGORIES, "修正分类不在固定枚举内。")
+                    corrected = display_category(corrected)
+                    require(corrected in ALL_CATEGORIES, "修正分类只能选择屎或涩图。")
                 manual_score = data.get("manual_score")
                 if manual_score is not None:
                     require(type(manual_score) is int and 0 <= manual_score <= 100, "人工评分应为 0 至 100 整数。")
@@ -1117,13 +1140,13 @@ class RelayStore:
                     item_id=item_id,
                     gid=item["gid"],
                     signal=signal,
-                    category=(intake or {}).get("category") or "",
+                    category=display_category((intake or {}).get("category") or ""),
                     corrected_category=corrected,
                     manual_score=manual_score,
                     note=text(data.get("note", ""), 100),
                     tags=(intake or {}).get("tags", []),
                     intake_score=(intake or {}).get("score"),
-                    outbound_score=(outbound or {}).get("score"),
+                    outbound_score=None if review_status_for(outbound) == "pending" else (outbound or {}).get("score"),
                     sample_summary=(intake or {}).get("description", ""),
                 )
                 cur_v2 = normalize_v2_config(cfg.get("v2"))
@@ -1215,6 +1238,7 @@ class RelayStore:
                         "目标群配置已变化，请刷新后重新确认。",
                         409,
                     )
+                    require(self.cache.allows_selection(item_id, rule), "素材待核、已跳过或与规则不符。", 409)
                     # Atomic state & version check: only waiting_manual candidates may be approved once.
                     require(
                         self.cache.approve_manual_candidate(item_id, rule_id, data["candidate_version"]),
@@ -1414,6 +1438,7 @@ class RelayStore:
                 rows = material(c, self.s, self.cache, ids(data.get("ids"), 1))
                 require(not rows[0].get("archived"), "已归档的表情包仅用于模型测试，不能预览发送。", 409)
                 gid = rows[0]["gid"]
+                require(self.cache.allows_selection(rows[0]["id"]), "素材待核或已跳过，不能发送。", 409)
                 if "pick_id" in data:
                     selected = c.execute(
                         "SELECT pick,rule FROM relay_decisions WHERE scope=? AND gid=? AND id=? AND pick!=''",
@@ -1421,15 +1446,16 @@ class RelayStore:
                     ).fetchone()
                     pick = json.loads(selected["pick"]) if selected else {}
                     require(pick.get("ids") == data["ids"], "精选记录已变化，请刷新。", 409)
-                    if pick.get("lane") == "art" or pick.get("category") in ("插画", *PORTRAIT_CATEGORIES):
+                    require(not review_status_for(pick), "该结果待核或已跳过，不能发送。", 409)
+                    if pick.get("lane") == "art" or display_category(pick.get("category", "")) == ART:
                         current_rule = cfg["rules"].get(selected["rule"], {})
                         require(
                             current_rule.get("lane") == "art" and gid in current_rule.get("sources", ())
                             and accepts_art_item(current_rule, rows[0])
-                            and (pick.get("category") not in PORTRAIT_CATEGORIES or current_rule.get("art_portraits") is True),
+                            and (not is_portrait(pick) or current_rule.get("art_portraits") is True),
                             "插画或写真规则范围已变化，请重新筛选。", 409,
                         )
-                    if pick.get("category") == "上下文截图":
+                    if pick.get("context_required") or pick.get("category") == "上下文截图":
                         require(rows[0].get("context"), "关联讨论已过期，请重新筛选。", 409)
                 dest = group_ids(data.get("targets"))
                 require(
@@ -1453,6 +1479,7 @@ class RelayStore:
                 require(row, "预览已过期或已确认。", 409)
                 preview = json.loads(row["params"])
                 rows = material(c, self.s, self.cache, preview["ids"])
+                require(self.cache.allows_selection(rows[0]["id"]), "素材待核或已跳过，不能发送。", 409)
                 require(
                     cfg["revision"] == preview["rev"] and fingerprint(rows) == preview["digest"],
                     "素材或授权变化，请重新预览。",

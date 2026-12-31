@@ -86,7 +86,12 @@ export type Assessment = {
     views?: { position: number; kind: string; count: number }[]
   }
 }
-export type Task = {
+export type ReviewInfo = {
+  display_category?: '屎' | '涩图' | ''
+  review_status?: 'pending' | 'skipped' | ''
+  review_reason?: string
+}
+export type Task = ReviewInfo & {
   id: string
   stage: string
   status: string
@@ -116,7 +121,7 @@ export type QueueJob = Task & {
   batch_limit?: number
 }
 type Message = { speaker: string; text: string }
-export type Material = {
+export type Material = ReviewInfo & {
   id: string
   gid: string
   name?: string
@@ -140,7 +145,7 @@ export type Material = {
   queue?: Task
   deliveries?: { target: string; status: string }[]
 }
-export type Candidate = {
+export type Candidate = ReviewInfo & {
   id: string
   item_id: string
   item: Material
@@ -163,7 +168,9 @@ export type Candidate = {
   delivery_job_id: string
 }
 export type Page<T> = { items: T[]; total: number; reviewed?: number }
-export type PickRow = {
+export type PickRow = ReviewInfo & {
+  context_required?: boolean
+  is_portrait?: boolean
   id: string
   ids: string[]
   lane: string
@@ -324,7 +331,6 @@ export type RelayData = {
     source_intake_models: Fields
     default_outbound_model: string
     gpt_reasoning_effort: string
-    independent_review: boolean
     use_preferences: boolean
     intake_batch_size: number
     intake_preview_limit: number
@@ -387,6 +393,5 @@ export type RelayData = {
     diff_bins: Counts
     qwen_high_gpt_low: Pair[]
     gpt_high_qwen_low: Pair[]
-    category_mismatches: { pair: string; count: number }[]
   }
 }

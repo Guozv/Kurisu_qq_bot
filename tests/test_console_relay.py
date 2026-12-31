@@ -141,7 +141,9 @@ def test_relay_console_readonly_and_density(env):
         assert rows.nth(4).evaluate("""r => r.getBoundingClientRect().bottom <= Math.min(innerHeight,
             r.closest("table").parentElement.getBoundingClientRect().bottom)""")
         assert table.evaluate("t => t.scrollWidth <= t.parentElement.clientWidth")
-        pw.expect(rows.first).to_contain_text("聊天截图")
+        pw.expect(rows.first.locator("td").nth(3)).to_contain_text("屎")
+        pw.expect(rows.first).not_to_contain_text("聊天截图")
+        pw.expect(rows.first.locator("td").nth(5)).to_have_text("0-90")
         pw.expect(rows.first).to_contain_text("模型不可用")
         detail = p.locator("aside.detail")
         for text in ("截图前的关联内容", "截图后的关联内容", "生成超时", "复评时缺少讨论", "-90"):
@@ -207,7 +209,7 @@ def test_relay_console_scores_retry_and_review_snapshot(env):
         p.get_by_role("button", name="重试", exact=True).click()
         pw.expect(p.locator("tbody tr").first).to_contain_text("等待初评")
         p.get_by_role("navigation", name="搬屎栏目").get_by_text("审核").click()
-        pw.expect(p.locator("aside.detail")).to_contain_text("聊天截图 · 审美 0 · Qwen 初评 89")
+        pw.expect(p.locator("aside.detail")).to_contain_text("屎 · 审美 0 · Qwen 初评 89")
         p.get_by_role("button", name="批准发送").click()
         pw.expect(p.get_by_text("当前没有待人工审核的候选")).to_be_visible()
         assert len(requests) == 3
@@ -256,6 +258,7 @@ def test_relay_console_rule_and_model_controls(env):
         p.get_by_role("button", name="编辑", exact=True).click()
         form = p.get_by_role("dialog", name="编辑规则")
         pw.expect(form.get_by_role("checkbox", name="测试群 101 · 101")).to_be_checked()
+        pw.expect(form.get_by_label("精选分类").locator("option")).to_have_text(["屎", "涩图"])
         form.get_by_label("精选分类").select_option("art")
         pw.expect(form.get_by_role("checkbox", name="测试群 101 · 101")).not_to_be_checked()
         pw.expect(form.get_by_role("checkbox", name="保存后启用自动转发")).to_be_disabled()
@@ -267,7 +270,11 @@ def test_relay_console_rule_and_model_controls(env):
         assert rule["threshold"] == 70 and rule["kinds"] == ["image"]
         p.get_by_role("navigation", name="搬屎栏目").get_by_text("模型").click()
         p.get_by_role("spinbutton", name="GPT 日请求上限").fill("0")
-        p.get_by_role("button", name="保存设置").click()
+        pw.expect(p.get_by_text("复评模型看不到初评分数和理由", exact=False)).to_be_visible()
+        pw.expect(p.get_by_role("checkbox", name="独立复评")).to_have_count(0)
+        with p.expect_request("**/api/workspace/relay/v2_settings") as save:
+            p.get_by_role("button", name="保存设置").click()
+        assert "independent_review" not in save.value.post_data_json["settings"]
         pw.expect(p.get_by_text("V2 模型与额度设置已保存", exact=False)).to_be_visible()
         assert relay.view()["v2"]["gpt_daily_limit"] == 0
         assert not relay.view()["deliveries"]
@@ -389,11 +396,23 @@ def test_relay_console_art_scope_and_manual_ratings(env):
         pw.expect(rows).to_have_count(1)
         pw.expect(rows.first).to_contain_text("审美 87")
         pw.expect(p.locator("aside.detail")).to_contain_text("人工重评仅供审阅，不会自动投递")
-        for label in ("写真", "公开成人写真"):
-            p.get_by_label("评分分类").select_option(label)
-            pw.expect(rows.first).to_contain_text("公开成人写真")
+        categories = p.get_by_label("评分分类")
+        pw.expect(categories.locator("option")).to_have_text(["全部分类", "屎", "涩图"])
+        categories.select_option("屎")
+        pw.expect(rows).to_have_count(0)
+        categories.select_option("涩图")
+        pw.expect(rows).to_have_count(1)
+        pw.expect(rows.first).to_contain_text("涩图")
+        pw.expect(rows.first).not_to_contain_text("公开成人写真")
         p.get_by_role("button", name="修正分类").click()
-        p.get_by_label("正确分类").select_option("成人Cosplay")
+        correction = p.get_by_label("正确分类")
+        pw.expect(correction.locator("option")).to_have_text(["屎", "涩图"])
+        pw.expect(correction).to_have_value("涩图")
+        correction.select_option("屎")
+        with p.expect_request("**/api/workspace/relay/feedback") as request:
+            p.get_by_role("button", name="保存修正分类").click()
+        assert request.value.post_data_json["corrected_category"] == "屎"
+        pw.expect(correction).not_to_be_visible()
         assert not relay.view()["deliveries"]
 
 
@@ -420,11 +439,13 @@ def test_relay_console_art_picks_require_album_tag_and_current_scope(env):
         dict(pick, id="conversation", items=[dict(album, art_album=False)], category="普通对话"),
         dict(pick, id="old", rule_id="missing", category="已移除规则的图集"),
         dict(pick, id="uncertain", category="写真待核"),
+        dict(pick, id="hold", category="涩图", review_status="pending", is_portrait=True),
+        dict(pick, id="no-auth", category="涩图", is_portrait=True, items=[dict(album, kind="image")], rule_id="gone"),
     ]
     with console_page(env, width=375, write={"relay"}) as p:
         p.route("**/api/workspace/relay", lambda route: route.fulfill(json=state))
         p.goto(ORIGIN + "/console/#/relay/picks")
-        p.get_by_role("button", name="瑟图 · 插画与写真").click()
+        p.get_by_role("button", name="涩图", exact=True).click()
         pw.expect(p.get_by_text("打包图集", exact=True)).to_have_count(1)
         pw.expect(p.get_by_role("button", name="预览发送")).to_be_enabled()
         pw.expect(p.get_by_text("普通对话")).to_have_count(0)
@@ -435,3 +456,76 @@ def test_relay_console_art_picks_require_album_tag_and_current_scope(env):
         p.get_by_role("button", name="刷新状态").click()
         pw.expect(p.get_by_text("此分类暂无精选")).to_be_visible()
         pw.expect(p.get_by_role("button", name="预览发送")).to_have_count(0)
+
+
+def test_relay_console_pending_and_skipped_do_not_imply_zero(env):
+    pw = pytest.importorskip("playwright.sync_api")
+    relay = seed_relay(env)
+    reason = "无法核实公开来源"
+    items = relay.items()["items"]
+    for item, category, status, message in [
+        (items[0], "公开成人写真", "pending", reason),
+        (items[1], "涩图", "pending", "无法核实人物年龄，暂不适宜分享"),
+        (items[2], "怪图", "skipped", "缺乏分享价值"),
+    ]:
+        relay.cache.save_assessment(
+            item["id"], item["gid"], dict(model="qwen", stage="intake", category=category, score=85)
+        )
+        relay.cache.save_assessment(
+            item["id"],
+            item["gid"],
+            dict(
+                model="gpt", stage="outbound", category="写真待核" if status == "pending" else "屎",
+                score=0, review_status=status, reason=message,
+            ),
+        )
+        relay.cache.update_job(
+            item["queue"]["id"], status="category_mismatch" if status == "pending" else "skipped",
+            skip_reason="分类不匹配" if status == "pending" else message,
+        )
+    writes = []
+    with console_page(env, write={"relay"}) as p:
+        p.on("request", lambda r: writes.append(r.url) if r.method != "GET" else None)
+        p.goto(ORIGIN + "/console/#/relay/library")
+        rows = p.get_by_role("table", name="素材列表").locator("tbody tr")
+        review = p.get_by_label("复评状态")
+        review.select_option("pending")
+        pw.expect(rows).to_have_count(2)
+        first = rows.first
+        pw.expect(first.locator("td").nth(3)).to_have_text("涩图")
+        pw.expect(first.locator("td").nth(4)).to_have_text("85")
+        pw.expect(first.locator("td").nth(5)).to_have_text("—")
+        detail = p.locator("aside.detail")
+        for target in (first, detail):
+            for text in ("涩图", "待核", reason):
+                pw.expect(target).to_contain_text(text)
+            for text in ("-85", "分类不匹配", "写真待核", "公开成人写真"):
+                pw.expect(target).not_to_contain_text(text)
+        pw.expect(detail).to_contain_text("复评 —")
+        pw.expect(detail.get_by_role("button", name="预览发送")).to_be_disabled()
+        p.get_by_role("checkbox", name="选择第 1 条", exact=True).check()
+        buttons = p.get_by_role("button", name="预览发送")
+        pw.expect(buttons).to_have_count(2)
+        pw.expect(buttons.first).to_be_disabled()
+        review.select_option("skipped")
+        pw.expect(first).to_contain_text("缺乏分享价值")
+        pw.expect(first).to_contain_text("屎")
+        pw.expect(first).to_contain_text("已跳过")
+        pw.expect(first.locator("td").nth(5)).to_have_text("0-85")
+        pw.expect(detail).to_contain_text("复评 0")
+        pw.expect(detail).to_contain_text("分歧 -85")
+        pw.expect(detail.get_by_role("button", name="预览发送")).to_be_disabled()
+        p.evaluate("location.hash = '#/relay/queue'")
+        job = p.locator(".field-row").filter(has_text=reason)
+        pw.expect(job).to_contain_text("涩图")
+        pw.expect(job.get_by_text("待核", exact=True)).to_have_count(1)
+        pw.expect(job).not_to_contain_text("分类不匹配")
+        p.set_viewport_size({"width": 375, "height": 820})
+        p.goto(ORIGIN + "/console/#/relay/library")
+        p.reload()
+        pw.expect(rows.nth(1)).to_be_in_viewport()
+        for row, message in [(rows.first, reason), (rows.nth(1), "无法核实人物年龄，暂不适宜分享")]:
+            pw.expect(row).to_contain_text("待核")
+            pw.expect(row).to_contain_text("涩图")
+            assert row.get_by_text(message, exact=True).evaluate("el => el.scrollHeight <= el.clientHeight")
+        assert not writes

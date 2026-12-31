@@ -5,11 +5,12 @@ const {node, link, button, card, field, select, badge, empty, stamp, api, live} 
 const outboundModels = {gpt:'GPT 独立复评', qwen:'Qwen 独立复评', local:'本地规则', manual:'人工审核'};
 const intakeModels = {qwen:'Qwen（默认）', gpt:'GPT', paused:'暂停评分'};
 const queueLabels = {
+  review_pending:'待核', skipped:'已跳过',
   collected:'已采集', pending_intake:'等待初评', intake_done:'初评完成',
   pending_context:'等待上下文', pending_outbound:'等待复评', outbound_done:'复评完成',
   pending_delivery:'等待投递', in_outbox:'已进入 Outbox', sending:'发送中',
   sent:'已确认发送', partial_sent:'部分成功', intake_below:'初评未达标',
-  category_mismatch:'分类不匹配', missing_context:'缺少上下文', outbound_below:'复评未达标',
+  category_mismatch:'超出规则范围', missing_context:'缺少上下文', outbound_below:'复评未达标',
   duplicate:'重复素材', waiting_quota:'等待额度',
   waiting_intake_quota:'等待入库额度', waiting_outbound_quota:'等待复评额度',
   waiting_delivery_quota:'等待目标群限流恢复', waiting_vision:'等待视觉恢复',
@@ -22,18 +23,23 @@ const signalLabels = {
   like:'喜欢', dislike:'不喜欢', top_tier:'顶级好屎', not_funny:'没槽点',
   wrong_category:'分类错误', needs_context:'缺少上下文', manual_score:'人工评分', exclude:'排除'
 };
-const allCats = data => Object.values(data.categories || {}).flat();
+const lanes = {fun:'屎',art:'涩图'};
+const allCats = Object.values(lanes);
+const reviewLabels = {pending:'待核',skipped:'已跳过'};
+function categoryLabel(value) {
+  if (!value || ['普通内容','普通日常','普通图片','普通照片','普通截图','壁纸','反应表情','单纯情绪表达','反应动图','无法辨认','无法分类','未评分','未分类'].includes(value)) return '';
+  return ['涩图','瑟图','插画','二次元插画','艺术创作','写真','成人Cosplay','公开成人写真','写真待核'].includes(value) ? lanes.art : lanes.fun;
+}
 
 const kinds = {forward:'合并转发', image:'图片'};
 const supported = item => Object.hasOwn(kinds,item.kind);
-const lanes = (portraits=false) => ({fun:'好屎精选',art:portraits?'瑟图 · 插画与写真':'瑟图 · 二次元插画'});
 const scope = '只采集合并转发和纯图片消息（单图、多图、梗图、GIF）。跳过 QQ 商城表情和纯表情刷屏。普通群聊不单独入库，仅在选中需要上下文的截图后，临时提取关联讨论并匿名附上。';
 const standard = '有槽点就搬，不要求笑点。抽象、离谱、逆天发言、尴尬名场面、奇葩新闻、吃瓜材料、荒诞事件、怪图都算。留意打包记录、聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画、整活拼图和动图。综合看抽象程度、槽点、分享欲、上下文完整性和主人偏好。通知、判决书等文书和额度提醒截图必须匹配匿名关联讨论。排除普通日常、反应表情、普通照片和纯壁纸。';
 const standards = {fun:standard,art:'只选非露骨的二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除真人照片、露骨内容、聊天截图和表情包。'};
-const artScope = '默认只收非露骨的二次元插画。扩展后仍排除露骨内容、未成年人、年龄或公开来源不明的敏感照片、生活随拍、表情包和聊天截图。图集不得夹带对话。“写真待核”仅供复核，不能直接投递。请为每个来源群授权图片外发并使用视觉模型。';
+const artScope = '默认只收非露骨的二次元插画。扩展后仍排除露骨内容、未成年人、年龄或公开来源不明的敏感照片、生活随拍、表情包和聊天截图。图集不得夹带对话。待核素材不能投递。请为每个来源群授权图片外发并使用视觉模型。';
 const staging = '素材库暂存候选，入库不代表入选。识别为表情包的素材会自动归档（仅用于模型测试），不进入素材库与转发流程；普通照片和壁纸仍可能暂存供筛选。';
 const autoReview = '选定 Qwen 并授权来源群使用模型后，新采集和手动补拉的素材会自动评分，不调用 GPT。图片需另行授权，每条最多发送 5 张预览图。';
-const reviewPolicy = '好屎精选看槽点和分享价值，不要求笑点，插画单独看画面质量、构图和创意。成人 Cosplay 和公开成人写真按审美评分，仅限已扩展的插画规则。排除素材后，已有分数会保留，未评分的不会再送给模型。';
+const reviewPolicy = '「屎」看槽点和分享价值，不要求笑点。「涩图」看画面质量、构图和创意。成人 Cosplay 和公开成人写真仅限已授权的规则。排除素材后，已有分数会保留，未评分的不会再送给模型。';
 const reviewScope = '评分仅供审阅，与转发规则的筛选结果独立，不会触发发送。';
 const modelScope = '文字盲测只使用已打包的聊天记录。图片筛选还需来源群授权图片外发，且模型支持视觉处理。';
 const models = {qwen:'Qwen', gpt:'GPT'};
@@ -128,7 +134,7 @@ function jobs(data) {
 }
 
 export {
-  actions, allCats, api, artScope, autoReview, available, badge, box, button, card, check,
+  actions, allCats, categoryLabel, reviewLabels, api, artScope, autoReview, available, badge, box, button, card, check,
   confirmAction, dangerous, empty, field, groupLabel, groupName, head, href, intakeModels,
   jobs, kinds, lanes, link, live, modal, models, modelScope, more, multi, node, note,
   outboundModels, primary, progress, queueLabels, reviewPolicy, reviewScope, scope, select,

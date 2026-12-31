@@ -61,7 +61,9 @@ def console(env, width, answer=None, state=None, items=None):
                     query = parse_qs(url.query)
                     matched = [i for i in items if not query.get("kind") or i["kind"] == query["kind"][0]]
                     if category := query.get("category"):
-                        matched = [i for i in matched if i.get("review", {}).get("category") == category[0]]
+                        matched = [i for i in matched if i.get("display_category") == category[0]]
+                    if review_status := query.get("review_status"):
+                        matched = [i for i in matched if i.get("review_status") == review_status[0]]
                     assert req.method == "GET"
                     scored = [item for item in matched if item.get("review", {}).get("score") is not None]
                     order = query["sort"][0]
@@ -371,7 +373,12 @@ def test_relay_center(env, width):
         pw.expect(app).to_contain_text("北京时间）起自动重试")
         pw.expect(app).not_to_contain_text("当前范围暂无可用素材")
         state["blind"].update(retry_at=0)
-        current = dict(id="round20", a={"items": items[:1]}, b={"items": items[2:]}, items=items[::2])
+        current = dict(
+            id="round20",
+            a={"items": items[:1], "category": "合并转发"},
+            b={"items": items[2:], "category": "涩图"},
+            items=items[::2],
+        )
         if width == 375:
             current.update(a={"items": []}, b={"items": []}, images_omitted=True)
         state["blind"].update(
@@ -385,6 +392,8 @@ def test_relay_center(env, width):
             pw.expect(app.locator("details").get_by_text("明早的课程几点开始？")).to_be_visible()
         else:
             pw.expect(app).not_to_contain_text("双方均跳过")
+            pw.expect(app.locator(".relay-option").get_by_text("屎", exact=True)).to_be_visible()
+            pw.expect(app.locator(".relay-option").get_by_text("涩图", exact=True)).to_be_visible()
         fit("blind")
         click("从暂存库取样")
         pw.expect(d).to_contain_text("保留已投票")
@@ -454,11 +463,13 @@ def test_relay_center(env, width):
         assert first["targets"] == ["101", "102"] and second["targets"] == ["102"]
         assert second["kinds"] == ["image"]
         assert not second["art_portraits"] and not second["art_albums"]
-        pw.expect(app).to_contain_text("瑟图 · 二次元插画")
+        pw.expect(app.get_by_text("涩图", exact=True)).to_be_visible()
+        pw.expect(app).to_contain_text("仅接收二次元插画")
         click("编辑", app.locator(".relay-row").filter(has_text="画集"))
         text = d.get_by_label("自然语言筛选标准")
         original = text.input_value()
         portraits.check()
+        pw.expect(d.get_by_label("精选分类").locator("option")).to_have_text(["屎", "涩图"])
         expanded = text.input_value()
         assert expanded == ART_STANDARD and original == ILLUSTRATION_STANDARD
         albums.check()
@@ -483,7 +494,8 @@ def test_relay_center(env, width):
             dict(
                 id="ctx",
                 lane="fun",
-                category="上下文截图",
+                category="屎",
+                context_required=True,
                 rule="r1",
                 status="queued",
                 ids=["1"],
@@ -506,12 +518,25 @@ def test_relay_center(env, width):
             dict(
                 id="album",
                 lane="art",
-                category="成人Cosplay",
+                category="涩图",
+                is_portrait=True,
                 rule="画集",
                 rule_id="r2",
                 status="trial",
                 ids=["album1"],
                 items=[dict(art_sample, id="album1", kind="forward", art_album=True)],
+                at=1800000000,
+            ),
+            dict(
+                id="pending",
+                lane="art",
+                category="涩图",
+                review_status="pending",
+                is_portrait=True,
+                rule_id="r2",
+                status="trial",
+                ids=["pending1"],
+                items=[dict(art_sample, id="pending1")],
                 at=1800000000,
             ),
             dict(
@@ -530,7 +555,9 @@ def test_relay_center(env, width):
         pw.expect(app).to_contain_text("正式精选 · 已排队")
         pw.expect(app).to_contain_text("试运行 · 未投递")
         pw.expect(app).not_to_contain_text("画集")
-        screenshot = app.locator(".workspace-card").filter(has_text="上下文截图")
+        screenshot = app.locator(".workspace-card").filter(has_text="正式精选 · 已排队")
+        pw.expect(screenshot.get_by_text("屎", exact=True)).to_be_visible()
+        pw.expect(screenshot).not_to_contain_text("上下文截图")
         pw.expect(screenshot.locator(".relay-context")).to_have_count(2)
         click("预览发送", screenshot)
         d.get_by_label("资料分享").check()
@@ -547,20 +574,22 @@ def test_relay_center(env, width):
         ]
         fit("context")
         click("关闭", d)
-        app.get_by_role("tab", name="瑟图 · 插画与写真").click()
+        app.get_by_role("tab", name="涩图", exact=True).click()
         pw.expect(app).to_contain_text("画集")
         pw.expect(app).not_to_contain_text("上下文截图")
-        pw.expect(app).to_contain_text("成人Cosplay · 打包图集")
+        pw.expect(app).to_contain_text("打包图集")
+        pw.expect(app.locator(".workspace-card").get_by_text("涩图", exact=True)).to_have_count(2)
+        pw.expect(app).not_to_contain_text("成人Cosplay")
         pw.expect(app).not_to_contain_text("普通对话")
         pw.expect(app.get_by_role("button", name="预览发送")).to_have_count(2)
         fit("art")
-        click("预览发送", app.locator(".workspace-card").filter(has_text="插画"))
+        click("预览发送", app.locator(".workspace-card").filter(has_text="91 分"))
         d.get_by_label("技术交流").check()
         click("生成预览", d)
-        pw.expect(d).to_contain_text("瑟图 · 插画与写真 · 插画 → 技术交流")
+        pw.expect(d).to_contain_text("涩图 → 技术交流")
         click("关闭", d)
-        app.get_by_role("tab", name="好屎精选").click()
-        pw.expect(app).to_contain_text("上下文截图")
+        app.get_by_role("tab", name="屎", exact=True).click()
+        pw.expect(screenshot.locator(".relay-context")).to_have_count(2)
         tab("素材库")
         app.get_by_label("第 1 条").check()
         app.get_by_label("第 3 条").check()
@@ -813,7 +842,7 @@ def test_relay_library_reviews(env, width):
     review = dict(status="scored", score=0, category="插画", reason="画面普通", views=2, at=1800000000)
     items = [
         material(0),
-        dict(material(1), excluded=True, review=review),
+        dict(material(1), excluded=True, review=review, display_category="涩图"),
         dict(material(2), review=dict(review, score=94, category="反转", reason="妙答 <b>原文</b>", views=0)),
         dict(
             material(0),
@@ -838,7 +867,7 @@ def test_relay_library_reviews(env, width):
         pw.expect(app).to_contain_text("评分仅供审阅")
         app.get_by_text("自动评分与素材管理说明", exact=True).click()
         pw.expect(app.get_by_text("选定 Qwen 并授权来源群", exact=False)).to_be_visible()
-        pw.expect(app).to_contain_text("插画单独看画面质量")
+        pw.expect(app).to_contain_text("「涩图」看画面质量")
         pw.expect(app).to_contain_text("未评分的不会再送给模型")
         app.get_by_text("自动评分与素材管理说明", exact=True).click()
         lines = app.locator(".relay-review")
@@ -847,10 +876,10 @@ def test_relay_library_reviews(env, width):
         pw.expect(lines.first).to_have_text("未评分")
         sort.select_option("score_desc")
         pw.expect(lines).to_have_count(5)
-        for text in ("94 分", "反转", "妙答 <b>原文</b>", "预览 0 张"):
+        for text in ("94 分", "屎", "妙答 <b>原文</b>", "预览 0 张"):
             pw.expect(lines.first).to_contain_text(text)
         pw.expect(lines.first.locator("b")).to_have_count(0)
-        for text in ("0 分", "插画", "画面普通", "预览 2 张"):
+        for text in ("0 分", "涩图", "画面普通", "预览 2 张"):
             pw.expect(lines.nth(1)).to_contain_text(text)
         pw.expect(app.locator(".relay-item").nth(1)).to_contain_text("已排除")
         pw.expect(lines.nth(2)).to_have_text("未评分")
@@ -865,7 +894,7 @@ def test_relay_library_reviews(env, width):
         pw.expect(lines.first).to_contain_text("3 分")
         sort.select_option("recent")
         pw.expect(lines.first).to_have_text("未评分")
-        app.get_by_label("评分分类").select_option("插画")
+        app.get_by_label("评分分类").select_option("涩图")
         click("筛选")
         pw.expect(app).to_contain_text("Qwen 已评分 1 / 1 条")
         pw.expect(lines.first).to_contain_text("3 分")
@@ -898,6 +927,9 @@ def test_relay_views_load_on_demand(env):
         ):
             tab(label)
             pw.expect(app).to_contain_text(heading)
+            if label == "模型与额度":
+                pw.expect(app).to_contain_text("复评模型看不到初评分数和理由")
+                pw.expect(app.get_by_role("checkbox", name="独立复评")).to_have_count(0)
         assert scripts.count("queue.js") == scripts.count("models.js") == 1
         assert "library.js" in scripts
         assert "blind.js" not in scripts
@@ -928,12 +960,12 @@ def test_relay_scoring_v22_sample_and_legacy_details(env):
         pw.expect(entries.first).to_contain_text("审美 10")
         app.get_by_label("初评来源").select_option("manual")
         categories = app.get_by_label("评分分类")
-        for label in ("写真", "成人Cosplay", "公开成人写真"):
-            categories.select_option(label)
+        pw.expect(categories.locator("option")).to_have_text(["全部分类", "屎", "涩图"])
+        categories.select_option("涩图")
         with page.expect_request("**/relay/items?*") as items_request:
             click("筛选")
         params = parse_qs(urlsplit(items_request.value.url).query)
-        assert params["intake_origin"] == ["manual"] and params["category"] == ["公开成人写真"]
+        assert params["intake_origin"] == ["manual"] and params["category"] == ["涩图"]
         categories.select_option("")
         app.get_by_label("初评来源").select_option("")
         click("筛选")
@@ -946,3 +978,81 @@ def test_relay_scoring_v22_sample_and_legacy_details(env):
         click("详情", entries.last)
         pw.expect(d).to_contain_text("旧版搞笑分 75")
         pw.expect(d).not_to_contain_text("分享 75")
+
+
+@pytest.mark.parametrize("width", [375, 1360])
+def test_relay_review_status_is_separate_from_category_and_zero_score(env, width):
+    pw = pytest.importorskip("playwright.sync_api")
+    state = dict(
+        groups=[dict(id="103", name="选课互助")],
+        sources=[dict(gid="103", enabled=True)],
+        blind=dict(model="qwen"),
+        v2=dict(enabled=True),
+        categories={"屎": ["屎"], "涩图": ["涩图"]},
+    )
+    reason = "无法确认是否公开发布"
+    pending = dict(
+        material(1),
+        display_category="涩图",
+        review_status="pending",
+        review_reason=reason,
+        intake=dict(category="公开成人写真", primary_category="写真", model="qwen", score=85),
+        outbound=dict(category="写真待核", model="gpt", score=0, reason=reason),
+        queue=dict(status="category_mismatch", skip_reason="分类不匹配"),
+    )
+    skipped = dict(
+        material(2),
+        display_category="屎",
+        review_status="skipped",
+        review_reason="缺乏分享价值",
+        intake=dict(category="怪图", score=85, model="qwen"),
+        outbound=dict(category="普通图片", model="gpt", score=0, reason="缺乏分享价值"),
+        queue=dict(status="skipped"),
+    )
+    empty = dict(material(0), display_category="", intake=dict(category="普通图片", model="qwen", score=0))
+    with console(env, width, lambda *args: pytest.fail("unexpected write"), state, [pending, skipped, empty]) as (
+        page, app, d, _, click, fit
+    ):
+        page.evaluate("location.hash = '#groups/relay/library'")
+        entries = app.locator(".relay-item")
+        pw.expect(entries).to_have_count(3)
+        pw.expect(entries.last.locator(".relay-scores")).not_to_contain_text("屎")
+        pw.expect(entries.last.locator(".relay-scores")).not_to_contain_text("涩图")
+        categories = app.get_by_label("评分分类")
+        review = app.get_by_label("复评状态")
+        pw.expect(categories.locator("option")).to_have_text(["全部分类", "屎", "涩图"])
+        categories.select_option("涩图")
+        review.select_option("pending")
+        with page.expect_request("**/relay/items?*") as request:
+            click("筛选")
+        params = parse_qs(urlsplit(request.value.url).query)
+        assert params["category"] == ["涩图"] and params["review_status"] == ["pending"]
+        pw.expect(entries).to_have_count(1)
+        for text in ("涩图", "85 分", "复评 —", "待核", reason):
+            pw.expect(entries.first).to_contain_text(text)
+        for text in ("0 分", "分类不匹配", "写真待核", "公开成人写真"):
+            pw.expect(entries.first).not_to_contain_text(text)
+        pw.expect(entries.first.get_by_role("button", name="手动发送")).to_be_disabled()
+        app.get_by_label("第 1 条").check()
+        pw.expect(app.get_by_role("button", name="预览发送")).to_be_disabled()
+        click("修正分类", entries.first)
+        pw.expect(d.get_by_label("正确分类").locator("option")).to_have_text(["屎", "涩图"])
+        pw.expect(d.get_by_label("正确分类")).to_have_value("涩图")
+        click("关闭", d)
+        click("详情", entries.first)
+        for text in ("涩图", "初评 85", "复评 —", "待核", reason):
+            pw.expect(d).to_contain_text(text)
+        for text in ("复评 0", "分类不匹配", "写真待核", "公开成人写真"):
+            pw.expect(d).not_to_contain_text(text)
+        fit("pending")
+        click("关闭", d)
+        categories.select_option("屎")
+        review.select_option("skipped")
+        click("筛选")
+        pw.expect(entries.first).to_contain_text("缺乏分享价值")
+        pw.expect(entries.first.get_by_text("已跳过", exact=True)).to_have_count(1)
+        pw.expect(entries.first).to_contain_text("0 分")
+        pw.expect(entries.first.get_by_role("button", name="手动发送")).to_be_disabled()
+        click("详情", entries.first)
+        pw.expect(d).to_contain_text("复评 0")
+        pw.expect(d).to_contain_text("已跳过")

@@ -14,7 +14,7 @@ import secrets
 import time
 
 from .relay_ratings import hydrate_feedback
-from .relay_v2 import ART_PRIMARIES, CATEGORY_TO_PRIMARY, FEEDBACK_SIGNALS
+from .relay_v2 import CATEGORY_TO_PRIMARY, FEEDBACK_SIGNALS, LANE_CATEGORY, display_category
 
 POSITIVE_SIGNALS = frozenset(("like", "top_tier"))
 NEGATIVE_SIGNALS = frozenset(("dislike", "not_funny"))
@@ -135,7 +135,7 @@ class RelayPreferences:
         """Return bounded preference context: at most 2 positive + 2 negative examples, <= 1000 chars."""
         owner = self.cache.owner
         targets = {c for c in [category, *(categories or [])] if c}
-        primaries = {CATEGORY_TO_PRIMARY.get(c, "") for c in targets}
+        primaries = {display_category(c) for c in targets}
         tag_set = {str(t).strip().casefold() for t in (tags or []) if str(t).strip()}
 
         def bigrams(value):
@@ -147,8 +147,7 @@ class RelayPreferences:
         def selected(cat):
             if not lane:
                 return True
-            primary = CATEGORY_TO_PRIMARY.get(cat)
-            return bool(primary) and (primary in ART_PRIMARIES) == (lane == "art")
+            return display_category(cat) == LANE_CATEGORY.get(lane)
 
         with self.cache._db() as conn:
             rows = conn.execute(
@@ -166,7 +165,7 @@ class RelayPreferences:
 
         def rank(row):
             cat = row["corrected_category"] or row["category"]
-            related = 2 if cat in targets else int(CATEGORY_TO_PRIMARY.get(cat) in primaries)
+            related = 2 if cat in targets else int(display_category(cat) in primaries)
             r_tags = {t.casefold() for t in json.loads(row["tags"] or "[]")}
             sample = bigrams(row["sample_summary"])
             similarity = len(sample & words) / max(1, len(words | sample))
@@ -196,13 +195,13 @@ class RelayPreferences:
                 lines.append(f"主人偏好统计：{stat_text}")
 
         def format_example(row, label):
-            cat = row["corrected_category"] or row["category"] or "未分类"
+            cat = display_category(row["corrected_category"] or row["category"])
             desc = (row["sample_summary"] or row["note"] or "").strip()[:80]
             if row["manual_score"] is not None:
                 desc = f"{desc}（人工{row['manual_score']}分）".strip()
             if not desc:
                 return None
-            return f"- {label}[{cat}] {desc}"
+            return f"- {label}[{cat}] {desc}" if cat else f"- {label} {desc}"
 
         for examples, label in ((positives, "喜欢"), (negatives, "不喜欢")):
             unique = set()
@@ -233,13 +232,15 @@ class RelayPreferences:
                     FROM relay_feedback {where} ORDER BY updated_at DESC LIMIT 200""",
                 args,
             ).fetchall()
+        rows = [dict(r, category=display_category(r["category"]),
+                     corrected_category=display_category(r["corrected_category"])) for r in rows]
         by_cat: dict[str, dict] = {}
         intake_diffs, outbound_diffs = [], []
         corrections: dict[str, int] = {}
         totals = {"positive": 0, "negative": 0, "top_tier": 0, "manual_scored": 0, "wrong_category": 0, "needs_context": 0, "excluded": 0}
         corrected = {r["item_id"]: r["corrected_category"] for r in rows if r["item_id"] and r["corrected_category"]}
         for r in rows:
-            cat = corrected.get(r["item_id"]) or r["corrected_category"] or r["category"] or "未分类"
+            cat = corrected.get(r["item_id"]) or r["corrected_category"] or r["category"]
             bucket = by_cat.setdefault(
                 cat,
                 {"category": cat, "positive": 0, "negative": 0, "manual_count": 0, "manual_sum": 0},
@@ -255,7 +256,7 @@ class RelayPreferences:
                 totals["negative"] += 1
             elif sig == "wrong_category":
                 totals["wrong_category"] += 1
-                if r["category"] and r["corrected_category"]:
+                if r["category"] and r["corrected_category"] and r["category"] != r["corrected_category"]:
                     k = f"{r['category']} → {r['corrected_category']}"
                     corrections[k] = corrections.get(k, 0) + 1
             elif sig == "needs_context":
@@ -272,6 +273,8 @@ class RelayPreferences:
                     outbound_diffs.append(abs(r["outbound_score"] - r["manual_score"]))
         cat_rows = []
         for b in by_cat.values():
+            if not b["category"]:
+                continue
             total = b["positive"] + b["negative"]
             cat_rows.append(
                 {

@@ -114,12 +114,14 @@ async def test_blind_pair_keeps_independent_verdicts_and_context(lab, history, f
     assert lanes == ["blind", "blind"]
     current = lab.runtime.view()["blind"]["current"]
     sides = [current["a"], current["b"]]
-    assert sorted(side["category"] for side in sides) == sorted([first, second])
+    assert sorted(side["category"] for side in sides) == sorted(
+        "涩图" if name == "插画" else "屎" for name in (first, second)
+    )
     for side in sides:
         assert side["ids"] == [key]
         [item] = side["items"]
         assert item["id"] == key
-        assert bool(item.get("context")) == (side["category"] == "上下文截图")
+        assert bool(item.get("context")) == side["context_required"] == (side["category"] == "屎")
     assert history.await_count == (2 if "上下文截图" in (first, second) else 0)
     assert not lab.outbox()
 
@@ -160,7 +162,7 @@ async def test_pick_preview_binds_the_selected_image_and_context(lab, history):
     await lab.tick(10)
     assert not lab.outbox()
     [pick] = lab.runtime.view()["picks"]
-    assert pick["lane"] == "fun" and pick["category"] == "上下文截图"
+    assert pick["lane"] == "fun" and pick["category"] == "屎" and pick["context_required"]
     params = dict(targets=["202"], pick_id=pick["id"])
     other = lab.add("", image=True)
     with pytest.raises(ProfileError):

@@ -9,6 +9,7 @@ import {
   modelLabel,
   origins,
   queryPath,
+  reviewLabels,
   stages,
   stamp,
   Status,
@@ -50,7 +51,15 @@ function Task({ task: j }: { task: QueueJob }) {
           <strong>
             {group(j.gid)} · {modelLabel(j.model)} {stages[j.stage]}
           </strong>
-          <Status value={j.paused ? 'paused' : j.status} />
+          {j.display_category && <Badge>{j.display_category}</Badge>}
+          {j.review_status && (
+            <Badge tone={j.review_status === 'pending' ? 'warn' : 'muted'}>
+              {reviewLabels[j.review_status]}
+            </Badge>
+          )}
+          {(!j.review_status || !['category_mismatch', 'review_pending', 'skipped'].includes(j.status)) && (
+            <Status value={j.paused ? 'paused' : j.status} />
+          )}
           {running && <Badge>处理中</Badge>}
           {!!j.manual_boost && <Badge tone="accent">置顶</Badge>}
           {!!j.excluded && <Badge tone="warn">已排除</Badge>}
@@ -74,7 +83,7 @@ function Task({ task: j }: { task: QueueJob }) {
             .filter(Boolean)
             .join(' · ')}
         </div>
-        {j.skip_reason && <span>{j.skip_reason}</span>}
+        {(j.review_reason || j.skip_reason) && <span>{j.review_reason || j.skip_reason}</span>}
         {(j.error || j.last_error_code) && (
           <span className="warn-text">
             {j.last_error_code === 'request_too_large'
@@ -98,7 +107,7 @@ function Task({ task: j }: { task: QueueJob }) {
             {j.paused ? '恢复' : '暂停'}
           </button>
         )}
-        {canRetry(j) && (
+        {canRetry(j) && !(j.stage === 'delivery' && j.review_status) && (
           <button
             disabled={!writable}
             onClick={() =>

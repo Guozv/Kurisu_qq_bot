@@ -17,8 +17,10 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from packages.platform.read_view import ProjectionPending, read_view
-from . import relay_ratings
+from . import relay_labels, relay_ratings
 from .relay_v2 import (
+    ALL_CATEGORIES,
+    ART_PRIMARIES,
     CANCELLABLE_CANDIDATE_STATUSES,
     CANCELLABLE_JOB_STATUSES,
     CATEGORY_TO_PRIMARY,
@@ -29,6 +31,10 @@ from .relay_v2 import (
     PRIORITY_MANUAL,
     PRIORITY_RETRY,
     PROMPT_VERSION,
+    REVIEW_STATUSES,
+    assessment_matches,
+    display_category,
+    review_status_for,
 )
 
 TTL = 72 * 3600
@@ -327,7 +333,7 @@ class RelayCache:
             if exists:
                 jobs = {row["name"] for row in conn.execute("PRAGMA table_info(relay_evaluation_jobs)")}
                 scores = {row["name"] for row in conn.execute("PRAGMA table_info(relay_assessments)")}
-                if not {"qwen_retry", "paused", "last_error_code"} <= jobs or not {"origin", "samples"} <= scores:
+                if not {"qwen_retry", "paused", "last_error_code"} <= jobs or not {"origin", "samples", "review_status", "is_portrait", "is_reaction"} <= scores:
                     raise ProjectionPending
             yield conn
         finally:
@@ -447,6 +453,9 @@ class RelayCache:
         for col, ddl in (
             ("share_score", "INTEGER CHECK(share_score BETWEEN 0 AND 100)"),
             ("samples", "TEXT NOT NULL DEFAULT '{}'"),
+            ("review_status", "TEXT NOT NULL DEFAULT ''"),
+            ("is_portrait", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_reaction", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in assessment_cols:
                 conn.execute(f"ALTER TABLE relay_assessments ADD COLUMN {col} {ddl}")
@@ -507,23 +516,28 @@ class RelayCache:
             raw_cat = str(body.get("category") or "")
             mapped = LEGACY_CATEGORY_MAP.get(raw_cat, raw_cat if raw_cat in CATEGORY_TO_PRIMARY else "无法分类")
             primary = CATEGORY_TO_PRIMARY.get(mapped, "其他")
-            if body.get("status") == "scored" and primary in CONTEXT_PRIMARIES:
+            if not raw_cat and (st != "legacy" or body.get("review_status") in ("skipped", "pending")):
+                mapped = primary = ""
+            needs_ctx = bool(body.get("context_required")) or primary in CONTEXT_PRIMARIES
+            if body.get("status") == "scored" and needs_ctx:
                 relay_ratings.require_context(conn, row["item_id"])
-            humor = score if primary != "插画" else None
-            art = score if primary == "插画" else None
+            humor = score if primary not in ART_PRIMARIES else None
+            art = score if primary in ART_PRIMARIES else None
             # Early versions mirrored only the first review. An unavailable result
             # could conceal a later successful retry indefinitely, even after restart.
             updated = conn.execute(
                 """INSERT INTO relay_assessments(
                     id,item_id,owner,gid,stage,rule_id,model,model_version,prompt_version,
                     category,primary_category,humor_score,art_score,score,reason,status,
-                    views,legacy,created_at,origin
-                ) VALUES (?,?,?,?,'legacy','','qwen','legacy-v1','relay-v1',?,?,?,?,?,?,?,?,1,?,'history')
+                    views,legacy,created_at,origin,review_status,is_portrait,is_reaction,context_required
+                ) VALUES (?,?,?,?,'legacy','','qwen','legacy-v1','relay-v1',?,?,?,?,?,?,?,?,1,?,'history',?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
                     category=excluded.category, primary_category=excluded.primary_category,
                     humor_score=excluded.humor_score, art_score=excluded.art_score,
                     score=excluded.score, reason=excluded.reason, status=excluded.status,
-                    views=excluded.views, created_at=excluded.created_at, origin='history'
+                    views=excluded.views, created_at=excluded.created_at, origin='history',
+                    review_status=excluded.review_status,is_portrait=excluded.is_portrait,
+                    is_reaction=excluded.is_reaction,context_required=excluded.context_required
                 WHERE relay_assessments.stage='legacy' AND relay_assessments.legacy=1
                   AND relay_assessments.owner=excluded.owner AND relay_assessments.gid=excluded.gid
                   AND relay_assessments.item_id=excluded.item_id AND excluded.score IS NOT NULL
@@ -542,6 +556,8 @@ class RelayCache:
                     st,
                     int(body.get("views") or 0) if type(body.get("views")) is int else 0,
                     float(body.get("at") or 0),
+                    body.get("review_status") or "", int(bool(body.get("is_portrait"))),
+                    int(bool(body.get("is_reaction"))), int(needs_ctx),
                 ),
             )
             if updated.rowcount and score is not None:
@@ -629,6 +645,7 @@ class RelayCache:
         limit=40,
         sort="recent",
         category="",
+        review_status="",
         intake_model="",
         intake_origin="",
         outbound_model="",
@@ -700,10 +717,28 @@ class RelayCache:
             f" LEFT JOIN relay_assessments ia ON ia.id={intake_id_sql}"
             f" LEFT JOIN relay_assessments oa ON oa.id={outbound_id_sql}"
             f" LEFT JOIN relay_evaluation_jobs lj ON lj.id={job_id_sql}"
+            " LEFT JOIN relay_feedback cf ON cf.id=(SELECT f.id FROM relay_feedback f "
+            "WHERE f.owner=? AND f.item_id=i.id AND f.signal='wrong_category' AND f.active=1 "
+            "ORDER BY f.updated_at DESC,f.rowid DESC LIMIT 1)"
         )
-        args = [self.owner, self.owner, self.owner, self.owner, *args]
-
-        if category:
+        args = [self.owner] * 5 + args
+        ci = ("CASE WHEN ia.status IN ('completed','legacy') THEN ia.category "
+              "WHEN json_extract(r.body,'$.status')='scored' THEN json_extract(r.body,'$.category') END")
+        co = "CASE WHEN oa.status='completed' THEN oa.category END"
+        category_expr = f"relay_label({ci},{co},cf.corrected_category)"
+        status_expr = (
+            f"relay_status({ci},ia.review_status,{co},oa.review_status,"
+            "CASE WHEN json_extract(r.body,'$.status')='scored' THEN json_extract(r.body,'$.category') "
+            "WHEN ia.stage='legacy' AND ia.status='legacy' THEN ia.category END,"
+            "json_extract(r.body,'$.review_status'))"
+        )
+        if review_status:
+            where += f" AND {status_expr}=?"
+            args.append(review_status)
+        if category in ALL_CATEGORIES:
+            where += f" AND {category_expr}=?"
+            args.append(category)
+        elif category:
             where += (
                 " AND (json_extract(r.body,'$.category')=? OR ia.category=? OR ia.primary_category=? "
                 "OR oa.category=? OR oa.primary_category=?)"
@@ -743,6 +778,8 @@ class RelayCache:
                 "AND f.active=1 AND f.manual_score IS NOT NULL)"
             )
             args.append(self.owner)
+        if divergence or outbound_min is not None or outbound_max is not None:
+            where += f" AND {status_expr}!='pending'"
         if divergence == "high":
             where += " AND ia.score IS NOT NULL AND oa.score IS NOT NULL AND abs(ia.score-oa.score)>=20"
         elif divergence == "qwen_high":
@@ -781,18 +818,20 @@ class RelayCache:
 
         score = "json_extract(r.body,'$.score')"
         v2_score = intake_score_expr
-        div_expr = "CASE WHEN ia.score IS NOT NULL AND oa.score IS NOT NULL THEN abs(ia.score-oa.score) ELSE NULL END"
+        comparable = f"CASE WHEN {status_expr}!='pending' THEN oa.score END"
+        div_expr = f"abs(ia.score-({comparable}))"
         order_map = {
             "recent": "",
             "score_desc": f"{v2_score} DESC NULLS LAST,",
             "score_asc": f"{v2_score} ASC NULLS LAST,",
             "intake_desc": "ia.score DESC NULLS LAST,",
-            "outbound_desc": "oa.score DESC NULLS LAST,",
+            "outbound_desc": f"{comparable} DESC NULLS LAST,",
             "manual_desc": "manual_score DESC NULLS LAST,",
             "divergence_desc": f"{div_expr} DESC NULLS LAST,",
         }
         order = order_map[sort]
         with self._db() as conn:
+            relay_labels.register_filters(conn)
             total, reviewed = conn.execute(
                 f"SELECT count(*), count(coalesce({score}, CASE WHEN ia.status='completed' THEN ia.score END)) "
                 "FROM items i LEFT JOIN attachments a ON a.item_id=i.id"
@@ -808,6 +847,9 @@ class RelayCache:
                 "ia.id AS ia_id,ia.stage AS ia_stage,ia.model AS ia_model,ia.model_version AS ia_mv,"
                 "ia.prompt_version AS ia_pv,ia.category AS ia_cat,ia.primary_category AS ia_pcat,"
                 "ia.share_score AS ia_share,ia.samples AS ia_samples,oa.samples AS oa_samples,"
+                "ia.review_status AS ia_review,ia.is_portrait AS ia_portrait,ia.is_reaction AS ia_reaction,"
+                "oa.review_status AS oa_review,oa.is_portrait AS oa_portrait,oa.is_reaction AS oa_reaction,"
+                f"{category_expr} AS display_category, {status_expr} AS review_status,"
                 "ia.description AS ia_desc,ia.humor_score AS ia_humor,ia.art_score AS ia_art,"
                 "ia.quality_score AS ia_qual,ia.score AS ia_score,ia.context_required AS ia_ctx,"
                 "ia.context_reason AS ia_ctx_reason,ia.tags AS ia_tags,ia.reason AS ia_reason,"
@@ -864,6 +906,9 @@ class RelayCache:
                         "model_version": row["ia_mv"],
                         "prompt_version": row["ia_pv"],
                         "category": row["ia_cat"],
+                        "review_status": row["ia_review"],
+                        "is_portrait": bool(row["ia_portrait"]),
+                        "is_reaction": bool(row["ia_reaction"]),
                         "primary_category": row["ia_pcat"],
                         "description": row["ia_desc"],
                         "share_score": row["ia_share"],
@@ -895,6 +940,9 @@ class RelayCache:
                         "model_version": row["oa_mv"],
                         "prompt_version": row["oa_pv"],
                         "category": row["oa_cat"],
+                        "review_status": row["oa_review"],
+                        "is_portrait": bool(row["oa_portrait"]),
+                        "is_reaction": bool(row["oa_reaction"]),
                         "primary_category": row["oa_pcat"],
                         "score": row["oa_score"],
                         "recommend": None if row["oa_rec"] is None else bool(row["oa_rec"]),
@@ -907,7 +955,10 @@ class RelayCache:
                         "legacy": row["oa_pv"] in ("relay-v2.0", "relay-v2.1"),
                         "at": row["oa_at"],
                     }
-                if row["ia_score"] is not None and row["oa_score"] is not None:
+                if row["ia_id"] or row["oa_id"] or row["review"] or row["display_category"]:
+                    info = relay_labels.annotations(item.get("intake"), item.get("outbound"), item.get("review"))
+                    item.update(info, display_category=row["display_category"], review_status=row["review_status"])
+                if row["review_status"] != "pending" and row["ia_score"] is not None and row["oa_score"] is not None:
                     item["divergence"] = row["oa_score"] - row["ia_score"]
                 if row["manual_score"] is not None:
                     item["manual_score"] = row["manual_score"]
@@ -972,8 +1023,9 @@ class RelayCache:
                     id,item_id,owner,gid,stage,rule_id,model,model_version,prompt_version,cache_key,
                     category,primary_category,description,humor_score,art_score,quality_score,score,
                     recommend,context_required,context_reason,context_fp,tags,reason,confidence,
-                    status,error,views,input_tokens,output_tokens,ms,config_version,legacy,created_at,origin,preference_used,share_score,samples
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)""",
+                    status,error,views,input_tokens,output_tokens,ms,config_version,legacy,created_at,origin,preference_used,share_score,samples,
+                    review_status,is_portrait,is_reaction
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)""",
                 (
                     aid, item_id, self.owner, str(gid), stage, str(rule_id or ""),
                     str(assessment.get("model") or ""), str(assessment.get("model_version") or ""),
@@ -990,6 +1042,8 @@ class RelayCache:
                     int(views or 0), input_tokens, output_tokens, ms,
                     int(config_version or 1), now, origin, int(bool(preference_used)), assessment.get("share_score"),
                     json.dumps(assessment.get("samples") or {}, separators=(",", ":")),
+                    assessment.get("review_status", ""), int(bool(assessment.get("is_portrait"))),
+                    int(bool(assessment.get("is_reaction"))),
                 ),
             )
             # A manual review is a separate assessment for the library, never
@@ -1029,6 +1083,54 @@ class RelayCache:
             row = conn.execute(sql, args).fetchone()
             return self._assessment_dict(row) if row else None
 
+    def allows_selection(self, item_id, rule=None):
+        """Check holds again before selection, approval and final dispatch.
+
+        A manual or repaired record never grants (or alters) live permission.
+        A direct owner send additionally respects holds visible in the library.
+        The caller must still check authorization, approval, time, score and target.
+        """
+        if not self.owner:
+            return True
+        rid = (rule or {}).get("id", "")
+        with self._db() as conn:
+            records = conn.execute(
+                """SELECT stage,rule_id,category,context_required,is_portrait,is_reaction,review_status,origin
+                   FROM relay_assessments WHERE owner=? AND item_id=? AND status IN ('completed','legacy')
+                   AND stage IN ('intake','outbound','legacy') AND origin!='repair'
+                   AND (?='' OR (origin!='manual' AND rule_id NOT LIKE 'manual:%' AND rule_id IN ('',?)))
+                   ORDER BY created_at DESC,rowid DESC""",
+                (self.owner, item_id, rid, rid),
+            ).fetchall()
+            private = conn.execute("SELECT body FROM reviews WHERE owner=? AND item_id=?",
+                                   (self.owner, item_id)).fetchone()
+        latest = {}
+        for row in records:
+            latest.setdefault((row["stage"], row["rule_id"]), dict(row))
+        if private:
+            review = json.loads(private["body"])
+            if review.get("status") == "scored":
+                if review_status_for(review):
+                    return False
+                latest["legacy", ""] = review
+        if rule and ("intake", "") not in latest and any(
+            a["stage"] == "outbound" and a["category"] in ALL_CATEGORIES
+            for a in latest.values() if "stage" in a
+        ):
+            # Stage 2 gets its label from the rule. It cannot prove that a
+            # matching intake existed, even if the model returned a high score.
+            return False
+        if ("intake", "") in latest and not review_status_for(latest.get(("legacy", ""))):
+            latest.pop(("legacy", ""), None)
+        for assessment in latest.values():
+            if review_status_for(assessment) or assessment.get("is_reaction"):
+                return False
+            if rule and assessment.get("category") and not assessment_matches(
+                assessment, rule, context_required=bool(assessment.get("context_required"))
+            ):
+                return False
+        return True
+
     def latest_assessment(self, item_id, stage="intake", *, rule_id=None, valid_only=False):
         if not self.owner:
             return None
@@ -1066,6 +1168,9 @@ class RelayCache:
             "preference_used": bool(row["preference_used"]),
             "category": row["category"],
             "primary_category": row["primary_category"],
+            "review_status": row["review_status"],
+            "is_portrait": bool(row["is_portrait"]),
+            "is_reaction": bool(row["is_reaction"]),
             "description": row["description"],
             "share_score": row["share_score"],
             "samples": json.loads(row["samples"]),
@@ -1685,6 +1790,7 @@ class RelayCache:
                         "item": item,
                     }
                 )
+            relay_labels.annotate_jobs(conn, self.owner, out)
             return out, total
 
     def cancel_job_cascade(self, job_id, *, reason="人工取消"):
@@ -1819,6 +1925,7 @@ class RelayCache:
                     (*args, max(1, min(limit, 200))),
                 ).fetchall()
             ]
+            relay_labels.annotate_jobs(conn, self.owner, rows)
             return {"counts": counts, "items": rows}
 
     def queue_by_source(self, gids=None):
@@ -2068,12 +2175,12 @@ class RelayCache:
                                       AND b.origin!='manual' AND b.rule_id NOT LIKE 'manual:%'
                                     ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1
                                 )
-                                AND a.category IN ({ph})
+                                AND (a.category IN ({ph}) OR a.is_reaction=1)
                           )
                           OR EXISTS (
                               SELECT 1 FROM reviews r
                               WHERE r.item_id=i.id AND r.owner=?
-                                AND json_extract(r.body,'$.category') IN ({ph})
+                                AND (json_extract(r.body,'$.category') IN ({ph}) OR json_extract(r.body,'$.is_reaction')=1)
                           )
                       )
                       AND NOT EXISTS (
@@ -2205,6 +2312,7 @@ class RelayCache:
                    )
                    SELECT ia.item_id, ia.gid, ia.score AS qwen_score, oa.score AS gpt_score,
                           ia.category AS qwen_cat, oa.category AS gpt_cat,
+                          ia.review_status AS qwen_status,oa.review_status AS gpt_status,
                           ia.reason AS qwen_reason, oa.reason AS gpt_reason,
                           (SELECT f.manual_score FROM relay_feedback f
                             WHERE f.owner=ia.owner AND f.item_id=ia.item_id AND f.active=1 AND f.manual_score IS NOT NULL
@@ -2217,6 +2325,12 @@ class RelayCache:
                    ORDER BY oa.created_at DESC LIMIT 500""",
                 (self.owner,),
             ).fetchall()
+            pairs = [
+                dict(r, qwen_cat=display_category(r["qwen_cat"]), gpt_cat=display_category(r["gpt_cat"]))
+                for r in pairs if relay_labels.combined_status(
+                    r["qwen_cat"], r["qwen_status"], r["gpt_cat"], r["gpt_status"]
+                ) != "pending"
+            ]
             q_scores = [r["qwen_score"] for r in pairs]
             g_scores = [r["gpt_score"] for r in pairs]
             bins = {"<-30": 0, "-30..-15": 0, "-14..-1": 0, "0..14": 0, "15..30": 0, ">30": 0}
@@ -2310,7 +2424,16 @@ class RelayCache:
 
     def save_review(self, item, review, allowed, *, review_excluded=False):
         """Save a bounded owner review only while the original snapshot is still authorized."""
-        if not self.owner or set(review) != {"score", "category", "reason", "at", "views", "status"}:
+        base = {"score", "category", "reason", "at", "views", "status"}
+        flags = {"review_status", "is_portrait", "is_reaction", "context_required"}
+        if not self.owner or set(review) not in (base, base | flags):
+            return False
+        if flags <= review.keys() and (
+            review["review_status"] not in REVIEW_STATUSES
+            or review["category"] not in (*ALL_CATEGORIES, "")
+            or any(type(review[k]) is not bool for k in flags - {"review_status"})
+            or (review["status"] == "scored" and not (review["category"] or review["review_status"]))
+        ):
             return False
         score, status, views, at = review["score"], review["status"], review["views"], review["at"]
         if not (
@@ -2319,7 +2442,9 @@ class RelayCache:
             and type(at) in (int, float)
             and math.isfinite(at)
             and at >= 0
-            and all(isinstance(review[k], str) and 1 <= len(review[k]) <= 12 for k in ("category", "reason"))
+            and isinstance(review["category"], str) and len(review["category"]) <= 12
+            and (status != "scored" or review["category"] or review.get("review_status"))
+            and isinstance(review["reason"], str) and 1 <= len(review["reason"]) <= 12
         ):
             return False
         if status == "scored":
@@ -2362,7 +2487,7 @@ class RelayCache:
                     self._migrate_legacy_reviews(conn, item["id"])
                 else:
                     category = LEGACY_CATEGORY_MAP.get(review["category"], review["category"])
-                    if CATEGORY_TO_PRIMARY.get(category) in CONTEXT_PRIMARIES:
+                    if review.get("context_required") or CATEGORY_TO_PRIMARY.get(category) in CONTEXT_PRIMARIES:
                         relay_ratings.require_context(conn, item["id"])
                     relay_ratings.hydrate_feedback(conn, self.owner, item["id"])
             # Owner review must never evict material used by the bot.

@@ -11,7 +11,7 @@ from ..relay_delivery import active, enqueue, material, next_recovery_slot
 from ..relay_state import config, ident, in_hours, targets
 from ..relay_v2 import (
     STOPPED_CANDIDATE_STATUSES,
-    category_matches_lane,
+    assessment_matches,
     context_fingerprint,
     effective_outbound_model,
     outbound_threshold_for,
@@ -195,6 +195,8 @@ class DeliveryStage:
             or not item.get("context") or lane != "fun"
         ):
             return _CONTEXT_MISSING
+        if not self.cache.allows_selection(item["id"], rule):
+            return "素材待核、已跳过或与当前规则不符"
         if out_model == "manual":
             if not int(cand.get("manual_approved") or 0):
                 return "尚未获得人工批准发送"
@@ -205,7 +207,7 @@ class DeliveryStage:
                 return "缺少有效的初评结果"
             score = primary_score_for(intake, lane)
             threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
-            if not category_matches_lane(intake.get("category", ""), lane, context_required=needs_ctx, rule=rule):
+            if not assessment_matches(intake, rule, context_required=needs_ctx):
                 return "初评分类与规则不匹配"
             if score is None or score < threshold:
                 return f"初评 {score} 分低于门槛 {threshold} 分"
@@ -221,7 +223,7 @@ class DeliveryStage:
                 return "出库模型未推荐转发"
             score = outbound.get("score")
             threshold = outbound_threshold_for(outbound.get("category", ""), lane, v2, rule)
-            if not category_matches_lane(outbound.get("category", ""), lane, context_required=needs_ctx, rule=rule):
+            if not assessment_matches(outbound, rule, context_required=needs_ctx):
                 return "复评分类与规则不匹配"
             if type(score) is not int or score < threshold:
                 return f"复评 {score} 分低于门槛 {threshold} 分"
@@ -234,7 +236,7 @@ class DeliveryStage:
                     and intake.get("prompt_version") in ("relay-v2.0", "relay-v2.1")):
                 score = primary_score_for(intake, lane)
                 threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
-                if category_matches_lane(intake.get("category", ""), lane, context_required=needs_ctx, rule=rule) and score is not None and score >= threshold:
+                if assessment_matches(intake, rule, context_required=needs_ctx) and score is not None and score >= threshold:
                     return ""
         return f"缺少有效的 {out_model.upper()} 出库复评结果"
 

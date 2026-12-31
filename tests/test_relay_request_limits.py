@@ -20,7 +20,7 @@ from packages.core.relay_ai import RelayAI, RelayAIError, _qwen_error
 from packages.core.relay_prompts_v2 import build_intake_request, build_outbound_request
 from test_relay_ai import env as env, item
 from test_relay_retry22 import current_rule, error, job, lab as lab, policy
-from test_relay_scoring_v22 import appraisal
+from test_relay_scoring_v22 import wire_appraisal, wire_verdict
 
 
 @pytest.mark.parametrize(
@@ -177,9 +177,9 @@ def test_reduced_image_request_preserves_evidence_and_sample_positions(env, buil
             for url in parts(messages)
         )
         entry = (
-            appraisal()
+            wire_appraisal()
             if builder == build_intake_request
-            else dict(category="怪图", score=81, recommend=True, reason="值得转发", confidence=0.9)
+            else wire_verdict()
         )
         result = call.decode(json.dumps({"items": [dict(entry, id="1")]}))[original["id"]]
         sample = result["samples"]
@@ -220,9 +220,9 @@ async def test_wire_413_does_not_penalize_unsent_jobs(lab, stage):
         if len(wire_counts) == 1:
             return httpx.Response(413)
         entry = (
-            appraisal()
+            wire_appraisal()
             if stage == "intake"
-            else dict(category="怪图", score=81, recommend=True, reason="值得转发", confidence=0.9)
+            else wire_verdict()
         )
         answer = json.dumps({"items": [dict(entry, id=str(i + 1)) for i in range(count)]})
         return httpx.Response(
@@ -298,9 +298,9 @@ async def test_preflight_keeps_all_views_and_skips_redundant_retry(lab, stage, r
         if reject_once and len(sent) == 1:
             return httpx.Response(413)
         verdict = (
-            appraisal()
+            wire_appraisal()
             if stage == "intake"
-            else dict(category="怪图", score=81, recommend=True, reason="值得转发", confidence=0.9)
+            else wire_verdict()
         )
         answer = json.dumps({"items": [dict(verdict, id="1")]})
         return httpx.Response(
@@ -347,7 +347,7 @@ def test_8k_intake_preserves_all_four_gif_frames_before_request(env):
     assert all(Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))).width == 384 for url in parts(msg))
     assert "owner_preferences" not in call.payload
     assert env.cache.image.call_count == 1
-    sample = call.decode(json.dumps({"items": [dict(appraisal(), id="1")]}))[picture_row["id"]]["samples"]
+    sample = call.decode(json.dumps({"items": [dict(wire_appraisal(), id="1")]}))[picture_row["id"]]["samples"]
     assert sample["preflight"] and sample["positions"] == [1]
     assert sample["views"] == [{"position": 1, "kind": "frames", "count": 4}]
 

@@ -58,7 +58,9 @@ class SyntheticModels:
             assert not allowed()
         choice = ids[-1 if model == "gpt" else 0][0]
         return dict(
-            ids=[choice], score=self.score, reason="反转", tokens=50 if model == "qwen" else None, ms=70
+            ids=[choice], score=self.score, reason="反转", tokens=50 if model == "qwen" else None, ms=70,
+            category="涩图" if lane in ("art", "art_extended") else "屎", review_status="",
+            context_required=False, is_portrait=False, is_reaction=False,
         )
 
 

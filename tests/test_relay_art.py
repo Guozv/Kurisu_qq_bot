@@ -170,21 +170,28 @@ def test_art_subject_review_schema_and_positive_verdict(env, category):
     )
     assert keys and not bad and views == 2
     fields = fmt["json_schema"]["schema"]["properties"]["items"]["items"]
-    assert "art_subject" in fields["required"] and category in fields["properties"]["art_subject"]["enum"]
-    raw = photo(id="1", art_subject=category)
+    assert "art_subject" not in fields["properties"] and "is_portrait" in fields["required"]
+    assert set(fields["properties"]["category"]["enum"]) == {"", "屎", "涩图"}
+    raw = photo(id="1", category="涩图", is_portrait=True, review_status="", is_reaction=False,
+                description=f"公开创作的{category}")
     result = call.decode(json.dumps({"items": [raw]}))[row["id"]]
-    assert result["category"] == category and result["score"] == 85
+    assert result["category"] == "涩图" and result["score"] == 85 and result["is_portrait"]
     call, msg, fmt, keys, bad, views = build_outbound_request(
         env, env.cache, [row], image_ocr=False, model="qwen", lane="art_extended", standard=ART_STANDARD
     )
     assert not bad and len(keys) == 1 and views == 2
     assert call.payload["rule"]["lane"] == "art" and "仅评非露骨的二次元插画" not in msg[0]["content"]
-    assert "art_subject" in fmt["json_schema"]["schema"]["properties"]["items"]["items"]["required"]
-    final = dict(id="1", category=category, score=91, recommend=True, reason="影棚摄影作品", confidence=0.95)
-    for sub, expected in [(None, False), ("其他", False), (PENDING_PORTRAIT, False), (category, True)]:
-        entry = final if sub is None else dict(final, art_subject=sub)
+    properties = fmt["json_schema"]["schema"]["properties"]["items"]["items"]["properties"]
+    assert "art_subject" not in properties and "category" not in properties
+    final = dict(id="1", is_portrait=True, is_reaction=False, score=91, recommend=True,
+                 reason="影棚摄影作品", confidence=0.95, review_status="")
+    for bad in [dict(final, category=category), dict(final, art_subject=category), dict(final, is_portrait=None)]:
+        with pytest.raises(ValueError):
+            call.decode(json.dumps({"items": [bad]}))
+    for review, expected in [("pending", False), ("skipped", False), ("", True)]:
+        entry = dict(final, review_status=review)
         verdict = call.decode(json.dumps({"items": [entry]}))[row["id"]]
-        assert verdict["recommend"] is expected
+        assert verdict["category"] == "涩图" and verdict["recommend"] is expected
     for lane, material in [("art", row), ("art_extended", album("你好呀"))]:
         bad_call, *_ = build_outbound_request(
             env, env.cache, [material], image_ocr=False, model="qwen", lane=lane
@@ -195,10 +202,10 @@ def test_art_subject_review_schema_and_positive_verdict(env, category):
 @pytest.mark.parametrize(
     "kind,text,n", [("image", "", 1), ("image", "", 3), ("forward", "", 3), ("forward", "作者：测试", 2)]
 )
-async def test_suspected_photo_routes_only_to_art_after_independent_approval(lab, kind, text, n):
+async def test_approved_photo_routes_only_to_art_after_independent_approval(lab, kind, text, n):
     lab.add_rule(targets=["202"], outbound_model="qwen")
     rule = setup_rule(lab)
-    mocks(lab, photo())
+    mocks(lab, photo(art_subject="成人Cosplay"))
     iid = lab.add_item(text, kind=kind, img_count=n)
     assert await lab.rt.v2.step_intake()
     assert record(lab, rule, iid)["status"] == "pending_outbound"
@@ -214,14 +221,14 @@ async def test_suspected_photo_routes_only_to_art_after_independent_approval(lab
     "subject,score,status",
     [
         ("普通照片", 95, "category_mismatch"),
-        (PENDING_PORTRAIT, 95, "category_mismatch"),
+        (PENDING_PORTRAIT, 95, "review_pending"),
         ("成人Cosplay", 69, "outbound_below"),
         ("公开成人写真", 70, "pending_delivery"),
     ],
 )
 async def test_final_type_and_score_are_required(lab, subject, score, status):
     rule = setup_rule(lab)
-    mocks(lab, photo(art_score=50), cat=subject, final=score)
+    mocks(lab, photo(art_score=50, art_subject="成人Cosplay"), cat=subject, final=score)
     iid = lab.add_item("", kind="image", img_count=1)
     assert await lab.rt.v2.step_intake()
     assert await lab.rt.v2.step_outbound()
@@ -298,7 +305,7 @@ async def test_art_review_cannot_change_archive_or_context_on_restart(lab, categ
 
 async def test_art_rule_disabled_in_flight_cannot_dispatch_approved_album(lab):
     rule = setup_rule(lab)
-    mocks(lab, photo())
+    mocks(lab, photo(art_subject="成人Cosplay"))
     iid = lab.add_item("", kind="forward", img_count=3)
     assert await lab.rt.v2.step_intake()
     assert await lab.rt.v2.step_outbound()

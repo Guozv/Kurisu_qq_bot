@@ -712,6 +712,9 @@ async def test_p1_legacy_filter_parity_and_rule_rev_check(lab):
 
     r2 = lab.add_rule(name="版本测试", targets=["303"], outbound_model="gpt")
     live_id = lab.advance_new_item("版本变更素材")
+    lab.rt.cache.save_assessment(live_id, "101", dict(
+        stage="intake", model="qwen", category="屎", score=90, status="completed",
+    ))
     lab.rt.cache.enqueue_job(live_id, "101", "outbound", rule_id=r2["id"], rule_rev=r2["rev"], model="gpt", status="pending_outbound")
 
     def bump_rev():

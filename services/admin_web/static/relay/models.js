@@ -1,5 +1,5 @@
 import {
-  actions, badge, box, button, card, check, confirmAction, field, groupLabel, head, intakeModels, models,
+  actions, categoryLabel, badge, box, button, card, check, confirmAction, field, groupLabel, head, intakeModels, models,
   node, note, outboundModels, primary, select, signalLabels, stamp
 } from './shared.js';
 
@@ -39,9 +39,8 @@ function modelsPanel(data) {
   const maxAge = field(maxAgeRow,'自动投递最大素材年龄（小时）','max_auto_age_hours',v2.max_auto_age_hours ?? 6,'number');
   maxAge.min = 1; maxAge.max = 72;
 
-  const indep = check(form,'独立复评，隐藏初评分数和理由',v2.independent_review ?? true);
   const usePref = check(form,'允许使用主人审美偏好（最多 2 正 2 负样例）',v2.use_preferences ?? true);
-  form.append(note('Qwen 初评与复评失败时自动排队重试，不会改用 GPT。'));
+  form.append(note('初评确定分类。复评模型看不到初评分数和理由，只独立判断质量与投递适宜性。Qwen 初评与复评失败时自动排队重试，不会改用 GPT。'));
 
   const srcOverride = box('relay-stack');
   const ovSelects = {};
@@ -71,7 +70,6 @@ function modelsPanel(data) {
           gpt_daily_limit:Number(dailyLim.value),
           gpt_hourly_limit:Number(hourlyLim.value),
           max_auto_age_hours:Number(maxAge.value),
-          independent_review:indep.checked,
           use_preferences:usePref.checked,
           source_intake_models:ov
         }
@@ -128,14 +126,14 @@ function preferencesPanel(data) {
   if (prefs.by_category?.length) {
     const catCard = card('分类偏好比例');
     for (const c of prefs.by_category) {
-      catCard.append(box('relay-row',box('',node('strong',c.category),note('喜欢 '+c.positive+' · 不喜欢 '+c.negative+(c.manual_avg!=null?' · 人工均分 '+c.manual_avg:''))),badge(c.like_rate==null?'暂无':c.like_rate+'%',c.like_rate>=60)));
+      catCard.append(box('relay-row',box('',node('strong',categoryLabel(c.category)),note('喜欢 '+c.positive+' · 不喜欢 '+c.negative+(c.manual_avg!=null?' · 人工均分 '+c.manual_avg:''))),badge(c.like_rate==null?'暂无':c.like_rate+'%',c.like_rate>=60)));
     }
     panel.append(catCard);
   }
   if (prefs.recent?.length) {
     const rec = card('最近反馈');
     for (const r of prefs.recent.slice(0,20)) {
-      rec.append(box('relay-row',box('',node('strong',signalLabels[r.signal]||r.signal),note([stamp(r.at),r.corrected_category||r.category,r.manual_score!=null?r.manual_score+' 分':'',r.note].filter(Boolean).join(' · '))),button('撤销',() => data.act('remove_feedback',{id:r.id}))));
+      rec.append(box('relay-row',box('',node('strong',signalLabels[r.signal]||r.signal),note([stamp(r.at),categoryLabel(r.corrected_category||r.category),r.manual_score!=null?r.manual_score+' 分':'',r.note].filter(Boolean).join(' · '))),button('撤销',() => data.act('remove_feedback',{id:r.id}))));
     }
     panel.append(rec);
   }
@@ -163,15 +161,10 @@ function comparePanel(data) {
   for (const [title,list] of [['Qwen 高分 / GPT 低分',cmp.qwen_high_gpt_low||[]],['GPT 高分 / Qwen 低分',cmp.gpt_high_qwen_low||[]]]) {
     const sub = card(title);
     for (const e of list.slice(0,10)) {
-      sub.append(box('relay-row',box('',node('strong',e.qwen_cat+' → '+e.gpt_cat),note('Qwen '+e.qwen_score+' 分（'+e.qwen_reason+'） · GPT '+e.gpt_score+' 分（'+e.gpt_reason+'）')),badge('差值 '+(e.diff>0?'+':'')+e.diff)));
+      sub.append(box('relay-row',box('',node('strong',categoryLabel(e.qwen_cat||e.gpt_cat)),note('Qwen '+e.qwen_score+' 分（'+e.qwen_reason+'） · GPT '+e.gpt_score+' 分（'+e.gpt_reason+'）')),badge('差值 '+(e.diff>0?'+':'')+e.diff)));
     }
     if (!list.length) sub.append(note('暂无显著分歧样本。'));
     panel.append(sub);
-  }
-  if (cmp.category_mismatches?.length) {
-    const errCard = card('常见分类差异');
-    for (const c of cmp.category_mismatches) errCard.append(box('relay-row',node('strong',c.pair),badge(c.count+' 次')));
-    panel.append(errCard);
   }
   return panel;
 }

@@ -4,6 +4,7 @@ import { Badge, Empty } from '../ui'
 import { Content } from './Materials'
 import {
   Choice,
+  categoryLabel,
   intakeModels,
   Jobs,
   Metrics,
@@ -42,7 +43,6 @@ export function Models() {
   ] as const
   const flags = [
     ['enabled', '启用 V2 双阶段筛选'],
-    ['independent_review', '独立复评，隐藏初评结果'],
     ['use_preferences', '参考审美偏好，最多 2 正 2 负样例'],
   ] as const
   return (
@@ -175,7 +175,10 @@ export function Models() {
           )}
         </fieldset>
         <div className="between">
-          <span className="muted small">Qwen 初评与复评失败时自动重试，不会改用 GPT。</span>
+          <span className="muted small">
+            初评确定分类。复评模型看不到初评分数和理由，只独立判断质量与投递适宜性。Qwen
+            初评与复评失败时自动重试，不会改用 GPT。
+          </span>
           <button className="primary" disabled={!writable}>
             保存设置
           </button>
@@ -218,7 +221,7 @@ export function Preferences() {
           {p.by_category.map((c) => (
             <div key={c.category} className="field-row">
               <div>
-                <b>{c.category}</b>
+                <b>{categoryLabel(c.category)}</b>
                 <p className="muted small">
                   喜欢 {c.positive} · 不喜欢 {c.negative} · 人工均分 {c.manual_avg ?? '—'}
                 </p>
@@ -233,7 +236,8 @@ export function Preferences() {
           {p.recent.map((r) => (
             <div key={r.id} className="field-row">
               <div>
-                <b>{signals[r.signal]}</b> {r.corrected_category || r.category} {r.manual_score ?? ''}
+                <b>{signals[r.signal]}</b> {categoryLabel(r.corrected_category || r.category)}{' '}
+                {r.manual_score ?? ''}
                 <p className="muted small">
                   {stamp(r.at)} {r.note}
                 </p>
@@ -284,7 +288,7 @@ export function Compare() {
               <div className="field-row" key={r.item_id}>
                 <div>
                   <b>
-                    {r.qwen_cat} → {r.gpt_cat}　差值 {signed(r.diff)}
+                    {categoryLabel(r.qwen_cat || r.gpt_cat)}　差值 {signed(r.diff)}
                   </b>
                   <p>
                     Qwen {r.qwen_score} · {r.qwen_reason}
@@ -299,17 +303,6 @@ export function Compare() {
           </section>
         ))}
       </div>
-      {!!c.category_mismatches.length && (
-        <div className="panel">
-          <h3>常见分类差异</h3>
-          {c.category_mismatches.map((r) => (
-            <div className="field-row" key={r.pair}>
-              {r.pair}
-              <Badge>{r.count} 次</Badge>
-            </div>
-          ))}
-        </div>
-      )}
     </>
   )
 }
@@ -435,7 +428,7 @@ export function Blind() {
             {(['a', 'b'] as const).map((side) => (
               <div className="stack" key={side}>
                 <strong>
-                  方案 {side.toUpperCase()}　{current[side].category}
+                  方案 {side.toUpperCase()}　{categoryLabel(current[side].category)}
                 </strong>
                 <Samples items={current[side].items} />
               </div>
@@ -501,7 +494,7 @@ export function Blind() {
                     {modelKeys.map((k) => (
                       <div key={k}>
                         <strong>
-                          {models[k]} · {r[k].category}
+                          {[models[k], categoryLabel(r[k].category)].filter(Boolean).join(' · ')}
                         </strong>
                         <p>{r[k].reason}</p>
                         <Samples items={r[k].items} />

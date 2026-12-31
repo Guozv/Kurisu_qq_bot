@@ -5,7 +5,7 @@ import {
   supported, targets
 } from './shared.js';
 import { decisionHistory, decisionRow } from './records.js';
-import { canSend, content, preview } from './materials.js';
+import { canSend, content, preview, reviewState } from './materials.js';
 
 const portraitStandard = '选非露骨的二次元插画、成人 Cosplay 和公开成人写真。按主体表现、造型、构图、光影和画质评分，无需笑点。排除生活随拍、私人影像、年龄或公开属性存疑的敏感照片、聊天截图和表情包。';
 const artDefaults = new Set(['',standards.art,portraitStandard,'只选二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除聊天截图和表情包。']);
@@ -16,7 +16,7 @@ function ruleEditor(data,r={}) {
   form.onsubmit = e => e.preventDefault();
   d.body.append(form);
   Object.assign(field(form,'规则名称','name',r.name),{required:true,maxLength:48});
-  const lane = select(form,'精选分类','lane',Object.entries(lanes(r.art_portraits)),r.lane || 'fun');
+  const lane = select(form,'精选分类','lane',Object.entries(lanes),r.lane || 'fun');
   form.append(note('同一来源群可分别建两条规则。切换分类会清空目标群并关闭自动转发。'));
   const artPanel = box('relay-stack');
   const portraits = check(artPanel,'同时接收成人 Cosplay 和公开成人写真',r.lane==='art' && !!r.art_portraits);
@@ -92,7 +92,6 @@ function ruleEditor(data,r={}) {
   let current = lane.value;
   const displayLane = () => {
     const art = lane.value==='art';
-    lane.querySelector('option[value="art"]').textContent = lanes(portraits.checked).art;
     artPanel.hidden = !art;
     albums.disabled = !portraits.checked;
     if (!portraits.checked) albums.checked = false;
@@ -147,12 +146,13 @@ function rules(data) {
   const names = ids => ids.map(id => groupName(data,id)).join('、');
   for (const r of data.rules) {
     const ref = {id:r.id,rev:r.rev};
-    const scope = r.lane==='art' && r.art_portraits
-      ? '二次元插画、成人 Cosplay 和公开成人写真'+(r.art_albums?' · 允许打包图集':'')
-      : lanes()[r.lane || 'fun'];
+    const scope = lanes[r.lane || 'fun'];
     const desc = box('',actions(node('h3',r.name),badge(scope),badge(r.enabled?'已开启':'已关闭',r.enabled)),
       note(names(r.sources)+' → '+names(r.targets)),
       note(models[r.model]+' · 图片 OCR '+(r.image_ocr===false?'关闭':'开启')+' · '+r.threshold+' 分起 · 延迟 '+r.delay+' 秒 · 每小时最多 '+r.hourly+' 批'));
+    if (r.lane==='art') desc.append(note(r.art_portraits
+      ? '接收二次元插画、成人 Cosplay 和公开成人写真'+(r.art_albums?' · 允许打包图集':'')
+      : '仅接收二次元插画'));
     const run = button('试运行',() => data.act('trial',ref));
     const toggle = button(r.enabled?'停用':'启用',() => confirmAction(r.enabled?'停用规则':'启用自动转发',
       scope+' · '+r.name+' · '+names(r.sources)+' → '+names(r.targets),r.enabled?'确认停用':'确认启用',
@@ -167,12 +167,11 @@ function rules(data) {
         d => data.act('remove',{...ref,confirmed:true},d),dangerous),dangerous)),
       box('relay-latest',recent,button('筛选记录',() => decisionHistory(data,r.id)))));
   }
-  if (!data.rules.length) empty(panel,'还没有规则。同一来源可分别新建好屎精选和瑟图规则，为两类内容各自勾选目标群。');
+  if (!data.rules.length) empty(panel,'还没有规则。同一来源可分别新建「屎」和「涩图」规则，为两类内容各自勾选目标群。');
   return panel;
 }
 
 function picks(data) {
-  const labels = lanes(data.rules.some(r => r.lane==='art' && r.art_portraits));
   const tabs = box('relay-lanes'), list = box('relay-stack');
   tabs.role = 'tablist';
   tabs.setAttribute('aria-label','精选分类');
@@ -188,26 +187,29 @@ function picks(data) {
     list.setAttribute('aria-labelledby','picks-'+lane);
     list.replaceChildren();
     for (const pick of data.picks) {
-      if (pick.category==='写真待核' || (pick.lane || 'fun')!==lane || pick.items.length!==1 || !supported(pick.items[0])) continue;
+      if ((pick.lane || 'fun')!==lane || pick.items.length!==1 || !supported(pick.items[0])) continue;
       const material = pick.items[0];
+      if (reviewState(material)==='pending' || (pick.review_status ?? (pick.category==='写真待核'?'pending':''))==='pending') continue;
       const rule = data.rules.find(r => r.id===pick.rule_id);
+      const portrait = pick.is_portrait ?? ['成人Cosplay','公开成人写真','写真'].includes(pick.category);
+      if (portrait && !(lane==='art' && rule?.lane==='art' && rule.art_portraits && rule.sources.includes(material.gid))) continue;
       if (lane==='art' && material.kind!=='image' &&
           !(material.art_album===true && rule?.lane==='art' && rule.art_portraits && rule.art_albums && rule.kinds.includes('forward') && rule.sources.includes(material.gid))) continue;
       const item = card('');
       item.classList.add('relay-stack');
-      item.append(head(rule?.name || pick.rule || labels[lane],badge(outcome[pick.status] || statuses[pick.status] || pick.status,pick.status==='queued')),
-        actions(badge((pick.category || kinds[material.kind])+(material.art_album?' · 打包图集':'')),note(stamp(pick.at)+' · '+(pick.score==null?'未评分':pick.score+' 分'))),
+      item.append(head(rule?.name || pick.rule || lanes[lane],badge(outcome[pick.status] || statuses[pick.status] || pick.status,pick.status==='queued')),
+        actions(badge(lanes[lane]),note((material.art_album?'打包图集 · ':'')+stamp(pick.at)+' · '+(pick.score==null?'未评分':pick.score+' 分'))),
         node('p',pick.reason),content(material));
       const controls = actions();
-      if (['trial','picked','queued'].includes(pick.status)) controls.append(button('预览发送',() => preview(data,material,pick),
-        {disabled:!pick.id || !canSend(data,pick.items)}));
+      if (pick.review_status!=='skipped' && ['trial','picked','queued'].includes(pick.status)) controls.append(button('预览发送',() => preview(data,material,pick),
+        {disabled:!pick.id || !canSend(data,pick.items,pick)}));
       controls.append(button('排除素材',() => data.act('exclude',{ids:pick.ids,excluded:true})));
       item.append(controls);
       list.append(item);
     }
-    if (!list.childElementCount) empty(list,lane==='art'?artScope:'暂无好屎精选。可用暂存素材试运行，或启用规则后等待新素材。');
+    if (!list.childElementCount) empty(list,lane==='art'?artScope:'此分类暂无精选。可用暂存素材试运行，或启用规则后等待新素材。');
   }
-  for (const [key,label] of Object.entries(labels)) {
+  for (const [key,label] of Object.entries(lanes)) {
     const tab = node('button',label);
     tab.type = 'button';
     tab.role = 'tab';

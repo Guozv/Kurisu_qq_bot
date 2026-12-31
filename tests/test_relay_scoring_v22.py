@@ -29,6 +29,16 @@ def appraisal(**kwargs):
                 **kwargs)
 
 
+def wire_appraisal(**kwargs):
+    """Current model response; appraisal() above also covers historical labels."""
+    return appraisal(**dict(dict(category="屎", review_status="", is_portrait=False, is_reaction=False), **kwargs))
+
+
+def wire_verdict(**kwargs):
+    return dict(dict(score=81, recommend=True, reason="值得转发", confidence=0.9,
+                     review_status="", is_portrait=False, is_reaction=False), **kwargs)
+
+
 def test_new_taxonomy_and_legacy_scores():
     cfg = default_v2_config()
     assert not category_matches_lane("反应动图", "fun", context_required=True)
@@ -67,7 +77,7 @@ def test_all_review_paths_and_default_copy_use_share_criteria(env):
             required = fmt["json_schema"]["schema"]["properties"]["items"]["items"]["required"]
             assert "share_score" in required and "humor_score" not in required
         if builder is review_request:
-            assert call.decode(json.dumps({"1": {"score": 86, "tag": "怪图"}}))[row["id"]]["category"] == "怪图"
+            assert call.decode(json.dumps({"1": {"score": 86, "tag": "怪图"}}))[row["id"]]["category"] == "屎"
     for prompt in prompts:
         for term in ("有槽点就搬", "不要求笑点", "分享欲", "上下文完整", "主人偏好", "不固定加权",
                      "奇葩新闻", "尴尬名场面", "额度提醒", "匿名关联讨论"):
@@ -118,7 +128,7 @@ def test_multiple_images_fit_once_and_reveal_complementary_views(env, monkeypatc
         assert row["nodes"][0]["images"] == images
         assert sum(p["type"] == "image_url" for p in messages[1]["content"]) == 5
         assert "private1" not in str(call.payload)
-        raw = appraisal() if stage == "intake" else dict(category="怪图", score=84, recommend=True, reason="值得转发", confidence=0.9)
+        raw = wire_appraisal() if stage == "intake" else wire_verdict(score=84)
         rated = call.decode(json.dumps({"items": [dict(raw, id="1")]}))[row["id"]]
         assert rated["samples"]["positions"] == expected
         assert sum(v["count"] for v in rated["samples"]["views"]) == 5

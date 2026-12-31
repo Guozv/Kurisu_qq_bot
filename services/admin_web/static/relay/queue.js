@@ -1,6 +1,6 @@
 import {
   actions, api, badge, box, button, card, confirmAction, dangerous, empty, groupLabel,
-  groupName, head, live, models, node, note, primary, queueLabels, select, stamp, U
+  groupName, head, live, models, node, note, primary, queueLabels, reviewLabels, select, stamp, U
 } from './shared.js';
 
 const workerStates = {
@@ -26,7 +26,7 @@ const filterStatusOptions = [
   'sending', 'waiting_quota', 'waiting_intake_quota', 'waiting_outbound_quota',
   'waiting_delivery_quota', 'waiting_vision', 'model_unavailable', 'delivery_failed',
   'delivery_uncertain', 'missing_context', 'intake_done', 'outbound_done', 'sent', 'cancelled',
-  'paused', 'review_only', 'excluded', 'revoked'
+  'paused', 'review_only', 'review_pending', 'skipped', 'excluded', 'revoked'
 ];
 const labelFor = st => st === 'paused' ? '已暂停' : (queueLabels[st] || st);
 function formatRate(val) {
@@ -354,11 +354,14 @@ function queuePanel(data) {
              'waiting_quota','waiting_intake_quota','waiting_outbound_quota'].includes(j.status));
       const waiting = waitingStatuses.includes(j.status) || j.retry_scheduled;
       const running = Number(j.lease_until) > now;
+      const state = j.review_status || (j.status==='review_pending'?'pending':j.status==='skipped'?'skipped':'');
       const titleRow = actions(
         tierBadge(j.priority_tier),
-        badge(paused ? '已暂停' : (j.retry_scheduled ? 'Qwen 自动重试' : labelFor(j.status)), j.status === 'sent', ['model_unavailable', 'delivery_failed', 'delivery_uncertain', 'missing_context'].includes(j.status)),
-        node('strong', j.skip_reason || (running ? '处理中' : ''))
+        badge(state && j.status==='category_mismatch' ? reviewLabels[state] : paused ? '已暂停' : (j.retry_scheduled ? 'Qwen 自动重试' : labelFor(j.status)), j.status === 'sent', ['model_unavailable', 'delivery_failed', 'delivery_uncertain', 'missing_context'].includes(j.status)),
+        node('strong', j.review_reason || j.skip_reason || (running ? '处理中' : ''))
       );
+      if (j.display_category) titleRow.append(badge(j.display_category));
+      if (state && !['category_mismatch','skipped','review_pending'].includes(j.status)) titleRow.append(badge(reviewLabels[state],false,state==='pending'));
       if (j.manual_boost) titleRow.append(badge('置顶', true));
       if (j.last_error_code && isScoring) titleRow.append(badge(j.last_error_code === 'request_too_large' ? '请求超限' : j.last_error_code, false, true));
       if (j.excluded) titleRow.append(badge('已排除', false, true));
@@ -389,7 +392,7 @@ function queuePanel(data) {
       if (isScoring) {
         btns.append(button(paused ? '恢复' : '暂停', () => data.act('queue_action', {id: j.id, op: paused ? 'resume' : 'pause'})));
       }
-      if (!paused && !running && (retryableStatuses.includes(j.status) ||
+      if (!paused && !running && !(j.stage==='delivery' && state) && (retryableStatuses.includes(j.status) ||
           (j.stage === 'delivery' && j.status === 'delivery_failed') || (isScoring && j.last_error_code))) {
         btns.append(button('重试', () => data.act('queue_action', {id: j.id, op: 'retry'})));
       }

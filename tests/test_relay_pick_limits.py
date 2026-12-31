@@ -78,7 +78,10 @@ async def test_trial_shrinks_only_the_submitted_prefix(env, cap, counts):
     [
         ("fun", classified("漫画", "反转")),
         ("art", classified("插画", "插画")),
-        ("art_extended", classified("成人Cosplay", "成人Cosplay")),
+        ("art_extended", json.dumps({
+            "ids": [1], "score": 98, "category": "涩图", "description": "成人角色摄影",
+            "review_status": "", "is_portrait": True, "is_reaction": False, "context_required": False,
+        })),
     ],
 )
 async def test_large_singleton_keeps_standard_and_all_views_before_resampling(env, lane, answer):
@@ -191,3 +194,11 @@ async def test_text_preserves_whole_records_and_does_not_retry_unchanged_413(env
     oversized = await env.run(rows=[item(8, "完整对话" * 1000)])
     assert oversized["_screened"] == [] and oversized["_rejected"] == {"opaque-8": "input_limit"}
     assert len(env.requests) == 2 and not env.gpt.complete.called
+
+
+async def test_old_portrait_reply_cannot_authorize_a_new_trial(env):
+    picture(env)
+    env.answers = [classified("成人Cosplay", "成人Cosplay")]
+    pick = await trial(env, [gallery(2)], lane="art_extended")
+    assert pick["ids"] == [] and not env.gpt.complete.called
+    assert pick["review_status"] == "pending" and pick["skip_code"] == "unsuitable"

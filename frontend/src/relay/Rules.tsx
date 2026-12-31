@@ -375,7 +375,7 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
               精选分类
               <Choice
                 label="精选分类"
-                options={lanes(portraits)}
+                options={lanes}
                 value={lane}
                 change={(v) => {
                   setLane(v)
@@ -408,7 +408,7 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
                 允许合并转发中的纯图集或仅附标题、署名的图集
               </label>
               <p className="small muted">
-                默认只收非露骨的二次元插画。扩展后仍排除露骨内容、未成年人、年龄或公开来源不明的敏感照片、生活随拍、表情包和聊天截图。图集不得夹带对话。“写真待核”仅供复核，不能直接投递。请为每个来源群授权图片外发并使用视觉模型。
+                默认只收非露骨的二次元插画。扩展后仍排除露骨内容、未成年人、年龄或公开来源不明的敏感照片、生活随拍、表情包和聊天截图。图集不得夹带对话。待核素材不能投递。请为每个来源群授权图片外发并使用视觉模型。
               </p>
             </div>
           )}
@@ -560,7 +560,7 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
 }
 
 function DecisionLine({ row: d }: { row: Decision }) {
-  const { group, data } = useRelay()
+  const { group } = useRelay()
   return (
     <div>
       <div className="row">
@@ -572,7 +572,7 @@ function DecisionLine({ row: d }: { row: Decision }) {
         {[
           stamp(d.at),
           group(d.gid),
-          lanes(data.rules.find((r) => r.id === d.rule_id)?.art_portraits)[d.lane],
+          lanes[d.lane],
           d.count + ' 条',
           modelLabel(d.model),
           d.code === 'legacy' ? '评分未记录' : d.score == null ? '未评分' : d.score + ' 分',
@@ -644,12 +644,7 @@ export function Rules() {
             <div className="between">
               <div className="row">
                 <h3>{r.name}</h3>
-                <Badge>
-                  {r.lane === 'art' && r.art_portraits
-                    ? '二次元插画、成人 Cosplay 和公开成人写真'
-                    : lanes()[r.lane || 'fun']}
-                </Badge>
-                {r.lane === 'art' && r.art_portraits && r.art_albums && <Badge>允许打包图集</Badge>}
+                <Badge>{lanes[r.lane || 'fun']}</Badge>
                 <Badge tone={r.enabled ? 'ok' : 'muted'}>{r.enabled ? '已启用' : '已停用'}</Badge>
               </div>
               <div className="row">
@@ -687,6 +682,12 @@ export function Rules() {
             </div>
             <div>
               <strong>{route}</strong>
+              {r.lane === 'art' && (
+                <p className="muted small">
+                  {r.art_portraits ? '接收二次元插画、成人 Cosplay 和公开成人写真' : '仅接收二次元插画'}
+                  {r.art_portraits && r.art_albums && ' · 允许打包图集'}
+                </p>
+              )}
               <p className="muted small">
                 {modelLabel(r.model)} · 复评 {modelLabel(r.outbound_model || data.v2.default_outbound_model)}{' '}
                 · OCR {r.image_ocr === false ? '关' : '开'} · 门槛 {r.intake_threshold ?? 50} / {r.threshold}{' '}
@@ -700,9 +701,7 @@ export function Rules() {
           </section>
         )
       })}
-      {!data.rules.length && (
-        <Empty title="还没有转发规则" detail="可分别为好屎精选、插画与写真指定目标群。" />
-      )}
+      {!data.rules.length && <Empty title="还没有转发规则" detail="可分别为「屎」和「涩图」指定目标群。" />}
       {editing !== undefined && (
         <RuleEditor rule={editing || undefined} close={() => setEditing(undefined)} />
       )}

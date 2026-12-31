@@ -1,5 +1,5 @@
 import {
-  actions, allCats, available, badge, box, field, groupLabel, kinds, lanes, modal, models,
+  actions, allCats, available, badge, box, field, groupLabel, categoryLabel, reviewLabels, lanes, modal, models,
   multi, node, note, primary, queueLabels, select, stamp, supported, targets
 } from './shared.js';
 
@@ -46,13 +46,27 @@ function content(item,anonymous=false) {
   return body;
 }
 
-function canSend(data,items) {
-  return available(data) && items.length===1 && (!items[0].context_required || !!items[0].context) && supported(items[0]) && !items[0].excluded && !items[0].archived && !items[0].incomplete &&
+function category(item,fallback) {
+  return item.display_category ?? categoryLabel(item.intake?.category || item.review?.category || fallback || item.outbound?.category);
+}
+function reviewState(item) {
+  if (item.queue?.status==='review_pending') return 'pending';
+  if (item.review_status) return item.review_status;
+  if (item.queue?.status==='skipped') return 'skipped';
+  if (item.review_status==null && [item.intake?.category,item.review?.category,item.outbound?.category].includes('写真待核')) return 'pending';
+  return '';
+}
+function reviewReason(item) {
+  return item.review_reason || item.outbound?.reason || item.queue?.skip_reason || item.intake?.reason;
+}
+function canSend(data,items,pick) {
+  return available(data) && items.length===1 && !reviewState(items[0]) && !pick?.review_status &&
+    (!(items[0].context_required || pick?.context_required || pick?.category==='上下文截图') || !!items[0].context) && supported(items[0]) && !items[0].excluded && !items[0].archived && !items[0].incomplete &&
     data.sources.some(s => s.enabled && s.gid===items[0].gid);
 }
 function preview(data,item,pick) {
   const d = modal('选择目标群');
-  const heading = pick ? lanes(data.rules.find(r => r.id===pick.rule_id)?.art_portraits)[pick.lane || 'fun']+' · '+(pick.category || kinds[item.kind]) : '素材库 · 未分类';
+  const heading = pick ? lanes[pick.lane || 'fun'] : '素材库 · '+(category(item)||'未分类');
   d.body.append(node('strong',heading));
   const dest = multi(d.body,'已加入且已授权的目标群（最多 10 个）',targets(data).filter(([id]) => id!==item.gid));
   d.body.append(note('这是手动发送，请自行核对内容和目标群。'),note(item.art_album?'将发送整组图集。请检查图内昵称和水印。':item.kind==='forward'?'仅发送这份打包好的聊天记录。':'已标记的上下文截图会附上匿名讨论。请检查图内昵称和水印。'));
@@ -64,8 +78,10 @@ function preview(data,item,pick) {
     const result = await data.post('preview',body);
     if (!d.element.open) return;
     if (result.items.length!==1) throw new Error('一次只能发送一件素材，请重新选择。');
+    const state = reviewState(result.items[0]);
+    if (state) throw new Error('素材'+reviewLabels[state]+'，不能发送。');
     const context = result.items[0].context;
-    if ((pick?.category==='上下文截图' || item.context) &&
+    if ((item.context_required || result.items[0].context_required || pick?.context_required || pick?.category==='上下文截图' || item.context) &&
         ![...(context?.before || []),...(context?.after || [])].some(row => row.text?.trim())) {
       throw new Error('缺少关联讨论，这张截图不能单独发送。');
     }
@@ -76,13 +92,14 @@ function preview(data,item,pick) {
     d.action('确认发送',() => data.act('send',{token:result.token,confirmed:true},d),primary);
   },primary);
 }
-function reviewLine(review) {
+function reviewLine(item) {
+  const review = item.review;
   const scored = review?.status==='scored' && Number.isFinite(review.score);
   const status = review?.status==='excluded' ? '已跳过评分' :
     review?.status==='unavailable' ? '评分不可用' : '未评分';
   const line = box('relay-review',scored ? node('strong',review.score+' 分') : badge(status));
+  if (category(item)) line.append(node('span',category(item)));
   if (review) {
-    if (review.category) line.append(node('span',review.category));
     if (review.reason) line.append(note(review.reason));
     if (Number.isInteger(review.views)) line.append(note('预览 '+review.views+' 张'));
     if (review.at) line.title = '本轮审阅时间（北京时间） '+stamp(review.at);
@@ -117,24 +134,31 @@ function samplingDetails(assessment) {
 function itemDetailModal(data, item) {
   const d = modal('素材评分详情');
   const meta = box('relay-stack');
+  const state = reviewState(item);
+  const pending = state==='pending';
+  const reason = state && reviewReason(item);
+  if (category(item)) meta.append(node('strong',category(item)));
+  if (state) meta.append(actions(badge(reviewLabels[state],false,pending),note(reason||'')));
   if (item.intake) {
     meta.append(node('strong','入库初评 · '+(models[item.intake.model]||item.intake.model)+(item.intake.legacy?'（旧版）':'')),
-      note(['初评 '+(item.intake.score??'—'),item.intake.origin==='manual'?'人工重评仅供审阅，不会自动投递':'',item.intake.category,item.intake.primary_category,'置信度 '+(item.intake.confidence??'—'),'提示词 '+item.intake.prompt_version].filter(Boolean).join(' · ')),
+      note(['初评 '+(item.intake.score??'—'),item.intake.origin==='manual'?'人工重评仅供审阅，不会自动投递':'','置信度 '+(item.intake.confidence??'—'),'提示词 '+item.intake.prompt_version].filter(Boolean).join(' · ')),
       note('描述：'+(item.intake.description||'—')),
       note((item.intake.share_score!=null ? '分享 '+item.intake.share_score :
         item.intake.humor_score!=null ? '旧版搞笑分 '+item.intake.humor_score : '分享 —')+
         ' / 审美 '+(item.intake.art_score??'—')+' / 质量 '+(item.intake.quality_score??'—')),
       samplingDetails(item.intake),
       note('理由：'+(item.intake.reason||item.intake.error||'—')));
-    if (item.intake.tags?.length) meta.append(actions(...item.intake.tags.map(t => badge(t))));
+    if (item.intake.tags?.length) meta.append(note('内容描述 · '+item.intake.tags.join('、')));
+  } else if (item.review) {
+    meta.append(reviewLine(item));
   }
   if (item.outbound) {
     meta.append(node('strong','出库复评 · '+(models[item.outbound.model]||item.outbound.model)+(item.outbound.legacy?'（旧版）':'')),
       samplingDetails(item.outbound),
-      note([item.outbound.category,item.outbound.score+' 分',item.outbound.recommend?'推荐转发':'不推荐','置信度 '+(item.outbound.confidence??'—')].join(' · ')),
-      note('理由：'+(item.outbound.reason||item.outbound.error||'—')));
-  }
-  if (item.queue) {
+      note(pending ? '复评 —' : ['复评 '+(item.outbound.score??'—'),item.outbound.recommend?'推荐转发':'不推荐','置信度 '+(item.outbound.confidence??'—')].join(' · ')));
+    if (!pending) meta.append(note('理由：'+(item.outbound.reason||item.outbound.error||'—')));
+  } else if (pending) meta.append(note('复评 —'));
+  if (item.queue && !(state && ['category_mismatch','review_pending','skipped'].includes(item.queue.status))) {
     meta.append(note('队列状态：'+(queueLabels[item.queue.status]||item.queue.status)+(item.queue.skip_reason?' · '+item.queue.skip_reason:'')+(item.queue.error?' · '+item.queue.error:'')));
   }
   d.body.append(meta, content(item));
@@ -184,14 +208,14 @@ function rescoreDialog(data, item) {
 
 function fixCategoryDialog(data, item) {
   const d = modal('修正素材分类');
-  const opts = allCats(data).map(c => [c,c]);
-  const cat = select(d.body,'正确分类','category',opts.length?opts:[['抽象梗图','抽象梗图']],item.intake?.category || '');
+  const opts = allCats.map(c => [c,c]);
+  const cat = select(d.body,'正确分类','category',opts,category(item));
   const reason = field(d.body,'备注（可选）','note','');
   reason.maxLength = 100;
   d.action('保存分类修正',() => data.act('feedback',{item_id:item.id,signal:'wrong_category',corrected_category:cat.value,note:reason.value.trim()},d),primary);
 }
 
 export {
-  canSend, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
+  canSend, category, reviewState, reviewReason, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
   rescoreDialog, reviewLine, scoreBar
 };

@@ -15,7 +15,10 @@ from ..relay_v2 import (
     context_fingerprint,
     effective_outbound_model,
     standard_version,
-    primary_score_for,
+    ART,
+    assessment_matches,
+    display_category,
+    review_status_for,
 )
 from .materials import _has_image
 from .scoring import _OFFLINE_CODES, _SPLITTABLE_CODES, _classify_error
@@ -24,6 +27,24 @@ OUTBOUND_ACTIVE_STATUSES = ("pending_outbound", "waiting_outbound_quota", "waiti
 
 
 class OutboundStage:
+    def _manual_first(self, job):
+        """A comparison uses its own Qwen result, never an unrelated live label."""
+        if job["rule_id"] != "manual:compare:gpt":
+            return self.cache.latest_assessment(job["item_id"], "intake", valid_only=True), False
+        with self.cache._db() as conn:
+            first = conn.execute(
+                "SELECT status FROM relay_evaluation_jobs WHERE owner=? AND item_id=? "
+                "AND stage='intake' AND rule_id='manual:compare:qwen'",
+                (self.cache.owner, job["item_id"]),
+            ).fetchone()
+        if first and first["status"] != "intake_done":
+            return None, first["status"] in {
+                "pending_intake", "waiting_intake_quota", "waiting_quota", "waiting_vision", "model_unavailable",
+            }
+        return self.cache.latest_assessment(
+            job["item_id"], "intake", rule_id="manual:compare:qwen", valid_only=True,
+        ), False
+
     async def step_outbound(self) -> bool:
         """Stage-2: independent outbound evaluation with strict image consent, quota, priority & caching."""
         with closing(self.rt.db.connect()) as c:
@@ -169,13 +190,48 @@ class OutboundStage:
                 self.cache.update_leased_job(j, status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
                 self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
                 continue
+            if is_manual_job:
+                intake, waiting = self._manual_first(j)
+                if waiting:
+                    self.cache.update_leased_job(j, next_attempt_at=now + 10, lease_owner="", lease_until=0,
+                                                 skip_reason="等本次对照初评完成")
+                    continue
+                label = display_category((intake or {}).get("category"))
+                if not label or review_status_for(intake):
+                    self.cache.update_leased_job(j, status="review_only", lease_owner="", lease_until=0,
+                                                 skip_reason="没有可复评的确定分类，请先核对初评")
+                    continue
+                # A manual review has no delivery targets. Keep each request
+                # homogeneous, even when the owner selected both lanes.
+                selected = "art" if label == ART else "fun"
+                if items_to_eval and selected != lane:
+                    self.cache.update_leased_job(j, lease_owner="", lease_until=0)
+                    continue
+                lane = selected
+                rule.update(lane=lane, art_portraits=lane == "art", art_albums=lane == "art",
+                            kinds=["image", "forward"])
+            else:
+                intake = self.cache.latest_assessment(item["id"], "intake", rule_id="")
+                if not intake or intake.get("status") != "completed" or intake.get("score") is None:
+                    reason = "缺少有效初评，不能确定复评类别"
+                    if self.cache.update_leased_job(j, status="review_only", lease_owner="", lease_until=0, skip_reason=reason):
+                        self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
+                    continue
+                if not assessment_matches(
+                    intake, rule, context_required=bool(intake.get("context_required") or item.get("context_required")),
+                ):
+                    reason = intake.get("reason") or "初评待核、已跳过或与当前规则不符"
+                    status = "review_pending" if review_status_for(intake) == "pending" else "skipped"
+                    if self.cache.update_leased_job(j, status=status, lease_owner="", lease_until=0, skip_reason=reason):
+                        self.cache.upsert_candidate(item["id"], gid, rule_id, status=status, skip_reason=reason)
+                    continue
             if lane == "art" and not accepts_art_item(rule, item):
                 self.cache.update_leased_job(j, status="category_mismatch", lease_owner="", lease_until=0,
                                              skip_reason="不符合插画或写真图集范围")
-                self.cache.upsert_candidate(item["id"], gid, rule_id, status="category_mismatch",
-                                            skip_reason="不符合插画或写真图集范围")
+                if not is_manual_job:
+                    self.cache.upsert_candidate(item["id"], gid, rule_id, status="category_mismatch",
+                                                skip_reason="不符合插画或写真图集范围")
                 continue
-            intake = self.cache.latest_assessment(item["id"], "intake", rule_id="")
             positions = ((intake or {}).get("samples") or {}).get("positions", [])
             if positions:
                 item["_intake_positions"] = positions
@@ -264,18 +320,6 @@ class OutboundStage:
             if (v2.get("use_preferences", True) and rule.get("preferences_enabled", True))
             else ""
         )
-        hints = None
-        if not v2.get("independent_review", True):
-            hints = {
-                item["id"]: {
-                    "category": intake["category"],
-                    "share_score": primary_score_for(intake, "fun"),
-                    "art_score": intake["art_score"],
-                    "reason": intake["reason"],
-                }
-                for _, item, intake in items_to_eval
-                if intake and intake.get("status") == "completed"
-            }
         expected_outbound_ver = int(v2.get("outbound_config_version", v2.get("config_version", 1)))
         rule_id = rule["id"]
         expected_rule_rev = int(rule.get("rev", 0) or 0)
@@ -328,7 +372,7 @@ class OutboundStage:
                     reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
                     timeout=req_timeout,
                     prompt_version=v2["prompt_version"],
-                    intake_hints=hints,
+                    intake_hints=None,
                 )
             except RelayAIError as exc:
                 msg = str(exc)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import secrets
 
-from .relay_v2 import CATEGORY_TO_PRIMARY, LEGACY_CATEGORY_MAP
+from .relay_v2 import CATEGORY_TO_PRIMARY, LEGACY_CATEGORY_MAP, review_status_for
 
 
 def origin(job, item):
@@ -36,7 +36,7 @@ def hydrate_feedback(conn, owner, item_id):
         return
     ratings = {}
     for row in conn.execute(
-        "SELECT a.stage,a.gid,a.category,a.description,a.tags,a.score FROM relay_assessments a "
+        "SELECT a.stage,a.gid,a.category,a.description,a.tags,a.score,a.review_status FROM relay_assessments a "
         "JOIN items i ON a.item_id=i.id AND a.gid=i.gid WHERE a.owner=? AND a.item_id=? "
         "AND a.status IN ('completed','legacy') AND a.score IS NOT NULL "
         "ORDER BY a.created_at DESC,a.rowid DESC",
@@ -57,6 +57,8 @@ def hydrate_feedback(conn, owner, item_id):
             mapped = LEGACY_CATEGORY_MAP.get(category, category if category in CATEGORY_TO_PRIMARY else "无法分类")
             first = {"score": body["score"], "category": mapped, "gid": prior["gid"]}
     last = ratings.get("outbound") or {}
+    if review_status_for(last) == "pending":
+        last = {}
     for fb in rows:
         if (first or last).get("gid") != fb["gid"]:
             continue

@@ -1,10 +1,40 @@
 import { Link } from 'react-router-dom'
 import { useQueryPath } from '../api'
 import { Badge, Detail, Empty, ErrorState, Loading, Split } from '../ui'
-import { Content, RateActions, SendButton, summary, Thumbnail } from './Materials'
-import { Jobs, kinds, lanes, modelLabel, Pager, queryPath, stamp, Status, useRelay } from './shared'
+import {
+  category,
+  reviewReason,
+  reviewState,
+  Content,
+  RateActions,
+  SendButton,
+  summary,
+  Thumbnail,
+} from './Materials'
+import {
+  Jobs,
+  kinds,
+  reviewLabels,
+  lanes,
+  modelLabel,
+  Pager,
+  queryPath,
+  stamp,
+  Status,
+  useRelay,
+} from './shared'
 import type { Candidate, Page } from './types'
 import css from './relay.module.css'
+
+const candidateState = (row: Candidate) => reviewState(row.item) || row.review_status
+function CandidateStatus({ row }: { row: Candidate }) {
+  const state = candidateState(row)
+  return state ? (
+    <Badge tone={state === 'pending' ? 'warn' : 'muted'}>{reviewLabels[state]}</Badge>
+  ) : (
+    <Status value={row.status} />
+  )
+}
 
 type ReviewState = { page: number; id: string }
 export function Review({ state, update }: { state: ReviewState; update: (s: ReviewState) => void }) {
@@ -16,6 +46,8 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
   const selected =
     rows.find((r) => r.id === state.id) ||
     (!state.id && matchMedia('(min-width:1120px)').matches ? rows[0] : undefined)
+  const stateLabel = selected && candidateState(selected)
+  const pending = stateLabel === 'pending'
   if (query.isPending) return <Loading />
   if (query.isError) return <ErrorState error={query.error} retry={() => void query.refetch()} />
   return (
@@ -45,6 +77,7 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
                       className="primary"
                       disabled={
                         !writable ||
+                        !!stateLabel ||
                         !selected.rule_enabled ||
                         !selected.targets.length ||
                         selected.status !== 'waiting_manual'
@@ -95,7 +128,7 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
                     >
                       全局排除
                     </button>
-                    <SendButton item={selected.item} />
+                    {!stateLabel && <SendButton item={selected.item} />}
                   </div>
                 }
               >
@@ -110,14 +143,24 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
                     </p>
                   </div>
                   <div>
-                    <Status value={selected.status} /> {selected.skip_reason} {selected.context_reason}
+                    {stateLabel && (
+                      <Badge tone={pending ? 'warn' : 'muted'}>{reviewLabels[stateLabel]}</Badge>
+                    )}
+                    {(!stateLabel ||
+                      !['review_pending', 'skipped', 'category_mismatch'].includes(selected.status)) && (
+                      <Status value={selected.status} />
+                    )}
+                    {stateLabel
+                      ? selected.review_reason || reviewReason(selected.item)
+                      : selected.skip_reason}{' '}
+                    {selected.context_reason}
                   </div>
                   {Object.entries(selected.target_statuses || {}).map(([tid, status]) => (
                     <div className="row" key={tid}>
                       {selected.target_names?.[tid] || group(tid)} <Status value={status} />
                       {status === 'delivery_failed' && (
                         <button
-                          disabled={!writable || !selected.delivery_job_id}
+                          disabled={!writable || !!stateLabel || !selected.delivery_job_id}
                           onClick={() =>
                             void act(
                               'queue_action',
@@ -133,8 +176,8 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
                   ))}
                   <Content item={selected.item} />
                   <p>
-                    {selected.intake_category && selected.intake_category + ' · '}
-                    {selected.intake_art_score != null && '审美 ' + selected.intake_art_score + ' · '}
+                    {(selected.display_category ?? category(selected.item, selected.intake_category)) || '—'}{' '}
+                    · {selected.intake_art_score != null && '审美 ' + selected.intake_art_score + ' · '}
                     {modelLabel(selected.intake_model)} 初评 {selected.intake_score ?? '—'} ·{' '}
                     {selected.intake_reason}
                   </p>
@@ -164,7 +207,9 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
                   </span>
                 </span>
                 <b>{r.intake_score ?? '—'}</b>
-                <Status value={r.status} />
+                <span>
+                  {r.display_category ?? category(r.item, r.intake_category)} <CandidateStatus row={r} />
+                </span>
               </button>
             ))}
           </div>
@@ -176,31 +221,31 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
 
 export function Picks({ lane, setLane }: { lane: string; setLane: (v: string) => void }) {
   const { data, act, writable } = useRelay()
-  const labels = lanes(data.rules.some((r) => r.lane === 'art' && r.art_portraits))
-  const picks = data.picks.filter(
-    (p) =>
-      (p.lane || 'fun') === lane &&
-      p.items.length === 1 &&
-      Object.hasOwn(kinds, p.items[0].kind) &&
-      p.category !== '写真待核' &&
-      (lane !== 'art' ||
-        p.items[0].kind === 'image' ||
-        (p.items[0].art_album === true &&
-          data.rules.some(
-            (r) =>
-              r.id === p.rule_id &&
-              r.lane === 'art' &&
-              r.art_portraits &&
-              r.art_albums &&
-              r.kinds.includes('forward') &&
-              r.sources.includes(p.items[0].gid),
-          ))),
-  )
+  const picks = data.picks.filter((p) => {
+    if ((p.lane || 'fun') !== lane || p.items.length !== 1) return false
+    const item = p.items[0]
+    if (
+      !Object.hasOwn(kinds, item.kind) ||
+      reviewState(item) === 'pending' ||
+      (p.review_status ?? (p.category === '写真待核' ? 'pending' : '')) === 'pending'
+    )
+      return false
+    const portrait = p.is_portrait ?? ['成人Cosplay', '公开成人写真', '写真'].includes(p.category || '')
+    if (lane !== 'art') return !portrait
+    if (item.kind === 'image' && !portrait) return true
+    const rule = data.rules.find((r) => r.id === p.rule_id)
+    return (
+      rule?.lane === 'art' &&
+      rule.art_portraits &&
+      rule.sources.includes(item.gid) &&
+      (item.kind === 'image' || (item.art_album && rule.art_albums && rule.kinds.includes('forward')))
+    )
+  })
   return (
     <>
       <div className="between">
         <div className="row">
-          {Object.entries(labels).map(([key, label]) => (
+          {Object.entries(lanes).map(([key, label]) => (
             <button key={key} aria-pressed={lane === key} onClick={() => setLane(key)}>
               {label}
             </button>
@@ -214,18 +259,20 @@ export function Picks({ lane, setLane }: { lane: string; setLane: (v: string) =>
         {picks.map((p) => (
           <section key={p.id} className="panel stack">
             <div className="between">
-              <strong>{p.rule || labels[lane]}</strong>
+              <strong>{p.rule || lanes[lane]}</strong>
               <Status value={p.status} />
             </div>
             <div className="row">
-              <Badge>{p.category || kinds[p.items[0].kind]}</Badge>
+              <Badge>{lanes[lane]}</Badge>
               {p.items[0].art_album && <Badge>打包图集</Badge>}
               {p.score ?? '未评分'} · {stamp(p.at)}
             </div>
             <p>{p.reason}</p>
             <Content item={p.items[0]} />
             <div className="row">
-              {['trial', 'queued', 'picked'].includes(p.status) && <SendButton item={p.items[0]} pick={p} />}
+              {p.review_status !== 'skipped' && ['trial', 'queued', 'picked'].includes(p.status) && (
+                <SendButton item={p.items[0]} pick={p} />
+              )}
               <button
                 disabled={!writable}
                 onClick={() =>

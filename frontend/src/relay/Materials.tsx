@@ -5,6 +5,10 @@ import { apiUrl } from '../api'
 import { Badge, Modal, useNotify } from '../ui'
 import {
   canRetry,
+  categories,
+  categoryLabel,
+  lanes,
+  reviewLabels,
   Choice,
   destinations,
   kinds,
@@ -24,7 +28,21 @@ import css from './relay.module.css'
 
 export const images = (item: Material) => item.nodes.flatMap((node) => node.images)
 export const intake = (item: Material) => item.intake || item.review
-export const category = (item: Material) => intake(item)?.category || item.outbound?.category || '未分类'
+export const category = (item: Material, fallback?: string) =>
+  item.display_category ?? categoryLabel(intake(item)?.category || fallback || item.outbound?.category)
+export function reviewState(item: Material) {
+  if (item.queue?.status === 'review_pending') return 'pending'
+  if (item.review_status) return item.review_status
+  if (item.queue?.status === 'skipped') return 'skipped'
+  if (item.review_status == null && [intake(item)?.category, item.outbound?.category].includes('写真待核'))
+    return 'pending'
+  return ''
+}
+export const outboundScore = (item: Material) =>
+  reviewState(item) === 'pending' ? null : item.outbound?.score
+export function reviewReason(item: Material) {
+  return item.review_reason || item.outbound?.reason || item.queue?.skip_reason || intake(item)?.reason
+}
 export function summary(item: Material) {
   return (
     intake(item)?.description ||
@@ -36,7 +54,7 @@ export function summary(item: Material) {
 }
 export function delta(item: Material) {
   const first = intake(item)?.score
-  const second = item.outbound?.score
+  const second = outboundScore(item)
   return first != null && second != null ? second - first : null
 }
 
@@ -117,8 +135,16 @@ export function Content({ item, anonymous = false }: { item: Material; anonymous
   )
 }
 
-function AssessmentBlock({ label, value }: { label: string; value?: Assessment }) {
-  if (!value) return <span className="muted small">{label}未评分</span>
+function AssessmentBlock({
+  label,
+  value,
+  pending,
+}: {
+  label: string
+  value?: Assessment
+  pending?: boolean
+}) {
+  if (!value) return pending ? null : <span className="muted small">{label}未评分</span>
   const a = value
   const sample = a.samples
   return (
@@ -128,17 +154,17 @@ function AssessmentBlock({ label, value }: { label: string; value?: Assessment }
           {label} · {modelLabel(a.model) || '旧版'} {a.legacy && '（旧版）'}
         </strong>
         <b>
-          {a.score ?? (a.status === 'excluded' ? '跳过' : a.status === 'unavailable' ? '不可用' : '未评分')}
+          {pending
+            ? '—'
+            : (a.score ??
+              (a.status === 'excluded' ? '跳过' : a.status === 'unavailable' ? '不可用' : '未评分'))}
         </b>
       </div>
       <div className="muted small">
         {[
-          a.category,
-          a.primary_category,
-          a.art_score != null ? '审美 ' + a.art_score : '',
+          !pending && a.art_score != null ? '审美 ' + a.art_score : '',
           a.origin === 'manual' ? '人工重评仅供审阅，不会自动投递' : '',
-          a.recommend == null ? '' : a.recommend ? '推荐转发' : '不推荐',
-          ...(a.tags || []),
+          pending || a.recommend == null ? '' : a.recommend ? '推荐转发' : '不推荐',
           a.confidence == null ? '' : '置信度 ' + a.confidence,
         ]
           .filter(Boolean)
@@ -151,28 +177,31 @@ function AssessmentBlock({ label, value }: { label: string; value?: Assessment }
             ` · 抽看 ${sample.positions.length}/${sample.total} 张原图 · 预览长边最多 ${sample.max_side} px`}
         </p>
       ) : null}
+      {!!a.tags?.length && <p className="muted small">内容描述 · {a.tags.join('、')}</p>}
       {a.description && <p>{a.description}</p>}
-      {(a.reason || a.error) && <p>{a.reason || a.error}</p>}
+      {!pending && (a.reason || a.error) && <p>{a.reason || a.error}</p>}
       {(a.context_reason || a.context_required) && <p className="warn-text">需上下文 {a.context_reason}</p>}
       {a.last_error && (
         <p className="warn-text">
-          最近失败{a.score != null ? '，保留上次评分' : ''} · {a.last_error}
+          最近失败{!pending && a.score != null ? '，保留上次评分' : ''} · {a.last_error}
         </p>
       )}
       <details>
         <summary>抽样与评分依据</summary>
-        <p>
-          {[
-            a.share_score != null
-              ? '分享 ' + a.share_score
-              : a.humor_score != null
-                ? '旧版搞笑分 ' + a.humor_score
-                : '',
-            a.quality_score != null ? '质量 ' + a.quality_score : '',
-          ]
-            .filter(Boolean)
-            .join(' · ')}
-        </p>
+        {!pending && (
+          <p>
+            {[
+              a.share_score != null
+                ? '分享 ' + a.share_score
+                : a.humor_score != null
+                  ? '旧版搞笑分 ' + a.humor_score
+                  : '',
+              a.quality_score != null ? '质量 ' + a.quality_score : '',
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+        )}
         <p>
           {[
             origins[a.origin || ''],
@@ -207,11 +236,17 @@ export function ItemDetails({ item }: { item: Material }) {
   const { group, writable, act } = useRelay()
   const q = item.queue
   const diff = delta(item)
+  const state = reviewState(item)
+  const pending = state === 'pending'
+  const reason = state && reviewReason(item)
+  const showQueue = q && !(state && ['category_mismatch', 'review_pending', 'skipped'].includes(q.status))
   return (
     <div className="stack">
       <div>
         <div className="row">
           <strong>{group(item.gid)}</strong>
+          {category(item) && <Badge>{category(item)}</Badge>}
+          {state && <Badge tone={pending ? 'warn' : 'muted'}>{reviewLabels[state]}</Badge>}
           <Badge>{item.art_album ? '打包图集' : kinds[item.kind]}</Badge>
           {item.historical && <Badge>历史补拉</Badge>}
           {item.excluded && <Badge tone="warn">已排除</Badge>}
@@ -227,7 +262,7 @@ export function ItemDetails({ item }: { item: Material }) {
           初评 <b>{intake(item)?.score ?? '—'}</b>
         </span>
         <span>
-          复评 <b>{item.outbound?.score ?? '—'}</b>
+          复评 <b>{outboundScore(item) ?? '—'}</b>
         </span>
         <span>
           人工 <b>{item.manual_score ?? '—'}</b>
@@ -236,12 +271,13 @@ export function ItemDetails({ item }: { item: Material }) {
           分歧 <b>{diff == null ? '—' : signed(diff)}</b>
         </span>
       </div>
-      {q && (
+      {reason && <p className={pending ? 'warn-text' : ''}>{reason}</p>}
+      {showQueue && (
         <section>
           <div className="row">
             <Status value={q.paused ? 'paused' : q.status} />
             <span>{stages[q.stage]}</span>
-            {canRetry(q) && !item.excluded && (
+            {canRetry(q) && !item.excluded && !(state && q.stage === 'delivery') && (
               <button
                 disabled={!writable}
                 onClick={() =>
@@ -259,8 +295,10 @@ export function ItemDetails({ item }: { item: Material }) {
             )}
             <Link to="/relay/queue">查看队列</Link>
           </div>
-          {q.skip_reason && <p>{q.skip_reason}</p>}
-          {q.error && q.error !== q.skip_reason && <p className="warn-text">{q.error}</p>}
+          {q.skip_reason && q.skip_reason !== reason && <p>{q.skip_reason}</p>}
+          {q.error && q.error !== reason && q.error !== q.skip_reason && (
+            <p className="warn-text">{q.error}</p>
+          )}
           {q.status === 'delivery_uncertain' && <p className="warn-text">请先核实目标群，禁止重复发送。</p>}
           {!!q.attempts && (
             <p className="small muted">
@@ -280,14 +318,14 @@ export function ItemDetails({ item }: { item: Material }) {
       ))}
       <Content item={item} />
       <AssessmentBlock label="入库初评" value={intake(item)} />
-      <AssessmentBlock label="出库复评" value={item.outbound} />
+      <AssessmentBlock label="出库复评" value={item.outbound} pending={pending} />
       {!!item.feedback?.length && (
         <section>
           <h3>人工反馈</h3>
           {item.feedback.map((f) => (
             <div key={f.id} className="field-row">
               <span>
-                {[signals[f.signal], f.corrected_category, f.manual_score ?? '', f.note]
+                {[signals[f.signal], categoryLabel(f.corrected_category), f.manual_score ?? '', f.note]
                   .filter((x) => x !== '' && x != null)
                   .join(' · ')}
               </span>
@@ -311,7 +349,9 @@ export function SendButton({ item, pick }: { item: Material; pick?: PickRow }) {
   const enabled =
     data.blind.model &&
     !data.blind.running &&
-    (!item.context_required || item.context) &&
+    !reviewState(item) &&
+    !pick?.review_status &&
+    (!(item.context_required || pick?.context_required || pick?.category === '上下文截图') || item.context) &&
     Object.hasOwn(kinds, item.kind) &&
     !item.excluded &&
     !item.archived &&
@@ -323,7 +363,7 @@ export function SendButton({ item, pick }: { item: Material; pick?: PickRow }) {
       <button disabled={!writable || !enabled} onClick={() => setOpen(true)}>
         预览发送
       </button>
-      {open && <SendModal item={item} pick={pick} close={() => setOpen(false)} />}
+      {open && enabled && <SendModal item={item} pick={pick} close={() => setOpen(false)} />}
     </>
   )
 }
@@ -348,9 +388,15 @@ function SendModal({ item, pick, close }: { item: Material; pick?: PickRow; clos
       !selected.every((id) => res.targets.includes(id))
     )
       return notify('预览已变化，请重新选择。', 'error')
+    const review = reviewState(res.items[0])
+    if (review) return notify('素材' + reviewLabels[review] + '，不能发送。', 'error')
     const ctx = res.items[0].context
     if (
-      (item.context_required || item.context || pick?.category === '上下文截图') &&
+      (item.context_required ||
+        res.items[0].context_required ||
+        item.context ||
+        pick?.context_required ||
+        pick?.category === '上下文截图') &&
       ![...(ctx?.before || []), ...(ctx?.after || [])].some((row) => row.text?.trim())
     ) {
       return notify('缺少关联讨论，禁止单独发送。', 'error')
@@ -376,7 +422,7 @@ function SendModal({ item, pick, close }: { item: Material; pick?: PickRow; clos
       ) : (
         <div className="stack">
           <p>
-            将发送一件{pick?.category || kinds[item.kind]}
+            将发送一件{pick ? lanes[pick.lane || 'fun'] : category(item) || kinds[item.kind]}
             {item.art_album && '（整组图集）'}。请检查图片内昵称与水印，关联截图会附上匿名讨论。
           </p>
           <Targets
@@ -398,7 +444,6 @@ export function RateActions({ item }: { item: Material }) {
   const source = data.sources.find((s) => s.gid === item.gid)
   const allowed = source?.enabled && source.models && (!images(item).length || source.images)
   const out = data.v2?.default_outbound_model === 'qwen' ? 'qwen' : 'gpt'
-  const cats = [...new Set(Object.values(data.categories || {}).flat())]
   const choices = {
     qwen: 'Qwen 初评',
     gpt: 'GPT 初评',
@@ -428,9 +473,7 @@ export function RateActions({ item }: { item: Material }) {
       {Object.entries(titles).map(([key, title]) => (
         <button
           key={key}
-          disabled={
-            !writable || (key === 'rescore' && !allowed) || (key === 'wrong_category' && !cats.length)
-          }
+          disabled={!writable || (key === 'rescore' && !allowed)}
           title={key === 'rescore' && !allowed ? '需要来源群开启相应模型和图片授权' : undefined}
           onClick={() => setMode(key)}
         >
@@ -490,7 +533,7 @@ export function RateActions({ item }: { item: Material }) {
                   <label className="field">
                     正确分类
                     <select name="category" required defaultValue={category(item)}>
-                      {cats.map((c) => (
+                      {categories.map((c) => (
                         <option key={c}>{c}</option>
                       ))}
                     </select>

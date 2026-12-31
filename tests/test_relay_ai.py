@@ -20,20 +20,9 @@ from packages.core.relay_ai import RelayAI, RelayAIError, _decode
 from packages.core.relay_topics import cluster
 
 SELECT = '{"ids":[1],"score":85,"reason":"反转","category":"合并转发"}'
-SKIP = dict(ids=[], score=0, reason="不推荐", category="跳过")
-IMAGE_CHOICES = {
-    "聊天截图",
-    "帖子神评论",
-    "搞笑新闻",
-    "搞笑长图",
-    "漫画",
-    "整活拼图",
-    "抽象梗图",
-    "抽象发言", "离谱发言", "逆天发言", "尴尬名场面", "奇葩新闻", "吃瓜材料", "荒诞事件", "怪图",
-    "上下文截图",
-}
-FUN_REASONS = {"完整故事", "反转", "铺垫与笑点", "神回复", "谐音双关", "视觉错位", "荒诞对比", "冷幽默", "抽象离谱", "值得吐槽", "吃瓜围观", "尴尬现场"}
-SKIP_REASONS = {"纯反应", "普通内容", "缺少槽点", "仅插画", "不宜转发", "不推荐"}
+LEGACY_SKIP = dict(ids=[], score=0, reason="不推荐", category="跳过")
+SKIP = dict(ids=[], score=0, reason="不推荐", category="", review_status="skipped",
+            is_reaction=False, is_portrait=False, context_required=False)
 
 
 def item(n, text, *, uid="81239123", reply="", image=False, **kw):
@@ -375,28 +364,28 @@ async def test_verified_schema_uses_only_projected_ordinals_and_checks_output_lo
     spec = body["response_format"]["json_schema"]
     schema = spec["schema"]
     assert spec["strict"] and not schema["additionalProperties"]
-    assert set(schema["required"]) == set(schema["properties"]) == set(SKIP)
+    assert set(schema["required"]) == set(schema["properties"]) == (set(SKIP) - {"reason"}) | {"description"}
     fields = schema["properties"]
     assert fields["ids"] == {"type": "array", "items": {"type": "integer", "enum": [1]}, "maxItems": 1}
     assert fields["score"] == {"type": "integer", "minimum": 0, "maximum": 100}
-    assert set(fields["category"]["enum"]) == {"跳过", "合并转发"}
-    assert set(fields["reason"]["enum"]) == FUN_REASONS | SKIP_REASONS
+    assert set(fields["category"]["enum"]) == {"", "屎"}
+    assert set(fields["review_status"]["enum"]) == {"", "pending", "skipped"}
     with pytest.raises(RelayAIError, match="格式无效"):
         await env.run()
 
 
 @pytest.mark.parametrize(
-    "lane,ocr,choices,reasons,category,reason",
+    "lane,ocr,choices,category,reason",
     [
-        ("fun", "", IMAGE_CHOICES, FUN_REASONS | {"需要上下文"}, "聊天截图", "神回复"),
-        ("art", "", {"插画"}, {"插画"}, "插画", "插画"),
-        ("blind", "", IMAGE_CHOICES | {"插画"}, FUN_REASONS | {"需要上下文", "插画"}, "漫画", "反转"),
-        ("fun", "判决书", {"上下文截图"}, {"需要上下文"}, "上下文截图", "需要上下文"),
-        ("blind", "判决书", {"上下文截图"}, {"需要上下文"}, "上下文截图", "需要上下文"),
+        ("fun", "", {"屎"}, "聊天截图", "神回复"),
+        ("art", "", {"涩图"}, "插画", "插画"),
+        ("blind", "", {"屎", "涩图"}, "漫画", "反转"),
+        ("fun", "判决书", {"屎"}, "上下文截图", "需要上下文"),
+        ("blind", "判决书", {"屎"}, "上下文截图", "需要上下文"),
     ],
 )
 async def test_projected_image_choices_match_lane_and_ocr(
-    env, monkeypatch, lane, ocr, choices, reasons, category, reason
+    env, monkeypatch, lane, ocr, choices, category, reason
 ):
     verified_schema(env)
     monkeypatch.setattr(document_text, "_ocr", lambda _: ocr)
@@ -407,7 +396,8 @@ async def test_projected_image_choices_match_lane_and_ocr(
     compare = {}
     for model in ("qwen", "gpt"):
         result = await env.ai.pick(model, groups, "", True, lambda: True, lane=lane, compare=compare)
-        assert result["ids"] == ["opaque-2"] and result["category"] == category
+        assert result["ids"] == ["opaque-2"] and result["category"] == ("涩图" if category == "插画" else "屎")
+        assert result["context_required"] == (category == "上下文截图")
         assert "skip_code" not in result and "reported_score" not in result
     body = env.bodies[-1]
     assert body["messages"] == env.gpt.complete.call_args.args[0]
@@ -418,30 +408,33 @@ async def test_projected_image_choices_match_lane_and_ocr(
     assert set(record["allowed_categories"]) == choices
     fields = body["response_format"]["json_schema"]["schema"]["properties"]
     assert fields["ids"]["items"]["enum"] == [1]
-    assert set(fields["category"]["enum"]) == choices | {"跳过"}
-    assert set(fields["reason"]["enum"]) == reasons | SKIP_REASONS
+    assert set(fields["category"]["enum"]) == choices | {""}
+    assert "reason" not in fields and "description" in fields
 
 
 async def test_batch_union_does_not_allow_another_candidates_category(env, monkeypatch):
     verified_schema(env)
     monkeypatch.setattr(document_text, "_ocr", lambda _: "")
-    env.gpt_answer = SELECT
-    env.answers = [_answer, SELECT]
+    env.settings.local_llm_context_tokens = 16384
+    env.gpt_answer = json.dumps(dict(ids=[3], score=85, category="涩图", description="画面精致",
+                                     review_status="", is_portrait=False, context_required=False, is_reaction=False))
+    env.answers = [_answer, env.gpt_answer]
     assert (await env.ai.probe())["vision"]
     groups = [[item(1, "", image=True)], [bundle(2)], [item(3, "", image=True, context_required=True)]]
+    compare = {}
     for model in ("qwen", "gpt"):
-        result = await env.ai.pick(model, groups, "", True, lambda: True)
+        result = await env.ai.pick(model, groups, "", True, lambda: True, lane="blind", compare=compare)
         assert all(result[k] == v for k, v in SKIP.items())
         assert result["skip_code"] == "category_mismatch" and result["reported_score"] == 85
     body = env.bodies[-1]
     assert body["messages"] == env.gpt.complete.call_args.args[0]
     fields = body["response_format"]["json_schema"]["schema"]["properties"]
-    assert set(fields["category"]["enum"]) == IMAGE_CHOICES | {"合并转发", "跳过"}
+    assert set(fields["category"]["enum"]) == {"屎", "涩图", ""}
     payload = json.loads(body["messages"][1]["content"][0]["text"])
     assert [set(g[0]["allowed_categories"]) for g in payload["groups"]] == [
-        IMAGE_CHOICES,
-        {"合并转发"},
-        {"上下文截图"},
+        {"屎", "涩图"},
+        {"屎"},
+        {"屎"},
     ]
 
 
@@ -670,7 +663,8 @@ async def test_long_forward_remains_whole_or_is_skipped(env):
 def test_story_image_categories_require_real_image_input(category):
     raw = SELECT.replace("合并转发", category)
     assert _decode(raw, {1: ("picture", "image", True)}) == dict(
-        ids=["picture"], score=85, reason="反转", category=category
+        ids=["picture"], score=85, reason="反转", category="屎", review_status="",
+        context_required=False, is_portrait=False, is_reaction=False
     )
     assert _decode(raw, {1: ("unseen", "image", False)}) == SKIP
     assert _decode(raw, {1: ("text", "forward", False)}) == SKIP
@@ -683,7 +677,7 @@ def test_story_image_categories_require_real_image_input(category):
 def test_wrong_or_excluded_category_cannot_be_rescued_by_score(category):
     raw = json.dumps(dict(ids=[1], score=100, category=category, reason="反转"))
     assert _decode(raw, {1: ("picture", "image", True)}) == SKIP
-    assert _decode(json.dumps(SKIP), {}) == SKIP
+    assert _decode(json.dumps(LEGACY_SKIP), {}) == SKIP
 
 
 async def test_high_score_reaction_caption_is_vetoed_for_both_models(env, monkeypatch):
@@ -725,7 +719,7 @@ async def test_long_screenshot_preserves_order_and_counts_as_one_selection(env, 
         result = await env.ai.pick(
             model, [[item(1, "", image=True)]], "", True, lambda: True, compare=compare, lane="blind"
         )
-        assert result["ids"] == ["opaque-1"] and result["category"] == "搞笑长图"
+        assert result["ids"] == ["opaque-1"] and result["category"] == "屎"
     assert env.requests[-1] == env.gpt.complete.call_args.args[0]
     text, *parts = env.requests[-1][1]["content"]
     [[record]] = json.loads(text["text"])["groups"]
@@ -761,7 +755,9 @@ def test_classifications_are_mutually_exclusive(category, reason, lanes):
     for lane in ("fun", "art", "blind"):
         result = _decode(raw, {1: ("photo", "image", True)}, lane)
         if lane in lanes:
-            assert result == dict(ids=["photo"], score=98, category=category, reason=reason)
+            assert result == dict(ids=["photo"], score=98, category="涩图" if category == "插画" else "屎",
+                                  reason=reason, review_status="", context_required=category == "上下文截图",
+                                  is_portrait=False, is_reaction=False)
         else:
             assert result == SKIP
         assert _decode(raw, {1: ("unseen", "image", False)}, lane) == SKIP
@@ -785,7 +781,7 @@ async def test_ocr_covered_notice_cannot_be_treated_as_independent_joke_or_art(e
     assert env.gpt.complete.await_count == 1
     env.gpt_answer = classified("上下文截图", "需要上下文")
     result = await env.ai.pick("gpt", groups, "", True, lambda: True)
-    assert result["ids"] == ["opaque-1"] and result["category"] == "上下文截图"
+    assert result["ids"] == ["opaque-1"] and result["category"] == "屎" and result["context_required"]
     assert result["reason"] == "需要上下文"
 
 
@@ -821,9 +817,10 @@ async def test_blind_accepts_both_special_types_with_identical_model_input(
         result = await env.ai.pick(
             model, [[item(1, "", image=True)]], "", True, lambda: True, lane="blind", compare=compare
         )
-        assert result["ids"] == ["opaque-1"] and result["category"] == category
+        assert result["ids"] == ["opaque-1"] and result["category"] == ("涩图" if category == "插画" else "屎")
+        assert result["context_required"] == (category == "上下文截图")
     assert env.requests[-1] == env.gpt.complete.call_args.args[0]
-    assert "插画" in env.requests[-1][0]["content"] and "上下文截图" in env.requests[-1][0]["content"]
+    assert "插画" in env.requests[-1][0]["content"] and "context_required" in env.requests[-1][0]["content"]
 
 
 @pytest.mark.parametrize("total", [5, 6, 37, 129])
@@ -902,7 +899,7 @@ async def test_dynamic_joke_needs_multiple_clean_views_and_actual_movement(env, 
     ],
 )
 def test_only_fixed_skip_codes_reach_diagnostics(reason, code):
-    result = _decode(json.dumps(dict(SKIP, reason=reason)), {}, diagnostics=True)
-    assert result == dict(SKIP, skip_code=code)
+    result = _decode(json.dumps(dict(LEGACY_SKIP, reason=reason)), {}, diagnostics=True)
+    assert result == dict(SKIP, skip_code=code, is_reaction=code == "reaction")
     with pytest.raises(RelayAIError):
-        _decode(json.dumps(dict(SKIP, reason=reason + "额外说明")), {}, diagnostics=True)
+        _decode(json.dumps(dict(LEGACY_SKIP, reason=reason + "额外说明")), {}, diagnostics=True)

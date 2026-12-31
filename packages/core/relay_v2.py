@@ -1,4 +1,4 @@
-"""Shared constants, fixed taxonomy, strict validators and config helpers for Relay V2."""
+"""Two sharing lanes, legacy projections and scoring contracts for Relay."""
 
 from __future__ import annotations
 
@@ -10,11 +10,19 @@ from datetime import datetime, timedelta, timezone
 from .relay_art import PENDING_PORTRAIT, PORTRAIT_CATEGORIES, intake_subject
 
 BJ = timezone(timedelta(hours=8))
-PROMPT_VERSION = "relay-v2.3"
+PROMPT_VERSION = "relay-v2.4"
+FUN, ART = "屎", "涩图"
+LANE_CATEGORY = {"fun": FUN, "art": ART}
+ALL_CATEGORIES = (FUN, ART)
+CATEGORY_TREE = {cat: (cat,) for cat in ALL_CATEGORIES}
+REVIEW_STATUSES = ("", "pending", "skipped")
+
+# Only legacy records and older clients need these names. Never ask a model to
+# choose among them, or use them as destinations.
 SHARE_CATEGORIES = ("抽象发言", "离谱发言", "逆天发言", "尴尬名场面", "奇葩新闻", "吃瓜材料", "荒诞事件", "怪图")
 SHARE_GUIDE = (
-    "好屎精选（fun）有槽点就搬，不要求笑点、铺垫、反转或完整故事。"
-    "抽象、离谱、逆天发言、尴尬名场面、奇葩新闻、吃瓜材料、荒诞事件、怪图，以及原有的梗和神回复都可以。"
+    "屎（fun）有槽点就搬，不要求笑点、铺垫、反转或完整故事。"
+    "看了想分享吐槽的梗、对话、尴尬名场面或奇葩新闻都可以。"
     "综合判断抽象程度、具体槽点、分享欲、上下文完整性和主人偏好，不固定加权。"
     "一个具体细节就能让人想转给群友吐槽也可给高分。75至100值得直接分享，50至74有槽点可再看，"
     "0至49平淡或信息不足。普通日常、普通照片、纯壁纸、单张反应表情和成套表情包不入选。"
@@ -39,8 +47,8 @@ REACTION_GUIDE = (
     "有具体槽点或独立情节的漫画、聊天记录按完整内容判断，不因夹有表情而降分。"
 )
 
-# Fixed two-level taxonomy (Part B 4.3).
-CATEGORY_TREE: dict[str, tuple[str, ...]] = {
+# Historical aliases are read-only. Retain their original semantics for in-flight work.
+_LEGACY_TREE: dict[str, tuple[str, ...]] = {
     "聊天记录": ("合并转发", "聊天截图"),
     "好屎精选": SHARE_CATEGORIES,
     "搞笑图片": ("抽象梗图", "神评论", "搞笑新闻"),
@@ -55,9 +63,8 @@ CATEGORY_TREE: dict[str, tuple[str, ...]] = {
 }
 
 CATEGORY_TO_PRIMARY: dict[str, str] = {
-    sub: primary for primary, subs in CATEGORY_TREE.items() for sub in subs
+    sub: primary for primary, subs in {**_LEGACY_TREE, **CATEGORY_TREE}.items() for sub in subs
 }
-ALL_CATEGORIES: tuple[str, ...] = tuple(CATEGORY_TO_PRIMARY)
 
 # Compatibility mapping from V1 labels to V2 taxonomy.
 LEGACY_CATEGORY_MAP: dict[str, str] = {
@@ -117,6 +124,8 @@ JOB_STATUSES = (
     "sent",
     "intake_below",
     "category_mismatch",
+    "review_pending",
+    "skipped",
     "missing_context",
     "outbound_below",
     "duplicate",
@@ -185,31 +194,59 @@ ASSESSMENT_STATUSES = (
     "legacy",
 )
 
-FUN_PRIMARIES = frozenset(("好屎精选", "聊天记录", "搞笑图片", "叙事图片", "动态图片"))
-ART_PRIMARIES = frozenset(("插画", "写真"))
+FUN_PRIMARIES = frozenset((FUN, "好屎精选", "聊天记录", "搞笑图片", "叙事图片", "动态图片"))
+ART_PRIMARIES = frozenset((ART, "插画", "写真"))
 CONTEXT_PRIMARIES = frozenset(("上下文依赖",))
 
-DEFAULT_INTAKE_THRESHOLDS = {
-    "好屎精选": 50,
-    "聊天记录": 50,
-    "搞笑图片": 50,
-    "叙事图片": 50,
-    "动态图片": 50,
-    "搞笑长图": 50,
-    "动态梗图": 50,
-    "插画": 50,
-}
-DEFAULT_OUTBOUND_THRESHOLDS = {
-    "好屎精选": 75,
-    "聊天记录": 75,
-    "搞笑图片": 75,
-    "叙事图片": 75,
-    "动态图片": 75,
-    "搞笑长图": 75,
-    "动态梗图": 75,
-    "插画": 70,
-    "需要上下文": 75,
-}
+DEFAULT_INTAKE_THRESHOLDS = {FUN: 50, ART: 50}
+DEFAULT_OUTBOUND_THRESHOLDS = {FUN: 75, ART: 70}
+
+
+def display_category(category: str) -> str:
+    """Fold an old label to a single destination, without modifying the source row."""
+    category = LEGACY_CATEGORY_MAP.get(category, category)
+    if not category or category in REACTION_CATEGORIES:
+        return ""
+    primary = CATEGORY_TO_PRIMARY.get(category, category)
+    if primary in FUN_PRIMARIES or primary in CONTEXT_PRIMARIES:
+        return FUN
+    if primary in ART_PRIMARIES:
+        return ART
+    return ""
+
+
+def review_status_for(assessment: dict | None) -> str:
+    if not assessment or assessment.get("status", "completed") not in ("completed", "legacy", "scored"):
+        return ""
+    state = assessment.get("review_status", "")
+    if state:
+        return state if state in REVIEW_STATUSES else "pending"
+    category = assessment.get("category")
+    if category == PENDING_PORTRAIT or (
+        category == "艺术创作" and (assessment.get("stage") == "legacy" or assessment.get("status") == "scored")
+    ):
+        # In V1 this label included photos, without a public/adult check.
+        return "pending"
+    if assessment.get("is_reaction") or (category and not display_category(category)):
+        return "skipped"
+    return ""
+
+
+def is_portrait(assessment: dict) -> bool:
+    return bool(assessment.get("is_portrait") or assessment.get("category") in (*PORTRAIT_CATEGORIES, PENDING_PORTRAIT))
+
+
+def assessment_matches(assessment: dict, rule: dict, *, context_required: bool = False) -> bool:
+    """All delivery paths must honor a hold even when the aesthetic score is high."""
+    if review_status_for(assessment) or assessment.get("is_reaction"):
+        return False
+    lane = rule.get("lane", "fun")
+    if is_portrait(assessment) and (lane != "art" or rule.get("art_portraits") is not True):
+        return False
+    return category_matches_lane(
+        LEGACY_CATEGORY_MAP.get(assessment.get("category", ""), assessment.get("category", "")),
+        lane, context_required=context_required, rule=rule,
+    )
 
 
 def default_v2_config() -> dict:
@@ -258,7 +295,6 @@ def normalize_v2_config(raw: dict | None) -> dict:
         return base
     for key in (
         "enabled",
-        "independent_review",
         "use_preferences",
         "auto_fallback",
         "paused",
@@ -310,7 +346,9 @@ def normalize_v2_config(raw: dict | None) -> dict:
         incoming = raw.get(map_key)
         if isinstance(incoming, dict):
             for k in defaults:
-                v = incoming.get(k)
+                # Keep an existing installation's lane defaults. Individual rules
+                # always take precedence, including an explicit zero intake gate.
+                v = incoming.get(k, incoming.get("插画" if k == ART else "好屎精选"))
                 if type(v) is int and 0 <= v <= 100:
                     base[map_key][k] = v
     if isinstance(raw.get("retry_backoff"), list) and all(
@@ -319,7 +357,7 @@ def normalize_v2_config(raw: dict | None) -> dict:
         if raw["retry_backoff"]:
             base["retry_backoff"] = list(raw["retry_backoff"][:6])
     if (isinstance(raw.get("prompt_version"), str) and 1 <= len(raw["prompt_version"]) <= 32
-            and raw["prompt_version"] not in ("relay-v2.0", "relay-v2.1", "relay-v2.2")):
+            and raw["prompt_version"] not in ("relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3")):
         base["prompt_version"] = raw["prompt_version"]
     return base
 
@@ -343,30 +381,16 @@ def intake_threshold_for(category: str, lane: str, v2: dict, rule: dict | None =
     if rule and type(rule.get("intake_threshold")) is int and 0 <= rule["intake_threshold"] <= 100:
         return rule["intake_threshold"]
     thresholds = v2.get("intake_thresholds", DEFAULT_INTAKE_THRESHOLDS)
-    if lane == "art":
-        return thresholds.get("插画", 50)
-    primary = CATEGORY_TO_PRIMARY.get(category, "")
-    if category == "长图":
-        return thresholds.get("搞笑长图", thresholds.get("叙事图片", 50))
-    if category == "动态梗图":
-        return thresholds.get("动态梗图", thresholds.get("动态图片", 50))
-    return thresholds.get(primary, 50)
+    label = LANE_CATEGORY[lane]
+    return thresholds.get(label, thresholds.get("插画" if lane == "art" else "好屎精选", 50))
 
 
 def outbound_threshold_for(category: str, lane: str, v2: dict, rule: dict | None = None) -> int:
     if rule and type(rule.get("threshold")) is int and 1 <= rule["threshold"] <= 100:
         return rule["threshold"]
     thresholds = v2.get("outbound_thresholds", DEFAULT_OUTBOUND_THRESHOLDS)
-    if lane == "art":
-        return thresholds.get("插画", 70)
-    primary = CATEGORY_TO_PRIMARY.get(category, "")
-    if primary == "上下文依赖":
-        return thresholds.get("需要上下文", 75)
-    if category == "长图":
-        return thresholds.get("搞笑长图", thresholds.get("叙事图片", 75))
-    if category == "动态梗图":
-        return thresholds.get("动态梗图", thresholds.get("动态图片", 75))
-    return thresholds.get(primary, 75)
+    label = LANE_CATEGORY[lane]
+    return thresholds.get(label, thresholds.get("插画" if lane == "art" else "好屎精选", 70 if lane == "art" else 75))
 
 
 def category_matches_lane(
@@ -379,9 +403,7 @@ def category_matches_lane(
         return False
     if lane == "art":
         if primary == "写真":
-            # Unconfirmed portraits may receive an independent model review.
-            # They never qualify for delivery, including local/reuse/catch-up paths.
-            return bool(rule and rule.get("art_portraits") is True and (intake or category != PENDING_PORTRAIT))
+            return bool(rule and rule.get("art_portraits") is True and category != PENDING_PORTRAIT)
         return primary in ART_PRIMARIES
     if lane == "fun":
         return primary in FUN_PRIMARIES or (context_required and primary in CONTEXT_PRIMARIES)
@@ -440,6 +462,25 @@ def _strict_str(value, max_len: int, name: str, *, allow_empty: bool = False) ->
     return cleaned
 
 
+def _review_fields(raw: dict) -> tuple[str, str, bool, bool]:
+    category = raw.get("category")
+    if not isinstance(category, str):
+        raise ValueError("category must be a string")
+    if category in ALL_CATEGORIES or not category:
+        state = raw.get("review_status")
+        portrait, reaction = raw.get("is_portrait"), raw.get("is_reaction")
+        if state not in REVIEW_STATUSES or type(portrait) is not bool or type(reaction) is not bool:
+            raise ValueError("invalid review status or screening fields")
+        if not category and not state:
+            raise ValueError("missing category for a classified item")
+        return category, state, portrait, reaction
+    # Compatibility for already decoded legacy assessments. New prompt decoders
+    # only admit the two current labels and never accept a category from stage 2.
+    if category not in CATEGORY_TO_PRIMARY or "review_status" in raw:
+        raise ValueError(f"invalid category: {category!r}")
+    return category, "", category in PORTRAIT_CATEGORIES, category in REACTION_CATEGORIES
+
+
 def validate_intake_assessment(
     raw: dict,
     *,
@@ -452,9 +493,7 @@ def validate_intake_assessment(
         raise ValueError("intake item must be an object")
     if model not in ("qwen", "gpt", "manual"):
         raise ValueError("invalid model")
-    category = raw.get("category")
-    if not isinstance(category, str) or category not in CATEGORY_TO_PRIMARY:
-        raise ValueError(f"invalid category: {category!r}")
+    category, review, portrait, reaction = _review_fields(raw)
     description = _strict_str(raw.get("description"), 150, "description")
     share_score = _strict_score(raw.get("share_score", raw.get("humor_score")), "share_score")
     if "humor_score" in raw and _strict_score(raw["humor_score"], "humor_score") != share_score:
@@ -464,15 +503,25 @@ def validate_intake_assessment(
     context_required = raw.get("context_required")
     if type(context_required) is not bool:
         raise ValueError("context_required must be boolean")
-    context_required |= CATEGORY_TO_PRIMARY[category] in CONTEXT_PRIMARIES
+    context_required |= CATEGORY_TO_PRIMARY.get(category) in CONTEXT_PRIMARIES
     context_reason = _strict_str(raw.get("context_reason", ""), 100, "context_reason", allow_empty=True)
     tags = raw.get("tags")
     if not isinstance(tags, list) or len(tags) > 5:
         raise ValueError("tags must be a list of at most 5 strings")
     clean_tags = [_strict_str(t, 24, "tag") for t in tags]
-    if model != "manual":
+    if "review_status" in raw:
+        if reaction or review == "skipped":
+            category, review = "", "skipped"
+        elif portrait and category != ART:
+            category, review = "", "pending"
+        elif category == ART and context_required:
+            review = "pending"
+        if review:
+            context_required, context_reason = False, ""
+    elif model != "manual":
         category = intake_subject(category, raw.get("art_subject"), description, clean_tags)
-    if model != "manual" and category in REACTION_CATEGORIES:
+        portrait = category in (*PORTRAIT_CATEGORIES, PENDING_PORTRAIT)
+    if model != "manual" and reaction:
         share_score = min(REACTION_CAP, share_score)
         art_score = min(REACTION_CAP, art_score)
         context_required, context_reason = False, ""
@@ -484,13 +533,16 @@ def validate_intake_assessment(
         "model_version": str(model_version or "configured-model")[:64],
         "prompt_version": str(prompt_version or PROMPT_VERSION)[:32],
         "category": category,
-        "primary_category": CATEGORY_TO_PRIMARY[category],
+        "primary_category": CATEGORY_TO_PRIMARY.get(category, ""),
+        "review_status": review,
+        "is_portrait": portrait,
+        "is_reaction": reaction,
         "description": description,
         "share_score": share_score,
         "humor_score": share_score,  # V2.1 readers
         "art_score": art_score,
         "quality_score": quality_score,
-        "score": art_score if CATEGORY_TO_PRIMARY[category] in ART_PRIMARIES else share_score,
+        "score": art_score if CATEGORY_TO_PRIMARY.get(category) in ART_PRIMARIES else share_score,
         "context_required": context_required,
         "context_reason": context_reason,
         "tags": clean_tags,
@@ -512,28 +564,33 @@ def validate_outbound_assessment(
         raise ValueError("outbound item must be an object")
     if model not in ("qwen", "gpt", "local", "manual"):
         raise ValueError("invalid model")
-    category = raw.get("category")
-    if not isinstance(category, str) or category not in CATEGORY_TO_PRIMARY:
-        raise ValueError(f"invalid category: {category!r}")
+    category, review, portrait, reaction = _review_fields(raw)
     score = _strict_score(raw.get("score"), "score")
     recommend = raw.get("recommend")
     if type(recommend) is not bool:
         raise ValueError("recommend must be boolean")
     reason = _strict_str(raw.get("reason"), 100, "reason")
     confidence = _strict_confidence(raw.get("confidence"))
-    if category == PENDING_PORTRAIT:
+    if review or category == PENDING_PORTRAIT or not category:
         recommend = False
-    if model != "manual" and category in REACTION_CATEGORIES:
+    if portrait and category == FUN:
+        review, recommend = "pending", False
+    if model != "manual" and reaction:
         score, recommend = min(REACTION_CAP, score), False
+        if "review_status" in raw:
+            review = "skipped"
     return {
         "stage": "outbound",
         "model": model,
         "model_version": str(model_version or "configured-model")[:64],
         "prompt_version": str(prompt_version or PROMPT_VERSION)[:32],
         "category": category,
-        "primary_category": CATEGORY_TO_PRIMARY[category],
+        "primary_category": CATEGORY_TO_PRIMARY.get(category, ""),
+        "review_status": review,
+        "is_portrait": portrait,
+        "is_reaction": reaction,
         "score": score,
-        "context_required": CATEGORY_TO_PRIMARY[category] in CONTEXT_PRIMARIES,
+        "context_required": CATEGORY_TO_PRIMARY.get(category) in CONTEXT_PRIMARIES,
         "recommend": recommend,
         "reason": reason,
         "confidence": confidence,

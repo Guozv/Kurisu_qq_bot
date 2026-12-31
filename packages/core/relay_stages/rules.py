@@ -10,7 +10,10 @@ from ..relay_art import accepts_art_item
 from ..relay_state import in_hours
 from ..relay_v2 import (
     REACTION_CATEGORIES,
-    category_matches_lane,
+    assessment_matches,
+    display_category,
+    review_status_for,
+    LANE_CATEGORY,
     effective_outbound_model,
     intake_threshold_for,
     outbound_threshold_for,
@@ -82,7 +85,7 @@ class RuleStage:
                 skip_reason="旧失败任务已补分，仅供审阅，不自动补发",
             )
             return
-        if item.get("archived") or assessment.get("category") in REACTION_CATEGORIES:
+        if item.get("archived") or assessment.get("is_reaction") or assessment.get("category") in REACTION_CATEGORIES:
             self.cache.archive_reaction_item(item["id"], reason="reaction")
             self.cache.update_job_if_active(
                 intake_job_id, expected_gen, status="category_mismatch",
@@ -112,6 +115,23 @@ class RuleStage:
             return
 
         rules = [r for r in cfg["rules"].values() if r["enabled"] and gid in r["sources"]]
+        state = review_status_for(assessment)
+        if state and (assessment.get("review_status") or state == "pending"):
+            # A hold is terminal. It is neither a routing failure nor an
+            # approval request that can be sent via "approve_send".
+            status = "review_pending" if state == "pending" else "skipped"
+            reason = assessment.get("reason") or ("需要核实" if state == "pending" else "不适合转发")
+            if not self.cache.update_job_if_active(intake_job_id, expected_gen, status=status, skip_reason=reason):
+                return
+            if state == "pending":
+                for rule in rules:
+                    if (display_category(assessment.get("category")) == LANE_CATEGORY[rule["lane"]]
+                            and not self._is_too_old_for_auto(item, v2, rule, now)
+                            and not _rule_local_filter(item, rule)):
+                        self.cache.upsert_candidate(item["id"], gid, rule["id"], status=status,
+                                                    intake_assessment_id=intake_id, skip_reason=reason,
+                                                    priority_score=int(assessment.get("score") or 0))
+            return
         if not rules:
             if needs_ctx:
                 self.cache.enqueue_job(
@@ -144,7 +164,7 @@ class RuleStage:
                 )
                 continue
             lane = rule.get("lane", "fun")
-            if not category_matches_lane(assessment["category"], lane, context_required=needs_ctx, rule=rule, intake=True):
+            if not assessment_matches(assessment, rule, context_required=needs_ctx):
                 best_skip = "category_mismatch"
                 self.cache.upsert_candidate(
                     item["id"], gid, rule["id"], status="category_mismatch",
@@ -212,10 +232,13 @@ class RuleStage:
         lane = rule.get("lane", "fun")
         score = primary_score_for(intake, lane)
         threshold = outbound_threshold_for(intake.get("category", ""), lane, v2, rule)
-        cat_ok = category_matches_lane(intake.get("category", ""), lane, context_required=bool(item.get("context_required")), rule=rule)
+        cat_ok = assessment_matches(intake, rule, context_required=bool(item.get("context_required")))
         recommend = bool(cat_ok and score is not None and score >= threshold)
         verdict = {
-            "category": intake.get("category", "无法分类"),
+            "category": intake.get("category", ""),
+            "review_status": intake.get("review_status", ""),
+            "is_portrait": intake.get("is_portrait", False),
+            "is_reaction": intake.get("is_reaction", False),
             "score": int(score or 0),
             "recommend": recommend,
             "reason": f"{reuse_reason}：{intake.get('reason', '')}"[:100],
@@ -233,7 +256,7 @@ class RuleStage:
                 self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only",
                                             outbound_assessment_id=out_id, skip_reason=reason)
             return
-        if item.get("archived") or verdict.get("category") in REACTION_CATEGORIES:
+        if item.get("archived") or verdict.get("is_reaction") or verdict.get("category") in REACTION_CATEGORIES:
             self.cache.archive_reaction_item(item["id"], reason="reaction")
             self.cache.update_job_if_active(
                 job["id"], job.get("cancel_generation", 0),
@@ -245,7 +268,16 @@ class RuleStage:
         needs_ctx = _needs_context(item, verdict)
         score = verdict.get("score")
         threshold = outbound_threshold_for(verdict.get("category", ""), lane, v2, rule)
-        if not category_matches_lane(verdict.get("category", ""), lane, context_required=needs_ctx, rule=rule):
+        review = review_status_for(verdict)
+        if review and (verdict.get("review_status") or review == "pending"):
+            status = "review_pending" if review == "pending" else "skipped"
+            reason = verdict.get("reason") or ("需要核实" if review == "pending" else "不适合转发")
+            if self.cache.update_leased_job(job, status=status, lease_owner="", lease_until=0, skip_reason=reason):
+                self.cache.upsert_candidate(item["id"], gid, rule_id, status=status,
+                                            outbound_assessment_id=out_id, skip_reason=reason,
+                                            priority_score=int(job.get("priority_score") or 0))
+            return
+        if not assessment_matches(verdict, rule, context_required=needs_ctx):
             reason = f"复评分类不匹配：{verdict.get('category', '')}"
             self.cache.update_leased_job(job, status="category_mismatch", lease_owner="", lease_until=0, skip_reason=reason)
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="category_mismatch", outbound_assessment_id=out_id, skip_reason=reason)
@@ -301,7 +333,9 @@ class RuleStage:
                 continue
             score = primary_score_for(intake, lane)
             threshold = intake_threshold_for(intake.get("category", ""), lane, v2, rule)
-            if not category_matches_lane(intake.get("category", ""), lane, context_required=bool(item.get("context_required")), rule=rule):
+            if review_status_for(intake):
+                continue
+            if not assessment_matches(intake, rule, context_required=bool(item.get("context_required"))):
                 self.cache.upsert_candidate(item["id"], item["gid"], rule["id"], status="category_mismatch", skip_reason="分类不匹配")
             elif score is not None and score >= threshold:
                 self.cache.upsert_candidate(

@@ -1,5 +1,5 @@
 import {
-  actions, available, badge, box, button, card, confirmAction, groupLabel, head, jobs,
+  actions, categoryLabel, available, badge, box, button, card, confirmAction, groupLabel, head, jobs,
   modal, models, modelScope, more, node, note, primary, progress, select, stamp, standard
 } from './shared.js';
 import { content } from './materials.js';
@@ -10,7 +10,7 @@ function compare(data,round) {
   const columns = box('relay-columns');
   for (const key of ['a','b']) {
     const panel = box('relay-option',node('h3','方案 '+key.toUpperCase()));
-    if (round[key].category && round[key].items.length) panel.append(badge(round[key].category==='插画'?'瑟图 · 插画':round[key].category));
+    if (round[key].category && round[key].items.length) panel.append(badge(categoryLabel(round[key].category)));
     for (const item of round[key].items) panel.append(content(item));
     if (!round[key].items.length) panel.append(note('未选中素材'));
     columns.append(panel);
@@ -61,7 +61,7 @@ function results(data) {
       for (const [key,title] of Object.entries(models)) {
         const pick = example[key];
         const option = box('relay-option',node('h3',title));
-        if (pick.category) option.append(badge(pick.category));
+        if (pick.category) option.append(badge(categoryLabel(pick.category)));
         if (pick.reason) option.append(note(pick.reason));
         if (!pick.items.length) option.append(note('暂无可展示的素材'));
         for (const item of pick.items) option.append(content(item));

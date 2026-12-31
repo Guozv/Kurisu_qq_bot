@@ -26,15 +26,16 @@ async def test_review_scores_bind_to_their_own_item_and_allowed_tags(env, monkey
     result = call.decode(json.dumps(ratings))
     assert all(r["status"] == "scored" and r["at"] > 0 for r in result.values())
     assert [(r["score"], r["category"], r["reason"], r["views"]) for r in map(result.get, keys.values())] == [
-        (37, "合并转发", "缺乏铺垫", 1),
-        (100, "聊天截图", "神回复", 1),
-        (12, "上下文截图", "需要上下文", 1),
-        (0, "合并转发", "平淡对话", 0),
+        (37, "屎", "缺乏铺垫", 1),
+        (100, "屎", "神回复", 1),
+        (12, "屎", "需要上下文", 1),
+        (0, "屎", "平淡对话", 0),
     ]
     fields = schema["json_schema"]["schema"]["properties"]
     for ordinal, invalid in [("1", "神回复"), ("2", "剧情反转"), ("3", "神回复")]:
-        choices = fields[ordinal]["properties"]["tag"]["enum"]
-        assert ratings[ordinal]["tag"] in choices and invalid not in choices
+        choices = fields[ordinal]["properties"]["category"]["enum"]
+        assert "tag" not in fields[ordinal]["properties"] and invalid not in choices
+        assert result[keys[ordinal]]["context_required"] == (ordinal == "3")
         with pytest.raises(ValueError):
             call.decode(json.dumps(ratings | {ordinal: dict(score=99, tag=invalid)}))
 
@@ -130,7 +131,8 @@ async def test_real_review_method_uses_only_qwen_and_rechecks_after_request(env,
     assert (await env.ai.probe())["vision"]
     results, rejected = await env.ai.review(rows, lambda: env.active, image_ocr=False)
     assert not rejected and [z["score"] for z in results.values()] == [18, 84]
-    assert env.bodies[-1]["response_format"]["json_schema"]["name"] == "ratings"
+    assert env.bodies[-1]["response_format"]["json_schema"]["name"] == "relay_ratings"
+    assert env.bodies[-1]["max_tokens"] == 256
     with pytest.raises(RelayAIError):
         await env.ai.review(rows, lambda: env.active, image_ocr=False)
     env.gpt.complete.assert_not_awaited()
@@ -148,13 +150,14 @@ def test_forward_album_review_is_not_constrained_to_dialogue(env):
     call, _, schema, keys, rejected = review_request(env, env.cache, rows, image_ocr=False)
     assert not rejected
     fields = schema["json_schema"]["schema"]["properties"]
-    assert "涩图" in fields["1"]["properties"]["tag"]["enum"]
-    assert "涩图" not in fields["2"]["properties"]["tag"]["enum"]
-    assert "角色写真" in fields["1"]["properties"]["tag"]["enum"]
-    assert "角色写真" not in fields["2"]["properties"]["tag"]["enum"]
+    assert "涩图" in fields["1"]["properties"]["category"]["enum"]
+    assert "涩图" not in fields["2"]["properties"]["category"]["enum"]
+    assert "角色写真" not in fields["1"]["properties"]["category"]["enum"]
+    assert "角色写真" not in fields["2"]["properties"]["category"]["enum"]
     rated = call.decode(json.dumps({"1": dict(score=82, tag="角色写真"), "2": dict(score=22, tag="平淡对话")}))
-    assert rated[keys["1"]]["category"] == "艺术创作"
-    assert rated[keys["2"]]["category"] == "合并转发"
+    assert rated[keys["1"]]["category"] == "涩图"
+    assert rated[keys["1"]]["is_portrait"] and rated[keys["1"]]["review_status"] == "pending"
+    assert rated[keys["2"]]["category"] == "屎"
     _, messages, *_ = build_intake_request(env, env.cache, rows, model="qwen", image_ocr=False)
     assert "角色写真" in messages[0]["content"] and "涩图" in messages[0]["content"]
     assert normalize_v2_config({"prompt_version": "relay-v2.0"})["prompt_version"] == PROMPT_VERSION

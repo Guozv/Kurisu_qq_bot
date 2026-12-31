@@ -492,12 +492,12 @@ class AuxiliaryModelRouter:
                 constraint = llama_tasks.constraints(task, count) if constrained else None
                 if relay_schema:
                     constraint = {"response_format": relay_format}
-                v2_schema = relay_schema and str(
+                batch_schema = relay_schema and str(
                     relay_format.get("json_schema", {}).get("name", "")
-                ).startswith(("relay_intake_v2", "relay_outbound_v2"))
+                ).startswith(("relay_intake_v2", "relay_outbound_v2", "relay_ratings"))
                 raw, usage = await self.local.request(
                     messages,
-                    max_tokens=call.max_tokens if v2_schema else (min(call.max_tokens, 128) if relay_schema else call.max_tokens),
+                    max_tokens=call.max_tokens if batch_schema else (min(call.max_tokens, 128) if relay_schema else call.max_tokens),
                     temperature=call.temperature, trace=trace, mode=mode, constraint=constraint,
                     timeout_seconds=seconds)
                 if (

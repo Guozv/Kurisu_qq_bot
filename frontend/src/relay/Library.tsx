@@ -5,6 +5,9 @@ import { useQueryPath } from '../api'
 import { Badge, Detail, Empty, ErrorState, Loading, Modal, Split } from '../ui'
 import {
   Choice,
+  categories,
+  lanes,
+  reviewLabels,
   kinds,
   models,
   outboundModels,
@@ -21,6 +24,9 @@ import {
   delta,
   intake,
   ItemDetails,
+  outboundScore,
+  reviewState,
+  reviewReason,
   RateActions,
   SendButton,
   summary,
@@ -50,31 +56,6 @@ const special = {
   failed: '失败或异常',
   archived: '已归档表情包',
 }
-const legacy = [
-  '聊天截图',
-  '梗图',
-  '抽象梗图',
-  '神评论',
-  '搞笑新闻',
-  '长图',
-  '漫画',
-  '整活拼图',
-  '动态梗图',
-  '上下文截图',
-  '事件截图',
-  '通知截图',
-  '文书截图',
-  '插画',
-  '二次元插画',
-  '写真',
-  '成人Cosplay',
-  '公开成人写真',
-  '普通图片',
-  '普通照片',
-  '普通截图',
-  '反应表情',
-  '合并转发',
-]
 const size = 40
 export const initialLibrary = {
   filters: { sort: 'recent' } as Fields,
@@ -102,6 +83,7 @@ const columns: ColumnDef<Material>[] = [
     cell: function Summary({ row }) {
       const { group } = useRelay()
       const item = row.original
+      const reason = reviewState(item) && reviewReason(item)
       return (
         <>
           <button className={css.title} title={summary(item)}>
@@ -112,6 +94,11 @@ const columns: ColumnDef<Material>[] = [
             {item.historical ? ' · 历史' : ''}
             {intake(item)?.origin === 'manual' && ' · 人工重评'}
           </div>
+          {reason && (
+            <div className={'small warn-text ' + css.reason} title={reason}>
+              {reason}
+            </div>
+          )}
         </>
       )
     },
@@ -123,7 +110,7 @@ const columns: ColumnDef<Material>[] = [
       const art = intake(row.original)?.art_score
       return (
         <div className={css.category}>
-          {category(row.original)}
+          {category(row.original) || '—'}
           {art != null && <div>审美 {art}</div>}
         </div>
       )
@@ -134,7 +121,7 @@ const columns: ColumnDef<Material>[] = [
     header,
     cell: ({ row }) => {
       const item = row.original
-      const val = [intake(item)?.score, item.outbound?.score, item.manual_score][i]
+      const val = [intake(item)?.score, outboundScore(item), item.manual_score][i]
       const diff = delta(item)
       return (
         <span className={val == null ? 'subtle' : css.number}>
@@ -148,9 +135,13 @@ const columns: ColumnDef<Material>[] = [
   })),
   {
     id: 'status',
-    header: '队列状态',
+    header: '状态',
     cell: ({ row }) => {
       const i = row.original
+      const state = reviewState(i)
+      if (state && !i.archived && !i.excluded) {
+        return <Badge tone={state === 'pending' ? 'warn' : 'muted'}>{reviewLabels[state]}</Badge>
+      }
       return (
         <Status
           value={
@@ -211,7 +202,6 @@ export function Library({
   const picked = items.filter((i) => state.checked.includes(i.id))
   const ids = picked.map((i) => i.id)
   const restore = !!ids.length && picked.every((i) => i.excluded)
-  const categories = [...new Set([...legacy, ...Object.values(data.categories || {}).flat()])]
   function choice(key: string, label: string, options: Fields) {
     return (
       <Choice
@@ -278,6 +268,7 @@ export function Library({
           '': '全部分类',
           ...Object.fromEntries(categories.map((c) => [c, c])),
         })}
+        {choice('review_status', '复评状态', { '': '复评状态', ...reviewLabels })}
         {choice('special', '状态与分歧', special)}
         {choice('sort', '排序', sorts)}
         <button type="button" aria-expanded={state.more} onClick={() => patch({ more: !state.more })}>
@@ -516,8 +507,9 @@ function CatchupModal({ close }: { close: () => void }) {
     already_sent: '已发送',
     duplicate: '重复',
     below_threshold: '未达标',
-    category_mismatch: '分类不符',
+    category_mismatch: '超出规则范围',
     missing_context: '缺上下文',
+    local_filter: '本地过滤',
     excluded_or_stopped: '排除或停发',
     unscored: '未评分',
   }
@@ -530,7 +522,7 @@ function CatchupModal({ close }: { close: () => void }) {
           <Choice
             label="转发规则"
             value={id}
-            options={Object.fromEntries(rules.map((r) => [r.id, r.name]))}
+            options={Object.fromEntries(rules.map((r) => [r.id, r.name + ' · ' + lanes[r.lane || 'fun']]))}
             change={(v) => {
               setId(v)
               setTarget(rules.find((r) => r.id === v)!.targets[0])

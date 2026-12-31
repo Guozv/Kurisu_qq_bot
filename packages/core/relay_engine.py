@@ -13,8 +13,8 @@ from .agent_metrics import PREVIEW
 from .memory_privacy import _PRIVACY_URL_RE
 from .profile_memory import ProfileError, packed
 from .relay import RelayStore, _comparison
-from .relay_art import PORTRAIT_CATEGORIES, accepts_art_item, model_lane
-from .relay_ai import RelayAI, RelayAIError
+from .relay_art import accepts_art_item, model_lane
+from .relay_ai import RelayAI, RelayAIError, _skip
 from .relay_capture import RelayCapture
 from .relay_context import related
 from .relay_decisions import MODEL_SKIPS, record_details
@@ -23,6 +23,7 @@ from .relay_pipeline import RelayPipelineV2
 from .relay_state import config, ident, in_hours, migrate_scoring, require, save, targets
 from .relay_pool import pool
 from .relay_topics import cluster, eligible
+from .relay_v2 import ART, FUN, display_category, is_portrait, review_status_for
 
 logger = logging.getLogger(__name__)
 _PRECHECK_CODES = ("precheck", "privacy", "media", "input_limit")
@@ -464,6 +465,7 @@ class RelayRuntime(RelayStore):
         code = "model_skip"
         for pick in pair:
             if not pick["ids"]:
+                pick.update(category="", context_required=False, review_status=pick.get("review_status") or "skipped")
                 if not blind:
                     why = pick.get("skip_code")
                     code = why if isinstance(why, str) and why in MODEL_SKIPS else "model_skip"
@@ -473,26 +475,35 @@ class RelayRuntime(RelayStore):
             score = pick["score"]
             key = pick["ids"][0]
             item = by_id[key]
-            art = pick.get("category") in ("插画", *PORTRAIT_CATEGORIES)
-            needs = pick.get("category") == "上下文截图" or (not blind and item.get("context_required"))
+            raw_category = pick.get("category", "")
+            category = display_category(raw_category)
+            art = category == ART
+            portrait = is_portrait(pick)
+            needs = bool(pick.get("context_required") or raw_category == "上下文截图"
+                         or (not blind and item.get("context_required")))
+            status = review_status_for(pick)
             if (
-                (not blind and art != (lane == "art"))
+                status or pick.get("is_reaction") or category not in (FUN, ART)
+                or (not blind and art != (lane == "art"))
                 or (needs and (item["kind"] != "image" or not vision))
                 or (art and (not vision or not accepts_art_item(rule or {}, item)))
-                or (pick.get("category") in PORTRAIT_CATEGORIES and (blind or not rule.get("art_portraits")))
+                or (portrait and (not art or blind or rule.get("art_portraits") is not True))
                 or (art and needs)
             ):
                 code = "category_mismatch"
-                pick.update(ids=[], score=0, category="跳过", reason="不推荐")
+                pick.update(_skip(pending=status == "pending", portrait=portrait,
+                                  reaction=bool(pick.get("is_reaction"))))
                 continue
+            pick.update(category=category, context_required=needs, is_portrait=portrait,
+                        is_reaction=False, review_status="")
             if mode == "auto" and (score < rule["threshold"] or key not in anchors):
                 code = "below_threshold" if key in anchors else "trigger"
-                pick.update(ids=[], score=0, category="跳过", reason="不推荐")
+                pick.update(_skip())
                 continue
             if needs:
                 if rule and not rule.get("context_enabled", True):
                     code = "missing_context"
-                    pick.update(ids=[], score=0, category="跳过", reason="未启用关联讨论")
+                    pick.update(_skip("未启用关联讨论"))
                     continue
                 if key not in attached:
                     context = await related(self.capture, item, guard, rule=rule)
@@ -501,9 +512,9 @@ class RelayRuntime(RelayStore):
                     attached[key] = await asyncio.to_thread(self.cache.attach_context, item, context)
                 if not attached[key]:
                     code = "missing_context"
-                    pick.update(ids=[], score=0, category="跳过", reason="缺少可靠上下文")
+                    pick.update(_skip("缺少可靠上下文"))
                 else:
-                    pick.update(category="上下文截图", reason="需要上下文")
+                    pick.update(context_required=True, reason="需要上下文")
         with self.db.transaction() as c:
             current = config(c, self.s)
             if not guard():
@@ -546,6 +557,10 @@ class RelayRuntime(RelayStore):
                 return False
             pick = pair[0]
             status = "trial" if trial else "skipped"
+            allows_selection = getattr(self.cache, "allows_selection", None)
+            if pick["ids"] and allows_selection and not allows_selection(pick["ids"][0], rule):
+                code = "category_mismatch"
+                pick.update(_skip())
             if pick["ids"] and not trial:
                 selected = material(c, self.s, self.cache, pick["ids"], automatic=True)
                 # Revalidate against the same material immediately before queueing.
@@ -673,7 +688,7 @@ class RelayRuntime(RelayStore):
                     at=self.clock(),
                     views=0,
                     score=None,
-                    category="未评分",
+                    category="",
                     reason=reason,
                 ),
                 lambda: policy([]),
@@ -710,7 +725,9 @@ class RelayRuntime(RelayStore):
         for row in batch:
             key = row["id"]
             if key in scores:
-                self.cache.save_review(row, scores[key], lambda row=row: policy([row]))
+                saved = self.cache.save_review(row, scores[key], lambda row=row: policy([row]))
+                if saved and scores[key].get("is_reaction"):
+                    self.cache.archive_reaction_item(key, reason="reaction")
             elif key in rejected:
                 unavailable(
                     row,

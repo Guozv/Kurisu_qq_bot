@@ -5,10 +5,44 @@ import css from './relay.module.css'
 
 export const root = '/api/workspace/relay'
 export const kinds: Fields = { forward: '合并转发', image: '图片' }
-export const lanes = (portraits = false): Fields => ({
-  fun: '好屎精选',
-  art: portraits ? '瑟图 · 插画与写真' : '瑟图 · 二次元插画',
-})
+export const lanes: Fields = { fun: '屎', art: '涩图' }
+export const categories = Object.values(lanes)
+export const reviewLabels = { pending: '待核', skipped: '已跳过' }
+// Only older responses omit the server's normalized display category.
+export function categoryLabel(value?: string) {
+  if (
+    !value ||
+    [
+      '普通内容',
+      '普通日常',
+      '普通图片',
+      '普通照片',
+      '普通截图',
+      '壁纸',
+      '反应表情',
+      '单纯情绪表达',
+      '反应动图',
+      '无法辨认',
+      '无法分类',
+      '未评分',
+      '未分类',
+    ].includes(value)
+  )
+    return ''
+  return [
+    '涩图',
+    '瑟图',
+    '插画',
+    '二次元插画',
+    '艺术创作',
+    '写真',
+    '成人Cosplay',
+    '公开成人写真',
+    '写真待核',
+  ].includes(value)
+    ? lanes.art
+    : lanes.fun
+}
 export const models: Fields = { qwen: 'Qwen', gpt: 'GPT' }
 export const intakeModels = { ...models, paused: '暂停评分' }
 export const outboundModels = {
@@ -36,6 +70,8 @@ export const origins: Fields = {
 }
 export const stages: Fields = { intake: '初评', outbound: '复评', delivery: '投递', context: '上下文' }
 export const statuses: Fields = {
+  review_pending: '待核',
+  skipped: '已跳过',
   collected: '已采集',
   pending_intake: '等待初评',
   intake_done: '初评完成',
@@ -48,7 +84,7 @@ export const statuses: Fields = {
   sent: '已确认发送',
   partial_sent: '部分成功',
   intake_below: '初评未达标',
-  category_mismatch: '分类不匹配',
+  category_mismatch: '超出规则范围',
   missing_context: '缺少上下文',
   outbound_below: '复评未达标',
   duplicate: '重复素材',
@@ -76,7 +112,6 @@ const otherStatus: Fields = {
   done: '已完成',
   failed: '失败',
   uncertain: '送达未知',
-  skipped: '已跳过',
   trial: '试运行',
   prefiltered: '预筛跳过',
   qwen_error: 'Qwen 出错',
@@ -101,6 +136,7 @@ export function Status({ value }: { value: string }) {
         ].includes(value)
       ? 'danger'
       : [
+            'review_pending',
             'partial_sent',
             'missing_context',
             'waiting_manual',

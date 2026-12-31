@@ -1,11 +1,11 @@
 import {
   actions, allCats, api, autoReview, available, badge, box, button, card, check, confirmAction,
   dangerous, empty, field, groupLabel, groupName, head, intakeModels, kinds, lanes, live,
-  modal, models, more, node, note, outboundModels, primary, queueLabels, reviewPolicy,
+  modal, models, more, node, note, outboundModels, primary, queueLabels, reviewLabels, reviewPolicy,
   reviewScope, select, signalLabels, staging, stamp, status, supported, U
 } from './shared.js';
 import {
-  canSend, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
+  canSend, category as categoryOf, reviewReason, reviewState, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
   rescoreDialog, reviewLine, scoreBar
 } from './materials.js';
 
@@ -19,7 +19,7 @@ function catchupDialog(data) {
   const form = box('relay-stack');
   d.body.append(form);
   form.append(note('只补发素材库中尚未发往目标群、且达到规则门槛的合格素材（自动排除已归档表情包、人工排除、缺上下文及近 7 天重复内容）。'));
-  const ruleSel = select(form, '转发规则', 'rule_id', enabledRules.map(r => [r.id, r.name+'（'+(lanes(r.art_portraits)[r.lane]||'好屎精选')+' ≥ '+r.threshold+'）']), enabledRules[0].id);
+  const ruleSel = select(form, '转发规则', 'rule_id', enabledRules.map(r => [r.id, r.name+'（'+lanes[r.lane || 'fun']+' ≥ '+r.threshold+'）']), enabledRules[0].id);
   const targetWrap = box('');
   form.append(targetWrap);
   let targetSel = select(targetWrap, '目标群', 'target', (enabledRules[0].targets || []).map(t => [String(t), groupLabel(data, t)]));
@@ -51,14 +51,15 @@ function catchupDialog(data) {
         sk.already_sent ? '已发 '+sk.already_sent : '',
         sk.duplicate ? '重复 '+sk.duplicate : '',
         sk.below_threshold ? '未达标 '+sk.below_threshold : '',
-        sk.category_mismatch ? '分类不符 '+sk.category_mismatch : '',
+        sk.category_mismatch ? '超出规则范围 '+sk.category_mismatch : '',
+        sk.local_filter ? '本地过滤 '+sk.local_filter : '',
         sk.missing_context ? '缺上下文 '+sk.missing_context : '',
         sk.excluded_or_stopped ? '排除/停发 '+sk.excluded_or_stopped : '',
         sk.unscored ? '未评分 '+sk.unscored : '',
       ].filter(Boolean).join(' · ') || '无';
       previewBox.replaceChildren(
         node('strong', '可补发 '+res.count+' 条达标未发素材'),
-        note('目标群：'+groupLabel(data, res.target)+' · 门槛：'+(lanes(rule.art_portraits)[res.lane]||'好屎精选')+' ≥ '+res.threshold+' 分'),
+        note('目标群：'+groupLabel(data, res.target)+' · 门槛：'+lanes[res.lane || 'fun']+' ≥ '+res.threshold+' 分'),
         note('节奏：每条间隔 60 秒，遵守每小时上限 '+res.hourly+' 批/小时，预计耗时约 '+res.estimated_minutes+' 分钟。'),
         note('已跳过：'+skippedLine),
       );
@@ -102,8 +103,8 @@ async function library(data) {
   const controls = box('relay-filters');
   const gid = select(controls,'来源群','gid',[['','全部来源'],...data.sources.map(s => [s.gid,groupLabel(data,s.gid)])]);
   const kind = select(controls,'消息类型','kind',[['','全部类型'],...Object.entries(kinds)]);
-  const catList = [...new Set(['聊天截图','梗图','抽象梗图','神评论','搞笑新闻','长图','漫画','整活拼图','动态梗图','上下文截图','事件截图','通知截图','文书截图','插画','二次元插画','写真','成人Cosplay','公开成人写真','普通图片','普通照片','普通截图','反应表情','合并转发',...allCats(data)])];
-  const category = select(controls,'评分分类','category',[['','全部分类'],...catList.map(c => [c,c])]);
+  const category = select(controls,'评分分类','category',[['','全部分类'],...allCats.map(c => [c,c])]);
+  const reviewStatus = select(controls,'复评状态','review_status',[['','全部复评状态'],...Object.entries(reviewLabels)]);
   const intakeOrigin = select(controls,'初评来源','intake_origin',[['','全部初评来源'],['manual','人工重评']]);
   const intakeModel = select(controls,'入库模型','intake_model',[['','全部'],['qwen','Qwen'],['gpt','GPT']]);
   const outboundModel = select(controls,'出库模型','outbound_model',[['','全部'],['gpt','GPT'],['qwen','Qwen'],['local','本地规则'],['manual','人工审核']]);
@@ -133,6 +134,7 @@ async function library(data) {
       intake_model:intakeModel.value,outbound_model:outboundModel.value,
       query:query.value.trim(),sort:sort.value,offset,limit:40
     });
+    if (reviewStatus.value) params.set('review_status',reviewStatus.value);
     if (intakeOrigin.value) params.set('intake_origin',intakeOrigin.value);
     if (['high','qwen_high','gpt_high'].includes(divFilter.value)) params.set('divergence',divFilter.value);
     if (['sent','unsent'].includes(divFilter.value)) params.set('delivery_status',divFilter.value);
@@ -157,7 +159,11 @@ async function library(data) {
       if (item.archived) meta.append(badge('已归档 · 仅测模型',false,true));
       if (item.excluded) meta.append(badge('已排除',false,true));
       if (item.incomplete) meta.append(badge('内容不全，仅预览',false,true));
-      if (item.queue?.status) meta.append(badge(queueLabels[item.queue.status]||item.queue.status,item.queue.status==='sent',['model_unavailable','delivery_failed','delivery_uncertain','missing_context'].includes(item.queue.status)));
+      const state = reviewState(item);
+      const pending = state==='pending';
+      const reason = state && reviewReason(item);
+      if (state) meta.append(badge(reviewLabels[state],false,pending));
+      if (item.queue?.status && !(state && ['category_mismatch','review_pending','skipped'].includes(item.queue.status))) meta.append(badge(queueLabels[item.queue.status]||item.queue.status,item.queue.status==='sent',['model_unavailable','delivery_failed','delivery_uncertain','missing_context'].includes(item.queue.status)));
       input.onclick = e => {
         if (e.shiftKey && anchor>=0) range(anchor,index);
         anchor = index;
@@ -166,13 +172,15 @@ async function library(data) {
       const scores = box('relay-scores');
       const ia = item.intake, oa = item.outbound;
       if (ia) {
-        const tagLine = [ia.category,ia.art_score!=null?'审美 '+ia.art_score:'',...(ia.tags||[])].filter(Boolean).join(' · ');
+        const tagLine = [categoryOf(item),ia.art_score!=null?'审美 '+ia.art_score:''].filter(Boolean).join(' · ');
         if (tagLine) scores.append(node('strong',tagLine));
         scores.append(scoreBar('初评'+(ia.legacy?'（旧版）':''),ia.score,ia.reason||ia.error,models[ia.model]||ia.model));
       } else {
-        scores.append(reviewLine(item.review));
+        scores.append(reviewLine(item));
       }
-      if (oa) scores.append(scoreBar('复评'+(oa.legacy?'（旧版）':''),oa.score,oa.reason||oa.error,models[oa.model]||oa.model));
+      if (pending) scores.append(actions(node('strong','复评 —'),note(reason||'')));
+      else if (oa) scores.append(scoreBar('复评'+(oa.legacy?'（旧版）':''),oa.score,oa.reason||oa.error,models[oa.model]||oa.model));
+      if (reason && !pending && reason!==oa?.reason) scores.append(note(reason));
       scores.append(scoreBar('人工',item.manual_score ?? null,item.feedback?.map(f=>signalLabels[f.signal]||f.signal).join('、')||''));
       for (const [label,a] of [['初评',ia],['复评',oa]]) {
         if (!a) continue;
@@ -182,9 +190,9 @@ async function library(data) {
         if (a.cached_from) tags.push('缓存复用');
         if (a.preference_used) tags.push('已参考偏好');
         if (tags.length) scores.append(note(label+' · '+tags.join(' · ')));
-        if (a.last_error && Number.isInteger(a.score)) scores.append(note(label+'最近一次失败，保留上次有效分 · '+a.last_error));
+        if (a.last_error && Number.isInteger(a.score) && !(pending && a===oa)) scores.append(note(label+'最近一次失败，保留上次有效分 · '+a.last_error));
       }
-      if (item.queue?.skip_reason && item.queue.status!=='sent') scores.append(note(item.queue.skip_reason));
+      if (!state && item.queue?.skip_reason && item.queue.status!=='sent') scores.append(note(item.queue.skip_reason));
       for (const dst of item.deliveries||[]) {
         scores.append(box('relay-row',note(groupName(data,dst.target)),status(dst.status)));
       }
@@ -225,7 +233,7 @@ async function library(data) {
         button('预览发送',() => preview(data,picked[0]),{primary:true,disabled:!canSend(data,picked)}));
     }
     update();
-    if (!items.length) empty(panel,gid.value || kind.value || category.value || intakeOrigin.value || query.value.trim()
+    if (!items.length) empty(panel,gid.value || kind.value || category.value || reviewStatus.value || intakeOrigin.value || query.value.trim()
       ? '没有匹配的素材。请更改筛选条件。'
       : '暂无暂存素材。请先在来源群开启采集，等待新的合并转发或图片，也可手动补拉。');
     nav.replaceChildren(button('上一页',() => load(offset-40),{disabled:!offset}),
@@ -243,7 +251,7 @@ async function library(data) {
     ? '当前已启用 V2 双阶段筛选：入库模型为 '+(intakeModels[data.v2?.intake_model]||'Qwen')+'，默认出库模型为 '+(outboundModels[data.v2?.default_outbound_model]||'GPT')+'。GPT 调用计入独立额度上限。'
     : autoReview;
   const dynReviewScope = v2On
-    ? '初评结果由启用规则共享使用；历史补拉与人工重评仅更新评分，不会触发自动发送。'
+    ? '初评确定分类，复评只判断质量与投递适宜性。初评结果由启用规则共享使用。历史补拉与人工重评仅更新评分，不会触发自动发送。'
     : reviewScope;
   const help = node('details');
   help.append(node('summary','自动评分与素材管理说明'),box('relay-stack',note(dynAutoReview),note(reviewPolicy),
@@ -272,6 +280,8 @@ async function reviewQueue(data) {
     list.replaceChildren();
     for (const row of rows) {
       const item = row.item;
+      const state = reviewState(item) || row.review_status;
+      const pending = state==='pending';
       const tMap = row.target_statuses || {};
       const tList = row.targets || [];
       const sentCount = Object.values(tMap).filter(v => v==='sent').length;
@@ -281,10 +291,14 @@ async function reviewQueue(data) {
       const cardRow = box('relay-item relay-stack');
       const meta = actions(
         badge(kinds[item.kind]),
-        node('strong','规则：'+row.rule_name),
-        badge(statusText, row.status==='sent', ['partial_sent','delivery_failed','delivery_uncertain','missing_context'].includes(row.status))
+        node('strong','规则：'+row.rule_name)
       );
-      if (row.intake_category) meta.append(badge(row.intake_category));
+      if (!state || !['category_mismatch','review_pending','skipped'].includes(row.status)) {
+        meta.append(badge(statusText, row.status==='sent', ['partial_sent','delivery_failed','delivery_uncertain','missing_context'].includes(row.status)));
+      }
+      const label = row.display_category ?? categoryOf(item,row.intake_category);
+      if (label) meta.append(badge(label));
+      if (state) meta.append(badge(reviewLabels[state],false,pending));
       if (row.intake_score != null) meta.append(badge((models[row.intake_model]||row.intake_model||'')+' 初评 '+row.intake_score+' 分'));
       if (row.intake_art_score != null) meta.append(badge('审美 '+row.intake_art_score));
       cardRow.append(
@@ -293,7 +307,8 @@ async function reviewQueue(data) {
         content(item)
       );
       if (row.intake_reason) cardRow.append(note('初评理由：'+row.intake_reason));
-      if (row.skip_reason) cardRow.append(note('状态说明：'+row.skip_reason));
+      if (state) cardRow.append(note(row.review_reason || reviewReason(item) || row.skip_reason || ''));
+      else if (row.skip_reason) cardRow.append(note('状态说明：'+row.skip_reason));
       if (Object.keys(tMap).length) {
         const perTargetBox = box('relay-stack');
         for (const [tid, tst] of Object.entries(tMap)) {
@@ -301,7 +316,7 @@ async function reviewQueue(data) {
             node('span', row.target_names?.[tid] || groupName(data,tid)),
             badge(queueLabels[tst]||tst, tst==='sent', ['delivery_failed','delivery_uncertain'].includes(tst))
           );
-          if (tst === 'delivery_failed') {
+          if (tst === 'delivery_failed' && !state) {
             tRow.append(button('仅重试此群', async () => {
               if (!row.delivery_job_id) {
                 U.notice('未找到对应的投递任务，请刷新待审核页后重试。', true);
@@ -327,9 +342,9 @@ async function reviewQueue(data) {
             targets:tList,
             decision:'approve_send'
           },d)
-        ),primary,{disabled:!row.rule_enabled || !tList.length}),
+        ),{...primary,disabled:!!state || row.status!=='waiting_manual' || !row.rule_enabled || !tList.length}),
         button('仅喜欢',() => data.act('feedback',{item_id:row.item_id,signal:'like'})),
-        button('预览发送',() => preview(data,item),{disabled:!canSend(data,[item])}),
+        button('预览发送',() => preview(data,item),{disabled:!!state || !canSend(data,[item])}),
         button('重新评分',() => rescoreDialog(data,item)),
         button('拒绝本规则',() => data.act('manual_decision',{item_id:row.item_id,rule_id:row.rule_id,decision:'reject'}),dangerous),
         button('全局排除',() => confirmAction('全局排除素材','这将排除该素材在全部规则下的候选并取消所有待发送记录，确认继续？','确认全局排除',d => data.act('manual_decision',{item_id:row.item_id,decision:'exclude_global'},d),dangerous),dangerous)

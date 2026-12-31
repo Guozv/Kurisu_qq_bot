@@ -38,7 +38,7 @@ function overview(data) {
   const stages = [
     ['等待初评',jc.pending_intake || 0],['等待上下文',jc.pending_context || 0],
     ['等待复评',funnel.pending_outbound || 0],['待人工审核',funnel.pending_manual || 0],
-    ['初评未达标',jc.intake_below || 0],['分类不匹配',jc.category_mismatch || 0],
+    ['初评未达标',jc.intake_below || 0],['超出规则范围',jc.category_mismatch || 0],['待核',jc.review_pending || 0],['已跳过',jc.skipped || 0],
     ['缺少上下文',jc.missing_context || 0],['复评未达标',jc.outbound_below || 0],
     ['等待额度',(jc.waiting_quota||0)+(jc.waiting_intake_quota||0)+(jc.waiting_outbound_quota||0)+(jc.waiting_delivery_quota||0)],['仅供审阅',funnel.review_only || 0]
   ];

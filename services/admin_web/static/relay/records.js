@@ -28,7 +28,7 @@ function decisionRow(data,item,latest=false) {
   info.push(item.code==='legacy'?'评分未记录':score==null?'未评分':score+' 分');
   if (threshold!=null) info.push('当时门槛 '+threshold+' 分');
   const heading = actions(result,node('strong',title));
-  if (!latest) heading.append(note(lanes(data.rules.find(r => r.id===item.rule_id)?.art_portraits)[item.lane]));
+  if (!latest) heading.append(note(lanes[item.lane]));
   return box('relay-decision',heading,node('p',item.reason),note(info.join(' · ')));
 }
 function decisionHistory(data,id='') {

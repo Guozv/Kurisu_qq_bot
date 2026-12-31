@@ -386,6 +386,9 @@ async def test_v21_qwen_intake_and_gpt_outbound_run_in_parallel(lab):
     id_out = lab.add_item("待复评", age=0)
     id_in = lab.add_item("待初评", age=0)
     # Put id_out directly into pending_outbound so both workers have work simultaneously.
+    lab.rt.cache.save_assessment(id_out, "101", dict(
+        stage="intake", model="qwen", category="屎", score=90, status="completed",
+    ))
     lab.rt.cache.upsert_candidate(id_out, "101", lab.rt.view()["rules"][0]["id"], status="pending_outbound")
     with lab.rt.cache._db(write=True) as rc:
         rc.execute("UPDATE relay_evaluation_jobs SET status='intake_done' WHERE item_id=?", (id_out,))
@@ -443,6 +446,9 @@ async def test_v21_same_model_respects_physical_concurrency(lab):
     lab.add_item("初评Qwen")
     with lab.rt.cache._db(write=True) as rc:
         rc.execute("UPDATE relay_evaluation_jobs SET status='intake_done' WHERE item_id=?", (id_out,))
+    lab.rt.cache.save_assessment(id_out, "101", dict(
+        stage="intake", model="qwen", category="屎", score=90, status="completed",
+    ))
     lab.rt.cache.upsert_candidate(id_out, "101", r["id"], status="pending_outbound")
     lab.rt.cache.enqueue_job(id_out, "101", "outbound", rule_id=r["id"], rule_rev=r["rev"], model="qwen", status="pending_outbound")
 
@@ -495,6 +501,9 @@ async def test_v21_gpt_quota_exhaustion_does_not_block_qwen_intake(lab):
     id_in = lab.add_item("Qwen继续", age=0)
     with lab.rt.cache._db(write=True) as rc:
         rc.execute("UPDATE relay_evaluation_jobs SET status='intake_done' WHERE item_id=?", (id_out,))
+    lab.rt.cache.save_assessment(id_out, "101", dict(
+        stage="intake", model="qwen", category="屎", score=90, status="completed",
+    ))
     lab.rt.cache.upsert_candidate(id_out, "101", r["id"], status="pending_outbound")
     lab.rt.cache.enqueue_job(id_out, "101", "outbound", rule_id=r["id"], rule_rev=r["rev"], model="gpt", status="pending_outbound")
 

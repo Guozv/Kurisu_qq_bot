@@ -284,6 +284,8 @@ def _fetch(c, s, cache, row, now):
         "内容已变化。",
     )
     require(not rows[0].get("archived"), "表情包已归档（仅用于模型测试），禁止发送。")
+    require(cache.allows_selection(rows[0]["id"], r if data["rule"] else None),
+            "素材待核、已跳过或分类与投递规则不一致。")
     # P0 final send-time guard: check V2 candidate/job stop states regardless of whether
     # V2 is currently enabled, so disabling V2 can never lift an existing reject/cancel/revoke.
     # V1 deliveries without V2 candidate/job rows and manual sends (no rule) stay compatible.

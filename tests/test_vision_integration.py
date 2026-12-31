@@ -9,8 +9,8 @@ from test_gpt_chat_backend import _completed_sse
 from test_admin_management import env as env
 from test_agent_engine import agent as agent
 from test_hub_tool import hub as hub
-from test_agent_runtime import live as live, fake
-from test_private_images54 import deliver, incoming
+from test_agent_runtime import call, fake, live as live, reply
+from test_private_images54 import deliver, incoming, pixels, urls
 
 from packages.core.maintenance import backup
 from packages.core.media import MediaUnavailable
@@ -48,10 +48,19 @@ async def test_not_requested_and_unavailable_are_distinct(tmp_path):
 
 
 async def test_owner_image_dashboard(live):
-    fake(live, {"content": "已看"}, {"content": "再看"})
+    model = fake(
+        live,
+        {"content": "已看"},
+        reply(call("view_images", 1, image_ids=["P1"])),
+        {"content": "再看"},
+    )
     await deliver(live, incoming(live, 1, "看看", 1))
     await deliver(live, incoming(live, 2, "右上角有什么", quote=1001))
+    original, before_view, after_view = model.await_args_list
+    assert pixels(original) == pixels(after_view) == urls(1)
+    assert not pixels(before_view)
     rows = dashboard(live.settings, live.db, 1, "private", 0)["recent"]
-    assert [r["mode"] for r in rows] == ["quote", "current"]
+    assert [r["mode"] for r in rows] == ["tool", "current"]
     assert rows[0]["cache_hits"] == 1 and rows[0]["quote"] == 1
-    assert all(r["sent"] == r["model_calls"] == 1 for r in rows)
+    assert all(r["sent"] == 1 for r in rows)
+    assert [r["model_calls"] for r in rows] == [2, 1]

@@ -478,3 +478,70 @@ def test_group_navigation_discards_download_draft_and_stops_remaining_event_jobs
         assert len(env.store.recent()) == 1
         assert len(store.subscriptions(101)["cs"]) == 1
         assert not store.subscriptions(102)["cs"]
+
+
+def test_sticker_filters_apply_before_paging_and_respect_scope(env):
+    _, notes, shared, local = seed(env)
+    notes.save(local, {}, False, notes.detail(local)["revision"], "disable-image-for-test")
+    e = SimpleNamespace(db=env.db, service=env.router.stickers, notes=notes)
+    queue = [
+        add(e, color, scope="800:group:101", ready=False) for color in ("indigo", "coral", "tan", "cyan")
+    ]
+    with env.db.transaction() as conn:
+        for sid, stage in zip(queue, ["queued", "running", "missing", "failed"]):
+            digest = conn.execute("SELECT digest FROM sticker_assets WHERE id=?", (sid,)).fetchone()[0]
+            if stage == "missing":
+                conn.execute("DELETE FROM sticker_descriptions WHERE digest=?", (digest,))
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO sticker_descriptions(digest,status) VALUES(?,?)", (digest, stage)
+                )
+    with TestClient(console_app(env), base_url=ORIGIN) as c:
+        assert (
+            c.post("/console/api/login", headers={"Origin": ORIGIN}, json={"password": PASSWORD}).status_code
+            == 200
+        )
+        root = "/console/api/management/stickers?"
+
+        def result(**kwargs):
+            resp = c.get(root, params=kwargs)
+            assert resp.status_code == 200
+            data = resp.json()
+            return data["total"], [item["id"] for item in data["items"]]
+
+        assert result(group="101", phase="pending", offset=1) == (3, [queue[1], queue[0]])
+        assert result(group="102", phase="pending") == (0, [])
+        assert result(group="101", phase="failed") == (1, [queue[3]])
+        assert result(group="101", phase="ready", auto="disabled") == (1, [local])
+        assert result(group="101", phase="ready", auto="on") == (1, [shared])
+        assert c.get(root + "phase=anything").status_code == 400
+
+
+@pytest.mark.parametrize("width", [390, 1360])
+def test_sticker_list_drawer_and_filters(env, width):
+    _, notes, _, local = seed(env)
+    notes.save(local, {}, False, notes.detail(local)["revision"], "disable-drawer-image")
+    expect = pytest.importorskip("playwright.sync_api").expect
+    with console_page(env, width=width) as page:
+        visit(page, "stickers?group=101")
+        page.get_by_role("button", name="列表视图").click()
+        rows = page.get_by_role("group", name="表情列表")
+        expect(rows.get_by_role("button")).to_have_count(2)
+        page.get_by_label("自动配图筛选").select_option("disabled")
+        page.get_by_label("识别状态").select_option("ready")
+        expect(rows.get_by_role("button")).to_have_count(1)
+        rows.get_by_alt_text("本群图片").click()
+        dialog = page.get_by_role("dialog", name="图片说明 · #" + str(local))
+        expect(dialog.get_by_label("适用场景", exact=True)).to_be_visible()
+        rect = dialog.bounding_box()
+        assert abs(rect["x"] + rect["width"] - width) < 2 and rect["width"] == min(width, 440)
+        assert dialog.evaluate("d=>d.scrollWidth<=d.clientWidth")
+        expect(dialog.get_by_role("button", name="保存说明")).to_be_disabled()
+        page.keyboard.press("Escape")
+        expect(rows.get_by_role("button")).to_have_count(1)
+        expect(page.get_by_label("自动配图筛选")).to_have_value("disabled")
+        page.reload()
+        expect(page.get_by_role("group", name="表情列表")).to_be_visible()
+        page.get_by_role("button", name="网格视图").click()
+        expect(page.get_by_role("group", name="表情网格")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")

@@ -52,11 +52,11 @@ button.tile:hover {
 }
 .editor {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-  gap: 24px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
 }
 .preview {
-  max-height: 270px;
+  max-height: 175px;
   object-fit: contain;
   background: var(--input);
   border-radius: 8px;
@@ -88,5 +88,94 @@ button.tile:hover {
 @media (max-width: 380px) {
   .gallery {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.layout {
+  display: inline-flex;
+  gap: 2px;
+  margin-left: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 2px;
+  background: var(--input);
+}
+.layout button {
+  padding: 4px 8px;
+  min-height: 28px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.layout button[aria-pressed='true'],
+.layout button:hover {
+  background: var(--raised);
+  color: var(--accent);
+}
+.list {
+  display: grid;
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--hairline);
+}
+.list .tile {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  border-radius: 0;
+  border: 0;
+  padding: 6px 13px;
+  width: 100%;
+}
+.list button.tile:hover,
+.list button.tile:focus-visible {
+  background: var(--raised);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.list .tile img {
+  width: 48px;
+  height: 44px;
+  aspect-ratio: auto;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+}
+.list .caption {
+  min-width: 0;
+  display: grid;
+  align-items: center;
+  padding: 0;
+  grid-template-columns: minmax(110px, 1fr) minmax(145px, 0.8fr) minmax(155px, auto) minmax(200px, 1.8fr);
+  gap: 10px;
+}
+.list .caption > span {
+  min-width: 0;
+}
+.editor > :global(.stack) {
+  min-width: 0;
+}
+.editor > :global(.stack):last-child {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+@media (max-width: 1040px) {
+  .list .caption {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 4px 8px;
+  }
+}
+@media (max-width: 600px) {
+  .list .tile {
+    padding: 10px;
+    align-items: start;
+  }
+  .list .caption {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .layout button {
+    min-height: 34px;
+    padding: 7px 10px;
   }
 }

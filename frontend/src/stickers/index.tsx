@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
-import { UploadCloud } from 'lucide-react'
+import { LayoutGrid, List, UploadCloud } from 'lucide-react'
 import { apiUrl, post, useQueryPath } from '../api'
 import { Badge, Empty, PageHeader, Tabs } from '../ui'
 import {
@@ -100,14 +100,27 @@ function StickerWorkspace({ tab }: { tab: string }) {
 function Gallery({ group, groups }: { group: string; groups: Group[] }) {
   const { query, offset, page, search } = useSearch()
   const [scope, filter] = useState('')
-  const [review, setReview] = useState(false)
+  const [phase, setPhase] = useState('')
+  const [layout, setLayout] = useState<'tiles' | 'list'>(() => {
+    try {
+      if (localStorage.getItem('kurisu.stickers.layout') === 'list') return 'list'
+    } catch {
+      /* local preferences are optional */
+    }
+    return 'tiles'
+  })
+  const setView = (value: 'tiles' | 'list') => {
+    setLayout(value)
+    try {
+      localStorage.setItem('kurisu.stickers.layout', value)
+    } catch {
+      /* session only */
+    }
+  }
   const [auto, change] = useState('')
   const [id, select] = useState<number>()
   const action = useAction('stickers')
-  const path =
-    STICKERS +
-    '?' +
-    params({ query, offset, ...(group ? { group } : {}), scope, auto, review_only: String(review) })
+  const path = STICKERS + '?' + params({ query, offset, ...(group ? { group } : {}), scope, auto, phase })
   const result = useQueryPath<Data>(path)
   const d = result.data
   const options: Record<string, string> = group
@@ -137,18 +150,40 @@ function Gallery({ group, groups }: { group: string; groups: Group[] }) {
           <option value="">全部配图设置</option>
           <option value="on">可参与自动配图</option>
           <option value="off">未参与自动配图</option>
+          <option value="disabled">已手动停用</option>
         </select>
-        <label className="row">
-          <input
-            type="checkbox"
-            checked={review}
-            onChange={(e) => {
-              setReview(e.target.checked)
-              page(0)
-            }}
-          />
-          只看需检查
-        </label>
+        <select
+          aria-label="识别状态"
+          value={phase}
+          onChange={(e) => {
+            setPhase(e.target.value)
+            page(0)
+          }}
+        >
+          <option value="">全部识别状态</option>
+          <option value="pending">待识别</option>
+          <option value="needs_review">需人工检查</option>
+          <option value="failed">识别失败</option>
+          <option value="ready">说明可用</option>
+        </select>
+        <div className={s.layout} role="group" aria-label="表情视图">
+          <button
+            aria-label="网格视图"
+            title="网格视图"
+            aria-pressed={layout === 'tiles'}
+            onClick={() => setView('tiles')}
+          >
+            <LayoutGrid size={16} />
+          </button>
+          <button
+            aria-label="列表视图"
+            title="列表视图"
+            aria-pressed={layout === 'list'}
+            onClick={() => setView('list')}
+          >
+            <List size={17} />
+          </button>
+        </div>
       </div>
       {!d ? (
         <Status query={result} />
@@ -191,7 +226,11 @@ function Gallery({ group, groups }: { group: string; groups: Group[] }) {
           {!d.items.length ? (
             <Empty title="没有匹配的图片" detail="可调整搜索内容或查看范围。" />
           ) : (
-            <div className={s.gallery}>
+            <div
+              className={layout === 'list' ? s.list : s.gallery}
+              role="group"
+              aria-label={layout === 'list' ? '表情列表' : '表情网格'}
+            >
               {d.items.map((item: Data) => (
                 <button key={item.id} className={s.tile} onClick={() => select(item.id)}>
                   <img

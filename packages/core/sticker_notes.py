@@ -159,8 +159,10 @@ class StickerNotes:
         with closing(self.db.connect()) as conn:
             return self._detail(conn,self._asset(conn,identifier))
 
-    def list(self,query="",offset=0,limit=40,*,group=None,review_only=False,scope="",auto=""):
-        if scope not in ("", "shared", "private", "group") or auto not in ("", "on", "off"):
+    def list(self,query="",offset=0,limit=40,*,group=None,review_only=False,scope="",auto="",phase=""):
+        if scope not in ("", "shared", "private", "group") or auto not in ("", "on", "off", "disabled"):
+            raise ProfileError("不支持的表情筛选条件。")
+        if phase not in ("", "pending", "ready", "needs_review", "failed"):
             raise ProfileError("不支持的表情筛选条件。")
         if (scope == "group" and group in (None, "0", 0)) or (scope == "private" and group not in (None, "0", 0)):
             raise ProfileError("请选择正确的图片归属。")
@@ -188,7 +190,12 @@ class StickerNotes:
             progress={}
             for item in items:
                 progress[item["status"]]=progress.get(item["status"],0)+1
-            if auto:
+            if phase:
+                selected = {"missing", "queued", "running"} if phase == "pending" else {phase}
+                items = [item for item in items if item["status"] in selected]
+            if auto == "disabled":
+                items = [item for item in items if not item["auto_enabled"]]
+            elif auto:
                 items = [item for item in items if item["auto_eligible"] == (auto == "on")]
             if review_only:
                 items = [item for item in items if item["status"] == "needs_review"]

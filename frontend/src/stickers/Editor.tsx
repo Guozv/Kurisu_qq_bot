@@ -87,14 +87,14 @@ export function Editor(props: Props & { id: number }) {
   const result = useQueryPath<Data>(STICKERS + '/' + props.id)
   if (!result.data)
     return (
-      <Modal title="图片说明" onClose={props.onClose}>
+      <Modal drawer title="图片说明" onClose={props.onClose}>
         <Status query={result} />
       </Modal>
     )
   const item = result.data
   if (item.id !== props.id || (props.group && !(item.shared || props.group === item.group_id)))
     return (
-      <Modal title="图片说明" onClose={props.onClose}>
+      <Modal drawer title="图片说明" onClose={props.onClose}>
         图片不属于当前范围。
       </Modal>
     )
@@ -183,7 +183,7 @@ function Annotation({
     destination === '0' ? '主人私聊' : groupName(destination, groups) + '（' + destination + '）'
   return (
     <Modal
-      wide
+      drawer
       title={'图片说明 · #' + item.id}
       onClose={close}
       footer={
@@ -221,6 +221,39 @@ function Annotation({
             disabled={disabled}
             onChange={allow}
           />
+        </div>
+        <div className="stack">
+          {failure && (
+            <div className="notice" role="alert">
+              {failure.message}
+              {failure.status === 409 && <button onClick={merge}>加载最新版本，保留编辑</button>}
+            </div>
+          )}
+          {warnings.map((w) => (
+            <p className="warn-text" key={w}>
+              {w}
+            </p>
+          ))}
+          {Object.entries(fields).map(([k, label]) => (
+            <label key={k} className="field">
+              <span className="between">
+                {label}
+                {!limits[k] && '（每行一条）'}
+                <small className="muted">{k in item.manual ? '人工备注' : '自动说明'}</small>
+              </span>
+              <textarea
+                aria-label={label}
+                rows={k === 'title' ? 1 : 2}
+                disabled={disabled}
+                maxLength={limits[k] || 900}
+                value={edits[k] ?? display(item.effective[k])}
+                onChange={(e) => set({ ...edits, [k]: e.target.value })}
+              />
+            </label>
+          ))}
+        </div>
+        <div className="stack">
+          <h3>识别与发送</h3>
           <button
             disabled={disabled || dirty}
             onClick={async () => {
@@ -294,36 +327,6 @@ function Annotation({
           >
             删除图片
           </button>
-        </div>
-        <div className="stack">
-          {failure && (
-            <div className="notice" role="alert">
-              {failure.message}
-              {failure.status === 409 && <button onClick={merge}>加载最新版本，保留编辑</button>}
-            </div>
-          )}
-          {warnings.map((w) => (
-            <p className="warn-text" key={w}>
-              {w}
-            </p>
-          ))}
-          {Object.entries(fields).map(([k, label]) => (
-            <label key={k} className="field">
-              <span className="between">
-                {label}
-                {!limits[k] && '（每行一条）'}
-                <small className="muted">{k in item.manual ? '人工备注' : '自动说明'}</small>
-              </span>
-              <textarea
-                aria-label={label}
-                rows={k === 'title' ? 1 : 2}
-                disabled={disabled}
-                maxLength={limits[k] || 900}
-                value={edits[k] ?? display(item.effective[k])}
-                onChange={(e) => set({ ...edits, [k]: e.target.value })}
-              />
-            </label>
-          ))}
         </div>
       </div>
     </Modal>

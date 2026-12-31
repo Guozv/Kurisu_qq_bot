@@ -128,7 +128,8 @@ export function Modal({
   children,
   footer,
   wide,
-}: Omit<DetailProps, 'actions'> & { footer?: ReactNode; wide?: boolean }) {
+  drawer,
+}: Omit<DetailProps, 'actions'> & { footer?: ReactNode; wide?: boolean; drawer?: boolean }) {
   const titleId = useId()
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
@@ -140,7 +141,7 @@ export function Modal({
     <dialog
       ref={ref}
       aria-labelledby={titleId}
-      className={wide ? 'modal wide' : 'modal'}
+      className={drawer ? 'modal drawer' : wide ? 'modal wide' : 'modal'}
       onCancel={(e) => {
         e.preventDefault()
         onClose()

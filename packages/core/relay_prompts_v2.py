@@ -40,7 +40,8 @@ _REVIEW_GUIDE = (
 _INTAKE_PROMPT = (
     _REVIEW_GUIDE
     + "category 按主要分享目的选一个。靠梗、剧情或槽点选“屎”，不要求笑点。欣赏画面选“涩图”。"
-    "待核写真选“涩图”并照实评审美。两类难以区分时 category 填空串并待核。两类都不适用则跳过，category 填空串。"
+    "待核写真选“涩图”并照实评审美。两类难以区分时 category 填空串并待核。两类都不适用则跳过，"
+    '同时填写 review_status="skipped" 和 category=""，两个字段不能同时留空。'
     "description（≤150字）、tags（至多5个短词）、share_score（分享价值）、art_score（审美）、"
     "quality_score（清晰完整度），各分均为0到100整数。"
     "context_required（布尔）表示确实需要补充讨论，内容自足填 false。context_reason（≤100字或空串）。"
@@ -138,14 +139,33 @@ class AssessmentBatch(dict[str, dict]):
         self.errors: dict[str, str] = {}
 
 
+def _wire_category(entry: dict):
+    """Accept the two literal lane aliases used in the Qwen prompt, never infer content."""
+    if "category" not in entry:
+        raise AssessmentFieldError("category")
+    value = entry["category"]
+    if isinstance(value, str):
+        value = value.strip()
+        if value in LANE_CATEGORY:
+            return LANE_CATEGORY[value]
+    # A repeated hold label or explicit JSON null can only mean no category
+    # if a separate, matching non-send status is present.
+    state = entry.get("review_status")
+    if state == "skipped" and value in (None, "skipped", "跳过"):
+        return ""
+    if state == "pending" and value in (None, "pending", "待核"):
+        return ""
+    return value
+
+
 def _decode_batch(
     raw, keys, counts, *, model, model_version, prompt_version, samples, required_context,
     category=None, portraits=False, available_context=(),
 ):
     data = _json_reply(raw, 16384)
-    # Only unwrap a singleton intake. The original ID, field and action checks
+    # Only unwrap a singleton. The original ID, field and action checks
     # still run on the entire object. Never infer a missing identifier.
-    if model == "qwen" and category is None and len(keys) == 1:
+    if model == "qwen" and len(keys) == 1:
         if isinstance(data, list) and len(data) == 1:
             data = {"items": data}
         elif isinstance(data, dict) and "id" in data and "items" not in data:
@@ -179,6 +199,8 @@ def _decode_batch(
             if intake:
                 # Validators can also read historical labels. New calls only
                 # allow the current two labels or an explicit hold.
+                if model == "qwen":
+                    entry["category"] = _wire_category(entry)
                 if entry.get("category") not in fields["category"]["enum"]:
                     raise AssessmentFieldError("category")
                 if ordinal in required_context and entry.get("context_required") is False:
@@ -306,6 +328,31 @@ def _sanitize_pref(text: str) -> str:
     return cleaned[:1000]
 
 
+def _stage_prompt(model, rows, records, *, intake):
+    """Retry malformed singleton answers with stage-specific schema hints only."""
+    prompt = _INTAKE_PROMPT if intake else _OUTBOUND_PROMPT
+    retry = rows[0].get("_qwen_format_retry", 0) if model == "qwen" and len(rows) == 1 else 0
+    if not retry:
+        return prompt
+    ordinal = records[0]["id"]
+    prompt += (
+        f'\n格式重试。只输出一个 JSON 对象，items 数组恰好一项，id 必须是 "{ordinal}"。'
+        '不要输出解释、代码围栏或尾逗号。review_status 只能为 ""、"pending" 或 "skipped"。'
+    )
+    if intake:
+        prompt += 'category 只填 "屎"、"涩图" 或 ""。填 "" 时必须同时给出 review_status="skipped" 或 "pending"。'
+    else:
+        prompt += '仅复评，给出 score 和 recommend，不要输出分类字段。'
+    if retry >= 2:
+        fields = _item_fields([ordinal], intake=intake)
+        prompt += "逐项核对必填字段和类型。" + "，".join(
+            f"{key}({field['type']})" for key, field in fields.items()
+        ) + "。布尔值用 true 或 false，分数和置信度不用引号。"
+    if retry >= 3:
+        prompt += "尽量缩短描述和理由，各用一句短语，tags 可用空数组。" if intake else "理由尽量只用一句短语。"
+    return prompt
+
+
 def build_intake_request(
     app,
     cache,
@@ -352,23 +399,7 @@ def build_intake_request(
     payload = {"items": records}
     if not level and (pref := _sanitize_pref(preferences)):
         payload["owner_preferences"] = pref
-    prompt = _INTAKE_PROMPT
-    # At temperature zero replaying the same malformed request rarely helps.
-    # Rebuild hints from the local schema, never echo a previous raw response.
-    retry = rows[0].get("_qwen_format_retry", 0) if model == "qwen" and len(rows) == 1 else 0
-    if retry:
-        prompt += (
-            '\n格式重试。只输出一个 JSON 对象，items 数组恰好一项，id 必须是 "'
-            + records[0]["id"] + '"。不要输出解释、代码围栏或尾逗号。'
-            'review_status 只能为 ""、"pending" 或 "skipped"，跳过时 category 填 ""。'
-        )
-        if retry >= 2:
-            fields = _item_fields([records[0]["id"]], intake=True)
-            prompt += "逐项核对必填字段和类型：" + "，".join(
-                f"{key}({field['type']})" for key, field in fields.items()
-            ) + "。布尔值用 true 或 false，分数和置信度不用引号。"
-        if retry >= 3:
-            prompt += "尽量缩短描述和理由，各用一句短语，tags 可用空数组。"
+    prompt = _stage_prompt(model, rows, records, intake=True)
     keys, counts, total_views, compact = _fit_items(
         app, model, prompt, payload, index, 512, samples, level
     )
@@ -450,12 +481,13 @@ def build_outbound_request(
     payload: dict = {"rule": rule_brief, "items": records}
     if not level and (pref := _sanitize_pref(preferences)):
         payload["owner_preferences"] = pref
+    prompt = _stage_prompt(model, rows, records, intake=False)
     keys, counts, total_views, compact = _fit_items(
-        app, model, _OUTBOUND_PROMPT, payload, index, 384, samples, level
+        app, model, prompt, payload, index, 384, samples, level
     )
     max_tokens = 384 * len(records)
     call = _ScoringCall(
-        _OUTBOUND_PROMPT,
+        prompt,
         payload,
         max_tokens,
         lambda raw: decode_outbound_batch(

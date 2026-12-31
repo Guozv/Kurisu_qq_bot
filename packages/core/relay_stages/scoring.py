@@ -20,6 +20,15 @@ _SPLITTABLE_CODES = frozenset(("request_too_large", "truncated", "generation_tim
 _OFFLINE_CODES = frozenset(("connect_failed", "connect_timeout", "offline"))
 
 
+def _model_rows(model, items):
+    job = items[0][0]
+    level = job.get("input_level", 0) if model == "qwen" else 0
+    rows = [dict(item, _qwen_input_level=level) if level else item for _, item, *_ in items]
+    if model == "qwen" and len(rows) == 1 and job.get("last_error_code") in {"invalid_json", "invalid_fields"}:
+        rows[0] = dict(rows[0], _qwen_format_retry=max(1, job["attempts"]))
+    return level, rows
+
+
 def _is_truncated_error(msg: str) -> bool:
     lower = (msg or "").casefold()
     return any(k in lower for k in ("内容不完整", "truncated", "thinking_limit", "incomplete_stream", "截断"))
@@ -306,7 +315,7 @@ class ScoringStage:
                 next_tier = PRIORITY_RETRY
             # Keep a malformed result isolated without retrying its valid siblings.
             isolate = error_code in {"invalid_fields", "bad_request"} or (
-                model == "qwen" and job["stage"] == "intake" and error_code == "invalid_json"
+                model == "qwen" and error_code == "invalid_json"
             )
             separate = {"batch_group": "field:" + job["id"], "batch_limit": 1} if isolate else {}
             self.cache.update_job_if_active(

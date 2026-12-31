@@ -236,6 +236,10 @@ async def _evaluate(pipeline, jobs, cfg):
     if v2["use_preferences"] and (not rule or rule.get("preferences_enabled", True)):
         kwargs["preferences"] = pipeline.prefs.retrieve_examples(**prefs)
     rows = [dict(j["item"], _qwen_input_level=j["input_level"]) for j in live]
+    # Singletons have a bounded retry budget. Never replay an identical
+    # malformed response at zero temperature or expose the previous answer.
+    if len(rows) == 1 and one["attempts"]:
+        rows[0]["_qwen_format_retry"] = one["attempts"]
     if not allowed():
         for job in live:
             _defer(pipeline, job, "revoked", "授权或素材变化，等待复查")

@@ -374,3 +374,32 @@ async def test_pre_cutover_retry_may_recover_a_score_but_never_a_new_send(lab, s
     assert not await lab.rt.v2.step_delivery()
     assert not lab.outbox()
     assert not lab.rt.cache.get(lab.advance_new_item()).get("legacy_material")
+
+
+@pytest.mark.parametrize("stage", ["intake", "outbound"])
+async def test_isolated_reassessment_retries_include_only_local_format_hints(lab, stage):
+    ready(lab)
+    key = rejected(lab)
+    assert start_reassessment(lab.rt, "format")
+    if stage == "outbound":
+        lab.ai.intake_fn = lambda *_: first()
+        assert await step_reassessment(lab.rt.v2)
+    prior = history(lab.rt.cache)
+    calls = []
+
+    async def broken(model, rows, allowed, **kw):
+        assert model == "qwen" and allowed()
+        assert len(rows) == 1 and rows[0]["id"] == key
+        calls.append(rows[0].get("_qwen_format_retry", 0))
+        if len(calls) < 3:
+            raise RelayAIError("字段无效：category", error_code="invalid_fields")
+        result = first("屎", share_score=13) if stage == "intake" else second()
+        return {key: result}, {}, {}
+
+    setattr(lab.ai, "evaluate_" + stage, broken)
+    for i in range(3):
+        assert await step_reassessment(lab.rt.v2)
+        lab.now += 121
+    assert calls == [0, 1, 2]
+    assert comparison_view(lab.rt)["batch"]["completed"] == 1
+    assert history(lab.rt.cache) == prior and not lab.outbox()

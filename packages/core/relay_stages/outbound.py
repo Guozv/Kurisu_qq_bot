@@ -21,7 +21,7 @@ from ..relay_v2 import (
     review_status_for,
 )
 from .materials import _has_image
-from .scoring import _OFFLINE_CODES, _SPLITTABLE_CODES, _classify_error
+from .scoring import _OFFLINE_CODES, _SPLITTABLE_CODES, _classify_error, _model_rows
 
 OUTBOUND_ACTIVE_STATUSES = ("pending_outbound", "waiting_outbound_quota", "waiting_quota", "waiting_vision", "model_unavailable")
 
@@ -305,8 +305,7 @@ class OutboundStage:
         return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
 
     async def _exec_outbound_batch(self, gid, rev, model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys):
-        level = items_to_eval[0][0].get("input_level", 0) if model == "qwen" else 0
-        rows = [dict(item, _qwen_input_level=level) if level else item for _, item, *_ in items_to_eval]
+        level, rows = _model_rows(model, items_to_eval)
         batch_has_images = any(_has_image(r) for r in rows)
         reserved_at = self.rt.clock()
         lane = rule.get("lane", "fun")

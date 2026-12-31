@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from contextlib import closing
 
 from ..relay_ai import RelayAIError
@@ -15,7 +16,7 @@ from ..relay_v2 import (
     QWEN_RETRY_BACKOFF,
 )
 
-_SPLITTABLE_CODES = frozenset(("truncated", "generation_timeout", "first_timeout", "invalid_json"))
+_SPLITTABLE_CODES = frozenset(("request_too_large", "truncated", "generation_timeout", "first_timeout", "invalid_json"))
 _OFFLINE_CODES = frozenset(("connect_failed", "connect_timeout", "offline"))
 
 
@@ -149,14 +150,24 @@ class ScoringStage:
                 for j, item, *_ in items
             )
 
+    def _submitted_jobs(self, leased, exc: RelayAIError):
+        """A batch may include items that didn't fit in the actual model request."""
+        if exc.submitted_ids is None:
+            return leased
+        submitted = []
+        for pair in leased:
+            if pair[1]["id"] in exc.submitted_ids:
+                submitted.append(pair)
+            else:
+                self.cache.update_leased_job(pair[0], lease_owner="", lease_until=0)
+        return submitted
+
     def _split_truncated_batch(self, items_to_eval: list, *, stage: str, v2: dict, error_code: str = "truncated") -> bool:
         """Persist both halves in one transaction. Never merge a child batch back into its siblings."""
         if len(items_to_eval) < 2:
             return False
-        import secrets
-
         now = self.rt.clock()
-        label = {"generation_timeout": "生成超时", "first_timeout": "首包超时",
+        label = {"request_too_large": "请求超限（HTTP 413）", "generation_timeout": "生成超时", "first_timeout": "首包超时",
                  "invalid_json": "JSON 格式错误"}.get(error_code, "输出截断")
         with self.cache._db(write=True) as c:
             active = [
@@ -183,9 +194,10 @@ class ScoringStage:
                         ("pending_" + stage, now + 1, group, len(half), int(error_code == "truncated"),
                          error_code, f"{label}，已拆成每批 {len(half)} 件重试", now, self.cache.owner, j["id"]),
                     )
-        if stage == "intake":
+        if stage == "intake" and error_code != "request_too_large":
             self._adaptive_batch_cap = min(self._effective_intake_batch_size(v2), mid)
             self._stable_intake_streak = 0
+        if stage == "intake":
             self.notify_intake()
         else:
             self.notify_outbound()
@@ -198,6 +210,24 @@ class ScoringStage:
         now = self.rt.clock()
         attempts = int(job["attempts"])
         max_attempts = int(v2.get("max_retries", 3))
+        if error_code == "request_too_large" and model == "qwen":
+            level = int(job.get("input_level", 0))
+            images = sum(len(node.get("images", ())) for node in item.get("nodes", ()))
+            # Isolate this item even after restart. Do not reduce the number of
+            # previews on the first retry, and never consume another job's lease.
+            if level < (3 if images else 1):
+                next_level = level + 1
+                hint = ("缩小预览并精简可选文字" if images else "精简可选文字",
+                        "最多使用 2 张预览", "只用 1 张预览")[level]
+                self.cache.update_leased_job(
+                    job, status="pending_" + job["stage"], input_level=next_level,
+                    batch_group="fit:" + job["id"], batch_limit=1, qwen_retry=1,
+                    max_attempts=0, last_error_code=error_code,
+                    error=f"请求超限（HTTP 413），下次{hint}", next_attempt_at=now + 1,
+                    lease_owner="", lease_until=0,
+                )
+                return
+            error = "Qwen 请求超限（HTTP 413），已使用最小输入，稍后单独重试"
         if error_code == "busy":
             # Busy model yields briefly without counting as a failure!
             self.cache.update_job_if_active(

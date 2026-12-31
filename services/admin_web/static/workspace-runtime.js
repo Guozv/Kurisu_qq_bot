@@ -11,7 +11,7 @@ window.KurisuRuntime = (() => {
     incomplete_stream:'流式响应提前结束', thinking_limit:'思考耗尽额度', bad_shape:'输出格式错误',
     candidate:'候选编号越界', unsafe_output:'输出含隐私信息', probe_failed:'合成测试未通过',
     timeout:'超时', network:'网络异常', rate_limit:'接口限流', server:'服务端异常', busy:'并发已满',
-    auth:'授权失败', model:'找不到模型', unconfigured:'服务未配置', http:'接口错误', paused:'暂时停用',
+    auth:'授权失败', model:'找不到模型', unconfigured:'服务未配置', http:'接口错误', request_too_large:'输入或上下文超限（HTTP 413）', paused:'暂时停用',
     privacy:'脱敏或预算校验失败', foreground:'为前台任务让出资源', truncated:'输出截断', length:'输出达到上限',
     empty:'空响应', invalid:'响应校验失败', failed:'失败', uncertain:'结果未确认', unknown:'结果未知',
     expired:'过期', fallback:'回退', cancelled:'取消', revoked:'权限变化', stale:'内容过时',

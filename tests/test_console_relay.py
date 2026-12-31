@@ -81,7 +81,9 @@ def seed_relay(env):
                 score=90 - i,
                 reason="前文与截图相关",
                 stage="intake",
+                samples={"total": 5, "positions": [1,5], "input_level": 2, "max_side":320},
             ),
+            views=2,
         )
         relay.cache.save_assessment(
             key,
@@ -138,6 +140,9 @@ def test_relay_console_readonly_and_density(env):
         detail = p.locator("aside.detail")
         for text in ("截图前的关联内容", "截图后的关联内容", "生成超时", "复评时缺少讨论", "-90"):
             pw.expect(detail).to_contain_text(text)
+        pw.expect(detail).to_contain_text("HTTP 413 后已精简输入")
+        pw.expect(detail).to_contain_text("抽看 2/5 张原图")
+        pw.expect(detail).to_contain_text("预览长边最多 320 px")
         for title in ("人工评分", "重新评分", "重试", "预览发送", "补发未发素材"):
             pw.expect(p.get_by_role("button", name=title, exact=True)).to_be_disabled()
         p.get_by_label("状态与分歧").select_option("high")

@@ -77,7 +77,9 @@ function Task({ task: j }: { task: QueueJob }) {
         {j.skip_reason && <span>{j.skip_reason}</span>}
         {(j.error || j.last_error_code) && (
           <span className="warn-text">
-            {j.last_error_code} {j.error !== j.skip_reason && j.error}
+            {j.last_error_code === 'request_too_large'
+              ? j.error || '请求超限（HTTP 413）'
+              : [j.last_error_code, j.error !== j.skip_reason && j.error].filter(Boolean).join(' ')}
           </span>
         )}
         {j.status === 'delivery_uncertain' && <span className="warn-text">请先核实目标群，禁止重发。</span>}

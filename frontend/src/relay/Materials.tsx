@@ -142,6 +142,13 @@ function AssessmentBlock({ label, value }: { label: string; value?: Assessment }
           .filter(Boolean)
           .join(' · ')}
       </div>
+      {sample?.input_level ? (
+        <p className="muted small">
+          HTTP 413 后已精简输入
+          {!!sample.positions?.length &&
+            ` · 抽看 ${sample.positions.length}/${sample.total} 张原图 · 预览长边最多 ${sample.max_side} px`}
+        </p>
+      ) : null}
       {a.description && <p>{a.description}</p>}
       {(a.reason || a.error) && <p>{a.reason || a.error}</p>}
       {(a.context_reason || a.context_required) && <p className="warn-text">需上下文 {a.context_reason}</p>}

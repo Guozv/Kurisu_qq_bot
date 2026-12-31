@@ -76,6 +76,8 @@ export type Assessment = {
   at?: number
   recommend?: boolean | null
   samples?: {
+    input_level?: number
+    max_side?: number
     positions?: number[]
     total: number
     views?: { position: number; kind: string; count: number }[]

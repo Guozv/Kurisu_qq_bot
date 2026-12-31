@@ -13,6 +13,7 @@ import json
 import re
 import time
 
+from . import llama_tasks
 from .hybrid import LocalCall
 from .relay_ai import _JSON_FENCE, _prepare, _unique
 from .relay_v2 import (
@@ -255,10 +256,34 @@ def decode_outbound_batch(
     return result
 
 
-def _attach_image_parts(output: list[dict], messages: list[dict]) -> list[dict]:
-    if isinstance(messages[1]["content"], list):
+def _fit_items(app, model, prompt, payload, index, per_item):
+    """Keep a whole prefix of the projected records. Deferred items stay in the queue.
+
+    The gateway checks the entire context including the requested output. One
+    image is budgeted as 1536 tokens (also for crops and animation frames).
+    Keep a single item intact for the first attempt, even if the estimate is high.
+    """
+    records = payload["items"]
+    counts = {}
+    budget = getattr(app.settings, "local_llm_context_tokens", 8192)
+    fixed = {k: v for k, v in payload.items() if k != "items"}
+    # Reserve space for the template, JSON constraint and per-image labels.
+    cost = 896 + llama_tasks.size(prompt) + llama_tasks.size(json.dumps(fixed, ensure_ascii=False))
+    for record in records:
+        views = sum(len(n.get("images", ())) for n in record["nodes"])
+        cost += per_item + 1536 * views + llama_tasks.size(json.dumps(record, ensure_ascii=False))
+        if model == "qwen" and counts and cost > budget:
+            break
+        counts[record["id"]] = views
+    del records[len(counts):]
+    keys = {key: index[int(key)][0] for key in counts}
+    return keys, counts, sum(counts.values())
+
+
+def _attach_image_parts(output: list[dict], messages: list[dict], views: int) -> list[dict]:
+    if views and isinstance(messages[1]["content"], list):
         parts = [{"type": "text", "text": output[1]["content"]}]
-        for number, image in enumerate(messages[1]["content"][1:], 1):
+        for number, image in enumerate(messages[1]["content"][1:1 + views], 1):
             parts.extend([{"type": "text", "text": f"图{number}"}, image])
         output[1]["content"] = parts
     return output
@@ -287,6 +312,7 @@ def build_intake_request(
         raise ValueError("invalid intake batch")
     rejected: dict[str, str] = {}
     samples = {}
+    level = rows[0].get("_qwen_input_level", 0) if model == "qwen" and len(rows) == 1 else 0
     original, messages, index = _prepare(
         app,
         cache,
@@ -299,6 +325,7 @@ def build_intake_request(
         image_ocr=image_ocr,
         preview_limit=preview_limit,
         samples=samples,
+        input_level=level,
     )
     if not index:
         return None, [], None, {}, rejected, 0
@@ -308,13 +335,10 @@ def build_intake_request(
         item_rec.pop("allowed_categories", None)
         item_rec["id"] = str(item_rec["id"])
         records.append(item_rec)
-    keys = {str(i): val[0] for i, val in index.items()}
-    counts = {str(r["id"]): sum(len(n.get("images", [])) for n in r["nodes"]) for r in records}
-    total_views = sum(counts.values())
     payload = {"items": records}
-    if pref := _sanitize_pref(preferences):
+    if not level and (pref := _sanitize_pref(preferences)):
         payload["owner_preferences"] = pref
-    # Dynamic output budget prevents truncation on multi-item batches (512 per item).
+    keys, counts, total_views = _fit_items(app, model, _INTAKE_PROMPT, payload, index, 512)
     max_tokens = 512 * len(records)
     call = LocalCall(
         _INTAKE_PROMPT,
@@ -326,7 +350,7 @@ def build_intake_request(
         ),
         temperature=0,
     )
-    output = _attach_image_parts(call.messages(), messages)
+    output = _attach_image_parts(call.messages(), messages, total_views)
     return call, output, intake_schema(list(keys)), keys, rejected, total_views
 
 
@@ -351,6 +375,7 @@ def build_outbound_request(
         raise ValueError("invalid outbound batch")
     rejected: dict[str, str] = {}
     samples = {}
+    level = rows[0].get("_qwen_input_level", 0) if model == "qwen" and len(rows) == 1 else 0
     original, messages, index = _prepare(
         app,
         cache,
@@ -364,6 +389,7 @@ def build_outbound_request(
         image_ocr=image_ocr,
         preview_limit=preview_limit,
         samples=samples,
+        input_level=level,
     )
     if not index:
         return None, [], None, {}, rejected, 0
@@ -377,17 +403,14 @@ def build_outbound_request(
         src_row = by_id.get(item_id, {})
         if src_row.get("context"):
             item_rec["context"] = src_row["context"]
-        if intake_hints and item_id in intake_hints:
+        if not level and intake_hints and item_id in intake_hints:
             item_rec["intake_hint"] = intake_hints[item_id]
         records.append(item_rec)
-    keys = {str(i): val[0] for i, val in index.items()}
-    counts = {str(r["id"]): sum(len(n.get("images", [])) for n in r["nodes"]) for r in records}
-    total_views = sum(counts.values())
     rule_brief = {"lane": lane, "standard": original.payload["standard"][:600]}
     payload: dict = {"rule": rule_brief, "items": records}
-    if pref := _sanitize_pref(preferences):
+    if not level and (pref := _sanitize_pref(preferences)):
         payload["owner_preferences"] = pref
-    # Dynamic output budget prevents truncation on multi-item batches (384 per item).
+    keys, counts, total_views = _fit_items(app, model, _OUTBOUND_PROMPT, payload, index, 384)
     max_tokens = 384 * len(records)
     call = LocalCall(
         _OUTBOUND_PROMPT,
@@ -399,5 +422,5 @@ def build_outbound_request(
         ),
         temperature=0.1,
     )
-    output = _attach_image_parts(call.messages(), messages)
+    output = _attach_image_parts(call.messages(), messages, total_views)
     return call, output, outbound_schema(list(keys)), keys, rejected, total_views

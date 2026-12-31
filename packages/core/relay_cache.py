@@ -384,6 +384,7 @@ class RelayCache:
             ("cancel_generation", "INTEGER NOT NULL DEFAULT 0"),
             ("batch_group", "TEXT NOT NULL DEFAULT ''"),
             ("batch_limit", "INTEGER NOT NULL DEFAULT 0"),
+            ("input_level", "INTEGER NOT NULL DEFAULT 0"),
             ("split_depth", "INTEGER NOT NULL DEFAULT 0"),
             ("truncation_count", "INTEGER NOT NULL DEFAULT 0"),
             ("priority_tier", "INTEGER NOT NULL DEFAULT 1"),
@@ -1162,7 +1163,7 @@ class RelayCache:
             "model", "rule_rev", "status", "attempts", "max_attempts", "next_attempt_at",
             "lease_owner", "lease_until", "config_version", "context_required",
             "priority_score", "manual_boost", "skip_reason", "error",
-            "cancel_generation", "batch_group", "batch_limit", "split_depth", "truncation_count",
+            "cancel_generation", "batch_group", "batch_limit", "input_level", "split_depth", "truncation_count",
             "priority_tier", "source_kind", "last_error_code", "enqueued_at", "qwen_retry", "review_only",
         }
         updates = {k: v for k, v in fields.items() if k in allowed_cols}
@@ -1184,7 +1185,7 @@ class RelayCache:
             "model", "rule_rev", "status", "attempts", "max_attempts", "next_attempt_at",
             "lease_owner", "lease_until", "config_version", "context_required",
             "priority_score", "manual_boost", "skip_reason", "error",
-            "cancel_generation", "batch_group", "batch_limit", "split_depth", "truncation_count",
+            "cancel_generation", "batch_group", "batch_limit", "input_level", "split_depth", "truncation_count",
             "priority_tier", "source_kind", "last_error_code", "enqueued_at", "qwen_retry", "review_only",
         }
         updates = {k: v for k, v in fields.items() if k in allowed_cols}

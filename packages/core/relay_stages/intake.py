@@ -196,7 +196,8 @@ class IntakeStage:
             return await self._exec_intake_batch(gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys)
 
     async def _exec_intake_batch(self, gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys):
-        rows = [item for _, item in items_to_eval]
+        level = items_to_eval[0][0].get("input_level", 0) if model == "qwen" else 0
+        rows = [dict(item, _qwen_input_level=level) if level else item for _, item, *_ in items_to_eval]
         batch_has_images = any(_has_image(r) for r in rows)
         reserved_at = self.rt.clock()
         pref_text = self.prefs.retrieve_examples(gid=gid) if v2.get("use_preferences", True) else ""
@@ -259,8 +260,10 @@ class IntakeStage:
                     until = self._record_qwen_offline(msg)
                     self._defer_offline([pair[0] for pair in items_to_eval], until, err_code, msg)
                     return True
-                if err_code in _SPLITTABLE_CODES and self._split_truncated_batch(items_to_eval, stage="intake", v2=v2, error_code=err_code):
-                    return True
+                if err_code in _SPLITTABLE_CODES:
+                    items_to_eval = self._submitted_jobs(items_to_eval, exc)
+                    if self._split_truncated_batch(items_to_eval, stage="intake", v2=v2, error_code=err_code):
+                        return True
                 if err_code == "generation_timeout":
                     self._timeout_intake_streak += 1
                     self._stable_intake_streak = 0
@@ -331,13 +334,13 @@ class IntakeStage:
                     continue
             if iid in results:
                 res = results[iid]
-                ckey = cache_keys[iid]
+                ckey = "" if level else cache_keys[iid]
                 ctx_fp = context_fingerprint(item.get("context"))
                 aid = self.cache.save_assessment(
                     iid, gid, res, allowed=allowed, job=j, cache_key=ckey,
                     rule_id=j.get("rule_id", ""),
                     config_version=expected_intake_ver, context_fp=ctx_fp,
-                    views=res.get("views", 0), origin=origin(j, item), preference_used=bool(pref_text),
+                    views=res.get("views", 0), origin=origin(j, item), preference_used=bool(pref_text) and not level,
                     input_tokens=meta.get("input_tokens"),
                     output_tokens=meta.get("output_tokens"),
                     ms=meta.get("ms"),

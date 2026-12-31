@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     local_llm_base_url: str = ""
     local_llm_api_key: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
     local_llm_model: str = ""
+    local_llm_context_tokens: int = Field(default=8192, ge=1024, le=1048576)
     local_llm_max_concurrency: int = Field(default=1, ge=1, le=8)
     local_llm_connect_timeout: float = Field(default=3, gt=0, le=10)
     llm_base_url: str = ""

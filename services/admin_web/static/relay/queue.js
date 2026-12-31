@@ -360,7 +360,7 @@ function queuePanel(data) {
         node('strong', j.skip_reason || (running ? '处理中' : ''))
       );
       if (j.manual_boost) titleRow.append(badge('置顶', true));
-      if (j.last_error_code && isScoring) titleRow.append(badge(j.last_error_code, false, true));
+      if (j.last_error_code && isScoring) titleRow.append(badge(j.last_error_code === 'request_too_large' ? '请求超限' : j.last_error_code, false, true));
       if (j.excluded) titleRow.append(badge('已排除', false, true));
       if (waiting && j.review_only) titleRow.append(badge('仅供审阅'));
       if (waiting && !j.review_only && j.near_deadline) titleRow.append(badge('1 小时内截止', false, true));

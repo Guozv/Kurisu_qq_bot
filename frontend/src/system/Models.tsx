@@ -31,6 +31,7 @@ const errors: Record<string, string> = {
   auth: '授权失败',
   model: '模型未找到',
   unconfigured: '服务未配置',
+  request_too_large: '输入或上下文超限（HTTP 413）',
   http: '请求错误',
   paused: '已暂停',
   privacy: '脱敏未通过',

@@ -9,7 +9,7 @@ window.KurisuQualityTrends = (() => {
     paused:'暂停', busy:'并发已满', privacy:'隐私拦截', blocked:'已拦截', unconfigured:'未配置',
     foreground:'为前台让出资源', input_limit:'输入超限', auth:'授权', certificate:'证书',
     rate_limit:'限流', quota:'额度', provider:'服务商', model:'找不到模型', connect:'连接失败',
-    network:'网络异常', server:'服务异常', http:'接口错误', connect_failed:'连接失败',
+    network:'网络异常', server:'服务异常', http:'接口错误', request_too_large:'输入或上下文超限（HTTP 413）', connect_failed:'连接失败',
     timeout:'超时', connect_timeout:'连接超时', first_timeout:'等待正文超时',
     generation_timeout:'生成超时', thinking_limit:'思考耗尽额度', truncated:'输出截断',
     incomplete_stream:'流提前结束', invalid_json:'解码失败', invalid_response:'响应无效',

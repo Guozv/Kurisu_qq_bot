@@ -106,11 +106,13 @@ function scoreBar(label, score, reason='', modelLabel='') {
 }
 function samplingDetails(assessment) {
   const sample = assessment.samples;
+  const hint = sample?.input_level ? 'HTTP 413 后已精简输入 · ' : '';
+  if (hint && !sample.positions?.length) return note(hint + '无图片预览');
   if (!sample?.positions?.length) return note(assessment.views ? '预览 '+assessment.views+' 张，未记录原图序号' : '无图片预览');
   const extra = (sample.views || []).filter(v => v.kind!=='image')
     .map(v => '图 '+v.position+' 用了 '+v.count+(v.kind==='panels'?' 张切片':' 帧动图'));
-  return note(['共 '+sample.total+' 张原图，抽看第 '+sample.positions.join('、')+' 张',...extra,
-    '合计 '+assessment.views+' 张预览'].join(' · '));
+  return note([hint+'共 '+sample.total+' 张原图，抽看第 '+sample.positions.join('、')+' 张',...extra,
+    '合计 '+assessment.views+' 张预览'+(sample.max_side?' · 预览长边最多 '+sample.max_side+' px':'')].join(' · '));
 }
 function itemDetailModal(data, item) {
   const d = modal('素材评分详情');

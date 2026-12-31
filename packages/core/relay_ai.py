@@ -100,6 +100,7 @@ class RelayAIError(Exception):
         self.deferred = deferred
         self.retry_at = retry_at
         self.error_code = error_code
+        self.submitted_ids: frozenset[str] | None = None
 
 
 def _qwen_error(aux, task, reason):
@@ -113,6 +114,8 @@ def _qwen_error(aux, task, reason):
         )
     if reason in ("auth", "model", "unconfigured"):
         return RelayAIError("Qwen 鉴权或模型配置异常，请检查分流设置。", deferred=True, error_code=reason)
+    if reason == "request_too_large":
+        return RelayAIError("Qwen 请求超限（HTTP 413），需缩小本次输入。", error_code=reason)
     if reason == "rate_limit":
         return RelayAIError(
             "Qwen 请求受限，稍后重试。", deferred=True, retry_at=until, error_code="rate_limit"
@@ -333,7 +336,7 @@ def _sample_positions(count, limit=_PREVIEW_BUDGET, *, complementary=False, prev
     return {round(i * (count - 1) / (limit - 1)) for i in range(limit)}
 
 
-def _picture(data, settings, privacy, budget, image_ocr, *, complementary=False):
+def _picture(data, settings, privacy, budget, image_ocr, *, complementary=False, max_side=640):
     # A slot is one transmitted view, including each crop and animation frame.
     # An unsampled original is only decoded here for rules with local OCR enabled.
     with Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP", "GIF")) as source:
@@ -364,20 +367,23 @@ def _picture(data, settings, privacy, budget, image_ocr, *, complementary=False)
             top = max(0, picture.height * j // count - 20)
             bottom = min(picture.height, picture.height * (j + 1) // count + 20)
             panel = picture.crop((0, top, picture.width, bottom))
-            panel.thumbnail((640, 640))
+            panel.thumbnail((max_side, max_side))
             buf = io.BytesIO()
-            panel.save(buf, "JPEG", quality=85)
+            panel.save(buf, "JPEG", quality=85 if max_side == 640 else 78)
             parts.append(_part(buf.getvalue(), "image/jpeg"))
     return parts, notice, sequence
 
 
 def _prepare(
     app, cache, gid, rows, standard, vision, lane, *, rejected=None, image_ocr=True, preview_limit=_PREVIEW_BUDGET,
-    complementary=False, samples=None,
+    complementary=False, samples=None, input_level=0,
 ):
     if rejected is None:
         rejected = {}
     budget_limit = max(1, min(int(preview_limit or _PREVIEW_BUDGET), _PREVIEW_BUDGET))
+    max_side = (640, 384, 320, 256)[input_level]
+    if input_level >= 2:
+        budget_limit = min(budget_limit, 2 if input_level == 2 else 1)
     privacy = Privacy(app.db, app.settings, gid)
     for item in rows:
         privacy.add(item["uid"], item.get("name"))
@@ -406,6 +412,8 @@ def _prepare(
             total, budget_limit, complementary=complementary, previous=item.get("_intake_positions", ()),
         ) if not omit else set()
         sampling = {"total": total, "positions": sorted(i + 1 for i in positions), "views": []}
+        if input_level:
+            sampling.update(input_level=input_level, max_side=max_side)
         if len(parts) + len(positions) > budget_limit:
             continue
         speakers, nodes, images = {}, [], []
@@ -433,7 +441,8 @@ def _prepare(
                         data, _ = cache.image(gid, image_id)
                         budget = budget_limit - len(parts) - len(images) - pending if chosen else 0
                         views, detected, sequence = _picture(
-                            data, app.settings, privacy, budget, image_ocr, complementary=complementary
+                            data, app.settings, privacy, budget, image_ocr, complementary=complementary,
+                            max_side=max_side,
                         )
                         if chosen:
                             sampling["views"].append({
@@ -654,6 +663,7 @@ class RelayAI:
         call,
         messages,
         fmt,
+        submitted_ids,
         authorized,
         reasoning_effort="medium",
         timeout=90,
@@ -673,9 +683,13 @@ class RelayAI:
                 with metrics.track("maintenance"):
                     if not current():
                         raise Revoked()
-                    result, usage = await self._request_qwen(
-                        gid, call, messages, fmt, current, timeout=timeout
-                    )
+                    try:
+                        result, usage = await self._request_qwen(
+                            gid, call, messages, fmt, current, timeout=timeout
+                        )
+                    except RelayAIError as exc:
+                        exc.submitted_ids = frozenset(submitted_ids)
+                        raise
             in_tok = usage[0] if usage else None
             out_tok = usage[1] if usage else None
             return result, {
@@ -787,6 +801,7 @@ class RelayAI:
                 call=call,
                 messages=messages,
                 fmt=fmt,
+                submitted_ids=keys.values(),
                 authorized=auth,
                 reasoning_effort=reasoning_effort,
                 timeout=timeout,
@@ -875,6 +890,7 @@ class RelayAI:
                 call=call,
                 messages=messages,
                 fmt=fmt,
+                submitted_ids=keys.values(),
                 authorized=auth,
                 reasoning_effort=reasoning_effort,
                 timeout=timeout,

@@ -195,6 +195,10 @@ class AuxiliaryClient:
             status = response.status_code
             if status in (401, 403):
                 raise RemoteError("auth")
+            if status == 413:
+                # A request may exceed either the gateway body or context limit.
+                # Neither means the service or its JSON schema support is down.
+                raise RemoteError("request_too_large")
             if status == 429:
                 raise RemoteError("rate_limit")
             if status == 404:
@@ -439,7 +443,10 @@ class AuxiliaryModelRouter:
         now = self.clock()
         failures, _ = self.circuits.get(task, (0,0))
         self.half_open.discard(task)
-        if not reason:
+        if reason == "request_too_large":
+            self.last_error, self.last_error_at = reason, now
+            failures, pause = 0, 0
+        elif not reason:
             self.last_success = now
             failures, pause = 0, 0
         else:

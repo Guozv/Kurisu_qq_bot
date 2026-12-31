@@ -64,6 +64,8 @@ def observe(conn, posts, now, eligible):
                 or (not old.quoted_text and improved.quoted_text)
                 or (not old.quoted_author and improved.quoted_author)
                 or (not old.quote_url and improved.quote_url)
+                or (not old.links and improved.links)
+                or (not old.quote_links and improved.quote_links)
                 or (not old.images and improved.images)
                 or (not old.quote_images and improved.quote_images)
             )

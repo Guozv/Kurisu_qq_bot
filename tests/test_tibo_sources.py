@@ -319,3 +319,85 @@ def test_quote_card_is_not_official_copy_and_missing_media_can_be_recovered():
     assert item.quoted_text == "Actual statement." and not item.quote_images
     complete = replace(item, quote_images=(PHOTO,))
     assert richer_post(item, complete) == complete
+
+
+async def test_short_link_is_only_a_redirect_and_does_not_transfer_trust(mock_feed):
+    calls = []
+
+    def respond(host, path):
+        calls.append((host, path))
+        if host == "t.co":
+            return httpx.Response(
+                301, headers={"Location": PAGE if path == "/Safe123" else "https://example.test/other"}
+            )
+        return response("<main>Introducing GPT‑5.2</main>", "text/html")
+
+    (item,) = parse_rss(rss("<p>https://nitter.cf/t.co/Safe123 https://t.co/Reject123</p>"))
+    assert item.links == ("https://t.co/Safe123", "https://t.co/Reject123")
+    (result,) = await mock_feed(respond).enrich(item)
+    assert result["url"] == PAGE and result["direct"] and result["kind"] == "article"
+    assert calls == [("t.co", "/Safe123"), ("openai.com", "/index/release/"), ("t.co", "/Reject123")]
+
+
+async def test_shortener_html_and_noncanonical_links_are_never_official_evidence(mock_feed):
+    calls = []
+
+    def respond(host, path):
+        calls.append((host, path))
+        return response("<main>Not an announcement</main>", "text/html")
+
+    item = post(
+        links=(
+            "https://t.co/NoJump1",
+            "https://t.co/Not/Allowed",
+            "https://t.co/Test?token=x",
+            "http://t.co/http",
+            "https://t.co.example.org/jump",
+        )
+    )
+    assert await mock_feed(respond).enrich(item) == []
+    assert calls == [("t.co", "/NoJump1")]
+
+
+async def test_linked_release_is_citable_but_same_article_and_same_model_are_not_new_events(mock_feed):
+    from packages.core.tibo_facts import InvalidFacts, prior_events, sources_for, validate
+
+    content = "Introducing GPT‑5.2 Cyber."
+
+    async def get(item):
+        feed = mock_feed(
+            lambda h, p: (
+                httpx.Response(301, headers={"Location": PAGE + "?utm_source=post"})
+                if h == "t.co"
+                else response("<main>" + content + "</main>", "text/html")
+            )
+        )
+        return await feed.enrich(item)
+
+    def checked(item, extras, prior, where="ref1"):
+        event = dict(
+            headline="GPT-5.2 Cyber 已发布",
+            event_type="feature_release",
+            phase="live",
+            evidence=[dict(source=where, quote=content)],
+        )
+        return validate(
+            item, dict(id=item.id, notify=True, events=[event]), sources_for(item, extras), prior, "offline"
+        )
+
+    a = post(links=(PAGE,), text=PAGE)
+    first = checked(a, await get(a), [])
+    assert first["notify"]
+    b = post(100, links=("https://t.co/Release1",), text="https://t.co/Release1")
+    related = await get(b)
+    assert not checked(b, related, prior_events([dict(first, id=a.id, published_at=a.published_at)]))[
+        "notify"
+    ]
+    with pytest.raises(InvalidFacts):
+        checked(b, [dict(related[0], direct=False)], [])
+    earlier = post(
+        -100, text="Released!", quoted_text=content, quoted_author="OpenAI", quote_url=status("OpenAI", -200)
+    )
+    quote = checked(earlier, [], [], "quote")
+    history = prior_events([dict(quote, id=earlier.id, published_at=earlier.published_at)])
+    assert not checked(b, related, history)["notify"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import re
 from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
@@ -45,10 +46,19 @@ def _official(value):
     return ""
 
 
-def _require_official(value):
-    # LinkReader runs this on every redirect too, before resolving the destination.
-    if not _official(value):
-        raise LinkReadUnavailable("untrusted_publisher")
+_SHORT = re.compile(r"https://t\.co/[A-Za-z0-9]{1,32}")
+
+
+def _article_policy(start):
+    # The exact t.co URL may be the initial hop. It can never serve as an
+    # authority; all other hops must be approved before DNS/HTTP.
+    def check(value):
+        if value == start and _SHORT.fullmatch(start):
+            return
+        if not _official(value):
+            raise LinkReadUnavailable("untrusted_publisher")
+
+    return check
 
 
 def _trusted(value):
@@ -140,8 +150,8 @@ async def enrich(feed, post, history):
         for value in links[:8]:
             if target := _trusted(value):
                 pending.append(target)
-            elif len(articles) < 2 and (article := _official(value)):
-                articles[article] = None
+            elif len(articles) < 2 and (_official(value) or _SHORT.fullmatch(value)):
+                articles[value] = value in post.links
         for value in images[:4]:
             if len(photos) < 4 and (image := _asset(value)):
                 photos.setdefault(image, (author, stamp))
@@ -197,12 +207,19 @@ async def enrich(feed, post, history):
                     add("related", author, url, text, stamp)
                     collect(author, links, images, stamp)
 
-            for url in articles:
+            for url, direct in articles.items():
                 try:
-                    page = await feed.reader.read(url, url_policy=_require_official)
+                    page = await feed.reader.read(url, url_policy=_article_policy(url))
                     if page.url not in seen and _official(page.url):
                         seen.add(page.url)
-                        add("article", "OpenAI", page.url, page.text[:6000], _timestamp(page.published_at))
+                        add(
+                            "article",
+                            "OpenAI",
+                            page.url,
+                            page.text[:6000],
+                            _timestamp(page.published_at),
+                            direct=direct,
+                        )
                 except _ERRORS:
                     continue
 

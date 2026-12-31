@@ -214,3 +214,9 @@ def test_material_change_needs_more_than_a_reworded_title():
     c = post("Reset now rolling out to Plus.")
     progress = event(c.text, "Plus 也开始重置", "started", continues=a.id + ":0", material_change=True)
     assert decide(c, progress, previous=[first])["notify"]
+
+
+def test_a_short_url_alone_does_not_prove_a_launch():
+    item = post("https://t.co/Example1")
+    with pytest.raises(InvalidFacts):
+        decide(item, event(item.text, "新客户端已正式发布", "live", "feature_release"))

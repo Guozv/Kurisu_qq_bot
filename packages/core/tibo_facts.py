@@ -64,7 +64,7 @@ class InvalidFacts(ValueError):
 
 
 def norm(s):
-    return " ".join(unicodedata.normalize("NFKC", s).casefold().split())
+    return " ".join(unicodedata.normalize("NFKC", s).replace("‐", "-").casefold().split())
 
 
 def cleaned(raw, limit=220):
@@ -117,6 +117,7 @@ def materials(sources):
             author=s.get("author", ""),
             published_utc=utc(s.get("published_at")),
             can_cite=s["trusted"],
+            direct_article=s.get("direct", False) and s["kind"] == "article",
         )
         for s in sources
     ]
@@ -189,6 +190,7 @@ def prior_events(rows):
                     "beijing_times": _instants(e, item["published_at"]),
                     "text_key": item.get("text_key", ""),
                     "origin": e.get("origin", ""),
+                    "article": e.get("article", ""),
                 }
             )
     return result
@@ -495,8 +497,16 @@ def _parse_event(raw, sources):
         c = _citation(item, sources)
         c["field"] = cleaned(item.get("field", "headline"), 120)
         e["evidence"].append(c)
-    if not any(
-        c["source"] == "target" or sources[c["source"]]["kind"] in {"quote", "image"} for c in e["evidence"]
+    for citation in e["evidence"]:
+        src = sources[citation["source"]]
+        if src["kind"] == "article" and src.get("direct"):
+            # Compare official announcement permalinks independently from tracking parameters.
+            e["article"] = re.split(r"[?#]", src["url"], 1)[0].rstrip("/")
+            break
+    if not e.get("article") and not any(
+        (c["source"] == "target" and _URL.sub("", c["quote"]).strip())
+        or sources[c["source"]]["kind"] in {"quote", "image"}
+        for c in e["evidence"]
     ):
         raise InvalidFacts("不能只把关联背景作为本条新公告")
     cited = " ".join(c["quote"] for c in e["evidence"])
@@ -579,6 +589,28 @@ def _link(post, e, raw, prior, text_key):
         if not parent or prior[parent]["event_type"] != e["event_type"]:
             raise InvalidFacts("仅有暗示性进度，须关联到已知的同类公告，否则请跳过")
         e["headline"] = "据前文判断，" + e["headline"]
+    if not parent and e.get("article"):
+        # A link-only post often follows an earlier quote of the same release.
+        # Require a matching article or full model identifier, not just "GPT".
+        standalone = not _URL.sub("", post.text).strip() and not post.quoted_text
+        names = {s for s in _entities(e["headline"]) if s.startswith("gpt")}
+        for previous in reversed(list(prior.values())):
+            if previous["event_type"] != e["event_type"]:
+                continue
+            same_article = previous.get("article") == e["article"]
+            same_launch = (
+                standalone
+                and e["event_type"] == "feature_release"
+                and e["phase"] == "live"
+                and bool(names)
+                and names <= _entities(previous["headline"])
+                and previous["phase"] == "live"
+                and raw.get("material_change") is not True
+                and _platforms(e["headline"]) <= _platforms(previous["headline"])
+            )
+            if same_article or same_launch:
+                parent = previous["id"]
+                break
     if not parent:
         # A link to the same official announcement is strong identity evidence.
         # Tibo can quote an earlier reset to announce a *different* reset.
@@ -701,6 +733,7 @@ def validate(post, data, materials_in, prior, model):
         e.setdefault("event_key", event_id)
         if e.get("continues"):
             e["origin"] = recent[e["continues"]].get("origin", "")
+            e.setdefault("article", recent[e["continues"]].get("article", ""))
         if post.quote_url and any(c["source"] == "quote" for c in e["evidence"]):
             e["origin"] = post.quote_url
         if not any((e["event_key"], e["phase"]) == (p["event_key"], p["phase"]) for p in result["events"]):

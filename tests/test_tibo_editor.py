@@ -399,3 +399,27 @@ async def test_truncated_waits_then_full_text_restarts_immediately(monitor):
     env.gpt.complete.return_value = response(item, event("额度重置已完成", item.text))
     assert await env.svc.tick(force=True) == "queued"
     assert len(deliveries(env)) == 2
+
+
+async def test_late_link_can_fill_a_skipped_post_without_replaying_ready_posts(monitor):
+    env = monitor
+    item = post("Something to try.")
+    env.votes = {item.id: "skip"}
+    feed(env, item)
+    assert await env.svc.tick(force=True) == "ok"
+    assert status(env, item)["status"] == "skipped"
+    env.gpt.complete.assert_not_awaited()
+    url = "https://openai.com/index/announcement/"
+    feed(env, replace(item, links=(url,)))
+    article = "ChatGPT now supports this tool on Mac."
+    env.feed.enrich.return_value = [
+        dict(kind="article", id="ref1", author="OpenAI", text=article, url=url, direct=True)
+    ]
+    env.gpt.complete.return_value = response(
+        item, event("ChatGPT 的 Mac 版现已支持此工具", article, "feature_release", "live", "ref1")
+    )
+    assert await env.svc.tick(force=True) == "queued"
+    assert status(env, item)["status"] == "ready"
+    feed(env, replace(item, links=(url, url + "updates/")))
+    assert await service(env).tick(force=True) == "ok"
+    assert env.gpt.complete.await_count == 1 and len(deliveries(env)) == 2

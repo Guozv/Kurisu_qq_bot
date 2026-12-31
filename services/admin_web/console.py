@@ -27,6 +27,7 @@ READ_PATH = re.compile(
     r"|management/(?:catalog|jobs(?:/[^/]+)?|stickers(?:/.*)?)"
     r"|sports/users(?:/.*)?|gemini-mail(?:/.*)?"
     r"|workspace/(?:home|queries|global|tasks|reminders|events|cs-directory|vision|connections|devices"
+    r"|tibo(?:/[0-9]+)?"
     r"|(?:artifacts|relay|groups|reasoning|agent|top20-posters|runtime)(?:/.*)?))"
 )
 READ_ONLY = "当前模块处于只读预览，请在验收开放后操作。"

@@ -1,6 +1,6 @@
 import { lazy, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowUpRight, ChevronRight, Search, Send, SquareArrowOutUpRight } from 'lucide-react'
+import { ChevronRight, Search, Send, SquareArrowOutUpRight } from 'lucide-react'
 import { ApiError, acknowledge, apiUrl, pendingJobs, useQueryPath, useWritable } from '../api'
 import { Badge, Detail, Empty, ErrorState, Loading, Modal, Split } from '../ui'
 import {
@@ -17,6 +17,7 @@ import {
   workspace,
 } from './common'
 import Poster from './Posters'
+import Tibo, { TiboPreview } from './Tibo'
 import css from './system.module.css'
 
 const Downloads = lazy(() => import('../groups/Services').then((m) => ({ default: m.PersonalDownloads })))
@@ -72,6 +73,7 @@ const actionLabels: Record<string, string> = {
   'ui.sticker.send': '发送表情',
   'ui.daily.resend': '补发日报',
   'ui.tibo.check': '检查 Tibo 公告',
+  'ui.tibo.preview': 'Tibo 历史重分析预览',
   'ui.blacklist.remove': '解除回复限制',
   'ui.blacklist.add': '添加回复限制',
   'ui.private.reset': '清空私聊记忆',
@@ -308,7 +310,27 @@ function Daily({ data: d }: { data: Data }) {
   const rows = d.daily.forward?.nodes || d.daily.forward?.messages || []
   return (
     <div className="stack">
-      <div className={css.columns}>
+      <div className={`${css.columns} ${css.news}`}>
+        <section className="stack panel">
+          <header className="between">
+            <h2>Tibo 公告</h2>
+            <button
+              disabled={a.disabled}
+              onClick={() =>
+                a.execute(
+                  'ui.tibo.check',
+                  {},
+                  '立即检查新公告？符合条件的公告会发至所有已订阅群。',
+                  '已请求检查',
+                )
+              }
+            >
+              立即检查
+            </button>
+          </header>
+          <small className="muted">最近成功检查 · {stamp(d.tibo.last_success_at)}（北京时间）</small>
+          <Tibo />
+        </section>
         <section className="stack panel">
           <header className="between">
             <h2>AI 日报</h2>
@@ -338,44 +360,6 @@ function Daily({ data: d }: { data: Data }) {
           >
             补发给主人
           </button>
-        </section>
-        <section className="stack panel">
-          <header className="between">
-            <h2>Tibo 公告</h2>
-            <button
-              disabled={a.disabled}
-              onClick={() =>
-                a.execute(
-                  'ui.tibo.check',
-                  {},
-                  '立即检查新公告？符合条件的公告会发至所有已订阅群。',
-                  '已请求检查',
-                )
-              }
-            >
-              立即检查
-            </button>
-          </header>
-          <small className="muted">最近成功检查 · {stamp(d.tibo.last_success_at)}（北京时间）</small>
-          {d.tibo.announcements?.length ? (
-            d.tibo.announcements.map((r: Data) => (
-              <article key={r.post_id} className="stack">
-                <p className={css.result}>{r.body}</p>
-                <div className="between">
-                  <small className="subtle">入队 · {stamp(r.queued_at)}</small>
-                  <a
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    href={'https://x.com/thsottiaux/status/' + encodeURIComponent(r.post_id)}
-                  >
-                    查看原帖 <ArrowUpRight size={14} />
-                  </a>
-                </div>
-              </article>
-            ))
-          ) : (
-            <Empty title="暂无公告" />
-          )}
         </section>
       </div>
     </div>
@@ -500,6 +484,9 @@ export function Activity() {
                   </Link>
                 )}
                 <pre className={css.result}>{match.result || '处理尚未结束'}</pre>
+                {match.action === 'ui.tibo.preview' && match.data?.decision && (
+                  <TiboPreview value={match.data} />
+                )}
                 {match.data?.artifact_id && <Result value={match.data} />}
               </div>
             </Detail>

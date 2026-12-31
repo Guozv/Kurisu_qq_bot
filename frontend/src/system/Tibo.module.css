@@ -1,0 +1,69 @@
+.entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  text-align: start;
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--hairline);
+  padding: 12px 6px;
+  background: transparent;
+  border-radius: 0;
+}
+.entry > svg {
+  grid-area: 1 / 2 / 3;
+  color: var(--subtle);
+}
+.stamp {
+  margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
+}
+.title {
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.section {
+  border-top: 1px solid var(--hairline);
+  padding-top: 14px;
+}
+.section,
+.meta,
+.preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  overflow-wrap: anywhere;
+}
+.meta {
+  color: var(--muted);
+  font-size: 13px;
+}
+.meta p {
+  color: var(--text);
+  font-size: 14px;
+}
+.section blockquote {
+  border-left: 2px solid var(--line);
+  padding: 5px 12px;
+  margin: 0;
+  white-space: pre-wrap;
+}
+.section blockquote footer {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.text {
+  white-space: pre-wrap;
+  margin-top: 6px;
+}
+.preview {
+  background: var(--input);
+  border-left: 3px solid var(--blue);
+  border-radius: 5px;
+  padding: 13px;
+}
+.preview h3 {
+  color: var(--blue);
+}

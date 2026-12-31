@@ -8,6 +8,7 @@ import time
 from contextlib import closing
 from dataclasses import asdict
 
+from packages.core import tibo_admin
 from packages.core.autoreply import (
     AutoReplyStore,
     MIN_COOLDOWN,
@@ -67,6 +68,7 @@ OPERATIONS = {
     "ui.model.select": ({"model"}, set(), False),
     "ui.daily.resend": (set(), set(), True),
     "ui.tibo.check": (set(), set(), True),
+    "ui.tibo.preview": ({"post_id"}, set(), True),
     "ui.private.reset": (set(), set(), True),
     "ui.blacklist.remove": ({"group", "user"}, set(), False),
     "ui.blacklist.add": ({"group", "user"}, set(), True),
@@ -99,6 +101,8 @@ def validate_operation(action, params, confirmed=False):
         raise ProfileError("请选择要恢复的分流任务。")
     if action == "ui.hybrid.check" and params["kind"] not in ("models", "inference"):
         raise ProfileError("请选择连接测试或推理测试。")
+    if action == "ui.tibo.preview":
+        tibo_admin.check_id(params["post_id"])
     if danger and confirmed is not True:
         raise ProfileError("请确认当前对象及操作影响。", 409)
     for key in ("group", "user", "task", "reminder", "sticker"):
@@ -946,6 +950,9 @@ async def execute(app, action, params, operation_id):
         if not DailyDigest(app.settings, app.db, app.llm).request_detail("admin:" + operation_id):
             raise ProfileError("日报尚未生成或功能已关闭。", 409)
         return {"message": "详细日报已排队发送给主人。", "data": {}}
+    elif action == "ui.tibo.preview":
+        post_id = tibo_admin.check_id(params["post_id"])
+        return tibo_admin.preview_receipt(post_id, await app.tibo.preview(post_id))
     elif action == "ui.tibo.check":
         result = await app.tibo.tick(force=True)
         if result in {"source_error", "model_error", "disabled"}:

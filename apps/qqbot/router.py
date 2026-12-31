@@ -134,11 +134,14 @@ class Router:
         self.url_summary_semaphore = asyncio.Semaphore(1)
         self.chat = ChatService(settings, db, self.llm, cs=self.cs,
                                 hltv_mcp=hltv_tools(settings, self.cs))
-        self.tibo = TiboService(settings, db, llm_getter=lambda: (
-            self.llm if getattr(self.llm, "configured", False) else self.chat.gpt_llm
-            if self.chat.gpt_llm is not None and self.chat.gpt_llm.configured
-            and self.db.get_state("features", "gpt", self.settings.chatgpt_chat_enabled) else None
-        ))
+        self.tibo = TiboService(
+            settings, db,
+            llm_getter=lambda: self.llm,
+            gpt_getter=lambda: self.chat.gpt_llm if self.db.get_state(
+                "features", "gpt", self.settings.chatgpt_chat_enabled,
+            ) else None,
+            metrics_getter=lambda: getattr(self.personal, "metrics", None),
+        )
         self.cs.top20.llm_getter = lambda: (
             self.chat.gpt_llm
             if self.chat.gpt_llm is not None

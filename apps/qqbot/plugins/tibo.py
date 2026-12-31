@@ -9,8 +9,8 @@ GUIDE = """Tibo 推特监控 · 仅限主人私聊管理
 #tibo 补发今天 补发北京时间今天的公告到现有订阅群
 #tibo 最近 查看最近识别到的公告
 #feature tibo on|off 开启或关闭监控
-首次成功检查只建立基线，之后识别额度重置、重置次数发放和新功能上线；同一推文不重复推送。
-通知的发布时间和能准确确定的执行时间统一转换为北京时间。"""
+首次检查只建立基线。之后推送额度、套餐、功能和重要进度变化，同一推文不重复推送。
+能确定的时间统一换算为北京时间，推算日期会标明。在管理页「日报与公告」可核对证据或只做预览。"""
 
 
 async def handle(ctx, command, argument):
@@ -47,7 +47,7 @@ async def handle(ctx, command, argument):
                 added = service.subscribe(groups)
             except ValueError as exc:
                 return str(exc)
-            reply = f"新增 {added} 个订阅群。首次成功检查只建立基线，不补发旧推文；后续公告时间均为北京时间。"
+            reply = f"新增 {added} 个订阅群。首次成功检查只建立基线，不补发旧推文；后续可确定的时刻均按北京时间展示。"
             if not service.status()["enabled"]:
                 reply += "\n当前监控已关闭，发送 #feature tibo on 后开始检查。"
             return reply
@@ -65,7 +65,7 @@ async def collect(app):
 
 
 PLUGIN = PluginSpec(
-    "tibo", "Tibo 额度重置与新功能公告", {"tibo":"管理 Tibo 推特公告订阅"}, handle,
+    "tibo", "Tibo 额度、套餐与新功能公告", {"tibo":"管理 Tibo 推特公告订阅"}, handle,
     owner_only=True, private_only=True, manage_when_disabled=True, guide=GUIDE,
     config_keys=("TIBO_ENABLED","TIBO_POLL_SECONDS"),
     background_tasks=(BackgroundTaskSpec("watch",60,collect,run_when_disabled=True),),

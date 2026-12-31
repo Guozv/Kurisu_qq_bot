@@ -4,6 +4,7 @@ import time
 from contextlib import closing
 
 from fastapi import Depends, HTTPException, Response
+from packages.core import tibo_admin
 from packages.core.admin_workspace import WorkspaceStore
 from packages.core.group_context_history import GroupContextArchive
 from packages.core.group_memory_store import GroupMemoryStore
@@ -174,6 +175,14 @@ def install(app, settings, db, authenticated):
                  "enabled": spec.enabled(conn, settings, plugin)}
                 for plugin in load_plugins() for spec in plugin.previews
             ]}
+
+    @app.get("/api/workspace/tibo", dependencies=[Depends(authenticated)])
+    def tibo_history(status: str = "", offset: int = 0, limit: int = 12):
+        return call(tibo_admin.history, db, status, offset, limit)
+
+    @app.get("/api/workspace/tibo/{post_id}", dependencies=[Depends(authenticated)])
+    def tibo_detail(post_id: str):
+        return call(tibo_admin.detail, db, post_id)
 
     @app.get("/api/workspace/global", dependencies=[Depends(authenticated)])
     async def global_view():

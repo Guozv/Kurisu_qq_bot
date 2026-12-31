@@ -40,7 +40,7 @@ function modelsPanel(data) {
   maxAge.min = 1; maxAge.max = 72;
 
   const usePref = check(form,'参考同群的喜欢、不喜欢和人工评分，最多 4 条样例',v2.use_preferences ?? true);
-  form.append(note('初评确定分类。复评模型看不到初评分数和理由，只独立判断质量与投递适宜性。Qwen 初评与复评失败时自动排队重试，不会改用 GPT。'));
+  form.append(note('初评确定分类。启用「仅初评分类」的涩图规则跳过复评和分数门槛。其他规则如需复评，复评模型看不到初评分数和理由。Qwen 初评与复评失败时自动排队重试，不会改用 GPT。'));
 
   const srcOverride = box('relay-stack');
   const ovSelects = {};

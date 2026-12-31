@@ -14,6 +14,7 @@ export type Rule = {
   rev: number
   enabled: boolean
   lane: string
+  art_intake_only?: boolean
   art_portraits?: boolean
   art_albums?: boolean
   sources: string[]

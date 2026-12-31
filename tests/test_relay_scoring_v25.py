@@ -21,7 +21,7 @@ from test_relay_two_prompts import INTAKE, OUTBOUND, response
 
 
 def test_defaults_and_cache_upgrade():
-    assert PROMPT_VERSION == "relay-v2.7"
+    assert PROMPT_VERSION == "relay-v2.8"
     previous = next(standard for standard in LEGACY_FUN_STANDARDS if standard.startswith("有槽点就搬"))
     config = dict(v2={"prompt_version": "relay-v2.4"}, rules={
         "a": {"standard": previous}, "b": {"standard": previous + " "}, "c": {"lane": "art", "standard": previous},
@@ -35,6 +35,8 @@ def test_defaults_and_cache_upgrade():
     config["v2"]["prompt_version"] = "relay-v2.5"
     assert _upgrade_scoring(config) and config["v2"]["prompt_version"] == PROMPT_VERSION
     config["v2"]["prompt_version"] = "relay-v2.6"
+    assert _upgrade_scoring(config) and config["v2"]["prompt_version"] == PROMPT_VERSION
+    config["v2"]["prompt_version"] = "relay-v2.7"
     assert _upgrade_scoring(config) and config["v2"]["prompt_version"] == PROMPT_VERSION
     config["v2"]["prompt_version"] = "personal"
     assert not _upgrade_scoring(config)

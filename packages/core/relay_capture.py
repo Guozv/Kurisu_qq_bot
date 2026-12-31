@@ -449,7 +449,7 @@ class RelayCapture:
         if revision is None:
             return
         row = dict(message_type="group", group_id=gid, self_id=event.self_id, message_id=event.message_id,
-                   time=event.time, user_id=event.user_id, message=segments,
+                   time=event.time, user_id=event.user_id, message=segments, _first_seen=self.cache.clock(),
                    reply=bool(getattr(event, "reply", None) or quoted),
                    sender=dict(user_id=event.sender.user_id or event.user_id, card=event.sender.card,
                                nickname=event.sender.nickname))
@@ -588,7 +588,8 @@ class RelayCapture:
                     return "skipped"
             sender = row.get("sender") if isinstance(row.get("sender"), dict) else {}
             name = safe_display_name(sender.get("card") or sender.get("nickname"), uid, known_ids=(gid,))
-            item = dict(gid=str(gid), mid=mid, uid=str(uid), at=min(at, now),
+            first_seen = _job["first_seen"] if _job else min(now, row.get("_first_seen", now))
+            item = dict(gid=str(gid), mid=mid, uid=str(uid), at=min(at, now), first_seen=first_seen,
                         name="" if _sensitive(name, self.settings) else name,
                         reply="", kind=kind, nodes=material.nodes,
                         historical=historical, incomplete=False)

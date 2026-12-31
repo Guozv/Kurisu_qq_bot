@@ -7,6 +7,7 @@ import secrets
 
 from .personal_delivery import put, state
 from .profile_memory import ProfileError, number, text
+from .relay_art import ART_STANDARD, ILLUSTRATION_DEFAULTS, ILLUSTRATION_STANDARD, PREVIOUS_ART_STANDARD
 from .relay_v2 import (
     FUN_STANDARD, LEGACY_FUN_STANDARDS, LEGACY_PROMPT_VERSIONS, OUTBOUND_MODELS,
     PROMPT_VERSION, display_category, normalize_v2_config,
@@ -64,6 +65,10 @@ def _upgrade_scoring(cfg):
     for rule in cfg.get("rules", {}).values():
         if rule.get("lane", "fun") == "fun" and rule.get("standard") in LEGACY_FUN_STANDARDS:
             rule["standard"] = FUN_STANDARD
+            changed = True
+        if (rule.get("lane") == "art" and rule.get("art_portraits") is True
+                and rule.get("standard") == PREVIOUS_ART_STANDARD):
+            rule["standard"] = ART_STANDARD
             changed = True
     v2 = cfg.get("v2")
     if isinstance(v2, dict) and v2.get("prompt_version") in LEGACY_PROMPT_VERSIONS:
@@ -145,8 +150,6 @@ def bool_field(data, key):
 
 
 def rule_config(raw, cfg, valid_targets, now):
-    from .relay_art import ART_STANDARD, ILLUSTRATION_DEFAULTS, ILLUSTRATION_STANDARD
-
     require(isinstance(raw, dict))
     rule_id = text(raw.get("id", ""), 64)
     old = cfg["rules"].get(rule_id)
@@ -211,7 +214,12 @@ def rule_config(raw, cfg, valid_targets, now):
             dict.fromkeys(str(number(v)) if k in ("include", "exclude") else text(v, 80) for v in values)
         )
         require(all(rule[k]))
+    direct = raw.get("art_intake_only", (old or {}).get("art_intake_only", False) if rule["lane"] == "art" else False)
+    require(type(direct) is bool, "请明确选择是否仅初评分类。")
+    require(not direct or rule["lane"] == "art", "仅涩图规则支持仅初评分类。")
     if rule["lane"] == "art":
+        require(not direct or rule.get("outbound_model") != "manual", "人工审核和仅初评分类不能同时开启。")
+        rule["art_intake_only"] = direct
         require(all(cfg["sources"][g]["images"] for g in sources), "插画来源必须单独授权图片筛选。")
         for option in ("art_portraits", "art_albums"):
             value = raw.get(option, (old or {}).get(option, False))
@@ -219,6 +227,8 @@ def rule_config(raw, cfg, valid_targets, now):
             rule[option] = value
         require(not rule["art_albums"] or rule["art_portraits"], "打包图集需要先启用写真分类。")
         rule["kinds"] = ["image", "forward"] if rule["art_albums"] else ["image"]
+        if rule["standard"] == PREVIOUS_ART_STANDARD:
+            rule["standard"] = ART_STANDARD
         if rule["art_portraits"] and rule["standard"] in ILLUSTRATION_DEFAULTS:
             rule["standard"] = ART_STANDARD
         elif not rule["art_portraits"] and rule["standard"] == ART_STANDARD:

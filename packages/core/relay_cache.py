@@ -422,6 +422,7 @@ class RelayCache:
     @staticmethod
     def _migrate_v2_columns(conn):
         """Idempotently add V2 Round-2/3 columns to existing SQLite tables."""
+        relay_prescreen_queue.ensure_columns(conn)
         job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(relay_evaluation_jobs)")}
         migrating_priority = ("priority_tier" not in job_cols) or ("source_kind" not in job_cols)
         for col, ddl in (

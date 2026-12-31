@@ -13,7 +13,7 @@ from .agent_metrics import PREVIEW
 from .memory_privacy import _PRIVACY_URL_RE
 from .profile_memory import ProfileError, packed
 from .relay import RelayStore, _comparison
-from .relay_art import accepts_art_item, model_lane
+from .relay_art import accepts_art_item, art_intake_only, model_lane
 from .relay_ai import RelayAI, RelayAIError, _skip
 from .relay_capture import RelayCapture
 from .relay_context import related
@@ -823,7 +823,7 @@ class RelayRuntime(RelayStore):
             work = [
                 (gid, r)
                 for r in cfg["rules"].values()
-                if r["enabled"] and in_hours(r, now)
+                if r["enabled"] and not art_intake_only(r) and in_hours(r, now)
                 for gid in r["sources"]
                 if cfg["blind"].get("model") == r["model"]
             ]

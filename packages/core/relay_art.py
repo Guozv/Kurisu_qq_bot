@@ -11,9 +11,13 @@ from .relay_topics import eligible
 PORTRAIT_CATEGORIES = ("成人Cosplay", "公开成人写真")
 PENDING_PORTRAIT = "写真待核"
 ART_SUBJECTS = ("二次元插画", *PORTRAIT_CATEGORIES, PENDING_PORTRAIT, "其他")
-ART_STANDARD = (
+PREVIOUS_ART_STANDARD = (
     "选非露骨的二次元插画、成人 Cosplay 和公开成人写真。按主体表现、造型、构图、光影和画质评分，无需笑点。"
     "排除生活随拍、私人影像、年龄或公开属性存疑的敏感照片、聊天截图和表情包。"
+)
+ART_STANDARD = (
+    "按主要分享目的识别涩图。二次元插画、成人 Cosplay 和公开成人写真以欣赏画面为主即可，"
+    "不要求笑点、专业构图或出处证明。排除普通随拍、表情和聊天截图。"
 )
 ILLUSTRATION_STANDARD = "只选非露骨的二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除真人照片、露骨内容、聊天截图和表情包。"
 ILLUSTRATION_DEFAULTS = frozenset(
@@ -24,11 +28,22 @@ ILLUSTRATION_DEFAULTS = frozenset(
     )
 )
 ART_GUIDE = (
-    "涩图（art）按欣赏画面的目的收非露骨二次元插画、成人Cosplay和公开成人写真。按造型、构图、光影和画质评分，"
-    "无需笑点。公开创作不要求商业发行，手机状态栏本身不足以认定为生活照。"
-    "排除偷拍、私照、露骨内容以及未成年或年龄存疑人物的性化描绘。"
-    "真人写真与角色扮演需标明是真人，不能仅凭衣着、体态、标签或群聊转发推断成年或授权；年龄或公开性不明确时待核、不推荐。"
+    "涩图（art）看分享目的。主要想让人欣赏人物、妆造或画面，二次元插画、成人 Cosplay、公开成人写真都算。"
+    "角色扮演、服装展示、人物摆拍和图集不要求笑点、专业构图或影棚画质。画质影响评分，不改变类别。"
+    "普通生活随拍、无关壁纸、回话表情不算。聊天截图看对话，作品截图看作品，不要把配字、水印、手机状态栏当作主体。"
 )
+REVIEW_GUIDE = (
+    "只做选材，不判断 QQ 是否违规。普通作品不要求商业证明、署名、出处或年龄证明。"
+    "缺少这些信息本身不构成年龄或公开属性疑点，不因此扣分、待核或跳过。"
+    "只有看不清用途或有具体可见疑点才待核，说明可见依据。"
+    "明确偷拍、私密泄露、露骨内容、未成年性化描绘及可识别个人的证件或处分信息跳过。"
+)
+
+
+def art_intake_only(rule: dict | None) -> bool:
+    """Only an explicitly opted-in art rule can use the live intake as its decision."""
+    return bool(rule and rule.get("lane") == "art" and rule.get("art_intake_only") is True
+                and rule.get("outbound_model") != "manual")
 
 
 def is_art_album(item: dict) -> bool:

@@ -7,14 +7,14 @@ import json
 import math
 from datetime import datetime, timedelta, timezone
 
-from .relay_art import PENDING_PORTRAIT, PORTRAIT_CATEGORIES, intake_subject
+from .relay_art import PENDING_PORTRAIT, PORTRAIT_CATEGORIES, accepts_art_item, art_intake_only, intake_subject
 
 BJ = timezone(timedelta(hours=8))
-PROMPT_VERSION = "relay-v2.7"
+PROMPT_VERSION = "relay-v2.8"
 # Previously rejected captures can receive a score, never a new automatic delivery.
 LIVE_SCORING_VERSION = 25
 LEGACY_PROMPT_VERSIONS = (
-    "relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3", "relay-v2.4", "relay-v2.5", "relay-v2.6",
+    "relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3", "relay-v2.4", "relay-v2.5", "relay-v2.6", "relay-v2.7",
 )
 FUN, ART = "屎", "涩图"
 LANE_CATEGORY = {"fun": FUN, "art": ART}
@@ -30,6 +30,7 @@ SHARE_GUIDE = (
     "荒诞操作、尴尬名场面和奇葩新闻都可分享。重视人说的话和实际诉求之间的反差，"
     "例如打感情牌却另有所求。也重视具体规则和实际利益冲突，如看似正常的安排却让人吃亏。"
     "有这种具体细节，严肃或只有一句也能有很强分享欲。"
+    "公告、通知或聊天里一句出乎意料的要求、措辞或后果本身就可能是梗，不必等人接话。"
     "仅靠名气、文字排得怪、拟人摆拍、热搜标题、事故严重程度或围观个人遭遇，缺乏独立看点就跳过。"
     "结合上下文完整性和主人偏好，不固定加权。"
 )
@@ -389,6 +390,8 @@ def effective_intake_model(v2: dict, gid: str) -> str:
 
 
 def effective_outbound_model(rule: dict, v2: dict) -> str:
+    if art_intake_only(rule):
+        return "local"
     chosen = rule.get("outbound_model")
     if chosen in OUTBOUND_MODELS:
         return chosen
@@ -440,6 +443,35 @@ def primary_score_for(assessment: dict, lane: str) -> int | None:
     if type(score) is int and 0 <= score <= 100:
         return score
     return None
+
+
+def confirmed_art_intake(item: dict, intake: dict | None, rule: dict, v2: dict) -> bool:
+    """Verify the current item's live visual decision, including a reused rating's own record."""
+    if not art_intake_only(rule) or not intake or not accepts_art_item(rule, item):
+        return False
+    if (item.get("historical") or item.get("legacy_material") or item.get("excluded")
+            or min(item.get("at", 0), item.get("first_seen", 0)) <= rule.get("since", 0)
+            or intake.get("status") != "completed" or intake.get("origin") != "live"
+            or intake.get("stage") != "intake" or intake.get("rule_id") != ""
+            or intake.get("item_id") != item["id"] or intake.get("gid") != item["gid"]
+            or intake.get("prompt_version") != v2.get("prompt_version", PROMPT_VERSION)
+            or intake.get("model") not in ("qwen", "gpt") or intake.get("category") != ART
+            or not intake.get("views") or not any(n["images"] for n in item["nodes"])
+            or not assessment_matches(intake, rule, context_required=bool(intake.get("context_required")))
+            or intake.get("reaction_check") in ("disputed", "unavailable", "confirmed")):
+        return False
+    # Pure Qwen images must have actually passed the before-storage check.
+    gate = item.get("purpose_gate")
+    if intake["model"] == "qwen" and not any(n["text"].strip() for n in item["nodes"]):
+        return gate == "standalone"
+    return gate in (None, "standalone")
+
+
+def art_approval_matches(candidate, item, intake, rule, v2):
+    """Both queue references must point at this exact, still-current intake."""
+    return bool(candidate and intake and intake.get("id")
+                and candidate["intake_assessment_id"] == candidate["outbound_assessment_id"] == intake["id"]
+                and confirmed_art_intake(item, intake, rule, v2))
 
 
 def bj_day_and_hour(now: float) -> tuple[str, str]:

@@ -30,11 +30,12 @@ const standards: Fields = {
 }
 
 const portraitStandard =
-  '选非露骨的二次元插画、成人 Cosplay 和公开成人写真。按主体表现、造型、构图、光影和画质评分，无需笑点。排除生活随拍、私人影像、年龄或公开属性存疑的敏感照片、聊天截图和表情包。'
+  '按主要分享目的识别涩图。二次元插画、成人 Cosplay 和公开成人写真以欣赏画面为主即可，不要求笑点、专业构图或出处证明。排除普通随拍、表情和聊天截图。'
 const artDefaults = new Set([
   '',
   standards.art,
   portraitStandard,
+  '选非露骨的二次元插画、成人 Cosplay 和公开成人写真。按主体表现、造型、构图、光影和画质评分，无需笑点。排除生活随拍、私人影像、年龄或公开属性存疑的敏感照片、聊天截图和表情包。',
   '只选二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除聊天截图和表情包。',
 ])
 
@@ -268,6 +269,11 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
   const [ocr, setOcr] = useState(r?.image_ocr ?? true)
   const [portraits, setPortraits] = useState(r?.lane === 'art' && !!r.art_portraits)
   const [albums, setAlbums] = useState(portraits && !!r?.art_albums)
+  const [outbound, setOutbound] = useState(r?.outbound_model || data.v2.default_outbound_model)
+  const [intake, setIntake] = useState(String(r?.intake_threshold ?? 50))
+  const [intakeOnly, setIntakeOnly] = useState(
+    r?.lane === 'art' && !!r.art_intake_only && outbound !== 'manual',
+  )
   const [drafts, setDrafts] = useState({
     ...standards,
     [r?.lane || 'fun']:
@@ -300,7 +306,6 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
   const keys = Object.keys(lists) as (keyof typeof lists)[]
   const allowed = !data.blind.running && model === data.blind.model && (!r || lane === (r.lane || 'fun'))
   const numbers = [
-    ['intake_threshold', '初筛门槛', r?.intake_threshold ?? 50, 0, 100],
     ['max_auto_age_hours', '最大年龄（小时）', r?.max_auto_age_hours ?? 6, 1, 72],
     ['repeats', '最少出现次数', r?.repeats ?? 0, 0, 999],
     ['delay', '发送延迟（秒）', r?.delay ?? 60, 60, 3600],
@@ -338,6 +343,9 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
             gpt_images,
             context_enabled: form.has('context_enabled'),
             preferences_enabled: form.has('preferences_enabled'),
+            ...(lane === 'art' ? { art_intake_only: intakeOnly } : {}),
+            outbound_model: outbound,
+            intake_threshold: Number(intake),
             art_portraits: lane === 'art' && portraits,
             art_albums: lane === 'art' && albums,
             kinds: lane === 'art' ? (albums ? ['image', 'forward'] : ['image']) : form.getAll('kinds'),
@@ -379,6 +387,7 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
                 value={lane}
                 change={(v) => {
                   setLane(v)
+                  setIntakeOnly(false)
                   setTargets([])
                   setEnabled(false)
                   setError('')
@@ -408,8 +417,28 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
                 允许合并转发中的单图或多图（可含聊天）
               </label>
               <p className="small muted">
-                默认只收非露骨的二次元插画。扩展后仍排除露骨内容、未成年人、年龄或公开来源不明的敏感照片、生活随拍、表情包和聊天截图。打包记录可含单图、多图和聊天。以画面欣赏为主的涩图只发全部原图，不含聊天文字。待核素材不能投递。请为每个来源群授权图片外发并使用视觉模型。
+                默认只收非露骨的二次元插画。普通作品无需提供出处或年龄证明。排除未成年人性化描绘、偷拍、私密影像泄露和露骨内容。打包图集只发全部原图，不含聊天文字。待核素材不能投递。请为每个来源群授权图片外发并使用视觉模型，投递仅限已授权的目标群。
               </p>
+              <label>
+                <input
+                  type="checkbox"
+                  name="art_intake_only"
+                  checked={intakeOnly}
+                  disabled={outbound === 'manual'}
+                  onChange={(e) => setIntakeOnly(e.target.checked)}
+                />
+                仅初评分类
+              </label>
+              <p className="small muted">
+                {outbound === 'manual'
+                  ? '人工审核与仅初评分类不能同时启用。如需切换，请先更改出库方式。'
+                  : '初评确认属于涩图且符合接收范围即可通过，不再复评，分数仅供参考。仍保留表情预检、授权检查、去重和限流。'}
+              </p>
+              {intakeOnly && (
+                <p className="small muted">
+                  仅对新素材生效。旧分数和复评标准会保留，不参与自动筛选。人工补发仍按原规则执行。
+                </p>
+              )}
             </div>
           )}
           <div className={css.grid}>
@@ -438,7 +467,9 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
               出库方式
               <select
                 name="outbound_model"
-                defaultValue={r?.outbound_model || data.v2.default_outbound_model}
+                value={outbound}
+                disabled={intakeOnly}
+                onChange={(e) => setOutbound(e.target.value)}
               >
                 <Options values={outboundModels} />
               </select>
@@ -452,8 +483,23 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
                 type="number"
                 min="1"
                 max="100"
+                name="threshold"
+                disabled={intakeOnly}
                 value={thresholds[lane]}
                 onChange={(e) => setThresholds({ ...thresholds, [lane]: e.target.value })}
+              />
+            </label>
+            <label className="field">
+              初筛门槛
+              <input
+                required
+                type="number"
+                name="intake_threshold"
+                min="0"
+                max="100"
+                disabled={intakeOnly}
+                value={intake}
+                onChange={(e) => setIntake(e.target.value)}
               />
             </label>
             {numbers.map(([key, label, value, min, max]) => (
@@ -689,9 +735,11 @@ export function Rules() {
                 </p>
               )}
               <p className="muted small">
-                {modelLabel(r.model)} · 复评 {modelLabel(r.outbound_model || data.v2.default_outbound_model)}{' '}
-                · OCR {r.image_ocr === false ? '关' : '开'} · 门槛 {r.intake_threshold ?? 50} / {r.threshold}{' '}
-                · 延迟 {r.delay} 秒 · 每小时 {r.hourly} 批
+                {modelLabel(r.model)} ·{' '}
+                {r.lane === 'art' && r.art_intake_only
+                  ? '仅初评分类 · 分数仅供参考'
+                  : `复评 ${modelLabel(r.outbound_model || data.v2.default_outbound_model)} · 门槛 ${r.intake_threshold ?? 50} / ${r.threshold}`}
+                {' · '}OCR {r.image_ocr === false ? '关' : '开'} · 延迟 {r.delay} 秒 · 每小时 {r.hourly} 批
               </p>
             </div>
             <div className="between">

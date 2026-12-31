@@ -6,11 +6,12 @@ import json
 from contextlib import closing
 
 from ..profile_memory import ProfileError
-from ..relay_art import accepts_art_item
+from ..relay_art import accepts_art_item, art_intake_only
 from ..relay_delivery import active, enqueue, material, next_recovery_slot
 from ..relay_state import config, ident, in_hours, targets
 from ..relay_v2 import (
     STOPPED_CANDIDATE_STATUSES,
+    art_approval_matches,
     assessment_matches,
     context_fingerprint,
     effective_outbound_model,
@@ -203,6 +204,8 @@ class DeliveryStage:
             return ""
         if out_model == "local":
             intake = self.cache.latest_assessment(item["id"], "intake", rule_id="")
+            if art_intake_only(rule):
+                return "" if art_approval_matches(cand, item, intake, rule, v2) else "初评已变化或不满足仅初评分类条件"
             if not intake or intake.get("status") != "completed":
                 return "缺少有效的初评结果"
             score = primary_score_for(intake, lane)
@@ -337,6 +340,8 @@ class DeliveryStage:
                     continue
                 out_model = effective_outbound_model(rule, v2)
                 wait_st = "waiting_manual" if out_model == "manual" else "waiting_outbound_quota"
+                if art_intake_only(rule):
+                    wait_st = "review_only"
                 self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status=wait_st, skip_reason=cred_err)
                 continue
             # P1-5: Determine exact remaining targets (skip targets already in_outbox / sent / duplicate / uncertain).
@@ -380,6 +385,11 @@ class DeliveryStage:
                     continue
                 if not active(c, self.rt.s, fresh, cand["gid"]):
                     self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"], status="revoked", skip_reason="来源授权已撤销")
+                    continue
+                source = fresh["sources"][cand["gid"]]
+                if art_intake_only(fresh_rule) and not (source.get("models") and source.get("images")):
+                    self.cache.upsert_candidate(cand["item_id"], cand["gid"], cand["rule_id"],
+                                                status="revoked", skip_reason="来源图片授权已撤销")
                     continue
                 with self.cache._db() as rc:
                     fresh_cand = rc.execute(

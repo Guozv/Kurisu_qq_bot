@@ -248,3 +248,68 @@ async def test_request_guard_rechecks_a_different_sender_after_prompt_assembly(l
         assert await lab.rt.v2.step_intake(seed=False)
         assert await lab.rt.v2.step_outbound()
     assert len(lab.ai.intake_calls) == len(lab.ai.outbound_calls) == 1
+
+
+@pytest.mark.parametrize("signal,label,miss", [("like", "喜欢", 0), ("dislike", "不喜欢", 100)])
+def test_intake_balances_distinct_categories_per_vote_without_changing_lane(lab, signal, label, miss):
+    lab.add_source()
+    feedback(lab, "远处灯塔", signal, category="二次元插画")
+    feedback(lab, "另一条同类误判", signal, intake_score=miss)
+    feedback(lab, "相关通知", signal, tags=["通知"])
+    retrieve = lab.rt.prefs.retrieve_examples
+    expected = [f"- {label}[屎] 相关通知", f"- {label}[涩图] 远处灯塔"]
+    assert retrieve(gid="101").splitlines() == expected
+    assert retrieve(gid="101", tags=["通知"]).splitlines() == expected
+    assert retrieve(gid="101", lane="fun").splitlines() == [
+        expected[0], f"- {label}[屎] 另一条同类误判",
+    ]
+    assert retrieve(gid="101", lane="art") == expected[1]
+
+
+def test_intake_spare_slot_covers_the_other_lane_and_keeps_unclassified_negative(lab):
+    lab.add_source()
+    feedback(lab, "插画正例", category="涩图")
+    feedback(lab, "通知正例")
+    feedback(lab, "回话贴纸", "dislike", category="反应表情")
+    feedback(lab, "同类误推", "dislike", intake_score=100)
+    feedback(lab, "旧人工分", "manual_score", manual_score=100, intake_score=0)
+    feedback(lab, "新人工分", "manual_score", manual_score=88)
+    prefs = lab.rt.prefs
+    selected = []
+    prompt = prefs.retrieve_examples(gid="101", selected_item_ids=selected)
+    assert len(selected) == len(prompt.splitlines()) == 4
+    assert "- 喜欢[涩图] 插画正例" in prompt and "- 喜欢[屎] 通知正例" in prompt
+    assert "- 人工88分[屎] 新人工分" in prompt and "- 不喜欢[屎] 同类误推" in prompt
+    feedback(lab, "回话负例", "dislike", category="")
+    assert "- 不喜欢 回话负例" in prefs.retrieve_examples(gid="101")
+    assert "回话负例" not in prefs.retrieve_examples(gid="101", lane="fun")
+
+
+def test_unclassified_reaction_does_not_replace_a_distinct_lane_or_gain_a_label(lab):
+    lab.add_source()
+    art, _ = feedback(lab, "画面负例", "dislike", category="涩图")
+    feedback(lab, "标题负例", "dislike")
+    feedback(lab, "回话贴纸", "dislike", category="反应表情")
+    retrieve = lab.rt.prefs.retrieve_examples
+    assert set(retrieve(gid="101").splitlines()) == {"- 不喜欢[涩图] 画面负例", "- 不喜欢[屎] 标题负例"}
+    assert set(retrieve(gid="101", exclude_item_ids=[art]).splitlines()) == {
+        "- 不喜欢 回话贴纸", "- 不喜欢[屎] 标题负例",
+    }
+
+
+def test_intake_balance_uses_only_authorized_distinct_examples_and_corrected_categories(lab):
+    lab.add_source()
+    prefs = lab.rt.prefs
+    corrected, _ = feedback(lab, "改判示例")
+    feedback(lab, "", "wrong_category", item=corrected, corrected_category="涩图")
+    feedback(lab, "被屏蔽", category="涩图", item=lab.add_item(uid="1111"))
+    lab.blacklist.add(1111, 101)
+    feedback(lab, "同样内容", category="涩图")
+    feedback(lab, "其他内容", intake_score=0)
+    feedback(lab, "同样内容")
+    assert prefs.retrieve_examples(gid="101").splitlines() == [
+        "- 喜欢[屎] 同样内容", "- 喜欢[涩图] 改判示例",
+    ]
+    assert prefs.retrieve_examples(gid="101", exclude_item_ids=[corrected]).splitlines() == [
+        "- 喜欢[屎] 同样内容", "- 喜欢[屎] 其他内容",
+    ]

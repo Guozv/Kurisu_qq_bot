@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS relay_prescreen_queue(
     owner TEXT NOT NULL, gid TEXT NOT NULL, mid TEXT NOT NULL, rev INTEGER NOT NULL, uid TEXT NOT NULL,
     at REAL NOT NULL, historical INTEGER NOT NULL, kind TEXT NOT NULL, image_count INTEGER NOT NULL,
     attempts INTEGER NOT NULL, due REAL NOT NULL, token TEXT NOT NULL,
-    reaction_seen INTEGER NOT NULL DEFAULT 0,
+    reaction_seen INTEGER NOT NULL DEFAULT 0, first_seen REAL NOT NULL DEFAULT 0,
     PRIMARY KEY(gid,mid)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS relay_prescreen_due ON relay_prescreen_queue(owner,due);
@@ -19,6 +19,14 @@ CREATE TABLE IF NOT EXISTS relay_prescreen_totals(
 # Covers a large download (up to 900s) and two bounded vision calls. A crash
 # leaves a recoverable lease, never a permanent "running" state.
 _LEASE = 1800
+
+
+def ensure_columns(conn):
+    # An old queued reference with no local timestamp cannot prove that
+    # the original arrived after a new intake-only authorization.
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(relay_prescreen_queue)")}
+    if columns and "first_seen" not in columns:
+        conn.execute("ALTER TABLE relay_prescreen_queue ADD COLUMN first_seen REAL NOT NULL DEFAULT 0")
 
 
 def prune(conn, cutoff):
@@ -105,10 +113,10 @@ def reserve(cache, item, rev, at, count, policy_state, *, defer=False):
         due = cache.clock() + (30 if paused else 0 if defer else _LEASE)
         inserted = conn.execute(
             """INSERT OR IGNORE INTO relay_prescreen_queue
-               (owner,gid,mid,rev,uid,at,historical,kind,image_count,attempts,due,token)
-               VALUES (?,?,?,?,?,?,?,?,?,0,?,?)""",
+               (owner,gid,mid,rev,uid,at,historical,kind,image_count,attempts,due,token,first_seen)
+               VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)""",
             (cache.owner, gid, mid, rev, item["uid"], at, int(item["historical"]),
-             item["kind"], count, due, token),
+             item["kind"], count, due, token, item.get("first_seen", cache.clock())),
         ).rowcount
         return token if inserted else None
 

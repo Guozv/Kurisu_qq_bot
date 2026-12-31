@@ -176,7 +176,7 @@ export function Models() {
         </fieldset>
         <div className="between">
           <span className="muted small">
-            初评确定分类。复评模型看不到初评分数和理由，只独立判断质量与投递适宜性。Qwen
+            初评确定分类。启用「仅初评分类」的涩图规则跳过复评和分数门槛。其他规则如需复评，复评模型看不到初评分数和理由。Qwen
             初评与复评失败时自动重试，不会改用 GPT。
           </span>
           <button className="primary" disabled={!writable}>

@@ -6,7 +6,7 @@ from collections import Counter
 from urllib.parse import urlsplit
 
 from ..memory_privacy import _PRIVACY_URL_RE
-from ..relay_art import accepts_art_item
+from ..relay_art import accepts_art_item, art_intake_only
 from ..relay_state import in_hours
 from ..relay_v2 import (
     REACTION_CATEGORIES,
@@ -209,7 +209,7 @@ class RuleStage:
 
             score = primary_score_for(assessment, lane)
             threshold = intake_threshold_for(assessment["category"], lane, v2, rule)
-            if score is None or score < threshold:
+            if score is None or (not art_intake_only(rule) and score < threshold):
                 best_skip = "intake_below"
                 self.cache.upsert_candidate(
                     item["id"], gid, rule["id"], status="intake_below",
@@ -307,6 +307,11 @@ class RuleStage:
             self.cache.update_leased_job(job, status="outbound_below", lease_owner="", lease_until=0, skip_reason=reason[:120], priority_score=int(score or 0))
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="outbound_below", outbound_assessment_id=out_id, priority_score=int(score or 0), skip_reason=reason[:120])
             return
+        self._approve_delivery(job, item, out_id, rule, v2, score)
+
+    def _approve_delivery(self, job, item, out_id, rule, v2, score):
+        """Queue an existing decision. Keep the original score for sorting only."""
+        gid, rule_id = item["gid"], rule["id"]
         if not self.cache.update_leased_job(job, status="pending_delivery", lease_owner="", lease_until=0, priority_score=int(score), skip_reason=""):
             return
         self.cache.upsert_candidate(item["id"], gid, rule_id, status="pending_delivery", outbound_assessment_id=out_id, priority_score=int(score), skip_reason="")
@@ -352,7 +357,7 @@ class RuleStage:
                 continue
             if not assessment_matches(intake, rule, context_required=bool(item.get("context_required"))):
                 self.cache.upsert_candidate(item["id"], item["gid"], rule["id"], status="category_mismatch", skip_reason="分类不匹配")
-            elif score is not None and score >= threshold:
+            elif score is not None and (art_intake_only(rule) or score >= threshold):
                 self.cache.upsert_candidate(
                     item["id"], item["gid"], rule["id"], status="review_only",
                     intake_assessment_id=intake["id"], priority_score=int(score),

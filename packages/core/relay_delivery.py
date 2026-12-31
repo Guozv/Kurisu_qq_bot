@@ -5,9 +5,9 @@ import json
 import re
 from contextlib import closing
 
-from .relay_art import accepts_art_item, is_art_album
+from .relay_art import accepts_art_item, art_intake_only, is_art_album
 from .relay_topics import eligible
-from .relay_v2 import ART, display_category
+from .relay_v2 import ART, art_approval_matches, display_category
 from .memory_privacy import _PRIVACY_URL_RE, contains_private_link, redact_privacy
 from .napcat import _inline, _json_bytes, _NERONET_JSON_BUDGET
 from .profile_memory import ProfileError, packed, state
@@ -359,7 +359,8 @@ def _fetch(c, s, cache, row, now):
         item_id = rows[0]["id"]
         with cache._db() as rc:
             cand_row = rc.execute(
-                "SELECT status, target_statuses FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
+                "SELECT status,target_statuses,intake_assessment_id,outbound_assessment_id "
+                "FROM relay_candidates WHERE owner=? AND item_id=? AND rule_id=?",
                 (cache.owner, item_id, data["rule"]),
             ).fetchone()
             stopped_job = rc.execute(
@@ -370,6 +371,11 @@ def _fetch(c, s, cache, row, now):
                 (cache.owner, item_id, data["rule"], int(bool(catchup)), data["revision"]),
             ).fetchone()
         require(stopped_job is None, "任务已取消、拒绝或撤权。")
+        if not catchup and art_intake_only(r):
+            src = cfg["sources"][item["gid"]]
+            require(policy and src.get("models") and src.get("images"), "来源图片授权已变化。")
+            intake = cache.latest_assessment(item_id, "intake", rule_id="")
+            require(art_approval_matches(cand_row, item, intake, r, cfg["v2"]), "当前初评已失效。")
         if cand_row is not None:
             require(cand_row["status"] not in STOPPED_CANDIDATE_STATUSES, "候选已取消、拒绝或撤权。")
             try:

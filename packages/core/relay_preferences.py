@@ -43,6 +43,7 @@ def _similarity(a, b):
 @dataclass
 class _Example:
     item_id: str
+    primary: str
     summary: str
     line: str
     tags: set[str]
@@ -51,22 +52,23 @@ class _Example:
     disagreement: float
 
 
-def _select(examples):
-    """Keep the closest match, then look for complementary owner evidence."""
-    first = max(examples, key=lambda e: e.relevance, default=None)
-    if not first:
-        return
-    yield first
+def _select(examples, *, balance):
+    """Keep the closest match and, for intake votes, cover both known lanes."""
+    balance = balance and len({e.primary for e in examples if e.primary}) > 1
+    first = max(examples, key=lambda e: (balance and bool(e.primary), e.relevance))
+
+    def other_lane(e):
+        return balance and bool(e.primary) and e.primary != first.primary
 
     def complement(e):
         category, tags, text, _ = e.relevance
         overlap = max(_similarity(first.tags, e.tags), _similarity(first.words, e.words))
         value = (1 + tags + text + e.disagreement) * (1 - overlap)
-        return category, value, e.disagreement, e.relevance
+        return other_lane(e), category, value, e.disagreement, e.relevance
 
     others = (e for e in examples if e.summary.casefold() != first.summary.casefold())
-    if second := max(others, key=complement, default=None):
-        yield second
+    second = max(others, key=complement, default=None)
+    return first, second, second is not None and other_lane(second)
 
 
 class RelayPreferences:
@@ -307,15 +309,22 @@ class RelayPreferences:
                 prefix += f"[{primary}]"
             suffix = f"（人工{manual}分）" if vote and manual is not None else ""
             line = f"- {prefix} {desc}{suffix}"
-            groups[label].append(_Example(item_id, desc, line, sample_tags, sample_words, relevance, disagreement))
+            groups[label].append(
+                _Example(item_id, primary, desc, line, sample_tags, sample_words, relevance, disagreement)
+            )
 
         # A standalone score may occupy an existing slot, never expand a prompt
         # beyond the original four examples. Keep at least one of each kind.
-        groups_selected = [list(_select(group)) for group in groups.values() if group]
-        chosen = [g[0] for g in groups_selected]
-        extras = [g[1] for g in groups_selected if len(g) == 2]
-        extras.sort(key=lambda e: (e.relevance, e.disagreement), reverse=True)
-        selected = (chosen + extras)[:4]
+        chosen, extras = [], []
+        for label, group in groups.items():
+            if not group:
+                continue
+            first, second, covers_other = _select(group, balance=not lane and label != "人工")
+            chosen.append(first)
+            if second:
+                extras.append(((covers_other, second.relevance, second.disagreement), second))
+        extras.sort(key=lambda pair: pair[0], reverse=True)
+        selected = (chosen + [e for _, e in extras])[:4]
         if selected_item_ids is not None:
             selected_item_ids[:] = [e.item_id for e in selected]
         return "\n".join(e.line for e in selected)[:MAX_PREF_CHARS]

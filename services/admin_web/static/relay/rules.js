@@ -7,8 +7,8 @@ import {
 import { decisionHistory, decisionRow } from './records.js';
 import { canSend, content, corrected, preview, reviewState } from './materials.js';
 
-const portraitStandard = '选非露骨的二次元插画、成人 Cosplay 和公开成人写真。按主体表现、造型、构图、光影和画质评分，无需笑点。排除生活随拍、私人影像、年龄或公开属性存疑的敏感照片、聊天截图和表情包。';
-const artDefaults = new Set(['',standards.art,portraitStandard,'只选二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除聊天截图和表情包。']);
+const portraitStandard = '按主要分享目的识别涩图。二次元插画、成人 Cosplay 和公开成人写真以欣赏画面为主即可，不要求笑点、专业构图或出处证明。排除普通随拍、表情和聊天截图。';
+const artDefaults = new Set(['',standards.art,portraitStandard,'选非露骨的二次元插画、成人 Cosplay 和公开成人写真。按主体表现、造型、构图、光影和画质评分，无需笑点。排除生活随拍、私人影像、年龄或公开属性存疑的敏感照片、聊天截图和表情包。','只选二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除聊天截图和表情包。']);
 
 function ruleEditor(data,r={}) {
   const d = modal(r.id?'编辑规则':'新建规则');
@@ -22,6 +22,11 @@ function ruleEditor(data,r={}) {
   const portraits = check(artPanel,'同时接收成人 Cosplay 和公开成人写真',r.lane==='art' && !!r.art_portraits);
   const albums = check(artPanel,'允许合并转发中的单图或多图（可含聊天）',portraits.checked && !!r.art_albums);
   artPanel.append(note(artScope));
+  const intakeOnly = check(artPanel,'仅初评分类',r.lane==='art' && !!r.art_intake_only);
+  intakeOnly.name = 'art_intake_only';
+  const intakeNote = note('');
+  const intakeScope = note('仅对新素材生效。旧分数和复评标准会保留，不参与自动筛选。人工补发仍按原规则执行。');
+  artPanel.append(intakeNote,intakeScope);
   form.append(artPanel);
   const src = data.sources.map(s => [s.gid,groupLabel(data,s.gid)+(s.enabled?'':'（暂停）')]);
   const from = multi(form,'来源群',src,r.sources);
@@ -40,16 +45,25 @@ function ruleEditor(data,r={}) {
   const model = select(scoring,'筛选模型','model',Object.entries(models),r.model || data.blind.model);
   const outModel = select(scoring,'出库方式（V2）','outbound_model',Object.entries(outboundModels),r.outbound_model || data.v2?.default_outbound_model || 'gpt');
   const thrRow = pair();
-  number(thrRow,'入库初筛门槛','intake_threshold',50,0,100);
+  const intakeThreshold = number(thrRow,'入库初筛门槛','intake_threshold',50,0,100);
   const threshold = number(thrRow,'最终发送门槛','threshold',lane.value==='art'?70:75,1,100);
   const thresholdDrafts = {fun:75,art:70};
+  const updateScoring = () => {
+    const manual = outModel.value==='manual';
+    intakeOnly.disabled = manual || lane.value!=='art';
+    if (intakeOnly.disabled) intakeOnly.checked = false;
+    outModel.disabled = intakeThreshold.disabled = threshold.disabled = intakeOnly.checked;
+    intakeScope.hidden = !intakeOnly.checked;
+    intakeNote.textContent = manual ? '人工审核与仅初评分类不能同时启用。如需切换，请先更改出库方式。' : '初评确认属于涩图且符合接收范围即可通过，不再复评，分数仅供参考。仍保留表情预检、授权检查、去重和限流。';
+  };
+  outModel.onchange = intakeOnly.onchange = updateScoring;
   const v2Opts = pair();
   number(v2Opts,'自动发送最大素材年龄（小时）','max_auto_age_hours',6,1,72);
   const ctxOn = check(form,'按需补充上下文',r.context_enabled ?? true);
   const prefOn = check(form,'允许使用主人审美偏好样例',r.preferences_enabled ?? true);
   const ocr = check(form,'启用图片 OCR（本地识别图中文字）',r.image_ocr ?? true);
   const ocrNote = note('');
-  form.append(ocrNote,note('初评和复评互补抽样，每次最多向模型提供 5 张预览，长图切片和动图帧都计入上限。打包的屎匿名整包发送，涩图只发全部原图，可能包括模型没有看到的图片和动图帧。'));
+  form.append(ocrNote,note('每轮最多向模型提供 5 张预览，长图切片和动图帧都计入上限。打包的屎匿名整包发送，涩图只发全部原图，可能包括模型没有看到的图片和动图帧。'));
   const fallback = check(form,'Qwen 仅支持文字时，允许将纯图发给 GPT',r.gpt_images);
   const updateImages = () => {
     ocrNote.textContent = ocr.checked
@@ -93,6 +107,7 @@ function ruleEditor(data,r={}) {
   const displayLane = () => {
     const art = lane.value==='art';
     artPanel.hidden = !art;
+    updateScoring();
     albums.disabled = !portraits.checked;
     if (!portraits.checked) albums.checked = false;
     text.placeholder = art && portraits.checked ? portraitStandard : standards[lane.value];
@@ -124,6 +139,8 @@ function ruleEditor(data,r={}) {
     if (!form.reportValidity()) return;
     const rule = {...Object.fromEntries(new FormData(form)),id:r.id || '',rev:r.rev || 0,
       enabled:enabled.checked,image_ocr:ocr.checked,gpt_images:model.value==='qwen' && ocr.checked && fallback.checked,
+      ...(lane.value==='art'?{art_intake_only:intakeOnly.checked}:{}),
+      threshold:threshold.value,intake_threshold:intakeThreshold.value,
       outbound_model:outModel.value,context_enabled:ctxOn.checked,preferences_enabled:prefOn.checked,
       art_portraits:lane.value==='art' && portraits.checked,art_albums:lane.value==='art' && albums.checked,
       sources:from(),targets:to(),kinds:lane.value==='art'?(albums.checked?['image','forward']:['image']):types()};
@@ -147,9 +164,10 @@ function rules(data) {
   for (const r of data.rules) {
     const ref = {id:r.id,rev:r.rev};
     const scope = lanes[r.lane || 'fun'];
+    const scoring = r.lane==='art' && r.art_intake_only ? '仅初评分类 · 分数仅供参考' : r.threshold+' 分起';
     const desc = box('',actions(node('h3',r.name),badge(scope),badge(r.enabled?'已开启':'已关闭',r.enabled)),
       note(names(r.sources)+' → '+names(r.targets)),
-      note(models[r.model]+' · 图片 OCR '+(r.image_ocr===false?'关闭':'开启')+' · '+r.threshold+' 分起 · 延迟 '+r.delay+' 秒 · 每小时最多 '+r.hourly+' 批'));
+      note(models[r.model]+' · 图片 OCR '+(r.image_ocr===false?'关闭':'开启')+' · '+scoring+' · 延迟 '+r.delay+' 秒 · 每小时最多 '+r.hourly+' 批'));
     if (r.lane==='art') desc.append(note(r.art_portraits
       ? '接收二次元插画、成人 Cosplay 和公开成人写真'+(r.art_albums?' · 允许打包图集，仅发全部原图':'')
       : '仅接收二次元插画'));

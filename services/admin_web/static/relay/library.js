@@ -248,10 +248,10 @@ async function library(data) {
   query.onkeydown = e => { if (e.key==='Enter' && !e.isComposing) search.click(); };
   const v2On = !!data.v2?.enabled;
   const dynAutoReview = v2On
-    ? '当前已启用 V2 双阶段筛选：入库模型为 '+(intakeModels[data.v2?.intake_model]||'Qwen')+'，默认出库模型为 '+(outboundModels[data.v2?.default_outbound_model]||'GPT')+'。GPT 调用计入独立额度上限。'
+    ? '当前已启用 V2，入库模型为 '+(intakeModels[data.v2?.intake_model]||'Qwen')+'，默认出库模型为 '+(outboundModels[data.v2?.default_outbound_model]||'GPT')+'。GPT 调用计入独立额度上限。'
     : autoReview;
   const dynReviewScope = v2On
-    ? '初评确定分类，复评只判断质量与投递适宜性。初评结果由启用规则共享使用。历史补拉与人工重评仅更新评分，不会触发自动发送。'
+    ? '初评确定分类。仅初评分类的涩图规则跳过复评和分数门槛。其他规则按出库方式筛选。初评结果由启用规则共享使用。历史补拉与人工重评仅更新评分，不会触发自动发送。'
     : reviewScope;
   const help = node('details');
   help.append(node('summary','自动评分与素材管理说明'),box('relay-stack',note(dynAutoReview),note(reviewPolicy),

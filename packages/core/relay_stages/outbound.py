@@ -7,7 +7,7 @@ from contextlib import closing
 
 from ..relay_ratings import batch_origin, origin
 from ..relay_ai import RelayAIError
-from ..relay_art import accepts_art_item, model_lane
+from ..relay_art import accepts_art_item, art_intake_only, model_lane
 from ..relay_delivery import available
 from ..relay_reactions import mark
 from ..relay_state import config
@@ -18,7 +18,9 @@ from ..relay_v2 import (
     standard_version,
     ART,
     assessment_matches,
+    confirmed_art_intake,
     display_category,
+    primary_score_for,
     review_status_for,
 )
 from .materials import _has_image
@@ -135,14 +137,14 @@ class OutboundStage:
         ocr = rule.get("image_ocr", True) is not False
         preview_limit = int(v2.get("outbound_preview_limit", 5))
         has_img_consent = bool(src.get("images"))
-        vision = has_img_consent and (out_model == "gpt" or self.rt.ai.vision_ready)
+        vision = has_img_consent and (out_model == "gpt" or (out_model == "qwen" and self.rt.ai.vision_ready))
         pref_ver = int(v2.get("preference_version", 0)) if (v2.get("use_preferences", True) and rule.get("preferences_enabled", True)) else 0
         rev = src["rev"]
 
         items_to_eval = []
         cache_keys = {}
         version = int(v2.get("outbound_config_version", v2.get("config_version", 1)))
-        identity = getattr(self.rt.ai, "evaluation_identity", str)(out_model)
+        identity = None if out_model == "local" else getattr(self.rt.ai, "evaluation_identity", str)(out_model)
         seen_ids = set()
         for j in same:
             if out_model != j["model"]:
@@ -173,13 +175,13 @@ class OutboundStage:
                     self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="发言人被屏蔽")
                     continue
             # P0-1: NEVER send images to GPT OR Qwen without explicit source image consent!
-            if _has_image(item) and out_model != "local":
+            if _has_image(item) and (out_model != "local" or art_intake_only(rule)):
                 if not has_img_consent:
                     self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="来源未授权图片外发")
                     if not is_manual_job:
                         self.cache.upsert_candidate(item["id"], gid, rule_id, status="revoked", skip_reason="来源未授权图片外发")
                     continue
-                if not vision:
+                if out_model != "local" and not vision:
                     next_try = max(now + 30, getattr(self.rt, "next_probe", 0))
                     self.cache.update_leased_job(j, status="waiting_vision", next_attempt_at=next_try, lease_owner="", lease_until=0, skip_reason="等待 Qwen 视觉探测恢复")
                     continue
@@ -232,6 +234,22 @@ class OutboundStage:
                 if not is_manual_job:
                     self.cache.upsert_candidate(item["id"], gid, rule_id, status="category_mismatch",
                                                 skip_reason="不符合插画或写真图集范围")
+                continue
+            if not is_manual_job and art_intake_only(rule):
+                # Retain the queue's pause, lease and cancellation semantics.
+                # The original live rating is the only approval. No second
+                # model request, synthetic rating or score threshold.
+                score = primary_score_for(intake, lane)
+                if (j["review_only"] or score is None or not confirmed_art_intake(item, intake, rule, v2)
+                        or not self.cache.allows_selection(item["id"], rule)):
+                    reason = "没有当前素材的有效初评，仅供审阅"
+                    if self.cache.update_leased_job(j, status="review_only", lease_owner="", lease_until=0, skip_reason=reason):
+                        self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
+                    continue
+                if not self._is_job_valid(j, gid, rev, rule_id=rule_id, rule_rev=rule["rev"], require_images=True):
+                    self.cache.update_leased_job(j, status="revoked", lease_owner="", lease_until=0, skip_reason="来源或规则已变更")
+                    continue
+                self._approve_delivery(j, item, intake["id"], rule, v2, score)
                 continue
             positions = ((intake or {}).get("samples") or {}).get("positions", [])
             if positions:

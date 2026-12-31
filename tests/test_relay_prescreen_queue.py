@@ -108,7 +108,8 @@ async def test_timeout_restart_retry_backoff_and_history_never_promoted(lab):
     assert await capture(lab, message) == "duplicate"
     job, = pending(lab)
     assert set(job) == {"owner", "gid", "mid", "rev", "uid", "at", "historical", "kind", "image_count",
-                        "attempts", "due", "token", "reaction_seen"}
+                        "attempts", "due", "token", "reaction_seen", "first_seen"}
+    assert job["first_seen"] == lab.now
     assert "secret" not in repr(job) and job["due"] > lab.now
     empty_library(lab)
     lab.restart()

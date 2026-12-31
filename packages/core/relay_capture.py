@@ -11,6 +11,7 @@ import tempfile
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 from nonebot.adapters.onebot.v11 import Message
@@ -411,12 +412,13 @@ class _Material:
 
 class RelayCapture:
     def __init__(self, app, cache, source, *, intake_policy=None, on_saved=None, on_paused_saved=None,
-                 prescreen_policy=None, prescreen=None, prescreen_wait=None):
+                 prescreen_policy=None, prescreen=None, prescreen_wait=None, prescreen_turn=nullcontext):
         self.settings, self.blacklist = app.settings, app.blacklist
         self.cache, self.source = cache, source
         self.intake_policy = intake_policy
         self.prescreen_policy, self.prescreen = prescreen_policy, prescreen
         self.prescreen_wait = prescreen_wait
+        self.prescreen_turn = prescreen_turn
         self.on_saved = on_saved
         self.on_paused_saved = on_paused_saved
         self.queue = asyncio.Queue(maxsize=256)
@@ -530,6 +532,12 @@ class RelayCapture:
         return True
 
     async def _refetch(self, job):
+        # An ongoing audit is not a model failure. Wait before fetching QQ
+        # media, then revalidate the lease, permissions and retry deadline.
+        async with self.prescreen_turn():
+            return await self._refetch_ready(job)
+
+    async def _refetch_ready(self, job):
         gid, mid, rev = int(job["gid"]), job["mid"], job["rev"]
         historical = bool(job["historical"])
         self.check_sender(gid, int(job["uid"]))

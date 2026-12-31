@@ -7,6 +7,8 @@ import pytest
 
 from packages.core import relay_precheck, relay_prescreen_queue as queue
 from packages.core.relay_cache import TTL
+from packages.core.relay_reassessment import comparison_view, start_recent_review
+from packages.core.relay_stages.reassessment import step_reassessment
 from test_relay_capture import msg, package, picture, seg
 from test_relay_v21 import V21Lab
 
@@ -415,3 +417,77 @@ async def test_known_model_wait_does_not_refetch_history(lab, cause):
     cap.napcat.call.assert_awaited_once()
     cap.media._image_bytes.assert_awaited_once()
     lab.screen.assert_awaited_once()
+
+
+@pytest.mark.parametrize("change", ["normal", "recall", "cancel"])
+async def test_due_precheck_gets_a_turn_between_continuous_reviews(lab, monkeypatch, change):
+    """Reproduce an idle-only review continuously taking the only Qwen slot."""
+    cap, pipe = lab.rt.capture, lab.rt.v2
+    lab.enable_v2(intake_batch_size=1)
+    for i in range(3):
+        lab.add_item(f"已有话题{i}", enqueue=False)
+    assert start_recent_review(lab.rt, "frozen")
+    msg = row(lab)
+    assert await capture(lab, msg, _defer=True) == "deferred"
+    started, release, claimed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    loading, finish = asyncio.Event(), asyncio.Event()
+    old_call, old_lease = lab.ai.evaluate_intake, cap._leased
+
+    async def paused(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return await old_call(*args, **kwargs)
+
+    async def leased(*args):
+        claimed.set()
+        return await old_lease(*args)
+
+    async def get_msg(*args, **kwargs):
+        assert not pipe.qwen_semaphore.locked()
+        loading.set()
+        await finish.wait()
+        return msg
+
+    monkeypatch.setattr(lab.ai, "evaluate_intake", paused)
+    monkeypatch.setattr(cap, "_leased", leased)
+    cap.napcat.call.side_effect = get_msg
+    audit = asyncio.create_task(step_reassessment(pipe))
+    retry = None
+    try:
+        async with asyncio.timeout(4):
+            await started.wait()
+            retry = asyncio.create_task(cap.retry_prescreen())
+            await claimed.wait()
+            cap.napcat.call.assert_not_awaited()
+            if change == "recall":
+                lab.rt.cache.recall("101", "75")
+            if change == "cancel":
+                retry.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await retry
+            release.set()
+            assert await audit
+            if change == "normal":
+                await loading.wait()
+                assert not await step_reassessment(pipe)
+                assert pending(lab)[0]["attempts"] == 0
+                finish.set()
+                assert await retry
+                assert not pending(lab)
+                lab.screen.assert_awaited_once()
+            else:
+                if change == "recall":
+                    assert await retry
+                    assert not pending(lab)
+                else:
+                    entry, = pending(lab)
+                    assert not entry["token"] and entry["due"] > lab.now
+                cap.napcat.call.assert_not_awaited()
+                lab.screen.assert_not_awaited()
+            assert await step_reassessment(pipe)
+            assert comparison_view(lab.rt, recent=True)["batch"]["completed"] == 2
+            assert not lab.outbox()
+    finally:
+        release.set()
+        finish.set()
+        await asyncio.gather(*[t for t in (audit, retry) if t], return_exceptions=True)

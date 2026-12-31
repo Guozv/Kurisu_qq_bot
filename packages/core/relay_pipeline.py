@@ -107,6 +107,7 @@ class RelayPipelineV2(
         self._delivery_event: asyncio.Event | None = None
         self._stop_event: asyncio.Event | None = None
         self._qwen_sem: asyncio.Semaphore | None = None
+        self._review_turns: asyncio.Semaphore | None = None
         self._qwen_sem_cap: int = 1
         # Fairness & adaptive batching state
         self._intake_last_gid = ""
@@ -153,6 +154,9 @@ class RelayPipelineV2(
             self._stop_event = asyncio.Event()
             cap = max(1, int(getattr(getattr(self.rt, "s", None), "local_llm_max_concurrency", 1) or 1))
             self._qwen_sem = asyncio.Semaphore(cap)
+            # Queue a due image precheck behind the current audit, ahead of
+            # the next one. Never reserve the model itself for downloading.
+            self._review_turns = asyncio.Semaphore(cap)
             self._qwen_sem_cap = cap
 
     @property
@@ -179,6 +183,10 @@ class RelayPipelineV2(
     def qwen_semaphore(self) -> asyncio.Semaphore:
         self._ensure_events()
         return self._qwen_sem
+
+    def review_turns(self) -> asyncio.Semaphore:
+        self._ensure_events()
+        return self._review_turns
 
     def notify_intake(self, *_args, **_kwargs) -> None:
         if self._intake_event is not None:

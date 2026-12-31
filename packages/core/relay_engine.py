@@ -119,6 +119,7 @@ class RelayRuntime(RelayStore):
             prescreen_policy=self._prescreen_policy,
             prescreen=self._prescreen,
             prescreen_wait=self._prescreen_wait,
+            prescreen_turn=self.v2.review_turns,
             on_saved=self._on_item_saved,
             on_paused_saved=self.v2.mark_backfill_pending,
         )

@@ -305,6 +305,7 @@ async def step_reassessment(pipeline):
     """At most one Qwen request per idle turn. No writes on an empty queue."""
     if (
         pipeline.stopping
+        or pipeline.review_turns().locked()
         or pipeline.qwen_semaphore.locked()
         or pipeline._outbound_waiting_qwen
         or pipeline._qwen_offline_until > pipeline.rt.clock()
@@ -319,7 +320,7 @@ async def step_reassessment(pipeline):
         or any(v2[k] for k in ("paused", "intake_paused", "outbound_paused", "history_paused"))
     ):
         return False
-    async with pipeline.qwen_semaphore:
+    async with pipeline.review_turns(), pipeline.qwen_semaphore:
         jobs = await asyncio.to_thread(lease_comparison, pipeline.cache, v2["intake_batch_size"])
         if not jobs:
             return False

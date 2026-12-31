@@ -286,10 +286,12 @@ def test_profiles_and_graphical_management_on_desktop_and_mobile(tmp_path, monke
             playwright.expect(page).to_have_url(re.compile(r"#group/101/member/201$"))
             dialog_choice[0] = "accept"
             page.get_by_role("link", name="订阅与推送", exact=True).click()
+            page.get_by_label("本群 Tibo 公告板块").select_option("reset")
             page.get_by_role("switch", name="向本群推送 Tibo 公告").click()
             playwright.expect(page.get_by_role("switch", name="向本群推送 Tibo 公告")).to_have_attribute(
                 "aria-checked", "true"
             )
+            assert cache.subscriptions(101)["tibo_section"] == "reset"
             page.get_by_role("button", name="只给本群补发今天公告").click()
             playwright.expect(page.locator("#workspace-notice")).to_contain_text("本群")
             page.get_by_role("button", name="从近期赛事选择").click()

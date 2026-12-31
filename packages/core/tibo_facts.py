@@ -8,6 +8,7 @@ import unicodedata
 from datetime import datetime, timezone
 from hashlib import sha256
 
+from packages.core.tibo_sections import event_section
 from packages.core.tibo_feed import HANDLE, TRUSTED
 from packages.core.tibo_render import has_time_expression, timing_text, validate_timing_quote
 
@@ -182,6 +183,7 @@ def prior_events(rows):
                     "event_key": e.get("event_key", ref),
                     "headline": e["headline"],
                     "event_type": e["event_type"],
+                    "section": event_section(e),
                     "phase": e["phase"],
                     "products": e.get("products", []),
                     "changes": e.get("changes", []),
@@ -477,6 +479,10 @@ def _parse_event(raw, sources):
     if kind == "feature_release" and phase == "scheduled":
         raise InvalidFacts("仅有未来愿景的功能不作为已上线公告")
     e = dict(event_type=kind, phase=phase, headline=cleaned(raw.get("headline"), 95))
+    section = raw.get("section", event_section(e))
+    if section not in ("reset", "product"):
+        raise InvalidFacts("公告板块只能是 reset 或 product")
+    e["section"] = section
     if not re.search(r"[\u3400-\u9fff]", e["headline"]):
         raise InvalidFacts("标题要说清中文结论")
     for field in FIELDS:

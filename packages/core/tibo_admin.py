@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from packages.core.link_intent import normalize_link_url
 from packages.core.profile_memory import ProfileError
+from packages.core.tibo_sections import event_section
 from packages.core.tibo_render import format_notice, timing_text
 
 POST_ID = re.compile(r"[1-9][0-9]{16,19}")
@@ -69,6 +70,7 @@ def _event(event):
     data = {
         key: _text(event.get(key)) for key in ("event_type", "phase", "headline", "previous", "time_hint")
     }
+    data["section"] = event_section(event)
     previous = _text(event.get("continues"), 40).split(":")[0]
     data["previous_id"] = previous if POST_ID.fullmatch(previous) else ""
     for key in ("products", "audience", "changes", "actions", "background"):
@@ -164,6 +166,8 @@ def _summary(row, decision):
         "kind": _text(first.get("event_type") or decision.get("kind"), 40),
         "phase": _text(first.get("phase") or decision.get("phase"), 40),
         "event_count": len(events),
+        "sections": list(dict.fromkeys(event_section(e) for e in events or [decision]))
+        if decision.get("notify") is True else [],
         "status": row["review_status"],
     }
 

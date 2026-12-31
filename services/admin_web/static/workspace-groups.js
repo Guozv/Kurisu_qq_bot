@@ -279,7 +279,16 @@ window.KurisuGroupWorkspace=(()=>{
   }
   async function subscriptions(data,gid,root,token){
     const s=data.subscriptions;
-    const notices=U.card('Tibo 额度与新功能公告');notices.append(U.toggle('向本群推送 Tibo 公告',s.tibo,value=>U.job('ui.group.subscription',{group:gid,service:'tibo',enabled:value},{label:'更新 Tibo 订阅'}),data.flags.tibo?'新订阅先建立基线；补发只发送本群尚未收到的当日公告。':'Tibo 总开关已关闭，订阅设置仍会保留。'));
+    const notices=U.card('Tibo 额度与新功能公告');notices.append(U.toggle('向本群推送 Tibo 公告',s.tibo,value=>U.job('ui.group.subscription',{group:gid,service:'tibo',enabled:value,...(value?{section:section.value}:{})},{label:'更新 Tibo 订阅'}),data.flags.tibo?'新订阅先建立基线；补发只发送本群尚未收到的当日公告。':'Tibo 总开关已关闭，订阅设置仍会保留。'));
+    const section=U.select(notices,'本群 Tibo 公告板块','tibo_section',[['all','全部公告'],['reset','重置相关'],['product','GPT / Codex 动态']],s.tibo_section||'all');
+    section.onchange=async()=>{
+      if(!s.tibo)return;
+      section.disabled=true;
+      try{await U.job('ui.group.subscription',{group:gid,service:'tibo',enabled:true,section:section.value},{label:'更新 Tibo 板块'});}
+      catch(error){section.value=s.tibo_section||'all';U.notice(error.message,true);}
+      finally{section.disabled=false;}
+    };
+    notices.append(U.node('p','重置含自动重置和手动次数。其他额度调整、套餐和功能归入动态。闲聊不推送。','muted'));
     notices.append(U.button('只给本群补发今天公告',()=>U.job('ui.group.backfill',{group:gid},{label:'补发本群公告',confirm:'将北京时间今天符合条件的公告补发到「'+data.group.name+'」？其他群不会因此收到补发。'}),{disabled:!s.tibo}));root.append(notices);
     const steam=U.card('Steam 优惠推送');steam.append(U.toggle('订阅本群 Steam 通知',s.steam,value=>U.job('ui.group.subscription',{group:gid,service:'steam',enabled:value},{label:'更新 Steam 订阅'}),data.flags.steam?'自动通知发送到这个群。':'Steam 总开关已关闭。'));root.append(steam);
     const cs=U.card('赛事与战队关注');cs.append(U.toggle('加入默认赛事订阅群',s.default_cs,value=>U.job('ui.cs.defaults',{group:gid,enabled:value},{label:'更新默认订阅群'})));

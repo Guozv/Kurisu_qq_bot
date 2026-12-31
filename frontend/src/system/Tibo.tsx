@@ -13,6 +13,7 @@ const states = {
   invalid: '待核对',
   expired: '已过期',
 }
+const sections = { reset: '重置相关', product: 'GPT / Codex 动态' }
 const kinds = {
   usage_reset: '额度重置',
   banked_reset: '重置次数发放',
@@ -126,6 +127,7 @@ function Analysis({ decision: d, body, queued }: { decision: Data; body?: string
       {d.events.map((event: Data, i: number) => (
         <section key={i} className={css.section}>
           <div className="row">
+            {event.section && <Badge>{label(sections, event.section)}</Badge>}
             <Badge tone="info">{label(kinds, event.event_type, '公告')}</Badge>
             {eventPhase(event.event_type, event.phase)}
           </div>
@@ -324,6 +326,9 @@ export default function Tibo() {
                     <span className={css.title}>{item.title || '查看原帖'}</span>
                     <span className="row small muted">
                       <Status value={item.status} />
+                      {item.sections?.map((section: string) => (
+                        <Badge key={section}>{label(sections, section)}</Badge>
+                      ))}
                       {label(kinds, item.kind)}
                       {item.phase && <span>{eventPhase(item.kind, item.phase)}</span>}
                       {item.event_count > 1 && ' 等 ' + item.event_count + ' 项'}

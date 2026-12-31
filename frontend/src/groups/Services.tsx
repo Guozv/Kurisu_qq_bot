@@ -48,26 +48,44 @@ export function Subscriptions({ data }: { data: Data }) {
       <div className={s.cards}>
         <section className="panel">
           <h2>公告与优惠</h2>
-          {Object.entries({ tibo: 'Tibo 额度与新功能公告', steam: 'Steam 优惠推送' }).map(
-            ([service, label]) => (
-              <Toggle
-                key={service}
-                label={label}
-                checked={sub[service]}
-                disabled={disabled}
-                hint={!flags[service] ? '全局开关关闭，订阅设置保留' : '发送到「' + g.name + '」'}
-                onChange={(enabled) => submit('ui.group.subscription', { group, service, enabled })}
-              />
-            ),
-          )}
+          <strong>Tibo 额度与新功能公告</strong>
+          <Choices
+            label="本群 Tibo 公告板块"
+            items={{ off: '不接收', reset: '重置相关', product: 'GPT / Codex 动态', all: '全部公告' }}
+            value={sub.tibo ? sub.tibo_section || 'all' : 'off'}
+            disabled={disabled}
+            onChange={(section) =>
+              submit('ui.group.subscription', {
+                group,
+                service: 'tibo',
+                enabled: section !== 'off',
+                ...(section !== 'off' && { section }),
+              })
+            }
+          />
+          <p className="muted small">
+            {!flags.tibo && '全局开关已关闭，订阅设置保留。'}
+            重置含自动重置和手动次数。其他额度调整、套餐和功能归入动态。闲聊不推送。
+          </p>
           <button
             disabled={disabled || !sub.tibo || !flags.tibo}
             onClick={() =>
-              submit('ui.group.backfill', { group }, '只给「' + g.name + '」补发今天尚未接收的 Tibo 公告？')
+              submit(
+                'ui.group.backfill',
+                { group },
+                '只给「' + g.name + '」按当前板块补发今天尚未接收的 Tibo 公告？',
+              )
             }
           >
             补发今天公告
           </button>
+          <Toggle
+            label="Steam 优惠推送"
+            checked={sub.steam}
+            disabled={disabled}
+            hint={!flags.steam ? '全局开关关闭，订阅设置保留' : '发送到「' + g.name + '」'}
+            onChange={(enabled) => submit('ui.group.subscription', { group, service: 'steam', enabled })}
+          />
         </section>
         <section className="panel">
           <h2>赛事推送</h2>

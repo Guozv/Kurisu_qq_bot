@@ -545,3 +545,22 @@ def test_sticker_list_drawer_and_filters(env, width):
         page.get_by_role("button", name="网格视图").click()
         expect(page.get_by_role("group", name="表情网格")).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+
+
+def test_tibo_section_buttons_are_scoped_and_persistent(env):
+    store, *_ = seed(env)
+    expect = pytest.importorskip("playwright.sync_api").expect
+    with console_page(env, write=True) as page:
+        visit(page, "groups/101/subscriptions")
+        panel = page.get_by_role("group", name="本群 Tibo 公告板块")
+        for label, section in [("重置相关", "reset"), ("GPT / Codex 动态", "product"), ("全部公告", "all")]:
+            button = panel.get_by_role("button", name=label, exact=True)
+            with page.expect_response(
+                lambda r: r.url.endswith("/api/management/jobs") and r.request.method == "POST"
+            ):
+                button.click()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(asyncio.run, process(env.router)).result(timeout=5)
+            expect(button).to_have_attribute("aria-pressed", "true")
+            assert store.subscriptions(101)["tibo_section"] == section
+            assert not store.subscriptions(102)["tibo"]

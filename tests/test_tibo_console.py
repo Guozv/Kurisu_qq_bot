@@ -138,6 +138,8 @@ def test_tibo_history_and_detail_are_read_only(system):
         first = client.get(LIST + "?limit=2").json()
         assert first["has_more"] and [r["post_id"] for r in first["items"]] == [POST, OLD]
         assert first["items"][0]["phase"] == "rolling_out"
+        assert first["items"][0]["sections"] == ["product"]
+        assert client.get(LIST + "?status=skipped").json()["items"][0]["sections"] == []
         assert "decision" not in first["items"][0] and "text" not in first["items"][0]
         more = client.get(LIST + "?limit=2&offset=2").json()
         assert not more["has_more"] and [r["status"] for r in more["items"]] == ["skipped", "waiting"]
@@ -151,6 +153,7 @@ def test_tibo_history_and_detail_are_read_only(system):
         assert detail["decision"]["sources"][1]["url"] == ARTICLE
         assert detail["decision"]["sources"][2]["trusted"] is True
         assert detail["decision"]["events"][0]["previous_id"] == OLD
+        assert detail["decision"]["events"][0]["section"] == "product"
         assert "北京时间" in detail["decision"]["events"][0]["timing"][0]["display"]
         assert detail["body"] == "已入队的历史原文" and detail["model"] == MODEL
         waiting = client.get(LIST + "/" + WAIT).json()

@@ -8,7 +8,7 @@ import time
 from contextlib import closing
 from dataclasses import asdict
 
-from packages.core import tibo_admin
+from packages.core import tibo_admin, tibo_sections
 from packages.core.autoreply import (
     AutoReplyStore,
     MIN_COOLDOWN,
@@ -50,7 +50,7 @@ OPERATIONS = {
     "ui.group.stickers": ({"group", "enabled", "level"}, set(), False),
     "ui.group.profiles": ({"group", "enabled"}, set(), False),
     "ui.group.learning": ({"group", "enabled"}, set(), False),
-    "ui.group.subscription": ({"group", "service", "enabled"}, set(), False),
+    "ui.group.subscription": ({"group", "service", "enabled"}, {"section"}, False),
     "ui.group.backfill": ({"group"}, set(), True),
     "ui.group.reset": ({"group"}, set(), True),
     "ui.group.clear_profiles": ({"group"}, set(), True),
@@ -101,6 +101,10 @@ def validate_operation(action, params, confirmed=False):
         raise ProfileError("请选择要恢复的分流任务。")
     if action == "ui.hybrid.check" and params["kind"] not in ("models", "inference"):
         raise ProfileError("请选择连接测试或推理测试。")
+    if action == "ui.group.subscription" and "section" in params:
+        if (params["service"] != "tibo" or params["enabled"] is not True
+                or not isinstance(params["section"], str) or params["section"] not in tibo_sections.LABELS):
+            raise ProfileError("请选择有效的 Tibo 公告板块。")
     if action == "ui.tibo.preview":
         tibo_admin.check_id(params["post_id"])
     if danger and confirmed is not True:
@@ -356,6 +360,7 @@ class WorkspaceStore:
                 if exists(conn, "steam_subscriptions")
                 else False
             )
+            section = state(conn, tibo_sections.NAMESPACE, gid, "all")
             tibo = (
                 bool(conn.execute("SELECT 1 FROM tibo_subscriptions WHERE group_id=?", (gid,)).fetchone())
                 if exists(conn, "tibo_subscriptions")
@@ -389,7 +394,7 @@ class WorkspaceStore:
                 or f"https://www.hltv.org/{'events' if rule['kind'] == 'event' else 'team'}/{source}/-",
             )
             rule.pop("group_id", None)
-        return {"steam": steam, "tibo": tibo, "cs": rules, "top20": top20, "default_cs": gid in defaults}
+        return {"steam": steam, "tibo": tibo, "tibo_section": section, "cs": rules, "top20": top20, "default_cs": gid in defaults}
 
     def cs_directory(self):
         events = {str(item["id"]): dict(item) for item in self.cache("events")["items"]}
@@ -734,12 +739,18 @@ async def execute(app, action, params, operation_id):
         if service == "steam":
             (app.steam.subscribe if params["enabled"] else app.steam.unsubscribe)("group", gid)
         elif service == "tibo":
-            app.tibo.subscribe([gid]) if params["enabled"] else app.tibo.unsubscribe_group(gid)
+            if params["enabled"]:
+                app.tibo.subscribe([gid], section=params.get("section"))
+            else:
+                app.tibo.unsubscribe_group(gid)
         else:
             raise ProfileError("订阅类型无效。")
-        if store.subscriptions(gid)[service] != params["enabled"]:
+        applied = store.subscriptions(gid)
+        if applied[service] != params["enabled"] or ("section" in params and applied["tibo_section"] != params["section"]):
             raise ProfileError("订阅未能应用，请刷新状态。", 409)
         message = "已订阅本群。" if params["enabled"] else "已取消本群订阅。"
+        if "section" in params:
+            message = f"本群已订阅 Tibo「{tibo_sections.LABELS[params['section']]}」。"
     elif action == "ui.group.backfill":
         result = await app.tibo.backfill_today(groups=[gid])
         if result["state"] not in {"ok", "queued"}:

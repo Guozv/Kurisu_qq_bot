@@ -15,6 +15,7 @@ from packages.core import tibo_archive as archive
 from packages.core.tibo_archive import MAX_AGE, BATCH_SIZE
 from packages.core.tibo_editor import Deferred, TiboEditor, screen
 from packages.core.tibo_facts import prior_events
+from packages.core.tibo_sections import LABELS, NAMESPACE, selected
 from packages.core.tibo_announcements import (
     BEIJING,
     TiboClassificationUnavailable,
@@ -93,6 +94,18 @@ def _backfill_eligible(saved):
     )
 
 
+def _still_selected(conn, group, identifier, saved):
+    # The subscription can change while an outbox worker is waiting or retrying.
+    section = _state(conn, NAMESPACE, str(group), "all")
+    if section == "all":
+        return True
+    decision = selected(json.loads(saved["decision"]), section)
+    if not decision:
+        return False
+    post = TiboPost(identifier, "", saved["published_at"])
+    return format_notice(post, decision) == saved["body"]
+
+
 def delivery_allowed(settings, db, row):
     try:
         match = _KEY.fullmatch(row["dedupe_key"])
@@ -105,7 +118,7 @@ def delivery_allowed(settings, db, row):
             if not _enabled(settings, conn) or group not in _allowed(settings, conn):
                 return False
             saved = conn.execute(
-                "SELECT d.body,p.published_at,s.created_at,s.baseline_id,b.requested_at,b.subscription_created_at "
+                "SELECT d.body,p.published_at,p.decision,s.created_at,s.baseline_id,b.requested_at,b.subscription_created_at "
                 "FROM tibo_deliveries d "
                 "JOIN tibo_posts p ON p.post_id=d.post_id JOIN tibo_subscriptions s ON s.group_id=d.group_id "
                 "LEFT JOIN tibo_backfills b ON b.post_id=d.post_id AND b.group_id=d.group_id "
@@ -115,6 +128,7 @@ def delivery_allowed(settings, db, row):
             return bool(
                 saved
                 and saved["body"] == row["body"]
+                and _still_selected(conn, group, identifier, saved)
                 and (
                     _eligible(TiboPost(identifier, "", saved["published_at"]), saved)
                     or _backfill_eligible(saved)
@@ -150,12 +164,14 @@ class TiboService:
     def _subscriptions(self, conn):
         allowed = _allowed(self.settings, conn)
         return [
-            dict(row)
+            dict(row, section=_state(conn, NAMESPACE, str(row["group_id"]), "all"))
             for row in conn.execute("SELECT * FROM tibo_subscriptions ORDER BY group_id")
             if row["group_id"] in allowed
         ]
 
-    def subscribe(self, groups):
+    def subscribe(self, groups, *, section=None):
+        if section is not None and (not isinstance(section, str) or section not in LABELS):
+            raise ValueError("请选择重置相关、GPT / Codex 动态或全部公告。")
         groups = list(dict.fromkeys(groups))
         if not groups or any(type(gid) is not int or not 0 < gid < 2**63 for gid in groups):
             raise ValueError("请填写有效的 QQ 群号。")
@@ -168,6 +184,11 @@ class TiboService:
                 ).rowcount
                 for gid in groups
             )
+            if section is not None:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO state(namespace,key,value) VALUES(?,?,?)",
+                    [(NAMESPACE, str(gid), json.dumps(section)) for gid in groups],
+                )
             meta = _state(conn, FEATURE, "poll", {})
             meta["next_poll_at"] = 0
             conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)", (FEATURE, "poll", json.dumps(meta)))
@@ -178,6 +199,7 @@ class TiboService:
             with self.db.transaction() as transaction:
                 return self.unsubscribe_group(group_id, transaction)
         changed = conn.execute("DELETE FROM tibo_subscriptions WHERE group_id=?", (group_id,)).rowcount
+        conn.execute("DELETE FROM state WHERE namespace=? AND key=?", (NAMESPACE, str(group_id)))
         conn.execute("DELETE FROM tibo_backfills WHERE group_id=?", (group_id,))
         conn.execute(
             "UPDATE outbox SET status='cancelled' WHERE status='pending' AND target_kind='group' AND target_id=? AND dedupe_key LIKE 'tibo:%'",
@@ -220,7 +242,7 @@ class TiboService:
             "订阅群："
             + (
                 "、".join(
-                    str(row["group_id"]) + ("（待建基线）" if row["baseline_id"] is None else "")
+                    str(row["group_id"]) + " · " + LABELS[row["section"]] + ("（待建基线）" if row["baseline_id"] is None else "")
                     for row in groups
                 )
                 or "无"
@@ -289,7 +311,7 @@ class TiboService:
                 return True
             for sub in self._subscriptions(conn):
                 if requested is not None:
-                    if requested.get(sub["group_id"]) == sub["created_at"]:
+                    if requested.get(sub["group_id"]) == (sub["created_at"], sub["section"]):
                         return True
                 elif _eligible(post, sub):
                     return True
@@ -404,7 +426,7 @@ class TiboService:
     def _queue(self, conn, post, decision, subs, now, *, requested_at=None):
         if not decision["notify"]:
             return 0
-        body = format_notice(post, decision)
+        bodies = {}
         count = 0
         for sub in subs:
             gid = sub["group_id"]
@@ -413,6 +435,13 @@ class TiboService:
             if conn.execute(
                 "SELECT 1 FROM tibo_deliveries WHERE post_id=? AND group_id=?", (post.id, gid)
             ).fetchone():
+                continue
+            section = sub["section"]
+            if section not in bodies:
+                filtered = selected(decision, section)
+                bodies[section] = format_notice(post, filtered) if filtered else None
+            body = bodies[section]
+            if not body:
                 continue
             key = f"tibo:{post.id}:group:{gid}"
             expires = now + 7200 if requested_at is not None else min(now + 7200, post.published_at + MAX_AGE)
@@ -441,7 +470,7 @@ class TiboService:
             if not _enabled(self.settings, conn):
                 return {"state": "disabled"}
             requested = {
-                s["group_id"]: s["created_at"]
+                s["group_id"]: (s["created_at"], s["section"])
                 for s in self._subscriptions(conn)
                 if groups is None or s["group_id"] in groups
             }
@@ -457,7 +486,10 @@ class TiboService:
         def active(conn):
             if datetime.fromtimestamp(self.clock(), BEIJING).date() != day:
                 return []
-            return [s for s in self._subscriptions(conn) if requested.get(s["group_id"]) == s["created_at"]]
+            return [
+                s for s in self._subscriptions(conn)
+                if requested.get(s["group_id"]) == (s["created_at"], s["section"])
+            ]
 
         with closing(self.db.connect()) as conn:
             if not _enabled(self.settings, conn):

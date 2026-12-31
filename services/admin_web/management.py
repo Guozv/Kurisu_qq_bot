@@ -8,6 +8,7 @@ from PIL import Image
 
 from packages.core.admin_management import ManagementStore
 from packages.core.profile_memory import ProfileError
+from .console import require_job
 from .profiles import read_body
 
 
@@ -34,6 +35,7 @@ def install(app,settings,db,authenticated):
         body=await read_body(request)
         if set(body)-{"id","action","params","confirmed"} or not {"id","action","params"}<=set(body):
             raise HTTPException(422,"操作参数不完整。")
+        require_job(request, body["action"], body["params"])
         try:
             return store.submit(body["id"],body["action"],body["params"],body.get("confirmed",False))
         except ProfileError as exc:

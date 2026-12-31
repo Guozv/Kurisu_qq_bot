@@ -9,6 +9,8 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from packages.platform.read_view import read_view
+
 FILES = {
     "gmail": "gmail/gmail-token.json",
     "chatgpt": "kurisu-search/session.json",
@@ -154,24 +156,41 @@ class Grants:
                 ).fetchone()
             )
 
+    @contextmanager
+    def _snapshot(self):
+        if self.folder.is_symlink() or self.root.is_symlink() or self.path.is_symlink():
+            raise Invalid
+        if not self.path.is_file():
+            yield None
+            return
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=4)) as c:
+            c.row_factory = sqlite3.Row
+            c.execute("BEGIN")
+            yield c
+
     def overview(self, owner):
         out = []
-        with self.transaction() as c:
+        with (self._snapshot() if read_view.get() else self.transaction()) as c:
+            now = self.clock()
+            cutoff = now - 30 * 86400
             for provider in FILES:
-                r = c.execute(
-                    "SELECT * FROM requests WHERE provider=? ORDER BY rowid DESC LIMIT 1", (provider,)
+                r = c and c.execute(
+                    "SELECT * FROM requests WHERE provider=? AND stamp>=? ORDER BY rowid DESC LIMIT 1", (provider, cutoff)
                 ).fetchone()
-                last = c.execute(
-                    "SELECT max(stamp) FROM requests WHERE provider=? AND status='success'", (provider,)
+                last = c and c.execute(
+                    "SELECT max(stamp) FROM requests WHERE provider=? AND status='success' AND stamp>=?", (provider, cutoff)
                 ).fetchone()[0]
-                active = r and r["status"] in LIVE
+                status = r["status"] if r else "idle"
+                if status in LIVE and r["expires"] <= now:
+                    status = "uncertain" if status == "checking" else "expired"
+                active = status in LIVE
                 out.append(
                     dict(
                         provider=provider,
                         configured=self.configured(provider),
                         revision=self.generation(provider),
                         last=last,
-                        status=r["status"] if r else "idle",
+                        status=status,
                         expires=r["expires"] if active else None,
                         own=bool(r and owner == r["owner"]),
                         stamp=r["stamp"] if r else None,

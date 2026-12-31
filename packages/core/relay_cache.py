@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from packages.platform.read_view import ProjectionPending, read_view
 from . import relay_ratings
 from .relay_v2 import (
     CANCELLABLE_CANDIDATE_STATUSES,
@@ -302,7 +303,44 @@ class RelayCache:
         permissions(self.path, 0o600)
 
     @contextmanager
+    def _projection(self):
+        # A fresh install may not have a cache yet. Show an empty view without
+        # creating a file or running a migration on the live cache.
+        if self.path.is_symlink() or self.path.parent.is_symlink():
+            raise OSError("Unexpected relay cache path")
+        exists = self.path.exists()
+        if exists:
+            meta = self.path.lstat()
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                raise OSError("Unexpected relay cache path")
+            exists = meta.st_size > 0
+        path = self.path.absolute().as_uri() + "?mode=ro" if exists else ":memory:"
+        conn = sqlite3.connect(path, uri=True, timeout=5, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            if not exists:
+                conn.executescript(_SCHEMA)
+                self._migrate_v2_columns(conn)
+                relay_ratings.ensure_columns(conn)
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            if exists:
+                jobs = {row["name"] for row in conn.execute("PRAGMA table_info(relay_evaluation_jobs)")}
+                scores = {row["name"] for row in conn.execute("PRAGMA table_info(relay_assessments)")}
+                if not {"qwen_retry", "paused", "last_error_code"} <= jobs or not {"origin", "samples"} <= scores:
+                    raise ProjectionPending
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
     def _db(self, *, write=False):
+        if read_view.get():
+            if write:
+                raise sqlite3.OperationalError("read-only relay projection")
+            with self._projection() as conn:
+                yield conn
+            return
         if not self._ready:
             with self._init_lock:
                 if not self._ready:
@@ -775,7 +813,8 @@ class RelayCache:
                 "oa.score AS oa_score,oa.recommend AS oa_rec,oa.reason AS oa_reason,"
                 "oa.confidence AS oa_conf,oa.status AS oa_status,oa.error AS oa_err,"
                 "oa.views AS oa_views,oa.created_at AS oa_at,"
-                "lj.status AS job_status,lj.stage AS job_stage,lj.skip_reason AS job_skip,"
+                "lj.id AS job_id,lj.paused AS job_paused,lj.lease_until AS job_lease,"
+                "lj.last_error_code AS job_code,lj.status AS job_status,lj.stage AS job_stage,lj.skip_reason AS job_skip,"
                 "lj.error AS job_err,lj.attempts AS job_attempts,lj.next_attempt_at AS job_next,"
                 f"{manual_score_sql} AS manual_score "
                 "FROM items i LEFT JOIN attachments a ON a.item_id=i.id"
@@ -869,6 +908,10 @@ class RelayCache:
                     item["manual_score"] = row["manual_score"]
                 if row["job_status"]:
                     item["queue"] = {
+                        "id": row["job_id"],
+                        "paused": bool(row["job_paused"]),
+                        "lease_until": row["job_lease"],
+                        "last_error_code": row["job_code"],
                         "status": row["job_status"],
                         "stage": row["job_stage"],
                         "skip_reason": row["job_skip"],

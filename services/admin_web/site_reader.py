@@ -13,6 +13,7 @@ from packages.core import hub_archive as archive
 from packages.core import site_reader as site
 from packages.core.personal_delivery import put, route, state
 from packages.core.private_hybrid import configured, private_scope
+from .console import require_module
 from .profiles import read_body
 
 SOCKET = Path.home() / ".config/kurisu-site-reader/control/admin.sock"
@@ -260,6 +261,8 @@ def install(app, settings, db, authenticated):
         if not isinstance(data, dict) or not isinstance(data.get("action"), str):
             raise HTTPException(422, "输入无效。")
         act = data.pop("action")
+        if act != "archive":
+            require_module(request, "accounts")
         if (
             act not in FIELDS
             or set(data) != FIELDS[act]

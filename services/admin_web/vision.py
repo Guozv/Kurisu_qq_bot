@@ -7,6 +7,7 @@ from typing import Literal
 from fastapi import Depends, HTTPException
 
 from packages.core import vision_diagnostics as vision
+from packages.platform.read_view import read_view
 from packages.core.profile_memory import packed, state
 from services.admin_web.chat_runtime import _groups
 
@@ -27,7 +28,7 @@ def dashboard(settings, db, days, scene, gid):
     now = time.time()
     start = now - vision.DAY * days
     with closing(db.connect()) as conn:
-        if conn.execute("SELECT 1 FROM vision_diagnostics WHERE at < ? LIMIT 1", (now - 7*vision.DAY,)).fetchone():
+        if not read_view.get() and conn.execute("SELECT 1 FROM vision_diagnostics WHERE at < ? LIMIT 1", (now - 7*vision.DAY,)).fetchone():
             vision.purge(conn, now)
         conn.execute("BEGIN")
         groups = _groups(conn, settings, gid)

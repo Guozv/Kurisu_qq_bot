@@ -131,7 +131,7 @@ def _workspace(c, scope, identity, project, offset):
     jobs = _page(
         c,
         "id,title,state,spec,version,updated,next_at",
-        "agent_jobs WHERE bot=? AND owner=? AND project_id=?",
+        "agent_jobs WHERE bot=? AND owner=? AND project_id=? AND kind!='goal'",
         "state='running' DESC,updated DESC,id",
         (*identity, project),
         offset,

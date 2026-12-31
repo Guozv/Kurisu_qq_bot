@@ -11,6 +11,7 @@ import sqlite3
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from packages.platform.read_view import read_view
 from .auth import SESSION_SECONDS
 
 DEVICE_COOKIE = "__Host-kurisu_device"
@@ -128,7 +129,7 @@ class Devices:
                 "SELECT last_seen FROM devices WHERE id=? AND scope=? AND expires>?",
                 (identifier, self.scope, self.clock()),
             ).fetchone()
-        if row and row[0] < self.clock() - 300:
+        if row and not read_view.get() and row[0] < self.clock() - 300:
             with self.write() as c:
                 c.execute(
                     "UPDATE devices SET last_seen=? WHERE id=? AND scope=?",
@@ -146,12 +147,17 @@ class Devices:
             )
 
     def rows(self, current):
-        with self.write() as c:
+        if self.folder.parent.is_symlink() or self.folder.is_symlink() or self.path.is_symlink():
+            raise HTTPException(503, "登录设备目录不可用。")
+        if not self.path.is_file():
+            return []
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=3)) as c:
+            c.row_factory = sqlite3.Row
             return [
                 dict(row, current=current == row["id"])
                 for row in c.execute(
-                    "SELECT id,agent,created,last_seen,expires FROM devices WHERE scope=? ORDER BY last_seen DESC",
-                    (self.scope,),
+                    "SELECT id,agent,created,last_seen,expires FROM devices WHERE scope=? AND expires>? ORDER BY last_seen DESC",
+                    (self.scope, self.clock()),
                 )
             ]
 

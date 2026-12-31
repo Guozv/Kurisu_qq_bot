@@ -8,6 +8,9 @@ import pytest
 BROWSER = {
     f"tests/test_workspace_shell.py::test_operator_shell[{width}]" for width in (375, 390, 768, 1360, 1920)
 }
+CONSOLE = {
+    f"tests/test_console_ui.py::test_console_shell[{width}]" for width in (375, 390, 768, 1360, 1920)
+}
 NATIVE = {"tests/test_term_engine.py::test_real_rust_matches_python_for_unicode_and_random_terms"}
 
 
@@ -88,4 +91,4 @@ def pytest_configure(config):
             native_preflight()
     except Exception as exc:
         raise pytest.UsageError(f"{suite} preflight failed: {exc}") from exc
-    config.pluginmanager.register(RequiredTests(BROWSER if suite == "browser" else NATIVE))
+    config.pluginmanager.register(RequiredTests(BROWSER | CONSOLE if suite == "browser" else NATIVE))

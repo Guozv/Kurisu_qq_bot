@@ -4,6 +4,7 @@
 
 | 内容 | 来源和适用条款 |
 | --- | --- |
+| [控制台运行依赖](frontend/package-lock.json) | React、React Router、TanStack Query / Table、Lucide 等组件及依赖的许可与署名由[打包脚本](frontend/notices.mjs)汇总。分发构建产物时保留 `assets/THIRD_PARTY.txt`，部署后可访问 `/console/assets/THIRD_PARTY.txt` |
 | [HustRun](third_party/hustrun/) | [Wu-LQUE/hust-nailong-sports](https://github.com/Wu-LQUE/hust-nailong-sports) · [MIT 原文](third_party/hustrun/LICENSE) · [上游提交与本地修改](third_party/hustrun/UPSTREAM.md) |
 | [Gilbert 曲线实现](services/pixiv_downloader/tomato.py) | Copyright © 2018 Jakub Červený · [BSD 2-Clause](services/pixiv_downloader/GILBERT_LICENSE.txt) |
 | [Open Sans](packages/core/assets/cs/OpenSans.ttf) | The Open Sans Project Authors · [SIL Open Font License 1.1](packages/core/assets/cs/OpenSans-OFL.txt) |

@@ -26,6 +26,7 @@ from services.qq_supervisor.login_qr import LoginQRProvider
 from services.qq_supervisor.mail import QrUnavailable
 from services.qq_supervisor.probes import SCAN_IN_PROGRESS, HostProbe, can_manually_recover, sample_after_network_check
 
+from . import console
 from .auth import BrowserSessions, LoginBudget, valid_password_hash, verify_password
 from .recovery import ManualRecovery
 from .neronet_qr import NeroNetQR
@@ -204,7 +205,7 @@ class AdminBackend:
         return self.qr.png
 
 
-def create_app(root, config, *, settings=None, backend=None, clock=time.time):
+def create_app(root, config, *, settings=None, backend=None, clock=time.time, console_policy=None):
     settings = settings or Settings()
     neronet_mode = getattr(settings, "qq_protocol_backend", "napcat") == "neronet"
     backend = backend or AdminBackend(root, settings, Database(settings.database_path))
@@ -213,6 +214,7 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[urlsplit(origin).hostname, "127.0.0.1", "localhost"])
     app.state.sessions, app.state.backend = sessions, backend
+    app.state.console = console_policy or console.ConsoleGate(root)
     from . import devices
     from packages.core.account_links import digest
     trusted = devices.Devices(root, config, settings, clock)
@@ -221,7 +223,7 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     @app.middleware("http")
     async def protect(request, call_next):
         if request.headers.get("x-forwarded-proto") == "http":
-            target = origin + request.url.path
+            target = origin + ("/console" if request.scope.get("kurisu.console") else "") + request.url.path
             if request.url.query:
                 target += "?" + request.url.query
             return RedirectResponse(target, status_code=308, headers={"Cache-Control": "no-store"})
@@ -270,7 +272,7 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
 
     @app.get("/")
     async def index():
-        return FileResponse(STATIC / "index.html")
+        return FileResponse((console.DIST if app.state.console.active else STATIC) / "index.html")
 
     @app.get("/api/session")
     async def session_info(request: Request):
@@ -383,6 +385,8 @@ def create_app(root, config, *, settings=None, backend=None, clock=time.time):
     install_top20(app,settings,shared_db,authenticated)
     from .gemini_mail import install as install_gemini_mail
     install_gemini_mail(app,settings,shared_db,authenticated)
+    console.install(app, STATIC / "index.html", authenticated)
+    app.add_middleware(console.ConsoleRoutes, policy=app.state.console)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     app.mount("/app", StaticFiles(directory=PUBLIC_INFO, html=True), name="public_info")
     return app

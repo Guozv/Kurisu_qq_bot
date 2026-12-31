@@ -16,3 +16,6 @@ dist
 cookies.txt
 gmail-client.json
 gmail-token.json
+
+frontend/node_modules
+frontend/coverage

@@ -5,7 +5,8 @@ import re
 import time
 from contextlib import closing
 from datetime import datetime
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
+from .console import require_module
 from packages.core.agent_metrics import MAX_REQUESTS, Metrics, ZONE, run_limit
 from packages.core.agent_store import JobStore, LABELS, describe, reason_text
 from packages.core import agent_mode, patrol, ai_egress, execution_audit, file_continuation, private_reliability
@@ -536,7 +537,8 @@ def install(app, settings, db, authenticated):
         return {"ok": True}
 
     @app.post(base + "/config", dependencies=auth)
-    def configure(body: dict):
+    def configure(body: dict, request: Request):
+        require_module(request, "agent" if set(body) == {"enabled"} else "system")
         if set(body) == {"enabled"} and type(body["enabled"]) is bool:
             db.set_state("features", "personal_agent", body["enabled"])
         elif (

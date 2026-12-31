@@ -4,7 +4,7 @@
 
 ## 本地复现
 
-请使用干净的工作副本，不要复制生产环境的 `.env`、数据库、模型账号或浏览器资料。准备 Python 3.12、uv 0.13.0 和支持 `node --test` 的 Node.js。先在项目根目录校验锁文件和依赖边界。
+请使用干净的工作副本，不要复制生产环境的 `.env`、数据库、模型账号或浏览器资料。准备 Python 3.12、uv 0.13.0 和 Node.js 24。先在项目根目录校验锁文件和依赖边界。
 
 ```bash
 uv lock --check --offline --python 3.12
@@ -17,6 +17,7 @@ python3.12 scripts/check_dependency_boundaries.py
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   iproute2 util-linux libcairo2 poppler-utils tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng
+npm ci --prefix frontend --ignore-scripts --no-fund --no-audit
 uv sync --frozen --python 3.12 --no-install-project --group dev \
   --extra browser --extra hustrun --extra vector --extra bilibili --extra pixiv
 .venv/bin/playwright install --with-deps chromium
@@ -32,11 +33,12 @@ Ruff 在 CI 中检查语法、未定义名称等关键错误。仓库还存在�
 ```bash
 export PATH="$PWD/.venv/bin:$PATH"
 export RUN_BROWSER_TESTS=1 OMP_THREAD_LIMIT=1
+npm run check --prefix frontend
 node --test tests/*.test.cjs
 python -m pytest -q -rs --tb=short -p scripts.ci_guard --require-suite=browser
 ```
 
-[CI 检查插件](../scripts/ci_guard.py) 在收集测试前确认 `RUN_BROWSER_TESTS=1`、完整 Chromium 文件存在、无头浏览器能启动并读取本地 DOM。此任务要求环境中没有 `kurisu_terms`，用于验证实际缺少扩展时的 Python 回退。收集后，`tests/test_workspace_shell.py::test_operator_shell` 必须在 375、390、768、1360 和 1920 像素五个宽度上全部通过。缺少参数、漏收集、跳过、标记预期失败都会阻止通过。调整测试名称或参数时要同步核对检查插件的必跑清单。
+[CI 检查插件](../scripts/ci_guard.py) 在收集测试前确认 `RUN_BROWSER_TESTS=1`、完整 Chromium 文件存在、无头浏览器能启动并读取本地 DOM。此任务要求环境中没有 `kurisu_terms`，用于验证实际缺少扩展时的 Python 回退。收集后，旧版 `tests/test_workspace_shell.py::test_operator_shell` 和[新版控制台](console.md)的 `tests/test_console_ui.py::test_console_shell` 必须在 375、390、768、1360 和 1920 像素五个宽度上全部通过。缺少参数、漏收集、跳过、标记预期失败都会阻止通过。调整测试名称或参数时要同步核对检查插件的必跑清单。
 
 pytest 收集全部测试，`-rs` 会列出跳过原因。此任务允许真实 Rust 对照用例和缺少已校验 BGE 权重的用例按自身条件跳过。测试无需登录 QQ、OAuth 或模型服务。真实站点冒烟脚本和付费模型评估不在 CI 范围内。本地运行普通 `python -m pytest` 时不会自动开启 CI 检查插件。
 

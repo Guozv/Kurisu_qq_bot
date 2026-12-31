@@ -29,3 +29,8 @@ deploy/production/pointers.json
 cookies.txt
 gmail-client.json
 gmail-token.json
+
+# Console outputs are packaged with the release, never with the source tree.
+frontend/node_modules/
+frontend/coverage/
+services/admin_web/console_dist/

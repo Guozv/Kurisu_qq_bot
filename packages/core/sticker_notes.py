@@ -159,7 +159,11 @@ class StickerNotes:
         with closing(self.db.connect()) as conn:
             return self._detail(conn,self._asset(conn,identifier))
 
-    def list(self,query="",offset=0,limit=40,*,group=None,review_only=False):
+    def list(self,query="",offset=0,limit=40,*,group=None,review_only=False,scope="",auto=""):
+        if scope not in ("", "shared", "private", "group") or auto not in ("", "on", "off"):
+            raise ProfileError("不支持的表情筛选条件。")
+        if (scope == "group" and group in (None, "0", 0)) or (scope == "private" and group not in (None, "0", 0)):
+            raise ProfileError("请选择正确的图片归属。")
         if not isinstance(query,str) or len(query)>100 or type(offset) is not int or not 0<=offset<=100000:
             raise ProfileError("搜索条件无效。")
         with closing(self.db.connect()) as conn:
@@ -172,12 +176,20 @@ class StickerNotes:
                 if target not in scopes:
                     raise ProfileError("此群未获准。",403)
                 scopes=[f"{self.settings.bot_qq}:global",target]
+            if scope == "shared":
+                scopes = [f"{self.settings.bot_qq}:global"]
+            elif scope == "private":
+                scopes = [f"{self.settings.bot_qq}:private:{self.settings.owner_qq}"]
+            elif scope == "group":
+                scopes = [target]
             rows=conn.execute("SELECT id,name,mood,scope,digest FROM sticker_assets WHERE image IS NOT NULL AND scope IN ("+
                               ",".join("?" for _ in scopes)+") ORDER BY id DESC",scopes).fetchall()
             items=[self._detail(conn,row) for row in rows]
             progress={}
             for item in items:
                 progress[item["status"]]=progress.get(item["status"],0)+1
+            if auto:
+                items = [item for item in items if item["auto_eligible"] == (auto == "on")]
             if review_only:
                 items = [item for item in items if item["status"] == "needs_review"]
             if query:

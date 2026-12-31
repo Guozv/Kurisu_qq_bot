@@ -1,6 +1,7 @@
 """Authenticated Top 20 poster archive."""
 
 import asyncio
+import hashlib
 import json
 from contextlib import closing
 from pathlib import Path
@@ -22,6 +23,8 @@ class Action(BaseModel):
     alias: str = Field("", max_length=10)
     comment: str = Field("", max_length=40)
     kind: str = ""
+    expected_groups: list[int] | None = None
+    operation_id: str = Field("", pattern=r"^[0-9a-fA-F-]{0,64}$")
 
 
 def _broadcast_groups(service, c) -> list[int]:
@@ -75,12 +78,38 @@ def install(app, settings, db, auth):
             headers["Content-Disposition"] = f'attachment; filename="hltv-top20-{year}-{rank}-{kind}.{ext}"'
         return Response(row[0], media_type=mime, headers=headers)
 
+    def delivery(c, op, result=None):
+        """A confirmed console send and its receipt commit in the same transaction."""
+        if len(op.operation_id) < 16:
+            raise HTTPException(422, "请提供有效的操作编号。")
+        action = "ui.top20." + op.action
+        identity = settings.bot_qq, op.operation_id
+        fingerprint = hashlib.sha256(op.model_dump_json().encode()).hexdigest()
+        if result is None:
+            prior = c.execute("SELECT owner,action,fingerprint,result_data FROM admin_jobs WHERE bot=? AND id=?",
+                              identity).fetchone()
+            if not prior:
+                return None
+            if (prior["owner"], prior["action"], prior["fingerprint"]) != (settings.owner_qq, action, fingerprint):
+                raise HTTPException(409, "操作编号已用于其他内容。")
+            return json.loads(prior["result_data"])
+        at = service.clock()
+        c.execute("""INSERT INTO admin_jobs(bot,id,owner,action,params,fingerprint,state,created_at,started_at,
+                      finished_at,result,result_data) VALUES(?,?,?,?,'{}',?,'done',?,?,?,?,?)""",
+                  (*identity, settings.owner_qq, action, fingerprint, at, at, at,
+                   f"已将 {op.year} 年第 {op.rank} 名海报加入 {len(result['groups'])} 个群的队列。",
+                   json.dumps(result)))
+        return result
+
     @app.post(path, dependencies=deps)
-    def update(op: Action):
+    def update(op: Action, request: Request):
         pair = (op.year, op.rank)
         with db.transaction() as c:
             if op.group not in service._allowed_groups(c):
                 raise HTTPException(403, "群未授权")
+            tracked = request.scope.get("kurisu.console") and op.action in ("send", "broadcast")
+            if tracked and (prior := delivery(c, op)):
+                return prior
             if op.action in ("auto", "group") and op.value is not None:
                 key = "auto" if op.action == "auto" else str(op.group)
                 c.execute(
@@ -102,18 +131,23 @@ def install(app, settings, db, auth):
             if op.action == "send":
                 if not cards.queue(service, c, *pair, op.group, op.kind, manual=True):
                     raise HTTPException(409, "请检查海报和本群订阅开关")
+                if tracked:
+                    return delivery(c, op, {"ok": True, "queued": 1, "groups": [op.group]})
             elif op.action == "broadcast":
                 if op.kind not in ("", "fan") or not row or not row["fan"]:
                     raise HTTPException(400, "请先生成偷谱榜海报")
                 if not service._enabled(c):
                     raise HTTPException(409, "CS 赛事功能总开关已关闭")
                 targets = _broadcast_groups(service, c)
+                if request.scope.get("kurisu.console") and op.expected_groups != targets:
+                    raise HTTPException(409, "订阅群已变化，请刷新并重新核对目标。")
                 if not targets:
                     raise HTTPException(409, "当前没有已订阅且开启海报的群")
                 queued = [gid for gid in targets if cards.queue(service, c, *pair, gid, "fan", manual=True)]
                 if not queued:
                     raise HTTPException(409, "请检查海报和订阅群开关")
-                return {"ok": True, "queued": len(queued), "groups": queued}
+                result = {"ok": True, "queued": len(queued), "groups": queued}
+                return delivery(c, op, result) if tracked else result
             elif op.action == "retry":
                 if row and row["state"] in ("fetch", "manual"):
                     raise HTTPException(409, "任务正在进行")

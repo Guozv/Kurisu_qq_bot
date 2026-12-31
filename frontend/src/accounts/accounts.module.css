@@ -1,0 +1,73 @@
+.account {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.account :global(.row),
+.account :global(.toolbar) {
+  max-width: 100%;
+}
+.copy {
+  min-width: 0;
+  flex: 1 1 260px;
+  line-height: 1.6;
+}
+.copy > div {
+  margin-top: 4px;
+}
+.grid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr));
+}
+.qr {
+  background: white;
+  border-radius: 10px;
+  display: block;
+  padding: 10px;
+  width: 238px;
+  max-width: 100%;
+  margin: 4px auto;
+}
+.route {
+  display: block;
+  max-height: 50vh;
+  margin: 0 auto;
+  object-fit: contain;
+  border-radius: var(--radius);
+}
+.note {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.note p + p {
+  margin-top: 6px;
+}
+.prompt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+.prompt > label {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.secret {
+  line-break: anywhere;
+  width: 100%;
+}
+.readout {
+  white-space: pre-wrap;
+  padding: 9px 0;
+  border-top: 1px solid var(--hairline);
+}
+@media (max-width: 700px) {
+  .grid {
+    gap: 10px;
+  }
+  .copy {
+    flex-basis: 100%;
+  }
+}

@@ -997,22 +997,7 @@ async def execute(app, action, params, operation_id):
             if not app.stickers.delete(req, identifier):
                 raise ProfileError("这张图片不在当前范围内，或已被删除。", 404)
             return {"message": "图片已删除。", "data": {"sticker_id": identifier}}
-        from packages.core.outbound_media import MediaReply
-
-        picture = app.stickers.send(req, str(identifier))
-        if not isinstance(picture, MediaReply):
-            raise ProfileError("图片不存在或当前不可发送。", 409)
-        import base64
-        import uuid
-
-        artifact = uuid.uuid4().hex
-        payload = {"text": "", "image": base64.b64encode(picture.image).decode()}
-        with app.db.transaction() as conn:
-            conn.execute(
-                "INSERT INTO admin_artifacts VALUES(?,?,'preview',?,?)",
-                (app.settings.bot_qq, artifact, packed(payload).encode(), time.time()),
-            )
-        return await send_artifact(app, {"artifact": artifact, "group": str(gid)}, operation_id)
+        return await _send_sticker(app, req, identifier, operation_id)
     elif action == "ui.artifact.send":
         return await send_artifact(app, params, operation_id)
     else:
@@ -1099,13 +1084,45 @@ def require_preview(conn, settings, plugins, data):
     raise ProfileError("原查询授权或订阅已变化，请重新查询。", 409)
 
 
+async def _send_sticker(app, req, identifier, operation_id):
+    """The console selects an exact asset ID. Never fall back to a numeric name."""
+    from packages.core.outbound_media import MediaReply
+    from packages.core.stickers import AUTO_TTL, MAX_IMAGE_BYTES, StickerError, _digest
+
+    service = app.stickers
+
+    def asset():
+        try:
+            scope = service._require(req, owner=True)
+        except StickerError as exc:
+            raise ProfileError(str(exc), 403) from None
+        with closing(app.db.connect()) as conn:
+            row = conn.execute(
+                """SELECT scope,digest,image FROM sticker_assets
+                   WHERE id=? AND scope IN (?,?) AND face_id IS NULL
+                   AND typeof(image)='blob' AND length(image)=size AND size BETWEEN 1 AND ?
+                   AND (manual=1 OR seen_at>?)""",
+                (identifier, scope, f"{req.bot_id}:global", MAX_IMAGE_BYTES, service.clock() - AUTO_TTL),
+            ).fetchone()
+        if not row or row["digest"] != _digest(row["image"]):
+            raise ProfileError("图片不存在、已过期或内容已变化，请刷新图库。", 409)
+        return tuple(row)
+
+    original = asset()
+
+    def allowed():
+        try:
+            return asset() == original
+        except ProfileError:
+            return False
+
+    return await _deliver_reply(app, req, MediaReply(image=original[2], sticker=True), allowed, operation_id)
+
+
 async def send_artifact(app, params, operation_id):
     import base64
     from apps.qqbot.router import Request
-    from apps.qqbot.transport import send_reply
-    from packages.core.chat import ConversationScope
     from packages.core.outbound_media import MediaReply
-    from packages.core.napcat import NapCatClient
 
     store = workspace(app)
     gid = number(params["group"], zero=True)
@@ -1146,30 +1163,58 @@ async def send_artifact(app, params, operation_id):
         "group" if gid else "private",
         gid or app.settings.owner_qq,
         "",
-        message_id="admin-send:" + operation_id,
     )
+    return await _deliver_reply(app, req, result, allowed, operation_id)
+
+
+async def _deliver_reply(app, req, result, allowed, operation_id):
+    """Keep the reviewed recipient fixed across transport and delivery-log callbacks."""
+    from apps.qqbot.transport import send_reply
+    from packages.core.chat import ConversationScope
+    from packages.core.napcat import NapCatClient, SendRejected
+
+    bot, owner, kind, target = req.bot_id, req.user_id, req.kind, req.target_id
+    gid = target if kind == "group" else 0
+    req.message_id = "admin-send:" + operation_id
+
+    def permitted():
+        return (
+            (app.settings.bot_qq, app.settings.owner_qq) == (bot, owner)
+            and (req.bot_id, req.user_id, req.kind, req.target_id) == (bot, owner, kind, target)
+            and (not gid or gid in app.groups)
+            and allowed()
+        )
+
     client = NapCatClient(app.settings)
     try:
         async def send(message, **kwargs):
             body = {
                 "message": [{"type": segment.type, "data": segment.data} for segment in message],
-                "group_id" if gid else "user_id": gid or app.settings.owner_qq,
+                "group_id" if gid else "user_id": target,
             }
+            if not permitted():
+                raise SendRejected("Access revoked before submission")
             return await client.call("send_group_msg" if gid else "send_private_msg", body)
 
         report = await send_reply(
             app.chat.deliveries,
-            ConversationScope(req.bot_id, req.kind, req.target_id),
+            ConversationScope(bot, kind, target),
             req,
             result,
             send,
-            allowed,
+            permitted,
             quote_reply=False,
         )
     finally:
         close_fn = getattr(client, "close", None)
         if callable(close_fn):
             await close_fn()
+    if report and report.state == "failed" and not report.parts_sent:
+        return {
+            "message": "未能发送，请核对授权和目标。",
+            "outcome": "failed",
+            "data": {"group_id": str(gid)},
+        }
     outcome = "done" if report and report.state == "sent" else "uncertain"
     return {
         "message": "发送回执已确认。" if outcome == "done" else "发送结果需核对，不会自动重发。",

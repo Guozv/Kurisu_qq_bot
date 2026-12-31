@@ -12,8 +12,10 @@ Kurisu 保留现有的机器人、后台服务和网页进程，共享 SQLite。
 | 群聊、图片、模型回答 | [聊天服务](../packages/core/chat.py) 与 [聊天组件](../packages/chat/) | 分开准备上下文、调用模型、确认投递和保存。只有成功回执才推进已发送历史 |
 | 主人私聊 | [个人助手](../apps/qqbot/personal.py) 与 [Agent 入口](../packages/agent/entry.py) | 自主模式由 GPT 选择工具，故障不切到普通聊天，按原审批规则执行 |
 | 管理页任务总览 | [任务查询](../packages/tasks/query.py) 和 [下载列表](../packages/tasks/downloads.py) | 只读查询，按会话隔离。审批和重试仍走原服务 |
-| 跨群搬运 | [处理阶段](../packages/core/relay_stages/) 和 [分页面视图](../services/admin_web/static/relay/) | 保留规则版本、素材权限、配额、去重和投递回执 |
-| 新管理页面 | [页面加载器](../services/admin_web/static/sections.js) | 在固定资源清单中登记，沿用共享组件和当前页面的有效性检查 |
+| 跨群搬运 | [处理阶段](../packages/core/relay_stages/) 和 [搬屎控制台](../frontend/src/relay/) | 保留规则版本、素材权限、配额、去重和投递回执 |
+| 管理页面 | [React 入口](../frontend/src/Shell.tsx)、[路由与搜索](../frontend/src/navigation.ts)、[组件](../frontend/src/ui.tsx) | 按模块加载，沿用[请求与回执处理](../frontend/src/api.ts)，更新[新旧入口对照](console.md) |
+| 管理页访问范围 | [预览策略和静态资源](../services/admin_web/console.py)、[只读查询](../packages/platform/read_view.py) | 新接口区分读写，按操作和对象授权。预览读取不得触发迁移、回执同步、外发或模型请求 |
+| 旧版回退 | [旧版页面加载器](../services/admin_web/static/sections.js) | 保留旧版路径、会话与静态文件，校园跑个人页保持独立 |
 | 数据库与统计 | [启动迁移](../packages/platform/migrations.py) 和 [功能统计](../packages/platform/usage.py) | 写入业务数据优先，统计不阻塞功能 |
 
 ## 增加一个插件

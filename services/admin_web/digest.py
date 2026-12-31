@@ -33,7 +33,7 @@ def install(app, settings, db, authenticated):
         return [
             dict(r)
             for r in c.execute(
-                "SELECT o.id,o.status,p.title,p.kind,o.created_at,substr(o.dedupe_key,-6) AS phase "
+                "SELECT o.id,o.status,o.attempts,p.title,p.kind,o.created_at,substr(o.dedupe_key,-6) AS phase "
                 "FROM personal_packages p JOIN outbox o ON o.body=p.token AND o.target_id=p.owner "
                 "WHERE p.bot=? AND p.owner=? AND o.target_kind='private' AND o.dedupe_key LIKE 'personal:%' "
                 "AND o.status IN ('failed','uncertain') AND p.expires>? AND (p.kind='mail')=? "
@@ -270,6 +270,8 @@ def install(app, settings, db, authenticated):
         payload = await read_body(request)
         if (
             set(payload) not in ({"action", "confirmed"}, {"action", "confirmed", "status", "attempts"})
+            or request.scope.get("kurisu.console") and not {"status", "attempts"} <= payload.keys()
+            or "attempts" in payload and type(payload["attempts"]) is not int
             or payload["action"] not in ("received", "retry")
             or payload["confirmed"] is not True
         ):

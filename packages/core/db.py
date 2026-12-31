@@ -1,6 +1,7 @@
 import json
 from packages.core.agent_metrics import span
 from packages.platform import migrations
+from packages.platform.read_view import read_view
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -74,7 +75,11 @@ class Database:
             conn.close()
 
     def connect(self):
-        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        if read_view.get():
+            conn = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+            conn.execute("PRAGMA query_only=ON")
+        else:
+            conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
@@ -86,7 +91,7 @@ class Database:
         conn = self.connect()
         try:
             with span("sqlite_wait"):
-                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("BEGIN" if read_view.get() else "BEGIN IMMEDIATE")
             with span("sqlite_tx"):
                 yield conn
                 conn.commit()

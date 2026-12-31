@@ -692,8 +692,12 @@ class RelayStore:
                         status=row["status"],
                     )
                 )
-            from .relay_pipeline import sync_delivery_statuses
-            sync_delivery_statuses(self.db, self.cache, self.key)
+            # Console reads must never reconcile the delivery queue. The worker
+            # already does this in DeliveryStage independently of the admin UI.
+            from packages.platform.read_view import read_view
+            if not read_view.get():
+                from .relay_pipeline import sync_delivery_statuses
+                sync_delivery_statuses(self.db, self.cache, self.key)
             v2 = normalize_v2_config(cfg.get("v2"))
             quota = self.quota.summary(v2)
             funnel = self.cache.funnel_stats(since=today)

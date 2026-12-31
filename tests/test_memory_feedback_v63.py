@@ -337,3 +337,66 @@ def test_feedback_does_not_redirect_a_game_correction_to_a_different_record(env,
         current = env.store.history(101, hits[0][0])[0]["summary"]
         assert ("不再" in current) == (publisher == 201)
     assert memory.detail(101, 201)["document"]["facts"][0]["status"] == expected
+
+
+@pytest.mark.parametrize("change", [
+    "learn", "compact_history", "both", "edit_then_learn", "member_reset",
+    "group_reset", "disable_enable", "blacklist", "missing_version", "withdraw",
+])
+async def test_inflight_profile_refresh_keeps_only_safe_replies(env, change):
+    app = router(env)
+    app.chat.backends.set_group(101, "gpt")
+    profiles = app.chat.profiles
+    profiles.import_bundle({"groups": {"101": {"enabled": True, "members": {
+        "201": {"nickname": "甲甲", "bio": "喜欢天文摄影"},
+    }}}})
+    memory = profiles.memory
+    app.group_history = SimpleNamespace(
+        configured=True, fetch=AsyncMock(return_value=GroupContext("800:group:101")),
+    )
+    env.db.set_state("chat_controls", "800", {"recall": False})
+    prompts = []
+
+    async def generate(*args, **kwargs):
+        prompts.append(str((args, kwargs)))
+        # Commit a concurrent writer between rendering the prompt and returning GPT's result.
+        if change == "member_reset":
+            memory.reset(101, 201)
+        elif change == "group_reset":
+            memory.reset(101)
+        elif change == "disable_enable":
+            profiles.set_enabled(101, False)
+            profiles.set_enabled(101, True)
+        elif change == "blacklist":
+            app.blacklist.add(201, 101)
+        elif change == "edit_then_learn":
+            memory.edit_base(101, 201, lambda base: base.update(bio=""))
+        with env.db.transaction() as conn:
+            doc = memory._doc(conn, 101, 201)
+            if change == "withdraw":
+                memory._version(conn, 101, 201, doc, "self:201", "withdraw_game_preference")
+            if change != "compact_history":
+                memory._version(conn, 101, 201, doc, "learner", "learn")
+            if change in {"compact_history", "both", "missing_version"}:
+                memory._version(conn, 101, 201, doc, "learner", "compact_history")
+            if change == "missing_version":
+                conn.execute("DELETE FROM profile_versions WHERE gid=101 AND uid=201 AND revision=1")
+        return {"role": "assistant", "content": "今晚看看星星吧。"}
+
+    model = AsyncMock(side_effect=generate)
+    app.chat.gpt_llm = SimpleNamespace(configured=True, model="gpt-test", complete=AsyncMock(),
+                                       complete_message=model)
+    send = AsyncMock(return_value={"message_id": 4444})
+    req = Request(800, 201, "group", 101, "今晚做什么？", message_id=10)
+    await app.handle(req, send=send)
+    assert len(prompts) == 1 and "天文摄影" in prompts[0]
+    if change not in {"learn", "compact_history", "both"}:
+        send.assert_not_awaited()
+        return
+    send.assert_awaited_once()
+    assert "看看星星" in str(send.await_args)
+    with closing(env.db.connect()) as conn:
+        row = conn.execute("SELECT profiles FROM group_memory_traces WHERE recipient=201").fetchone()
+        assert row and json.loads(row[0]) == {"201": 0}
+    await app.handle(req, send=send)
+    assert send.await_count == model.await_count == 1

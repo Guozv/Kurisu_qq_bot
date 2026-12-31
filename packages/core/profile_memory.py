@@ -593,6 +593,7 @@ class ProfileMemory:
         gid = group["group_id"]
         with closing(self.db.connect()) as conn:
             conn.execute("BEGIN")
+            memory_trace.profile_snapshot(self, gid, conn)
             corrections=memory_events.rules(conn, self.bot, gid, now=self.clock())
             members={}
             for uid,base in group["members"].items():

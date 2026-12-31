@@ -33,11 +33,13 @@ class Trace:
     refs: dict = field(default_factory=dict)
     profiles: dict = field(default_factory=dict)
     short_at: float = 0.0
+    profile_epoch: int | None = None
 
     def valid(self, store):
         if not self.refs and not self.profiles:
             return True
         with closing(store.db.connect()) as conn:
+            conn.execute("BEGIN")
             return self.check(conn, store.clock())
 
     def check(self, conn, now):
@@ -66,8 +68,24 @@ class Trace:
             ).fetchone()
             if not enabled or not enabled[0]:
                 return False
-            if _versions(conn, self.bot, self.gid, self.profiles) != self.profiles:
+            if self.profile_epoch is not None and _group_epoch(conn, self.bot, self.gid) != self.profile_epoch:
                 return False
+            current = _versions(conn, self.bot, self.gid, self.profiles)
+            for uid, original in self.profiles.items():
+                latest = current[uid]
+                if latest == original:
+                    continue
+                # A later learning pass must never mask an intervening withdrawal,
+                # manual edit or reset. Missing/pruned history fails closed too.
+                if type(latest) is not int or latest < original:
+                    return False
+                safe = conn.execute(
+                    "SELECT count(*) FROM profile_versions WHERE bot=? AND gid=? AND uid=? "
+                    "AND revision>? AND revision<=? AND actor='learner' AND action IN ('learn','compact_history')",
+                    (self.bot, self.gid, uid, original, latest),
+                ).fetchone()[0]
+                if safe != latest - original:
+                    return False
         return True
 
 
@@ -99,12 +117,27 @@ def reset(token):
     _CURRENT.reset(token)
 
 
+def _group_epoch(conn, bot, gid):
+    row = conn.execute(
+        "SELECT json_extract(value,'$.epoch') FROM profile_documents WHERE bot=? AND gid=? AND uid=0",
+        (bot, gid),
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def profile_snapshot(store, gid, conn):
+    # A group reset can delete and recreate member documents with reused revisions.
+    trace = _CURRENT.get()
+    if trace and trace.bot == store.bot and trace.gid == gid and trace.profile_epoch is None:
+        trace.profile_epoch = _group_epoch(conn, store.bot, gid)
+
+
 def profile(store, gid, revisions):
     trace = _CURRENT.get()
     if not trace or trace.gid != gid or trace.bot != store.bot:
         return
     # Record the exact revision used to render the profile, including a read
-    # concurrently followed by an edit. The first version wins and will fail validation.
+    # concurrently followed by an edit. Preserve this version for feedback attribution.
     for uid, revision in revisions.items():
         trace.profiles.setdefault(uid, revision)
 

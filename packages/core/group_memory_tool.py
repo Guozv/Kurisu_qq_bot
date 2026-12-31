@@ -172,6 +172,7 @@ def _profile(chat, gid, name, sender):
             if v
         ):
             return []
+        memory_trace.profile_snapshot(profiles.memory, gid, conn)
         memory_trace.profile(profiles.memory, gid, {uid: entry["document"]["revision"]})
         return [
             dict(

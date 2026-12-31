@@ -6,9 +6,6 @@ No raw message text is used to infer someone's age or permission to share.
 
 from __future__ import annotations
 
-import re
-import unicodedata
-
 from .relay_topics import eligible
 
 PORTRAIT_CATEGORIES = ("成人Cosplay", "公开成人写真")
@@ -34,40 +31,19 @@ ART_GUIDE = (
 )
 
 
-# Physical shape of a QQ forward. Be conservative about free-form captions:
-# a normal conversation with an embedded picture must not become an album.
-_CREDIT = re.compile(
-    r"(?:标题|作品名?|画集名|写真集|图集|作者|画师|摄影(?:师)?|出镜|模特|署名|coser|by|photo(?:grapher)?|artist)"
-    r"(?:\s*[:：]\s*|\s+)[\w \-·.《》「」【】]{1,42}|《[^《》\n]{1,40}》|"
-    r"[\w ·-]{1,30}(?:写真集|图集|写真套图|组图)|©\s*[\w ·.-]{1,30}",
-    re.I,
-)
-_CHAT_OR_LINK = re.compile(
-    r"[\[\]@/\\?！!？]|https?:|www\.|\d{5,}|(?:回复|转发给|点击|关注|加群|私信|链接)", re.I
-)
-
-
 def is_art_album(item: dict) -> bool:
-    if (
-        item.get("kind") != "forward"
-        or not eligible(item)
-        or item.get("context_required")
-        or item.get("archived")
-    ):
-        return False
-    nodes = item["nodes"]
-    if sum(len(node["images"]) for node in nodes) < 2:
-        return False
-    captions = 0
-    for node in nodes:
-        for line in node["text"].splitlines():
-            text = unicodedata.normalize("NFKC", line).strip()
-            if not text:
-                continue
-            captions += 1
-            if captions > 3 or len(text) > 50 or _CHAT_OR_LINK.search(text) or not _CREDIT.fullmatch(text):
-                return False
-    return True
+    """A complete picture-bearing forward is eligible for visual review.
+
+    Only the model decides whether the pictures or the conversation are the
+    point. The original nodes remain available for review and local filters.
+    """
+    return bool(
+        item.get("kind") == "forward"
+        and eligible(item)
+        and not item.get("context_required")
+        and not item.get("archived")
+        and any(node["images"] for node in item["nodes"])
+    )
 
 
 def accepts_art_item(rule: dict, item: dict) -> bool:
@@ -88,14 +64,8 @@ def model_lane(rule: dict) -> str:
     return "art_extended" if lane == "art" and rule.get("art_portraits") is True else lane
 
 
-_PHOTO_HINT = re.compile(r"写真|cosplay|coser|角色扮演|造型摄影|主题棚拍|人像摄影", re.I)
-_UNSUITABLE = re.compile(
-    r"聊天截图|聊天记录|生活随拍|生活照|自拍日常|表情包|新闻截图|拍摄花絮|不是写真|并非写真"
-)
-
-
 def intake_subject(category: str, subject: str | None, description: str, tags: list[str]) -> str:
-    """Resolve conflicting model fields without treating an aesthetic score as a category."""
+    """Read legacy structured subject fields. Free text and tags never decide the category."""
     if subject is not None and subject not in ART_SUBJECTS:
         raise ValueError("invalid art subject")
     if category not in (
@@ -107,16 +77,10 @@ def intake_subject(category: str, subject: str | None, description: str, tags: l
         PENDING_PORTRAIT,
     ):
         return category
-    if _UNSUITABLE.search(description):
-        return "普通照片" if category in (*PORTRAIT_CATEGORIES, PENDING_PORTRAIT, "艺术创作") else category
     if subject == "二次元插画" and category in ("普通日常", "艺术创作", "无法分类"):
         return subject
     if subject in (*PORTRAIT_CATEGORIES, PENDING_PORTRAIT):
         return subject
     if category in PORTRAIT_CATEGORIES and subject == "其他":
-        return PENDING_PORTRAIT
-    if category in ("普通照片", "普通日常", "艺术创作", "无法分类") and (
-        _PHOTO_HINT.search(description) or any(_PHOTO_HINT.search(tag) for tag in tags)
-    ):
         return PENDING_PORTRAIT
     return category

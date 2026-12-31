@@ -100,7 +100,7 @@ def album(title=""):
 @pytest.mark.parametrize(
     "title", ["", "《春日花事》", "标题：海边的风\n摄影：小桥", "by Alice", "摄影：A_Studio"]
 )
-def test_album_shape_allows_only_picture_sets_and_attribution(title):
+def test_album_shape_allows_one_or_more_pictures(title):
     row = album(title)
     assert is_art_album(row)
     assert not accepts_art_item({"kinds": ["image", "forward"]}, row)
@@ -109,7 +109,8 @@ def test_album_shape_allows_only_picture_sets_and_attribution(title):
     assert not is_art_album(dict(row, incomplete=True))
     assert not is_art_album(dict(row, excluded=True))
     assert not is_art_album(dict(row, archived=True))
-    assert not is_art_album(dict(row, nodes=row["nodes"][:1]))
+    assert is_art_album(dict(row, nodes=row["nodes"][:1]))
+    assert not is_art_album(dict(row, nodes=[dict(speaker="f:one", text="无图", images=[])]))
 
 
 @pytest.mark.parametrize(
@@ -124,8 +125,8 @@ def test_album_shape_allows_only_picture_sets_and_attribution(title):
         "by somebody\n我也想要",
     ],
 )
-def test_conversation_or_address_never_becomes_an_album(caption):
-    assert not is_art_album(album(caption))
+def test_free_form_conversations_are_eligible_for_visual_review(caption):
+    assert is_art_album(album(caption))
 
 
 def test_rule_opt_in_preserves_custom_scope_and_versions(lab):
@@ -148,8 +149,10 @@ def test_rule_opt_in_preserves_custom_scope_and_versions(lab):
 
 def test_weak_tags_never_approve_a_personal_photo_or_override_context():
     raw = validate_intake_assessment(photo(), model="qwen")
-    assert raw["category"] == PENDING_PORTRAIT and raw["primary_category"] == "写真"
-    assert raw["score"] == 85 and raw["share_score"] == 0
+    assert raw["category"] == "普通照片"
+    explicit = photo(category="成人Cosplay", description="造型创作，不是生活随拍")
+    assert validate_intake_assessment(explicit, model="qwen")["category"] == "成人Cosplay"
+    assert raw["art_score"] == 85 and raw["share_score"] == 0
     assert not category_matches_lane(PENDING_PORTRAIT, "art", rule={"art_portraits": True})
     assert not category_matches_lane(PENDING_PORTRAIT, "fun")
     for tag in ("涩图", "漂亮", "艺术", "人像"):
@@ -192,7 +195,7 @@ def test_art_subject_review_schema_and_positive_verdict(env, category):
         entry = dict(final, review_status=review)
         verdict = call.decode(json.dumps({"items": [entry]}))[row["id"]]
         assert verdict["category"] == "涩图" and verdict["recommend"] is expected
-    for lane, material in [("art", row), ("art_extended", album("你好呀"))]:
+    for lane, material in [("art", row), ("art_extended", item(1, "无图"))]:
         bad_call, *_ = build_outbound_request(
             env, env.cache, [material], image_ocr=False, model="qwen", lane=lane
         )
@@ -200,7 +203,8 @@ def test_art_subject_review_schema_and_positive_verdict(env, category):
 
 
 @pytest.mark.parametrize(
-    "kind,text,n", [("image", "", 1), ("image", "", 3), ("forward", "", 3), ("forward", "作者：测试", 2)]
+    "kind,text,n", [("image", "", 1), ("image", "", 3), ("forward", "", 3), ("forward", "作者：测试", 2),
+                      ("forward", "今天画了这个，喜欢吗？", 1)]
 )
 async def test_approved_photo_routes_only_to_art_after_independent_approval(lab, kind, text, n):
     lab.add_rule(targets=["202"], outbound_model="qwen")
@@ -249,6 +253,10 @@ async def test_art_scope_never_bypasses_guards(lab, case):
     raw = photo(art_score=49 if case == "low" else 90, context_required=case == "context")
     if case == "ordinary":
         raw.update(description="随手拍的路边", tags=["生活照"])
+    elif case == "dialogue":
+        raw.update(category="合并转发")
+    elif case != "local":
+        raw.update(art_subject="成人Cosplay")
     mocks(lab, raw)
     iid = lab.add_item(
         "我不想分享" if case == "dialogue" else "",

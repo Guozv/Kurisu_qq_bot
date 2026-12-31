@@ -602,3 +602,26 @@ async def test_rule_ocr_off_reaches_only_elected_qwen(lab):
     assert lab.models.pick.await_args.kwargs["image_ocr"] is False
     assert lab.models.calls[0][:3] == ("qwen", ((key,),), True)
     assert len(lab.outbox()) == 1
+
+
+async def test_classic_mixed_art_trial_binds_both_manual_preview_paths(lab):
+    from packages.core.relay_delivery import prepare
+
+    lab.source()
+    rule = lab.live(lane="art", art_portraits=True, art_albums=True)
+    key = lab.add("作品集和聊天", kind="forward", image=True)
+    lab.action("trial", id=rule["id"], rev=rule["rev"])
+    await lab.tick(10)
+    assert not lab.outbox()
+    [pick] = lab.runtime.view()["picks"]
+    assert pick["items"][0]["delivery_mode"] == "images_only"
+    assert lab.runtime.items()["items"][0]["delivery_mode"] == "images_only"
+    direct = lab.action("preview", ids=[key], targets=["202"])
+    selected = lab.action("preview", ids=[key], targets=["202"], pick_id=pick["id"])
+    assert direct["items"] == selected["items"]
+    assert direct["delivery_mode"] == "images_only"
+    lab.action("send", token=selected["token"])
+    with closing(lab.db.connect()) as c:
+        row = c.execute("SELECT * FROM outbox").fetchone()
+    action, params = prepare(lab.settings, lab.db, lab.runtime.cache, row)
+    assert action == "send_group_msg" and [seg["type"] for seg in params["message"]] == ["image"]

@@ -394,7 +394,7 @@ async def test_image_reply_keeps_only_the_picture_until_selected(app):
     assert await cap.capture(100,2,msg(91,body=body),historical=True) == "saved"
     rows, count = cap.cache.list()
     assert count == 2
-    assert all(r["context_required"] and r["reply"] == "" and r["kind"]=="image" for r in rows)
+    assert all(r["reply_hint"] and not r.get("context_required") and r["reply"] == "" and r["kind"]=="image" for r in rows)
     assert "不得持久化" not in str(rows)
     cap.napcat.call.assert_not_awaited()
 
@@ -416,7 +416,8 @@ async def test_padding_never_creates_a_reply_or_admits_a_caption(app):
         assert await cap.capture(100, 2, msg(mid+10, body=body), historical=True) == "saved"
     rows, count = cap.cache.list()
     assert count == 6
-    assert {r["mid"] for r in rows if r.get("context_required")} == {"3", "13"}
+    assert {r["mid"] for r in rows if r.get("reply_hint")} == {"3", "13"}
+    assert not any(r.get("context_required") for r in rows)
     assert {r["mid"] for r in rows if r["kind"] == "forward"} == {"2", "12"}
     cap.media._image_bytes.reset_mock()
     for body in (
@@ -546,7 +547,8 @@ async def test_image_messages_beyond_chat_segment_boundary(app, reply):
     assert await cap.capture(gid, revision, queued) == "saved"
     (item,), _ = cap.cache.list()
     assert item["kind"] == "image" and len(item["nodes"][0]["images"]) == 129
-    assert bool(item.get("context_required")) is reply
+    assert bool(item.get("reply_hint")) is reply
+    assert not item.get("context_required")
     for tail in (seg("text", text="末尾不应截断"), seg("mface", file="x"), seg("image", type="flash"),
                  seg("reply", id="55"), seg("image", file="x", emoji_id="a"*32), seg("video")):
         assert await cap.capture(100, 2, msg(2, body=parts + [tail])) == "skipped"

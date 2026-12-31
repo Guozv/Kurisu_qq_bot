@@ -3,6 +3,15 @@ import {
   groupName, head, live, models, node, note, primary, queueLabels, reviewLabels, select, stamp, U
 } from './shared.js';
 
+const errorLabels = {
+  bad_request: '请求参数错误（HTTP 400）',
+  request_too_large: '请求超限（HTTP 413）',
+  invalid_fields: '返回字段、ID 或结构错误',
+  invalid_json: 'JSON 解析失败',
+  connect_failed: '连接失败',
+  truncated: '模型输出截断',
+  generation_timeout: '生成超时',
+};
 const workerStates = {
   working: '工作中', idle: '空闲', paused: '已暂停', offline: '离线', waiting_quota: '等待额度'
 };
@@ -26,7 +35,7 @@ const filterStatusOptions = [
   'sending', 'waiting_quota', 'waiting_intake_quota', 'waiting_outbound_quota',
   'waiting_delivery_quota', 'waiting_vision', 'model_unavailable', 'delivery_failed',
   'delivery_uncertain', 'missing_context', 'intake_done', 'outbound_done', 'sent', 'cancelled',
-  'paused', 'review_only', 'review_pending', 'skipped', 'excluded', 'revoked'
+  'paused', 'review_only', 'review_pending', 'skipped', 'excluded', 'revoked', 'archived'
 ];
 const labelFor = st => st === 'paused' ? '已暂停' : (queueLabels[st] || st);
 function formatRate(val) {
@@ -272,7 +281,7 @@ function queuePanel(data) {
       ['P50 / P95', formatMs(metrics.p50_ms) + ' / ' + formatMs(metrics.p95_ms)],
       ['最长实时等待', formatDuration(metrics.oldest_live_wait_seconds)],
       ['超时率', formatPct(metrics.timeout_rate)],
-      ['JSON失败率', formatPct(metrics.invalid_json_rate)],
+      ['JSON 解析失败率', formatPct(metrics.invalid_json_rate)],
       ['缓存命中率', formatPct(metrics.cache_hit_rate)],
       ['今日请求', String(metrics.daily_requests ?? 0)]
     ]) {
@@ -363,7 +372,7 @@ function queuePanel(data) {
       if (j.display_category) titleRow.append(badge(j.display_category));
       if (state && !['category_mismatch','skipped','review_pending'].includes(j.status)) titleRow.append(badge(reviewLabels[state],false,state==='pending'));
       if (j.manual_boost) titleRow.append(badge('置顶', true));
-      if (j.last_error_code && isScoring) titleRow.append(badge(j.last_error_code === 'request_too_large' ? '请求超限' : j.last_error_code, false, true));
+      if (j.last_error_code && isScoring) titleRow.append(badge(errorLabels[j.last_error_code] || j.last_error_code, false, true));
       if (j.excluded) titleRow.append(badge('已排除', false, true));
       if (waiting && j.review_only) titleRow.append(badge('仅供审阅'));
       if (waiting && !j.review_only && j.near_deadline) titleRow.append(badge('1 小时内截止', false, true));

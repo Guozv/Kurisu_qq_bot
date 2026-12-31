@@ -513,7 +513,7 @@ class RelayCapture:
                         reply="", kind=kind, nodes=material.nodes,
                         historical=historical, incomplete=False)
             if kind == "image" and (row.get("reply") or quoted):
-                item["context_required"] = True
+                item["reply_hint"] = True
             # Roll larger bundles to a private temporary file, closed on every exit path.
             with tempfile.SpooledTemporaryFile(max_size=_IMAGE_BYTES, dir=self.cache.path.parent) as stream:
                 images = _StagedImages(stream)

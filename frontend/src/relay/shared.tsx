@@ -67,12 +67,14 @@ export const origins: Fields = {
   manual: '人工重评',
   mixed: '混合批次',
   repair: '历史补分',
+  reassessment: '隔离重评',
 }
 export const stages: Fields = { intake: '初评', outbound: '复评', delivery: '投递', context: '上下文' }
 export const statuses: Fields = {
   review_pending: '待核',
   skipped: '已跳过',
   collected: '已采集',
+  archived: '已归档',
   pending_intake: '等待初评',
   intake_done: '初评完成',
   pending_context: '等待上下文',
@@ -119,7 +121,6 @@ const otherStatus: Fields = {
   working: '工作中',
   idle: '空闲',
   offline: '离线',
-  archived: '已归档',
 }
 export function Status({ value }: { value: string }) {
   const tone = ['done', 'sent', 'working', 'outbound_done', 'intake_done'].includes(value)

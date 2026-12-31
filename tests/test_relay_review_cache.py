@@ -88,7 +88,7 @@ async def test_private_review_never_changes_bot_inputs_or_main_database(lab):
     assert cache.get(key) == item
     assert cache.list() == ([item], 1)
     assert lab.runtime.items()["items"] == [
-        dict(item, review=review(), display_category="屎", review_status="", review_reason="")
+        dict(item, review=review(), display_category="屎", review_status="", review_reason="", delivery_mode="original")
     ]
     other = RelayCache(lab.settings.model_copy(update={"owner_qq": 901}), clock=lambda: lab.now)
     assert other.review_items(["101"]) == ([item], 1, 0)

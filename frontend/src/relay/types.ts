@@ -128,6 +128,7 @@ export type Material = ReviewInfo & {
   at: number
   kind: string
   art_album?: boolean
+  delivery_mode?: 'images_only' | 'original'
   historical?: boolean
   incomplete?: boolean
   archived?: boolean

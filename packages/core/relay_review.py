@@ -1,12 +1,11 @@
 """One-off private relay ratings. No outbound message tools and no delivery state."""
 
-import json
 import time
 
 from .hybrid import LocalCall
-from .relay_ai import _CLASSIFICATION, _prepare, _privacy, _rating, _rating_fields, _safe, _unique
+from .relay_ai import _CLASSIFICATION, _json_reply, _prepare, _privacy, _rating, _rating_fields, _safe
 from .relay_art import is_art_album
-from .relay_v2 import ART, FUN, REACTION_CAP, REACTION_GUIDE, SHARE_CATEGORIES, SHARE_GUIDE, display_category
+from .relay_v2 import ART, FUN, REACTION_GUIDE, SHARE_CATEGORIES, SHARE_GUIDE, _strict_score, display_category
 
 # Kept solely to validate old local responses. No tag vocabulary is sent to the model.
 
@@ -25,7 +24,7 @@ _KIND = {reason: category for category, reasons in _REASONS.items() for reason i
 
 _PROMPT = (
     SHARE_GUIDE + REACTION_GUIDE + _CLASSIFICATION
-    + "仅供主人私下审阅。逐项独立定类和评分，不要比较或强制选优。待核也照实评审美，表情包只给0到19分。"
+    + "仅供主人私下审阅。逐项独立定类和评分，不要比较或强制选优。待核也照实评审美。"
     "forward 只是打包方式，有对话时按完整内容看，标题署名不算对话。"
     "仅返回一个 JSON 对象，键为每项 id 的字符串，值为该项的七个字段。"
 )
@@ -56,14 +55,12 @@ def _schema(categories):
 
 
 def _legacy_rating(rating, tags):
-    score, tag = rating["score"], rating["tag"]
-    if type(score) is not int or not 0 <= score <= 100 or tag not in tags:
+    score, tag = _strict_score(rating["score"], "score"), rating["tag"]
+    if tag not in tags:
         raise ValueError()
     kind = _KIND[tag]
     category = display_category(kind)
     reaction = kind == "反应表情"
-    if reaction:
-        score = min(REACTION_CAP, score)
     # Older private photo tags never constituted confirmation of age or public release.
     portrait = kind == "艺术创作"
     status = "pending" if portrait else ("" if category else "skipped")
@@ -72,9 +69,7 @@ def _legacy_rating(rating, tags):
 
 
 def _decode(raw, keys, tags, counts, *, categories=None, context=(), sanitize=None):
-    if not isinstance(raw, str) or len(raw) > 4096:
-        raise ValueError()
-    data = json.loads(raw, object_pairs_hook=_unique)
+    data = _json_reply(raw, 4096)
     if not isinstance(data, dict) or data.keys() != keys.keys():
         raise ValueError()
     result = {}

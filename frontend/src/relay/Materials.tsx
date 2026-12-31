@@ -90,7 +90,14 @@ export function Thumbnail({ item }: { item: Material }) {
     </div>
   )
 }
+function deliveryHint(item: Material) {
+  if (item.delivery_mode === 'images_only') return '仅发全部原图，不含聊天文字。'
+  if (item.kind === 'forward') return '匿名整包发送，保留聊天和图片。'
+  return item.context_required ? '附带匿名关联讨论。' : ''
+}
+
 export function Content({ item, anonymous = false }: { item: Material; anonymous?: boolean }) {
+  const hint = item.delivery_mode && deliveryHint(item)
   const speakers = new Map<string, number>()
   const discussion = (key: 'before' | 'after') => {
     const lines = item.context?.[key]
@@ -108,6 +115,7 @@ export function Content({ item, anonymous = false }: { item: Material; anonymous
   }
   return (
     <div className={css.content}>
+      {hint && <p className="small muted">{hint}</p>}
       {item.context_required && !item.context && (
         <p className="warn-text">关联讨论缺失或已过期，不能单独发送。</p>
       )}
@@ -116,7 +124,7 @@ export function Content({ item, anonymous = false }: { item: Material; anonymous
         if (!speakers.has(part.speaker)) speakers.set(part.speaker, speakers.size + 1)
         return (
           <div key={i}>
-            {(anonymous || item.kind === 'forward') && (
+            {(anonymous ? !!part.speaker : item.kind === 'forward') && (
               <b>{anonymous ? part.speaker : '成员 ' + speakers.get(part.speaker)}</b>
             )}
             {part.text && <p>{part.text}</p>}
@@ -247,10 +255,10 @@ export function ItemDetails({ item }: { item: Material }) {
           <strong>{group(item.gid)}</strong>
           {category(item) && <Badge>{category(item)}</Badge>}
           {state && <Badge tone={pending ? 'warn' : 'muted'}>{reviewLabels[state]}</Badge>}
-          <Badge>{item.art_album ? '打包图集' : kinds[item.kind]}</Badge>
+          <Badge>{item.delivery_mode === 'images_only' ? '打包图集' : kinds[item.kind]}</Badge>
           {item.historical && <Badge>历史补拉</Badge>}
           {item.excluded && <Badge tone="warn">已排除</Badge>}
-          {item.archived && <Badge tone="warn">归档 · 仅测模型</Badge>}
+          {item.archived && <Badge tone="warn">已归档</Badge>}
           {item.incomplete && <Badge tone="warn">内容不全</Badge>}
         </div>
         <p className="muted small">
@@ -367,7 +375,13 @@ export function SendButton({ item, pick }: { item: Material; pick?: PickRow }) {
     </>
   )
 }
-type Preview = { items: Material[]; targets: string[]; message: string; token: string }
+type Preview = {
+  delivery_mode?: Material['delivery_mode']
+  items: Material[]
+  targets: string[]
+  message: string
+  token: string
+}
 function SendModal({ item, pick, close }: { item: Material; pick?: PickRow; close: () => void }) {
   const { data, group, writable, act, pending } = useRelay()
   const notify = useNotify()
@@ -417,13 +431,19 @@ function SendModal({ item, pick, close }: { item: Material; pick?: PickRow; clos
         <div className="stack">
           <strong>发送至 {result.targets.map((id) => group(id, true)).join('、')}</strong>
           <p className="warn-text">{result.message}</p>
-          <Content item={result.items[0]} anonymous />
+          <Content
+            item={{
+              ...result.items[0],
+              delivery_mode: result.delivery_mode ?? result.items[0].delivery_mode,
+            }}
+            anonymous
+          />
         </div>
       ) : (
         <div className="stack">
           <p>
-            将发送一件{pick ? lanes[pick.lane || 'fun'] : category(item) || kinds[item.kind]}
-            {item.art_album && '（整组图集）'}。请检查图片内昵称与水印，关联截图会附上匿名讨论。
+            将发送一件{pick ? lanes[pick.lane || 'fun'] : category(item) || kinds[item.kind]}。
+            {deliveryHint(item)}请检查图片内昵称与水印。
           </p>
           <Targets
             label="已加入且已授权"

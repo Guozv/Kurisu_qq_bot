@@ -19,6 +19,7 @@ from .relay_stages.delivery import (
 from .relay_stages.intake import INTAKE_ACTIVE_STATUSES, IntakeStage
 from .relay_stages.materials import MaterialStage, _has_image, _item_body, _needs_context
 from .relay_stages.outbound import OUTBOUND_ACTIVE_STATUSES, OutboundStage
+from .relay_stages.reassessment import step_reassessment
 from .relay_stages.rules import RuleStage, _rule_local_filter
 from .relay_stages.scoring import ScoringStage, _classify_error, _is_truncated_error, _retry_delay
 from .relay_state import config, scope
@@ -399,6 +400,15 @@ class RelayPipelineV2(
                         break
             try:
                 did = await self.step_intake(seed=False)
+                if not did and not self._seed_pending and not qwen_offline:
+                    # Historical comparisons share the physical Qwen slot, but
+                    # must always give ready live reviews the first turn.
+                    due = await asyncio.to_thread(
+                        self.cache.next_runnable_time, "outbound", OUTBOUND_ACTIVE_STATUSES,
+                        allowed_gids=self._active_outbound_sources(cfg),
+                    )
+                    if due is None or due > self.rt.clock():
+                        did = await step_reassessment(self)
             except Exception as exc:
                 logger.warning("Relay V2.1 intake worker error (%s)", type(exc).__name__)
                 await self._wait_event(self.intake_event, 2.0)

@@ -91,7 +91,7 @@ function modelsPanel(data) {
     ['等待复评积压',quota.pending_outbound||0]
   ]) rows.append(box('relay-funnel-cell',node('span',label,'relay-note'),node('strong',String(val))));
   usageCard.append(rows);
-  const origins = {live:'实时', history:'历史', manual:'人工重评', mixed:'混合批次'};
+  const origins = {live:'实时', history:'历史', manual:'人工重评', reassessment:'隔离重评', mixed:'混合批次'};
   if (quota.by_origin?.length) {
     usageCard.append(node('strong','今日模型调用来源'));
     for (const r of quota.by_origin) {

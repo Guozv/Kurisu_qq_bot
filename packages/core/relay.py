@@ -12,11 +12,12 @@ from .relay_art import accepts_art_item, is_art_album
 from .relay_cache import RelayCache
 from .relay_decisions import prefiltered_count, recent
 from .relay_pool import totals
-from .relay_delivery import active, anonymous, enqueue, fingerprint, material
+from .relay_delivery import active, anonymous, delivery_mode, enqueue, fingerprint, manual_modes, material
 from .relay_preferences import RelayPreferences
 from .relay_quota import RelayQuota
 from .relay_v2 import (
     ALL_CATEGORIES,
+    LIVE_SCORING_VERSION,
     ART,
     REVIEW_STATUSES,
     assessment_matches,
@@ -60,7 +61,10 @@ def _show_current_error(job):
     if (
         job["stage"] in ("intake", "outbound")
         and job["status"] not in (*INTAKE_ACTIVE_STATUSES, *OUTBOUND_ACTIVE_STATUSES)
-        and job["last_error_code"] in ("busy", "offline", "connect_failed", "connect_timeout", "request_too_large")
+        and job["last_error_code"] in (
+            "busy", "offline", "connect_failed", "connect_timeout", "request_too_large",
+            "bad_request", "invalid_fields", "invalid_json",
+        )
     ):
         job["last_error_code"] = job["error"] = ""
 
@@ -237,11 +241,18 @@ class RelayStore:
         if not total:
             return {"items": [], "total": 0}
         if rows:
+            with closing(self.db.connect()) as c:
+                modes = manual_modes(c, self.s, self.cache, rows)
             for row in rows:
-                if is_art_album(row):
+                row["delivery_mode"] = modes[row["id"]]
+                if row["delivery_mode"] == "images_only" and is_art_album(row):
                     row["art_album"] = True
                 if row.get("queue"):
                     _show_current_error(row["queue"])
+                    if row.get("archived") and row["queue"]["status"] == "category_mismatch":
+                        row["queue"].update(status="archived", skip_reason="表情包已归档（仅用于模型测试）")
+                    if row["queue"]["status"] == "missing_context":
+                        row.update(review_status="pending", review_reason=row["queue"]["skip_reason"])
                     if row.get("review_reason") and row["queue"]["status"] == "category_mismatch":
                         row["queue"]["skip_reason"] = row["review_reason"]
             by_id = {row["id"]: row for row in rows}
@@ -483,6 +494,10 @@ class RelayStore:
         enriched = []
         for row in rows:
             rule = rules.get(row["rule_id"], {})
+            row["item"]["delivery_mode"] = delivery_mode(row["item"], ART if rule.get("lane") == "art" else "")
+            if row["status"] == "missing_context":
+                row.update(review_status="pending", review_reason=row["skip_reason"])
+                row["item"].update(review_status="pending", review_reason=row["skip_reason"])
             tlist = [str(t) for t in rule.get("targets", [])]
             enriched.append(
                 {
@@ -592,6 +607,8 @@ class RelayStore:
             at = float(job.get("item_at") or 0)
             job["expires_at"] = at + 72 * 3600
             _show_current_error(job)
+            if job["status"] == "missing_context":
+                job.update(review_status="pending", review_reason=job["skip_reason"])
             job["retry_scheduled"] = bool(
                 job["qwen_retry"] and job["status"] in (*INTAKE_ACTIVE_STATUSES, *OUTBOUND_ACTIVE_STATUSES)
             )
@@ -606,7 +623,7 @@ class RelayStore:
                 and at >= max(rule["since"], v2.get("enabled_at", 0))
             ]
             approved = job["stage"] == "delivery" and job["status"] in {"pending_delivery", "waiting_delivery_quota", "in_outbox", "sent"}
-            if job["status"] == "review_only" or (not job["scoring_version"] and not approved):
+            if job["status"] == "review_only" or (job["scoring_version"] < LIVE_SCORING_VERSION and not approved):
                 job["review_only"] = True
             if not job["historical"] and not job["review_only"] and deadlines:
                 job["auto_deadline"] = max(deadlines)
@@ -727,7 +744,8 @@ class RelayStore:
                             is_portrait=is_portrait(pick), review_status=review_status_for(pick),
                             category=display_category(pick.get("category", "")))
                 for item in rows:
-                    if is_art_album(item):
+                    item["delivery_mode"] = delivery_mode(item, pick["category"])
+                    if item["delivery_mode"] == "images_only" and is_art_album(item):
                         item["art_album"] = True
                 picks.append(
                     dict(
@@ -1161,6 +1179,9 @@ class RelayStore:
                         (self.key, item_id),
                     )
                 elif signal == "needs_context":
+                    from .relay_ratings import require_context
+                    with self.cache._db(write=True) as rc:
+                        require_context(rc, item_id)
                     self.cache.enqueue_job(
                         item_id, item["gid"], "context", status="pending_context",
                         context_required=True, config_version=cur_v2["config_version"],
@@ -1464,10 +1485,12 @@ class RelayStore:
                     403,
                 )
                 token = ident()
+                mode = manual_modes(c, self.s, self.cache, rows)[rows[0]["id"]]
                 params = dict(
-                    targets=dest, token=token, ids=data["ids"], digest=fingerprint(rows), rev=cfg["revision"]
+                    targets=dest, token=token, ids=data["ids"], delivery_mode=mode,
+                    digest=fingerprint(rows, delivery_mode=mode), rev=cfg["revision"],
                 )
-                extra = dict(token=token, items=anonymous(rows), targets=dest)
+                extra = dict(token=token, items=anonymous(rows, delivery_mode=mode), targets=dest, delivery_mode=mode)
                 msg = "请核对图片中是否有敏感信息。预览 5 分钟内有效。"
             elif action == "send":
                 token = text(data.get("token"), 64)
@@ -1480,12 +1503,15 @@ class RelayStore:
                 preview = json.loads(row["params"])
                 rows = material(c, self.s, self.cache, preview["ids"])
                 require(self.cache.allows_selection(rows[0]["id"]), "素材待核或已跳过，不能发送。", 409)
+                mode = preview.get("delivery_mode")
+                current_mode = manual_modes(c, self.s, self.cache, rows)[rows[0]["id"]]
                 require(
-                    cfg["revision"] == preview["rev"] and fingerprint(rows) == preview["digest"],
+                    cfg["revision"] == preview["rev"] and mode == current_mode
+                    and fingerprint(rows, delivery_mode=mode) == preview["digest"],
                     "素材或授权变化，请重新预览。",
                     409,
                 )
-                enqueue(c, self.s, self.db, cfg, rows, preview["targets"], now)
+                enqueue(c, self.s, self.db, cfg, rows, preview["targets"], now, delivery_mode=mode)
                 c.execute(
                     "UPDATE relay_requests SET status='used' WHERE op=? AND scope=?", (row["op"], self.key)
                 )

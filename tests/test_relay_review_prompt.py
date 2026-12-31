@@ -13,7 +13,7 @@ from test_relay_ai import bundle, env as env, item
 
 async def test_review_scores_bind_to_their_own_item_and_allowed_tags(env, monkeypatch):
     monkeypatch.setattr(document_text, "_ocr", Mock(side_effect=["", "", "额度提醒"]))
-    rows = [bundle(14), item(15, "", image=True), item(16, "", image=True), item(17, "今天下雨")]
+    rows = [bundle(14), item(15, "", image=True), item(16, "", image=True, context_required=True), item(17, "今天下雨")]
     call, _, schema, keys, rejected = review_request(env, env.cache, rows)
     assert not rejected
     assert keys == {str(i): row["id"] for i, row in enumerate(rows, 1)}
@@ -164,20 +164,21 @@ def test_forward_album_review_is_not_constrained_to_dialogue(env):
 
 
 @pytest.mark.parametrize("tag", ["单纯反应", "仅表达态度", "循环表情"])
-def test_reaction_scores_capped_even_when_model_rates_them_high(tag):
+def test_reaction_scores_preserved_even_when_model_rates_them_high(tag):
     from packages.core.relay_v2 import (
         REACTION_CATEGORIES, validate_intake_assessment, validate_outbound_assessment,
     )
 
     result = _decode(json.dumps({"1": dict(score=95, tag=tag)}), {"1": "x"}, {"1": [tag]}, {"1": 1})
-    assert result["x"]["score"] == 19
+    assert result["x"]["score"] == 95 and result["x"]["review_status"] == "skipped"
     for category in REACTION_CATEGORIES:
         common = dict(category=category, reason="反应图", confidence=0.95)
         intake = validate_intake_assessment(
             dict(**common, description="表情", humor_score=96, art_score=90, quality_score=95,
                  context_required=True, context_reason="缺少前文", tags=[]), model="qwen"
         )
-        assert intake["score"] == intake["humor_score"] == intake["art_score"] == 19
+        assert intake["score"] == intake["humor_score"] == 96
+        assert intake["art_score"] == 90 and intake["review_status"] == "skipped"
         assert not intake["context_required"]
         out = validate_outbound_assessment(dict(**common, score=99, recommend=True), model="gpt")
-        assert out["score"] == 19 and not out["recommend"]
+        assert out["score"] == 99 and out["review_status"] == "skipped" and not out["recommend"]

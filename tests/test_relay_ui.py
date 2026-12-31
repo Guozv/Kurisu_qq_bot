@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from packages.core.relay_art import ART_STANDARD, ILLUSTRATION_STANDARD
+from packages.core.relay_v2 import FUN_STANDARD
 from test_admin_management import ORIGIN, PASSWORD, env as env
 from test_admin_workspace import directory
 
@@ -223,6 +224,12 @@ def test_relay_center(env, width):
                         "context": context if with_context else None,
                         "nodes": [dict(items[1]["nodes"][0], speaker="群友 B", images=["p"])],
                     }
+                elif body["pick_id"] == "album":
+                    assert body == {"ids": ["album1"], "targets": ["102"], "pick_id": "album"}
+                    return dict(
+                        token="preview-only", targets=body["targets"], message="核对目标",
+                        delivery_mode="images_only", items=[dict(art_sample, id="album1")],
+                    )
                 else:
                     assert body == {"ids": ["art1"], "targets": ["102"], "pick_id": "art"}
                     sample = art_sample
@@ -303,21 +310,8 @@ def test_relay_center(env, width):
         d.get_by_label("资料分享").check()
         d.get_by_label("技术交流").check()
         standard = d.get_by_label("自然语言筛选标准").input_value()
-        for term in (
-            "有槽点就搬",
-            "不要求笑点",
-            "逆天发言",
-            "怪图",
-            "匿名关联讨论",
-            "聊天截图",
-            "抽象帖子配神评",
-            "搞笑新闻",
-            "长图",
-            "漫画",
-            "整活拼图",
-            "排除普通日常、反应表情、普通照片和纯壁纸",
-        ):
-            assert term in standard
+        assert standard == FUN_STANDARD
+        pw.expect(d).to_contain_text("按需补充上下文")
         pw.expect(d).not_to_contain_text("引用次数")
         d.get_by_label("合并转发", exact=True).check()
         d.get_by_label("包含关键词").fill("选课，课表")
@@ -338,7 +332,7 @@ def test_relay_center(env, width):
         click("重新探测")
         pw.expect(app).to_contain_text("已探测")
         pw.expect(app).to_contain_text("文字盲测只使用已打包的聊天记录")
-        pw.expect(app).to_contain_text("排除普通日常、反应表情、普通照片和纯壁纸")
+        pw.expect(app).to_contain_text("纯反应表情只归档，有独立梗或槽点的表情可选")
         if width == 375:
             click("从暂存库取样")
             click("确认取样", d)
@@ -451,7 +445,7 @@ def test_relay_center(env, width):
         d.get_by_label("选课互助").check()
         d.get_by_label("技术交流").check()
         portraits = d.get_by_label("同时接收成人 Cosplay")
-        albums = d.get_by_label("允许合并转发中的纯图集")
+        albums = d.get_by_label("允许合并转发中的单图或多图")
         pw.expect(portraits).not_to_be_checked()
         pw.expect(albums).to_be_disabled()
         fit("art-rule")
@@ -524,7 +518,10 @@ def test_relay_center(env, width):
                 rule_id="r2",
                 status="trial",
                 ids=["album1"],
-                items=[dict(art_sample, id="album1", kind="forward", art_album=True)],
+                items=[dict(
+                    art_sample, id="album1", kind="forward", art_album=True, delivery_mode="images_only",
+                    nodes=[dict(speaker="群友 A", text="打包附言", images=["sketch"])],
+                )],
                 at=1800000000,
             ),
             dict(
@@ -583,6 +580,16 @@ def test_relay_center(env, width):
         pw.expect(app).not_to_contain_text("普通对话")
         pw.expect(app.get_by_role("button", name="预览发送")).to_have_count(2)
         fit("art")
+        album = app.locator(".workspace-card").filter(has_text="打包附言")
+        pw.expect(album).to_contain_text("仅发全部原图")
+        click("预览发送", album)
+        d.get_by_label("技术交流").check()
+        click("生成预览", d)
+        pw.expect(d).to_contain_text("核对匿名内容")
+        pw.expect(d).to_contain_text("仅发全部原图")
+        pw.expect(d).not_to_contain_text("打包附言")
+        pw.expect(d.get_by_role("img")).to_have_count(1)
+        click("关闭", d)
         click("预览发送", app.locator(".workspace-card").filter(has_text="91 分"))
         d.get_by_label("技术交流").check()
         click("生成预览", d)
@@ -916,13 +923,14 @@ def test_relay_views_load_on_demand(env):
         page.evaluate("location.hash = '#groups/relay/queue'")
         pw.expect(app).to_contain_text("持久化处理队列")
         assert "queue.js" in scripts
-        assert not {"blind.js", "library.js", "models.js", "overview.js"}.intersection(scripts)
+        assert not {"blind.js", "library.js", "models.js", "overview.js", "reassessment.js"}.intersection(scripts)
 
         for label, heading in (
             ("模型与额度", "启用 V2 双阶段智能筛选流水线"),
             ("审美偏好", "审美偏好与反馈统计"),
             ("模型对照", "模型对照（Qwen vs GPT）"),
             ("待审核", "待审核队列"),
+            ("评分对比", "暂无重评批次"),
             ("处理队列", "持久化处理队列"),
         ):
             tab(label)

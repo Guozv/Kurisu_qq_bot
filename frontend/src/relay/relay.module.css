@@ -452,3 +452,61 @@
     min-height: 34px;
   }
 }
+
+.comparisonProgress,
+.comparisonStage {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  font-size: 13px;
+}
+.comparisonProgress progress {
+  width: 100%;
+  height: 9px;
+}
+.comparisonRow {
+  display: grid;
+  gap: 10px 18px;
+  padding: 14px;
+  grid-template-columns: minmax(230px, 0.85fr) repeat(2, minmax(0, 1fr));
+  align-items: start;
+  font-size: 13px;
+}
+.comparisonRow + .comparisonRow {
+  border-top: 1px solid var(--line);
+}
+.comparisonSource {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.comparisonSource button {
+  display: grid;
+  padding: 4px;
+  font-size: 12px;
+}
+.comparisonStage p {
+  font-size: 12px;
+}
+.comparisonOutcome {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--hairline);
+  color: var(--muted);
+}
+.comparisonOutcome b {
+  color: var(--text);
+}
+@media (max-width: 960px) {
+  .comparisonRow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 12px;
+  }
+  .comparisonSource {
+    grid-column: 1 / -1;
+  }
+}

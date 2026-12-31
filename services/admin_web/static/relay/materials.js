@@ -3,12 +3,16 @@ import {
   multi, node, note, primary, queueLabels, select, stamp, supported, targets
 } from './shared.js';
 
-function photo(gid, id) {
+function thumbnail(gid, id) {
   const img = node('img');
   img.alt = '素材图片';
   img.loading = 'lazy';
   img.src = '/api/workspace/relay/image/' + encodeURIComponent(gid) + '/' + encodeURIComponent(id);
   img.onerror = () => img.replaceWith(note('图片已失效'));
+  return img;
+}
+function photo(gid, id) {
+  const img = thumbnail(gid,id);
   const open = node('button', undefined, 'relay-photo');
   open.type = 'button';
   open.setAttribute('aria-label','放大图片');
@@ -26,15 +30,22 @@ function contextBlock(body, title, rows) {
   for (const row of rows) quote.append(box('relay-part',note(row.speaker),node('p',row.text)));
   body.append(quote);
 }
+function deliveryHint(item) {
+  if (item.delivery_mode==='images_only') return '仅发全部原图，不含聊天文字。';
+  if (item.kind==='forward') return '匿名整包发送，保留聊天和图片。';
+  return item.context_required?'附带匿名关联讨论。':'';
+}
 function content(item,anonymous=false) {
   const body = box('relay-content');
+  const hint = item.delivery_mode && deliveryHint(item);
+  if (hint) body.append(note(hint));
   if (item.context_required && !item.context) body.append(note('关联讨论已失效，这张截图不能单独发送。'));
   contextBlock(body,'截图前',item.context?.before);
   const speakers = new Map();
   for (const part of item.nodes) {
     const row = box('relay-part');
     if (anonymous && part.speaker) row.append(note(part.speaker));
-    else if (item.kind === 'forward') {
+    else if (!anonymous && item.kind === 'forward') {
       if (!speakers.has(part.speaker)) speakers.set(part.speaker,speakers.size+1);
       row.append(note('成员 ' + speakers.get(part.speaker)));
     }
@@ -69,7 +80,7 @@ function preview(data,item,pick) {
   const heading = pick ? lanes[pick.lane || 'fun'] : '素材库 · '+(category(item)||'未分类');
   d.body.append(node('strong',heading));
   const dest = multi(d.body,'已加入且已授权的目标群（最多 10 个）',targets(data).filter(([id]) => id!==item.gid));
-  d.body.append(note('这是手动发送，请自行核对内容和目标群。'),note(item.art_album?'将发送整组图集。请检查图内昵称和水印。':item.kind==='forward'?'仅发送这份打包好的聊天记录。':'已标记的上下文截图会附上匿名讨论。请检查图内昵称和水印。'));
+  d.body.append(note('这是手动发送，请自行核对内容和目标群。'),note(deliveryHint(item)+'请检查图内昵称和水印。'));
   d.action('生成预览',async () => {
     const groups = dest();
     if (!groups.length || groups.length>10) throw new Error('请选择 1 至 10 个目标群。');
@@ -87,7 +98,7 @@ function preview(data,item,pick) {
     }
     d.element.querySelector('h2').textContent = '核对匿名内容';
     d.body.replaceChildren(node('strong',heading+' → '+result.targets.map(id => groupLabel(data,id)).join('、')),
-      note(result.message),content(result.items[0],true));
+      note(result.message),content({...result.items[0],delivery_mode:result.delivery_mode ?? result.items[0].delivery_mode},true));
     d.footer.replaceChildren();
     d.action('确认发送',() => data.act('send',{token:result.token,confirmed:true},d),primary);
   },primary);
@@ -217,5 +228,5 @@ function fixCategoryDialog(data, item) {
 
 export {
   canSend, category, reviewState, reviewReason, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
-  rescoreDialog, reviewLine, scoreBar
+  rescoreDialog, reviewLine, scoreBar, thumbnail
 };

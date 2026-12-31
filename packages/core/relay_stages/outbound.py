@@ -156,9 +156,9 @@ class OutboundStage:
             if not item:
                 self.cache.update_leased_job(j, status="expired", lease_owner="", lease_until=0)
                 continue
-            repair_only = j["review_only"] and j["qwen_retry"] and out_model == "qwen"
+            repair_only = j["qwen_retry"] and out_model == "qwen" and (j["review_only"] or item.get("legacy_material"))
             if not is_manual_job and item.get("legacy_material") and not repair_only:
-                reason = "V2.2 上线前采集，仅供审阅"
+                reason = "旧版采集，仅供审阅"
                 self.cache.update_leased_job(j, status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
                 self.cache.upsert_candidate(item["id"], gid, rule_id, status="review_only", skip_reason=reason)
                 continue
@@ -237,6 +237,7 @@ class OutboundStage:
                 item["_intake_positions"] = positions
             ctx_fp = context_fingerprint(item.get("context"))
             ckey = build_cache_key(
+                reply_hint=item.get("reply_hint") is True,
                 content_fp=item.get("fingerprint", ""),
                 kind=item.get("kind", ""),
                 context_required=bool(item.get("context_required")),
@@ -377,7 +378,7 @@ class OutboundStage:
             except RelayAIError as exc:
                 msg = str(exc)
                 err_code = _classify_error(exc)
-                invalid = err_code == "invalid_json" or "格式无效" in msg
+                invalid = err_code in ("invalid_json", "invalid_fields") or "格式无效" in msg
                 self._outbound_last_error = msg[:120]
                 self.quota.complete(
                     origin=batch_origin(items_to_eval),
@@ -416,6 +417,7 @@ class OutboundStage:
             self._record_qwen_success(v2, stage="outbound")
         self.quota.complete(
             origin=batch_origin(items_to_eval), preview_images=meta.get("views", 0),
+            failed=bool(meta.get("item_errors")), error=next(iter(meta.get("item_errors", {}).values()), ""),
             model=model, stage="outbound", gid=gid,
             ms=meta.get("ms", 0.0),
             input_tokens=meta.get("input_tokens"),
@@ -470,6 +472,10 @@ class OutboundStage:
                         self._apply_outbound_verdict(j, item, res, aid, rule, v2)
                 else:
                     self.cache.update_job_if_active(j["id"], expected_gen, status="revoked", lease_owner="", lease_until=0, skip_reason="授权或素材变化")
+            elif iid in meta.get("item_errors", {}):
+                self._handle_model_failure(
+                    j, item, model, v2, meta["item_errors"][iid], invalid=True, error_code="invalid_fields",
+                )
             elif iid in rejected:
                 self.cache.update_job_if_active(
                     j["id"], expected_gen, status="category_mismatch", lease_owner="", lease_until=0,

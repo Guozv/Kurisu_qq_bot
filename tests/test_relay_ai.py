@@ -259,7 +259,7 @@ async def test_real_ocr_on_synthetic_number(env):
         SELECT.replace("[1]", "[1,2]"),
         SELECT.replace("85", "101"),
         SELECT.replace("85", "true"),
-        SELECT.replace("85", "85.0"),
+        SELECT.replace("85", "85.1"),
         SELECT.replace("反转", "梗图"),
         SELECT.replace("反转", "rewrite"),
         SELECT.replace("{", '{"ids":[],'),
@@ -381,7 +381,7 @@ async def test_verified_schema_uses_only_projected_ordinals_and_checks_output_lo
         ("art", "", {"涩图"}, "插画", "插画"),
         ("blind", "", {"屎", "涩图"}, "漫画", "反转"),
         ("fun", "判决书", {"屎"}, "上下文截图", "需要上下文"),
-        ("blind", "判决书", {"屎"}, "上下文截图", "需要上下文"),
+        ("blind", "判决书", {"屎", "涩图"}, "上下文截图", "需要上下文"),
     ],
 )
 async def test_projected_image_choices_match_lane_and_ocr(
@@ -433,7 +433,7 @@ async def test_batch_union_does_not_allow_another_candidates_category(env, monke
     payload = json.loads(body["messages"][1]["content"][0]["text"])
     assert [set(g[0]["allowed_categories"]) for g in payload["groups"]] == [
         {"屎", "涩图"},
-        {"屎"},
+        {"屎", "涩图"},
         {"屎"},
     ]
 
@@ -447,7 +447,7 @@ async def test_image_only_wrong_class_without_schema_keeps_valid_score_for_diagn
     assert "response_format" not in env.bodies[-1]
     assert all(result[k] == v for k, v in SKIP.items())
     assert result["skip_code"] == "category_mismatch" and result["reported_score"] == 85
-    for score in ("101", "-1", "true", "85.0"):
+    for score in ("101", "-1", "true", "85.1"):
         env.gpt_answer = SELECT.replace("85", score)
         with pytest.raises(RelayAIError, match="格式无效"):
             await env.run("gpt", rows, vision=True)
@@ -700,7 +700,8 @@ async def test_high_score_reaction_caption_is_vetoed_for_both_models(env, monkey
         assert result["skip_code"] == "category_mismatch" and result["reported_score"] == 100
         assert "反应表情" not in str(result)
     assert env.requests[-1] == env.gpt.complete.call_args.args[0]
-    assert "你怎么又搬屎" in env.requests[-1][0]["content"]
+    assert "纯反应表情" in env.requests[-1][0]["content"]
+    assert "你怎么又搬屎" not in env.requests[-1][0]["content"]
 
 
 async def test_long_screenshot_preserves_order_and_counts_as_one_selection(env, monkeypatch):
@@ -768,17 +769,19 @@ def test_classifications_are_mutually_exclusive(category, reason, lanes):
     "notice",
     ["民事判决书", "原告的言论、观点，被告作为直播间曾经的房间管理员", "Tibo 额度提醒", "TIBO 本期用量不足"],
 )
-async def test_ocr_covered_notice_cannot_be_treated_as_independent_joke_or_art(env, monkeypatch, notice):
+async def test_ocr_notice_is_optional_for_both_lanes_and_does_not_override_confirmed_context(env, monkeypatch, notice):
     monkeypatch.setattr(document_text, "_ocr", lambda _: notice)
     groups = [[item(1, "", image=True)]]
     env.gpt_answer = classified("搞笑新闻", "反转")
     result = await env.ai.pick("gpt", groups, "", True, lambda: True)
-    assert not result["ids"]
+    assert result["ids"] == ["opaque-1"] and not result["context_required"]
     [[record]] = json.loads(env.gpt.complete.call_args.args[0][1]["content"][0]["text"])["groups"]
-    assert record["requires_context"] is True
+    assert record["context_hint"] is True and "requires_context" not in record
     env.gpt_answer = classified("插画", "插画")
+    assert (await env.ai.pick("gpt", groups, "", True, lambda: True, lane="art"))["ids"] == ["opaque-1"]
+    groups[0][0]["context_required"] = True
     assert not (await env.ai.pick("gpt", groups, "", True, lambda: True, lane="art"))["ids"]
-    assert env.gpt.complete.await_count == 1
+    assert env.gpt.complete.await_count == 2
     env.gpt_answer = classified("上下文截图", "需要上下文")
     result = await env.ai.pick("gpt", groups, "", True, lambda: True)
     assert result["ids"] == ["opaque-1"] and result["category"] == "屎" and result["context_required"]

@@ -20,7 +20,9 @@ from packages.platform.read_view import ProjectionPending, read_view
 from . import relay_labels, relay_ratings
 from .relay_v2 import (
     ALL_CATEGORIES,
+    ART,
     ART_PRIMARIES,
+    LIVE_SCORING_VERSION,
     CANCELLABLE_CANDIDATE_STATUSES,
     CANCELLABLE_JOB_STATUSES,
     CATEGORY_TO_PRIMARY,
@@ -227,6 +229,26 @@ CREATE TABLE IF NOT EXISTS relay_usage_origins(
  owner TEXT, day TEXT, model TEXT, origin TEXT, requests INTEGER, failures INTEGER, hits INTEGER,
  input_tokens INTEGER, output_tokens INTEGER, PRIMARY KEY(owner,day,model,origin)
 ) WITHOUT ROWID;
+
+-- A comparison is never a selection or a delivery credential. Do not join
+-- these rows into relay_assessments, the production queue or its caches.
+CREATE TABLE IF NOT EXISTS relay_comparisons(
+ owner TEXT NOT NULL, id TEXT NOT NULL, started_at REAL NOT NULL,
+ window_start REAL NOT NULL, window_end REAL NOT NULL,
+ PRIMARY KEY(owner,id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS relay_comparison_items(
+ owner TEXT NOT NULL, batch TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+ source_rev INTEGER NOT NULL, rules TEXT NOT NULL, old_reason TEXT NOT NULL,
+ old_intake TEXT, old_outbound TEXT, new_intake TEXT, new_outbound TEXT,
+ status TEXT NOT NULL DEFAULT 'pending_intake', reason TEXT NOT NULL DEFAULT '',
+ recommended INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+ next_attempt_at REAL NOT NULL DEFAULT 0, input_level INTEGER NOT NULL DEFAULT 0,
+ isolated INTEGER NOT NULL DEFAULT 0, lease TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0,
+ PRIMARY KEY(owner,batch,item_id),
+ FOREIGN KEY(owner,batch) REFERENCES relay_comparisons(owner,id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS relay_comparison_due ON relay_comparison_items(owner,status,next_attempt_at);
 """
 
 _SELECT = """SELECT i.payload,i.scoring_version,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related FROM items i
@@ -241,7 +263,7 @@ def _item(row, now):
     if row is not None:
         item = dict(json.loads(row["payload"]), excluded=bool(row["excluded"]), reply="")
         keys = row.keys()
-        if "scoring_version" in keys and not row["scoring_version"]:
+        if "scoring_version" in keys and row["scoring_version"] < LIVE_SCORING_VERSION:
             item["legacy_material"] = True
         if "archived" in keys:
             item["archived"] = bool(row["archived"])
@@ -572,6 +594,7 @@ class RelayCache:
         )
         # Keep archived reaction stickers past 72h TTL exclusively for model testing (bounded by MAX_BYTES).
         conn.execute("DELETE FROM items WHERE at<=? AND archived=0", (now - TTL,))
+        conn.execute("DELETE FROM relay_comparisons WHERE window_end<=?", (now - TTL,))
         conn.execute("DELETE FROM removed WHERE expires<=?", (now,))
         conn.execute(
             "UPDATE attachments SET body=NULL,deps='[]' WHERE expires<=? AND body IS NOT NULL", (now,)
@@ -732,6 +755,7 @@ class RelayCache:
             "WHEN ia.stage='legacy' AND ia.status='legacy' THEN ia.category END,"
             "json_extract(r.body,'$.review_status'))"
         )
+        status_expr = f"CASE WHEN lj.status='missing_context' THEN 'pending' ELSE {status_expr} END"
         if review_status:
             where += f" AND {status_expr}=?"
             args.append(review_status)
@@ -786,14 +810,16 @@ class RelayCache:
             where += " AND ia.model='qwen' AND oa.model='gpt' AND ia.score IS NOT NULL AND oa.score IS NOT NULL AND ia.score-oa.score>=15"
         elif divergence == "gpt_high":
             where += " AND ia.model='qwen' AND oa.model='gpt' AND ia.score IS NOT NULL AND oa.score IS NOT NULL AND oa.score-ia.score>=15"
+        queue_label = ("CASE WHEN i.archived=1 AND i.archive_reason='reaction' "
+                       "AND lj.status='category_mismatch' THEN 'archived' ELSE lj.status END")
         if queue_status:
-            where += " AND lj.status=?"
+            where += f" AND {queue_label}=?"
             args.append(queue_status)
         if queue_statuses:
             qlist = [str(s) for s in queue_statuses if s]
             if qlist:
                 ph_q = ",".join("?" for _ in qlist)
-                where += f" AND lj.status IN ({ph_q})"
+                where += f" AND {queue_label} IN ({ph_q})"
                 args.extend(qlist)
         if context_only:
             where += " AND (ia.context_required=1 OR a.expires IS NOT NULL)"
@@ -1130,6 +1156,37 @@ class RelayCache:
             ):
                 return False
         return True
+
+    def delivery_categories(self, item_ids):
+        """Select the least revealing manual preview when labels disagree.
+
+        A label may restrict the projection to pictures. It can never grant
+        permission to send. Shadow comparisons are kept in separate tables.
+        """
+        result = dict.fromkeys(item_ids, "")
+        if not result or not self.owner:
+            return result
+        marks = ",".join("?" for _ in result)
+        with self._db() as conn:
+            rows = conn.execute(
+                f"""SELECT item_id,category FROM relay_assessments
+                    WHERE owner=? AND item_id IN ({marks}) AND origin!='repair'
+                    AND status IN ('completed','legacy') AND stage IN ('intake','legacy','outbound')
+                    UNION ALL SELECT item_id, corrected_category FROM relay_feedback
+                    WHERE owner=? AND item_id IN ({marks}) AND active=1 AND signal='wrong_category'
+                    UNION ALL SELECT item_id, json_extract(body,'$.category') FROM reviews
+                    WHERE owner=? AND item_id IN ({marks}) AND json_valid(body)
+                    AND json_extract(body,'$.status')='scored'""",
+                (self.owner, *result) * 3,
+            )
+            for key, label in rows:
+                mapped = display_category(label)
+                if mapped and (not result[key] or mapped == ART):
+                    result[key] = mapped
+        return result
+
+    def delivery_category(self, item_id):
+        return self.delivery_categories([item_id])[item_id]
 
     def latest_assessment(self, item_id, stage="intake", *, rule_id=None, valid_only=False):
         if not self.owner:
@@ -1886,10 +1943,14 @@ class RelayCache:
 
     def queue_summary(self, *, status="", gid="", tier="", limit=60):
         with self._db() as conn:
+            # Project pre-v2.5 reaction jobs without rewriting their original records.
+            visible = ("CASE WHEN j.status='category_mismatch' AND i.archived=1 "
+                       "AND i.archive_reason='reaction' THEN 'archived' ELSE j.status END")
             counts = dict(
                 conn.execute(
-                    "SELECT CASE WHEN paused THEN 'paused' ELSE status END AS display_status, count(*) "
-                    "FROM relay_evaluation_jobs WHERE owner=? GROUP BY display_status",
+                    f"SELECT CASE WHEN j.paused THEN 'paused' ELSE {visible} END AS display_status, count(*) "
+                    "FROM relay_evaluation_jobs j LEFT JOIN items i ON i.id=j.item_id "
+                    "WHERE j.owner=? GROUP BY display_status",
                     (self.owner,),
                 ).fetchall()
             )
@@ -1898,7 +1959,7 @@ class RelayCache:
             if status == "paused":
                 where += " AND j.paused=1"
             elif status:
-                where += " AND j.status=?"
+                where += f" AND {visible}=?"
                 args.append(status)
             if gid:
                 where += " AND j.gid=?"
@@ -1909,7 +1970,7 @@ class RelayCache:
             rows = [
                 dict(r)
                 for r in conn.execute(
-                    f"""SELECT j.id,j.item_id,j.gid,j.rule_id,j.stage,j.model,j.status,
+                    f"""SELECT j.id,j.item_id,j.gid,j.rule_id,j.stage,j.model,{visible} AS status,
                                j.priority_tier,j.source_kind,j.last_error_code,j.attempts,
                                j.max_attempts,j.next_attempt_at,j.priority_score,j.manual_boost,
                                j.skip_reason,j.error,j.config_version,j.context_required,j.updated_at,
@@ -2139,7 +2200,7 @@ class RelayCache:
                 )
                 conn.execute(
                     """UPDATE relay_evaluation_jobs
-                       SET status='category_mismatch', lease_owner='', lease_until=0,
+                       SET status='archived', lease_owner='', lease_until=0,
                            cancel_generation=cancel_generation+1, skip_reason=?, updated_at=?
                        WHERE owner=? AND item_id=? AND rule_id NOT LIKE 'manual:%'
                          AND status NOT IN ('sent','delivery_uncertain','cancelled','excluded','revoked')""",
@@ -2210,7 +2271,7 @@ class RelayCache:
             )
             conn.execute(
                 f"""UPDATE relay_evaluation_jobs
-                    SET status='category_mismatch', lease_owner='', lease_until=0,
+                    SET status='archived', lease_owner='', lease_until=0,
                         cancel_generation=cancel_generation+1, skip_reason=?, updated_at=?
                     WHERE owner=? AND item_id IN ({iph}) AND rule_id NOT LIKE 'manual:%'
                       AND status NOT IN ('sent','delivery_uncertain','cancelled','excluded','revoked')""",
@@ -2654,8 +2715,8 @@ class RelayCache:
             if self._known(conn, gid, mid):
                 return "duplicate"
             conn.execute(
-                "INSERT INTO items(id,gid,mid,at,kind,reply,collected,payload,size,scoring_version) VALUES (?,?,?,?,?,?,?,?,?,22)",
-                (identifier, gid, mid, at, item["kind"], "", collected, payload, size),
+                "INSERT INTO items(id,gid,mid,at,kind,reply,collected,payload,size,scoring_version) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (identifier, gid, mid, at, item["kind"], "", collected, payload, size, LIVE_SCORING_VERSION),
             )
             conn.executemany(
                 "INSERT INTO images VALUES (?,?,?,?)",

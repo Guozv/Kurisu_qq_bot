@@ -161,6 +161,7 @@ def test_relay_console_readonly_and_density(env):
         pw.expect(detail).not_to_contain_text("HTTP 413")
         for path, text in [
             ("review", "离线审核"),
+            ("reassessment", "暂无重评批次"),
             ("picks", "此分类暂无精选"),
             ("queue", "生成超时"),
             ("deliveries", "暂无投递记录"),
@@ -361,7 +362,7 @@ def test_relay_console_art_scope_and_manual_ratings(env):
         edit.click()
         form = p.get_by_role("dialog", name="编辑规则")
         portraits = form.get_by_label("同时接收成人 Cosplay")
-        albums = form.get_by_label("允许合并转发中的纯图集")
+        albums = form.get_by_label("允许合并转发中的单图或多图")
         text = form.get_by_label("自然语言筛选标准")
         pw.expect(text).to_have_value(ILLUSTRATION_STANDARD)
         pw.expect(portraits).not_to_be_checked()
@@ -529,3 +530,49 @@ def test_relay_console_pending_and_skipped_do_not_imply_zero(env):
             pw.expect(row).to_contain_text("涩图")
             assert row.get_by_text(message, exact=True).evaluate("el => el.scrollHeight <= el.clientHeight")
         assert not writes
+
+
+@pytest.mark.parametrize("category", ["屎", "涩图"])
+def test_relay_console_mixed_forward_preview(env, category):
+    pw = pytest.importorskip("playwright.sync_api")
+    relay = seed_relay(env)
+    blobs = {}
+    for i in range(2):
+        buff = io.BytesIO()
+        Image.new("RGB", (96, 112), (76, i * 100, 165)).save(buff, format="PNG")
+        blobs[f"photo{i}"] = (buff.getvalue(), "image/png", str(i + 1) * 16)
+    item = dict(
+        gid="103", mid="9001", uid="207", name="测试用户", kind="forward",
+        at=time.time() - 2, reply="", historical=False, incomplete=False,
+        nodes=[
+            dict(speaker="A", text="打包附言", images=["photo0"]),
+            dict(speaker="B", text="第二段聊天", images=["photo1"]),
+        ],
+    )
+    assert relay.cache.save(item, blobs, lambda: True) == "saved"
+    key = relay.items()["items"][0]["id"]
+    assert relay.cache.save_assessment(
+        key, "103", dict(model="qwen", category=category, reason="本地预览", score=90, stage="intake"),
+    )
+    hint = "仅发全部原图" if category == "涩图" else "匿名整包发送"
+    with console_page(env, write={"relay"}) as p:
+        p.goto(ORIGIN + "/console/#/relay/library")
+        detail = p.locator("aside.detail")
+        pw.expect(detail).to_contain_text(hint)
+        pw.expect(detail).to_contain_text("打包附言")
+        detail.get_by_role("button", name="预览发送").click()
+        select = p.get_by_role("dialog", name="手动发送 · 选择目标群")
+        pw.expect(select).to_contain_text(hint)
+        select.get_by_role("checkbox", name="测试群 101 · 101").check()
+        select.get_by_role("button", name="生成预览").click()
+        preview = p.get_by_role("dialog", name="核对匿名内容")
+        pw.expect(preview).to_contain_text(hint)
+        pw.expect(preview.get_by_role("img")).to_have_count(2)
+        if category == "涩图":
+            pw.expect(preview).not_to_contain_text("打包附言")
+            pw.expect(preview).not_to_contain_text("第二段聊天")
+        else:
+            pw.expect(preview).to_contain_text("群友 A")
+            pw.expect(preview).to_contain_text("第二段聊天")
+        preview.get_by_role("button", name="关闭").click()
+        assert not relay.view()["deliveries"]

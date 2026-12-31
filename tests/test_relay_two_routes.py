@@ -168,7 +168,7 @@ async def test_declined_content_never_leaks_into_either_lane(lab, reaction, ambi
     [row] = lab.rt.items(archived_only=reaction, review_status=state)["items"]
     assert row["id"] == key and row["display_category"] == ""
     if reaction:
-        assert row["intake"]["score"] <= 19
+        assert row["intake"]["score"] == 91
     assert not lab.rt.cache.allows_selection(key)
     assert not lab.ai.outbound_calls and not lab.outbox()
 

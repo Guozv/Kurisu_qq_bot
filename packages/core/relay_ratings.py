@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import secrets
 
-from .relay_v2 import CATEGORY_TO_PRIMARY, LEGACY_CATEGORY_MAP, review_status_for
+from .relay_v2 import CATEGORY_TO_PRIMARY, LEGACY_CATEGORY_MAP, LIVE_SCORING_VERSION, review_status_for
 
 
 def origin(job, item):
@@ -162,7 +162,7 @@ def reuse(conn, job, key, owner, now, cutoff, config_version):
         item_id=j["id"],
         rule_id=job["rule_id"],
         at=now,
-        kind=origin(job, dict(json.loads(j["payload"]), legacy_material=not j["scoring_version"])),
+        kind=origin(job, dict(json.loads(j["payload"]), legacy_material=j["scoring_version"] < LIVE_SCORING_VERSION)),
         version=config_version,
     )
 

@@ -142,6 +142,7 @@ class IntakeStage:
                     continue
             pref_ver = int(v2.get("preference_version", 0)) if v2.get("use_preferences", True) else 0
             ckey = build_cache_key(
+                reply_hint=item.get("reply_hint") is True,
                 content_fp=item.get("fingerprint", ""),
                 kind=item.get("kind", ""),
                 context_required=bool(item.get("context_required")),
@@ -250,7 +251,7 @@ class IntakeStage:
             except RelayAIError as exc:
                 msg = str(exc)
                 err_code = _classify_error(exc)
-                invalid = err_code == "invalid_json" or "格式无效" in msg
+                invalid = err_code in ("invalid_json", "invalid_fields") or "格式无效" in msg
                 self.quota.complete(
                     origin=batch_origin(items_to_eval),
                     model=model, stage="intake", gid=gid, failed=(not exc.deferred and err_code != "busy"),
@@ -291,6 +292,7 @@ class IntakeStage:
 
         self.quota.complete(
             origin=batch_origin(items_to_eval), preview_images=meta.get("views", 0),
+            failed=bool(meta.get("item_errors")), error=next(iter(meta.get("item_errors", {}).values()), ""),
             model=model, stage="intake", gid=gid,
             ms=meta.get("ms", 0.0),
             input_tokens=meta.get("input_tokens"),
@@ -354,6 +356,10 @@ class IntakeStage:
                         self._route_after_intake(item, {**res, "context_fp": ctx_fp}, aid, fresh_cfg, v2, ckey, intake_job=j)
                 else:
                     self.cache.update_job_if_active(j["id"], expected_gen, status="revoked", lease_owner="", lease_until=0, skip_reason="授权或素材变化")
+            elif iid in meta.get("item_errors", {}):
+                self._handle_model_failure(
+                    j, item, model, v2, meta["item_errors"][iid], invalid=True, error_code="invalid_fields",
+                )
             elif iid in rejected:
                 self.cache.update_job_if_active(
                     j["id"], expected_gen, status="category_mismatch", lease_owner="", lease_until=0,

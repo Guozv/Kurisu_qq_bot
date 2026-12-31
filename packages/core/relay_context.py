@@ -50,8 +50,8 @@ def _plain(parts, capture, ids, names):
     ):
         return ""
     text = redact_privacy(text, known_ids=ids)
-    for name in names:
-        text = text.replace(name, "某群友")
+    if names:
+        text = names.sub("某群友", text)
     return text if any(ch.isalnum() for ch in text) else ""
 
 
@@ -87,6 +87,10 @@ def _select(capture, item, rows, rule=None):
     names = sorted(
         {unicodedata.normalize("NFKC", n.strip()) for n in names if n.strip()}, key=len, reverse=True
     )
+
+    # Replace names in one pass so an alias cannot itself match a shorter
+    # display name (for example, a participant named “群友”).
+    names = re.compile("|".join(map(re.escape, names))) if names else None
 
     # Same-second messages only have a reliable ordering with a sequence or an explicit reply edge.
     def position(key):

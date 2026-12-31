@@ -8,7 +8,7 @@ from contextlib import closing
 
 from ..relay_delivery import active
 from ..relay_state import config
-from ..relay_v2 import CATEGORY_TO_PRIMARY, effective_outbound_model, primary_score_for
+from ..relay_v2 import CATEGORY_TO_PRIMARY, CONTEXT_PRIMARIES, effective_outbound_model
 
 
 def _item_body(row: dict) -> str:
@@ -20,16 +20,13 @@ def _has_image(row: dict) -> bool:
 
 
 def _needs_context(item: dict, assessment: dict) -> bool:
-    if item.get("context_required"):
-        return True
-    if assessment.get("context_required"):
-        return True
-    if CATEGORY_TO_PRIMARY.get(assessment.get("category", "")) == "上下文依赖":
-        return True
-    share = primary_score_for(assessment, "fun")
-    if type(share) is int and share >= 30 and (assessment.get("context_reason") or "").strip():
-        return True
-    return False
+    # Legacy structured categories retain their original dependency. Neither a
+    # native reply nor an explanation/score is permission to read group history.
+    return bool(
+        item.get("context_required")
+        or assessment.get("context_required")
+        or CATEGORY_TO_PRIMARY.get(assessment.get("category")) in CONTEXT_PRIMARIES
+    )
 
 
 class MaterialStage:
@@ -106,27 +103,41 @@ class MaterialStage:
         if not item or item.get("excluded"):
             self.cache.update_leased_job(job, status="excluded" if item else "expired", lease_owner="", lease_until=0)
             return True
-        if (not rule or not rule["enabled"] or not is_active or gid not in rule["sources"]
-                or (job.get("rule_rev") and job["rule_rev"] != rule["rev"])):
+        # A queued hint from an earlier version is not a confirmed dependency.
+        # Model confirmations and explicit owner requests persist an attachment
+        # marker even when no discussion has been found yet.
+        if not item.get("context_required") or item.get("archived"):
+            self.cache.update_leased_job(job, status="review_only", lease_owner="", lease_until=0,
+                                         skip_reason="没有已确认的图片上下文依赖")
+            return True
+        if item["kind"] != "image":
+            self.cache.update_leased_job(job, status="missing_context", lease_owner="", lease_until=0,
+                                         skip_reason="仅支持为独立图片补查关联讨论，打包记录需人工核实")
+            return True
+        if not is_active or (job["rule_id"] and (
+            not rule or not rule["enabled"] or gid not in rule["sources"]
+            or (job.get("rule_rev") and job["rule_rev"] != rule["rev"])
+        )):
             self.cache.update_leased_job(job, status="revoked", lease_owner="", lease_until=0, skip_reason="规则或授权已变更")
             return True
-        if self._is_too_old_for_auto(item, v2, rule, self.rt.clock()):
+        if rule and self._is_too_old_for_auto(item, v2, rule, self.rt.clock()):
             self.cache.update_leased_job(job, status="review_only", lease_owner="", lease_until=0, skip_reason="超过自动投递时限")
             return True
-        if item.get("legacy_material") or not rule.get("context_enabled", True):
-            reason = "V2.2 上线前采集或规则未启用关联讨论，仅供审阅"
+        if rule and (item.get("legacy_material") or not rule.get("context_enabled", True)):
+            reason = "旧版采集或规则未启用关联讨论，仅供审阅"
             self.cache.update_leased_job(job, status="review_only", lease_owner="", lease_until=0, skip_reason=reason)
             self.cache.upsert_candidate(item["id"], gid, rule["id"], status="review_only", skip_reason=reason)
             return True
         src_rev = cfg["sources"][gid]["rev"]
-        rule_id = rule["id"]
-        rule_rev = int(rule.get("rev", 0) or 0)
+        rule_id = job["rule_id"]
+        rule_rev = int((rule or {}).get("rev", 0) or 0)
 
         def guard():
             return self._is_job_valid(job, gid, src_rev, rule_id=rule_id, rule_rev=rule_rev)
 
         if not guard():
-            self.cache.update_leased_job(job, lease_owner="", lease_until=0)
+            self.cache.update_leased_job(job, status="revoked", lease_owner="", lease_until=0,
+                                         skip_reason="授权或规则已变更")
             return True
 
         ctx = await related(self.rt.capture, item, guard, rule=rule)
@@ -140,14 +151,22 @@ class MaterialStage:
         if not guard():
             return True
         if not attached:
-            reason = "未找到可核验的同群关联讨论，跳过自动转发"
-            self.cache.update_leased_job(job, status="missing_context", lease_owner="", lease_until=0, skip_reason=reason)
-            self.cache.upsert_candidate(
-                item["id"], gid, rule_id, status="missing_context",
-                context_status="missing", context_reason=reason, skip_reason=reason,
-            )
+            reason = "未找到可核验的同群关联讨论，待核实，不能单独转发"
+            if self.cache.update_leased_job(job, status="missing_context", lease_owner="", lease_until=0,
+                                            skip_reason=reason) and rule:
+                self.cache.upsert_candidate(
+                    item["id"], gid, rule_id, status="missing_context",
+                    context_status="missing", context_reason=reason, skip_reason=reason,
+                )
             return True
-        self.cache.update_leased_job(job, status="intake_done", lease_owner="", lease_until=0, skip_reason="")
+        if not rule:
+            # An owner request or an assessment without a matching rule can
+            # enrich the private library but never create an outbound job.
+            self.cache.update_leased_job(job, status="review_only", lease_owner="", lease_until=0,
+                                         skip_reason="已附加匿名关联讨论，仅供审阅")
+            return True
+        if not self.cache.update_leased_job(job, status="intake_done", lease_owner="", lease_until=0, skip_reason=""):
+            return True
         out_model = effective_outbound_model(rule, v2)
         out_status = "waiting_manual" if out_model == "manual" else "pending_outbound"
         self.cache.upsert_candidate(

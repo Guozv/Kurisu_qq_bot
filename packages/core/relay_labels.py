@@ -63,6 +63,10 @@ def annotate_jobs(conn, owner, rows) -> None:
         first = fields.get((key, "intake", rule)) or fields.get((key, "intake", "")) or fields.get((key, "legacy", ""))
         second = fields.get((key, "outbound", rule))
         info = annotations(first, second, fields.get((key, "legacy", "")))
+        if row["status"] == "missing_context":
+            info.update(review_status="pending", review_reason=row.get("skip_reason") or "缺少关联讨论")
+        if row["status"] == "category_mismatch" and (row.get("skip_reason") or "").startswith("表情包已归档"):
+            row["status"] = "archived"
         row.update(info)
         if "item" in row:
             row["item"].update(info)

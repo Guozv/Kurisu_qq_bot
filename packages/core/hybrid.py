@@ -215,6 +215,7 @@ class AuxiliaryClient:
                         raise RemoteError("invalid")
                     raw.extend(chunk)
                 if status != 200:
+                    trace["http_status"] = status
                     if b"model_not_found" in raw or b"model_not_loaded" in raw or b"model not found" in raw.lower():
                         raise RemoteError("model")
                     raise RemoteError("http")
@@ -443,7 +444,7 @@ class AuxiliaryModelRouter:
         now = self.clock()
         failures, _ = self.circuits.get(task, (0,0))
         self.half_open.discard(task)
-        if reason == "request_too_large":
+        if reason == "request_too_large" or (task == "relay" and reason == "bad_request"):
             self.last_error, self.last_error_at = reason, now
             failures, pause = 0, 0
         elif not reason:
@@ -456,7 +457,7 @@ class AuxiliaryModelRouter:
             failures += 1
             # A malformed selection can be specific to one batch. Don't back off unrelated
             # batches for minutes or carry the formatting streak into a later outage.
-            if task == "relay" and failures >= 3 and reason in {"bad_shape", "invalid_json", "invalid", "empty"}:
+            if task == "relay" and failures >= 3 and reason in {"bad_shape", "invalid_json", "invalid_fields", "invalid", "empty"}:
                 failures, pause = 0, now + 5
             elif failures >= 3:
                 pause = now + (60, 120, 300, 900)[min(failures-3, 3)]
@@ -515,6 +516,8 @@ class AuxiliaryModelRouter:
             raise
         except RemoteError as exc:
             reason = exc.code
+            if task == "relay" and reason == "http" and trace.get("http_status") == 400:
+                reason = "bad_request"
         except (TimeoutError, httpx.TimeoutException) as exc:
             reason = ("generation_timeout" if "first" in trace else
                       "first_timeout" if trace.get("connected") or isinstance(exc, httpx.ReadTimeout)
@@ -531,15 +534,21 @@ class AuxiliaryModelRouter:
             reason = "incomplete_stream"
         except (json.JSONDecodeError, UnicodeError):
             reason = "invalid_json"
-        except Exception:
+        except Exception as exc:
             # Never log exception details: parsers/transports may include credentials or source material.
             reason = "bad_shape"
+            if task == "relay" and getattr(exc, "error_code", None) in ("invalid_fields", "invalid_json"):
+                from .relay_v2 import AssessmentFieldError
+
+                reason = exc.error_code
+                if isinstance(exc, AssessmentFieldError):
+                    trace["relay_error"] = str(exc)
         finally:
             self.trials.discard(task)
             self.active -= 1
         elapsed = self.mono() - start
         self._outcome(task, reason, elapsed)
-        if relay_schema and reason == "http":
+        if relay_schema and reason in {"http", "bad_request"}:
             # Drop this constraint until re-probed. Do not replay a batch of private media.
             self.capabilities["relay"] = False
         if task in llama_tasks.TASKS:

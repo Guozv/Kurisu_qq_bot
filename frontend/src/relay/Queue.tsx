@@ -23,6 +23,15 @@ const rate = (v: number) => Number((v || 0).toFixed(1))
 const duration = (v: number) => (v >= 60 ? rate(v / 60) + ' 分钟' : rate(v) + ' 秒')
 const eta = (v?: number) => (v == null ? '待估算' : duration(v))
 const tiers: Fields = { '0': 'P0 人工优先', '1': 'P1 实时素材', '2': 'P2 自动重试', '3': 'P3 历史素材' }
+const errorLabels: Fields = {
+  bad_request: '请求参数错误（HTTP 400）',
+  request_too_large: '请求超限（HTTP 413）',
+  invalid_fields: '返回字段、ID 或结构错误',
+  invalid_json: 'JSON 解析失败',
+  connect_failed: '连接失败',
+  truncated: '模型输出截断',
+  generation_timeout: '生成超时',
+}
 const waiting = [
   'pending_intake',
   'pending_context',
@@ -86,9 +95,12 @@ function Task({ task: j }: { task: QueueJob }) {
         {(j.review_reason || j.skip_reason) && <span>{j.review_reason || j.skip_reason}</span>}
         {(j.error || j.last_error_code) && (
           <span className="warn-text">
-            {j.last_error_code === 'request_too_large'
-              ? j.error || '请求超限（HTTP 413）'
-              : [j.last_error_code, j.error !== j.skip_reason && j.error].filter(Boolean).join(' ')}
+            {[
+              j.last_error_code && (errorLabels[j.last_error_code] || j.last_error_code),
+              j.error !== j.skip_reason && j.error,
+            ]
+              .filter(Boolean)
+              .join(' ')}
           </span>
         )}
         {j.status === 'delivery_uncertain' && <span className="warn-text">请先核实目标群，禁止重发。</span>}
@@ -229,7 +241,7 @@ function Monitor({ queue: q }: { queue: Queue }) {
             'P50 / P95': rate(m.p50_ms) + ' / ' + rate(m.p95_ms) + ' ms',
             最长实时等待: duration(m.oldest_live_wait_seconds),
             超时率: rate(m.timeout_rate) + '%',
-            'JSON 失败率': rate(m.invalid_json_rate) + '%',
+            'JSON 解析失败率': rate(m.invalid_json_rate) + '%',
             缓存命中率: rate(m.cache_hit_rate) + '%',
             今日请求: m.daily_requests,
             当前批大小: m.current_batch_size,

@@ -76,6 +76,7 @@ export const entries: Entry[] = [
   { title: '账号授权', path: '/accounts', icon: Link2, keywords: '账号连接 登录 ChatGPT Gmail Pixiv' },
   { title: '运行监控', path: '/system/analytics', icon: Activity, keywords: '运行分析 性能 诊断' },
   { title: '素材库', path: '/relay/library', icon: Image, keywords: '图片 评分 搬屎 转发' },
+  { title: '新旧评分对比', path: '/relay/reassessment', icon: ListFilter, keywords: '素材库 重评 Qwen' },
   {
     title: '私聊进度',
     path: '/agent/tasks/work',

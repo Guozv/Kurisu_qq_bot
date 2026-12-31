@@ -5,7 +5,9 @@ import json
 import re
 from contextlib import closing
 
+from .relay_art import accepts_art_item, is_art_album
 from .relay_topics import eligible
+from .relay_v2 import ART, display_category
 from .memory_privacy import _PRIVACY_URL_RE, contains_private_link, redact_privacy
 from .napcat import _inline, _json_bytes, _NERONET_JSON_BUDGET
 from .profile_memory import ProfileError, packed, state
@@ -55,8 +57,48 @@ def material(c, s, cache, keys, *, automatic=False):
     return sorted(rows, key=lambda r: r["at"])
 
 
-def anonymous(rows):
+def delivery_mode(item, category):
+    """Select the wire shape after the model/owner has classified the original."""
+    return "images_only" if item["kind"] == "forward" and category == ART else "original"
+
+
+def manual_modes(c, s, cache, items):
+    """Read both library and classic picks. Neither can widen the other's scope."""
+    forwards = [row["id"] for row in items if row["kind"] == "forward"]
+    categories = cache.delivery_categories(forwards)
+    if forwards:
+        marks = ",".join("?" for _ in forwards)
+        # Classic trial and automatic decisions live in the bot DB, separately
+        # from library assessments. The same item can be previewed from either.
+        picks = c.execute(
+            f"""SELECT json_extract(pick,'$.ids[0]'),json_extract(pick,'$.lane'),json_extract(pick,'$.category')
+                FROM relay_decisions WHERE scope=? AND json_valid(pick)
+                AND json_extract(pick,'$.ids[0]') IN ({marks})""",
+            (scope(s), *forwards),
+        )
+        for key, lane, label in picks:
+            if lane == "art" or display_category(label) == ART:
+                categories[key] = ART
+    return {row["id"]: delivery_mode(row, categories.get(row["id"])) for row in items}
+
+
+def _rule_mode(item, rule):
+    if rule.get("lane") == "art":
+        require(accepts_art_item(rule, item), "当前规则未允许该插画或写真图集。", 409)
+        return delivery_mode(item, ART)
+    return "original"
+
+
+def anonymous(rows, *, delivery_mode="original"):
     """Rebuild safe plain content. Never emit a native mention, card, URL token or real UIN."""
+    require(delivery_mode in ("original", "images_only"), "无效的投递方式。", 409)
+    if delivery_mode == "images_only":
+        require(len(rows) == 1 and is_art_album(rows[0]), "图集已失效或缺少原图。", 409)
+        row = rows[0]
+        require(not any(contains_private_link(n["text"]) for n in row["nodes"]), "素材中有私密链接。")
+        images = [key for node in row["nodes"] for key in node["images"]]
+        return [dict(id=row["id"], gid=row["gid"], at=row["at"], kind="image",
+                     delivery_mode=delivery_mode, nodes=[dict(speaker="", text="", images=images)])]
     aliases = {}
     known = {str(v) for row in rows for v in (row["uid"], row["gid"])}
     names = sorted({row["name"] for row in rows if len(row["name"]) >= 2}, key=len, reverse=True)
@@ -86,7 +128,7 @@ def anonymous(rows):
             body = re.sub(r"@(全体成员|everyone|all)\b", "某群友", body, flags=re.I)
             require(len(body) <= 3500 and (body or node["images"]), "内容过长或没有可发送的部分。")
             nodes.append(dict(speaker=aliases[k], text=body, images=node["images"]))
-        entry = dict(id=row["id"], gid=row["gid"], at=row["at"], kind=row["kind"], nodes=nodes)
+        entry = dict(id=row["id"], gid=row["gid"], at=row["at"], kind=row["kind"], nodes=nodes, delivery_mode=delivery_mode)
         if row.get("context_required"):
             ctx = row.get("context")
             require(
@@ -102,8 +144,12 @@ def anonymous(rows):
     return result
 
 
-def fingerprint(rows):
-    return hashlib.sha256(packed(anonymous(rows)).encode()).hexdigest()
+def fingerprint(rows, *, delivery_mode="original"):
+    return _digest(anonymous(rows, delivery_mode=delivery_mode))
+
+
+def _digest(projected):
+    return hashlib.sha256(packed(projected).encode()).hexdigest()
 
 
 def _hashes(rows):
@@ -165,7 +211,7 @@ def defer_recovery(c, s, row, now):
 
 
 def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, outcomes=None,
-            hourly_limit=None, mode="", deadline=0, batch_id=""):
+            hourly_limit=None, mode="", deadline=0, batch_id="", delivery_mode="original"):
     require(len(rows) == 1 and eligible(rows[0]), "一次只能发送一份原生合并转发或一条纯图片消息。")
     source = rows[0]["gid"]
     require(active(c, s, cfg, source), "请先启用采集。", 409)
@@ -183,8 +229,10 @@ def enqueue(c, s, db, cfg, rows, destinations, now, *, rule=None, skipped=None, 
             "当前规则已暂停。",
             409,
         )
+        delivery_mode = _rule_mode(rows[0], rule)
     hashes = _hashes(rows)
-    snapshot = fingerprint(rows)
+    hashes["projection"] = {"version": 1, "delivery_mode": delivery_mode}
+    snapshot = fingerprint(rows, delivery_mode=delivery_mode)
     queued = []
     for target in destinations:
         cap = int(hourly_limit) if hourly_limit is not None else (rule["hourly"] if rule else 6)
@@ -265,6 +313,7 @@ def _fetch(c, s, cache, row, now):
     require(
         active(c, s, cfg, data["gid"], rev=data["source_rev"]) and cfg["blind"].get("model"), "授权变化。"
     )
+    r = None
     if data["rule"]:
         r = cfg["rules"].get(data["rule"])
         require(
@@ -279,12 +328,27 @@ def _fetch(c, s, cache, row, now):
         )
     catchup = policy and policy["mode"] == "catchup"
     rows = material(c, s, cache, json.loads(data["ids"]), automatic=bool(data["rule"] and not catchup))
-    require(
-        len(rows) == 1 and rows[0]["gid"] == data["gid"] and fingerprint(rows) == data["fingerprint"],
-        "内容已变化。",
-    )
+    require(len(rows) == 1 and rows[0]["gid"] == data["gid"], "内容已变化。")
+    item = rows[0]
+    hashes = json.loads(data["hashes"])
+    require(isinstance(hashes, dict), "投递快照无效。")
+    projection = hashes.get("projection")
+    expected = _rule_mode(item, r) if r else manual_modes(c, s, cache, rows)[item["id"]]
+    if projection is None:
+        # No old mixed forward carries proof of an image-only confirmation.
+        # Keep legacy plain messages and standalone screenshots compatible.
+        require(expected == "original" and not is_art_album(item), "旧版图集需要重新确认。")
+        outgoing = anonymous(rows)
+        for entry in outgoing:
+            entry.pop("delivery_mode")
+    else:
+        require(isinstance(projection, dict) and projection.get("version") == 1, "投递快照版本无效。")
+        mode = projection.get("delivery_mode")
+        require(mode == expected, "投递范围已变化。")
+        outgoing = anonymous(rows, delivery_mode=mode)
+    require(_digest(outgoing) == data["fingerprint"], "内容已变化。")
     require(not rows[0].get("archived"), "表情包已归档（仅用于模型测试），禁止发送。")
-    require(cache.allows_selection(rows[0]["id"], r if data["rule"] else None),
+    require(cache.allows_selection(rows[0]["id"], r),
             "素材待核、已跳过或分类与投递规则不一致。")
     # P0 final send-time guard: check V2 candidate/job stop states regardless of whether
     # V2 is currently enabled, so disabling V2 can never lift an existing reject/cancel/revoke.
@@ -317,7 +381,7 @@ def _fetch(c, s, cache, row, now):
                 (STOPPED_CANDIDATE_STATUSES | {"sent", "delivery_uncertain", "duplicate"}),
                 "该目标群投递已停止。",
             )
-    return anonymous(rows)
+    return outgoing
 
 
 def permitted(s, db, cache, row):

@@ -20,7 +20,7 @@ function ruleEditor(data,r={}) {
   form.append(note('同一来源群可分别建两条规则。切换分类会清空目标群并关闭自动转发。'));
   const artPanel = box('relay-stack');
   const portraits = check(artPanel,'同时接收成人 Cosplay 和公开成人写真',r.lane==='art' && !!r.art_portraits);
-  const albums = check(artPanel,'允许合并转发中的纯图集或仅附标题、署名的图集',portraits.checked && !!r.art_albums);
+  const albums = check(artPanel,'允许合并转发中的单图或多图（可含聊天）',portraits.checked && !!r.art_albums);
   artPanel.append(note(artScope));
   form.append(artPanel);
   const src = data.sources.map(s => [s.gid,groupLabel(data,s.gid)+(s.enabled?'':'（暂停）')]);
@@ -45,11 +45,11 @@ function ruleEditor(data,r={}) {
   const thresholdDrafts = {fun:75,art:70};
   const v2Opts = pair();
   number(v2Opts,'自动发送最大素材年龄（小时）','max_auto_age_hours',6,1,72);
-  const ctxOn = check(form,'启用上下文补充（需关联讨论的截图）',r.context_enabled ?? true);
+  const ctxOn = check(form,'按需补充上下文',r.context_enabled ?? true);
   const prefOn = check(form,'允许使用主人审美偏好样例',r.preferences_enabled ?? true);
   const ocr = check(form,'启用图片 OCR（本地识别图中文字）',r.image_ocr ?? true);
   const ocrNote = note('');
-  form.append(ocrNote,note('初评和复评互补抽样，每次最多向模型提供 5 张预览，长图切片和动图帧都计入上限。入选后整组发送原素材，包括模型没有看到的图片和动图帧。'));
+  form.append(ocrNote,note('初评和复评互补抽样，每次最多向模型提供 5 张预览，长图切片和动图帧都计入上限。打包的屎匿名整包发送，涩图只发全部原图，可能包括模型没有看到的图片和动图帧。'));
   const fallback = check(form,'Qwen 仅支持文字时，允许将纯图发给 GPT',r.gpt_images);
   const updateImages = () => {
     ocrNote.textContent = ocr.checked
@@ -151,7 +151,7 @@ function rules(data) {
       note(names(r.sources)+' → '+names(r.targets)),
       note(models[r.model]+' · 图片 OCR '+(r.image_ocr===false?'关闭':'开启')+' · '+r.threshold+' 分起 · 延迟 '+r.delay+' 秒 · 每小时最多 '+r.hourly+' 批'));
     if (r.lane==='art') desc.append(note(r.art_portraits
-      ? '接收二次元插画、成人 Cosplay 和公开成人写真'+(r.art_albums?' · 允许打包图集':'')
+      ? '接收二次元插画、成人 Cosplay 和公开成人写真'+(r.art_albums?' · 允许打包图集，仅发全部原图':'')
       : '仅接收二次元插画'));
     const run = button('试运行',() => data.act('trial',ref));
     const toggle = button(r.enabled?'停用':'启用',() => confirmAction(r.enabled?'停用规则':'启用自动转发',

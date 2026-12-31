@@ -16,7 +16,7 @@ from ..relay_v2 import (
     QWEN_RETRY_BACKOFF,
 )
 
-_SPLITTABLE_CODES = frozenset(("request_too_large", "truncated", "generation_timeout", "first_timeout", "invalid_json"))
+_SPLITTABLE_CODES = frozenset(("request_too_large", "truncated", "generation_timeout", "first_timeout", "invalid_json", "invalid_fields", "bad_request"))
 _OFFLINE_CODES = frozenset(("connect_failed", "connect_timeout", "offline"))
 
 
@@ -168,7 +168,8 @@ class ScoringStage:
             return False
         now = self.rt.clock()
         label = {"request_too_large": "请求超限（HTTP 413）", "generation_timeout": "生成超时", "first_timeout": "首包超时",
-                 "invalid_json": "JSON 格式错误"}.get(error_code, "输出截断")
+                 "invalid_json": "JSON 格式错误", "invalid_fields": "评分字段或编号无效",
+                 "bad_request": "请求参数被拒绝（HTTP 400）"}.get(error_code, "输出截断")
         with self.cache._db(write=True) as c:
             active = [
                 j for j, *_ in items_to_eval
@@ -303,9 +304,13 @@ class ScoringStage:
             next_tier = int(job.get("priority_tier", PRIORITY_LIVE))
             if next_tier == PRIORITY_LIVE:
                 next_tier = PRIORITY_RETRY
+            # Keep a malformed result isolated without retrying its valid siblings.
+            separate = ({"batch_group": "field:" + job["id"], "batch_limit": 1}
+                        if error_code in {"invalid_fields", "bad_request"} else {})
             self.cache.update_job_if_active(
                 job["id"],
                 expected_gen,
+                **separate,
                 attempts=attempts, model=model, max_attempts=0 if model == "qwen" else max_attempts,
                 qwen_retry=int(model == "qwen"),
                 status=("model_unavailable" if model == "qwen" and attempts >= 3 else "pending_" + job["stage"]),

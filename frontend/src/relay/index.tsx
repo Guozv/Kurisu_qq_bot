@@ -7,6 +7,7 @@ import { ErrorState, Loading, PageHeader, Tabs, useNotify } from '../ui'
 import { root, RelayContext, type WriteResult } from './shared'
 import type { Fields, RelayData } from './types'
 import { Library, initialLibrary } from './Library'
+import { Reassessment } from './Reassessment'
 import { Picks, Review } from './Review'
 import { Deliveries, Overview, QueuePanel } from './Queue'
 import { Rules, Sources, Decisions } from './Rules'
@@ -14,7 +15,7 @@ import { Blind, Compare, Models, Preferences } from './Models'
 import css from './relay.module.css'
 
 const sections: Record<string, Fields> = {
-  library: { library: '素材库', overview: '概览' },
+  library: { library: '素材库', reassessment: '新旧评分对比', overview: '概览' },
   review: { review: '审核', picks: 'AI 精选' },
   queue: { queue: '队列', deliveries: '投递记录' },
   rules: { rules: '规则', sources: '来源群', decisions: '筛选记录' },
@@ -124,6 +125,7 @@ export default function Relay() {
           value={{ data, group, writable: writable && !pending && !overview.isError, pending, act }}
         >
           {page === 'library' && <Library state={library} update={setLibrary} scroll={scroll} />}
+          {page === 'reassessment' && <Reassessment />}
           {page === 'overview' && <Overview />}
           {page === 'review' && <Review state={review} update={setReview} />}
           {page === 'picks' && <Picks lane={lane} setLane={setLane} />}

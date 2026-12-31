@@ -217,12 +217,12 @@ def test_strict_validation_constraints():
     )
     assert good["primary_category"] == "聊天记录" and good["status"] == "completed"
 
-    # Invalid score types / ranges / enums / lengths MUST raise ValueError (never convert to 0).
+    # Invalid score types / ranges / enums / field types MUST raise ValueError (never convert to 0).
     for patch in (
         {"humor_score": 101}, {"humor_score": -1}, {"humor_score": 80.5}, {"humor_score": True},
         {"confidence": 1.2}, {"confidence": -0.1}, {"category": "未知分类"},
-        {"tags": ["a", "b", "c", "d", "e", "f"]}, {"description": "字" * 151},
-        {"reason": "理" * 101}, {"context_required": "yes"},
+        {"tags": ["a", "b", "c", "d", "e", False]}, {"description": 151},
+        {"reason": ["理"]}, {"context_required": "yes"},
     ):
         base = {
             "category": "聊天截图", "description": "desc", "humor_score": 50,

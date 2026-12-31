@@ -23,7 +23,7 @@ import type { Decision, Fields, Rule, Source } from './types'
 import css from './relay.module.css'
 
 const standard =
-  '有槽点就搬，不要求笑点。抽象、离谱、逆天发言、尴尬名场面、奇葩新闻、吃瓜材料、荒诞事件、怪图都算。留意打包记录、聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画、整活拼图和动图。综合看抽象程度、槽点、分享欲、上下文完整性和主人偏好。通知、判决书等文书和额度提醒截图必须匹配匿名关联讨论。排除普通日常、反应表情、普通照片和纯壁纸。'
+  '有槽点就搬，不要求笑点。看完想发给群友吐槽的发言、截图、梗图、漫画、新闻、动图或图文打包都可以。结合具体槽点、分享欲、上下文完整性和主人偏好独立评分。纯反应表情只归档，有独立梗或槽点的表情可选。只有理解内容确实需要缺失的讨论时才补上下文。'
 const standards: Fields = {
   fun: standard,
   art: '只选非露骨的二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除真人照片、露骨内容、聊天截图和表情包。',
@@ -81,7 +81,7 @@ function SourceModal({
           <>
             <p>
               采集合并转发与纯图片，暂存最多 72
-              小时。需上下文的截图可临时提取匿名关联讨论。变更授权会停用相关规则。
+              小时。仅在理解素材需要时临时提取匿名关联讨论。变更授权会停用相关规则。
             </p>
             <label>
               <input
@@ -405,10 +405,10 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
                   checked={albums}
                   onChange={(e) => setAlbums(e.target.checked)}
                 />
-                允许合并转发中的纯图集或仅附标题、署名的图集
+                允许合并转发中的单图或多图（可含聊天）
               </label>
               <p className="small muted">
-                默认只收非露骨的二次元插画。扩展后仍排除露骨内容、未成年人、年龄或公开来源不明的敏感照片、生活随拍、表情包和聊天截图。图集不得夹带对话。待核素材不能投递。请为每个来源群授权图片外发并使用视觉模型。
+                默认只收非露骨的二次元插画。扩展后仍排除露骨内容、未成年人、年龄或公开来源不明的敏感照片、生活随拍、表情包和聊天截图。打包记录可含单图、多图和聊天。以画面欣赏为主的涩图只发全部原图，不含聊天文字。待核素材不能投递。请为每个来源群授权图片外发并使用视觉模型。
               </p>
             </div>
           )}
@@ -474,7 +474,7 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
           <div className="row">
             <label>
               <input type="checkbox" name="context_enabled" defaultChecked={r?.context_enabled ?? true} />
-              补充上下文
+              按需补充上下文
             </label>
             <label>
               <input
@@ -497,7 +497,7 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
           </div>
           <p className="warn-text">
             {ocr ? '本地 OCR 可能漏掉敏感文字。' : '已关闭图中文字识别和敏感文字拦截，无法使用 GPT 兜底。'}
-            每轮最多抽样 5 张预览，入选后会转发整组原图。
+            每轮最多抽样 5 张预览。打包的屎匿名整包发送，涩图只发全部原图，可能包括模型没有看到的图片。
           </p>
           <label className="field">
             自然语言筛选标准
@@ -685,7 +685,7 @@ export function Rules() {
               {r.lane === 'art' && (
                 <p className="muted small">
                   {r.art_portraits ? '接收二次元插画、成人 Cosplay 和公开成人写真' : '仅接收二次元插画'}
-                  {r.art_portraits && r.art_albums && ' · 允许打包图集'}
+                  {r.art_portraits && r.art_albums && ' · 允许打包图集，仅发全部原图'}
                 </p>
               )}
               <p className="muted small">

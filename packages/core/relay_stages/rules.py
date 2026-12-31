@@ -88,7 +88,7 @@ class RuleStage:
         if item.get("archived") or assessment.get("is_reaction") or assessment.get("category") in REACTION_CATEGORIES:
             self.cache.archive_reaction_item(item["id"], reason="reaction")
             self.cache.update_job_if_active(
-                intake_job_id, expected_gen, status="category_mismatch",
+                intake_job_id, expected_gen, status="archived",
                 lease_owner="", lease_until=0, skip_reason="表情包已归档（仅用于模型测试）",
             )
             return
@@ -105,7 +105,7 @@ class RuleStage:
             return
         # Historical backfill OR pre-cutover/pre-V2 items stay review_only!
         if item.get("legacy_material"):
-            self.cache.update_job_if_active(intake_job_id, expected_gen, status="review_only", skip_reason="V2.2 上线前采集，仅供审阅")
+            self.cache.update_job_if_active(intake_job_id, expected_gen, status="review_only", skip_reason="旧版采集，仅供审阅")
             return
         if item.get("historical"):
             self.cache.update_job_if_active(intake_job_id, expected_gen, status="review_only", skip_reason="历史补拉仅供审阅")
@@ -145,6 +145,7 @@ class RuleStage:
         repeats = self._repeat_counts(gid)
         matched_any = False
         best_skip = "category_mismatch"
+        missing_reason = ""
         for rule in rules:
             if self._is_too_old_for_auto(item, v2, rule, now):
                 best_skip = "review_only"
@@ -173,10 +174,11 @@ class RuleStage:
                 )
                 continue
             if needs_ctx and (not rule.get("context_enabled", True) or item["kind"] != "image"):
-                best_skip = "missing_context"
+                missing_reason = ("仅支持为独立图片补查关联讨论，打包记录需人工核实"
+                                  if item["kind"] != "image" else "需要匿名关联讨论，该规则未启用补查")
                 self.cache.upsert_candidate(
                     item["id"], gid, rule["id"], status="missing_context", intake_assessment_id=intake_id,
-                    context_status="missing", skip_reason="需要匿名关联讨论，规则未启用补查或素材不支持",
+                    context_status="missing", skip_reason=missing_reason,
                 )
                 continue
             if needs_ctx:
@@ -219,8 +221,11 @@ class RuleStage:
                 priority_score=int(score),
             )
         if not matched_any:
-            final_status = best_skip if best_skip in ("review_only", "intake_below", "missing_context") else "category_mismatch"
-            self.cache.update_job_if_active(intake_job_id, expected_gen, status=final_status, skip_reason=best_skip)
+            final_status = best_skip if best_skip in ("review_only", "intake_below") else "category_mismatch"
+            self.cache.update_job_if_active(
+                intake_job_id, expected_gen, status="missing_context" if missing_reason else final_status,
+                skip_reason=missing_reason or best_skip,
+            )
         else:
             # Wake outbound worker immediately when any candidate needs context or outbound review.
             self.notify_outbound()
@@ -260,7 +265,7 @@ class RuleStage:
             self.cache.archive_reaction_item(item["id"], reason="reaction")
             self.cache.update_job_if_active(
                 job["id"], job.get("cancel_generation", 0),
-                status="category_mismatch", lease_owner="", lease_until=0,
+                status="archived", lease_owner="", lease_until=0,
                 skip_reason="表情包已归档（仅用于模型测试）",
             )
             return
@@ -282,15 +287,15 @@ class RuleStage:
             self.cache.update_leased_job(job, status="category_mismatch", lease_owner="", lease_until=0, skip_reason=reason)
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="category_mismatch", outbound_assessment_id=out_id, skip_reason=reason)
             return
-        if not verdict.get("recommend") or score is None or score < threshold:
-            reason = verdict.get("reason") or f"复评 {score} 分低于门槛 {threshold} 分"
-            self.cache.update_leased_job(job, status="outbound_below", lease_owner="", lease_until=0, skip_reason=reason[:120], priority_score=int(score or 0))
-            self.cache.upsert_candidate(item["id"], gid, rule_id, status="outbound_below", outbound_assessment_id=out_id, priority_score=int(score or 0), skip_reason=reason[:120])
-            return
         if needs_ctx and (not rule.get("context_enabled", True) or not item.get("context")):
             reason = "缺少可核验的关联讨论"
             self.cache.update_leased_job(job, status="missing_context", lease_owner="", lease_until=0, skip_reason=reason)
             self.cache.upsert_candidate(item["id"], gid, rule_id, status="missing_context", outbound_assessment_id=out_id, skip_reason=reason)
+            return
+        if not verdict.get("recommend") or score is None or score < threshold:
+            reason = verdict.get("reason") or f"复评 {score} 分低于门槛 {threshold} 分"
+            self.cache.update_leased_job(job, status="outbound_below", lease_owner="", lease_until=0, skip_reason=reason[:120], priority_score=int(score or 0))
+            self.cache.upsert_candidate(item["id"], gid, rule_id, status="outbound_below", outbound_assessment_id=out_id, priority_score=int(score or 0), skip_reason=reason[:120])
             return
         if not self.cache.update_leased_job(job, status="pending_delivery", lease_owner="", lease_until=0, priority_score=int(score), skip_reason=""):
             return

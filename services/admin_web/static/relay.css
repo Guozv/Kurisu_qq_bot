@@ -227,3 +227,30 @@
   .relay-worker-stats { grid-template-columns:minmax(0,1fr) }
   .relay-queue-metrics { grid-template-columns:repeat(2,minmax(0,1fr)) }
 }
+
+.relay-diff {
+  display:grid; grid-template-columns:minmax(225px,.85fr) repeat(2,minmax(0,1fr));
+  align-items:start; gap:10px 18px; font-size:13px; padding:14px 0
+}
+.relay-diff+.relay-diff { border-top:1px solid var(--line) }
+.relay-diff:first-child { padding-top:0 }
+.relay-diff:last-child { padding-bottom:0 }
+.relay-diff-source { display:flex; align-items:center; gap:12px }
+.relay-diff-preview {
+  display:grid; gap:4px; flex:none; min-width:62px; padding:4px; border-radius:8px;
+  font-size:12px; background:var(--panel); color:inherit; border:1px solid var(--line); cursor:pointer
+}
+.relay-diff-preview img { width:54px; height:52px; border-radius:5px; object-fit:cover }
+.relay-diff-stage { display:grid; gap:6px }
+.relay-diff-stage .gain { color:var(--green) }
+.relay-diff-stage .loss { color:var(--amber) }
+.relay-diff .relay-note { font-size:12px }
+.relay-diff-outcome {
+  grid-column:1/-1; display:flex; flex-wrap:wrap; gap:4px 20px; padding-top:7px;
+  border-top:1px dashed var(--hairline); color:var(--muted)
+}
+.relay-diff-outcome b { color:var(--text) }
+@media(max-width:1040px) {
+  .relay-diff { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
+  .relay-diff-source { grid-column:1/-1 }
+}

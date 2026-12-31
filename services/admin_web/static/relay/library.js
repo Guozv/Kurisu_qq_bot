@@ -111,7 +111,7 @@ async function library(data) {
   const divFilter = select(controls,'状态/分歧','special',[
     ['','全部素材'],['high','评分分歧 ≥20'],['qwen_high','Qwen 高 / GPT 低'],['gpt_high','GPT 高 / Qwen 低'],
     ['sent','已发送'],['unsent','未发送'],['context','需要上下文'],['excluded','已人工排除'],
-    ['failed','失败/异常'],['archived','已归档表情包（仅测模型）']
+    ['failed','失败/异常'],['archived','已归档表情包']
   ]);
   const query = field(controls,'关键词','query','','search');
   query.maxLength = 80;
@@ -146,24 +146,24 @@ async function library(data) {
     const items = rows.filter(supported);
     if (!live(data.token) || request!==seq) return;
     if (offset && !items.length) return load(0);
-    summary.textContent = (divFilter.value==='archived' ? '已归档表情包（仅测模型） ' : (data.v2?.enabled ? '已评分 ' : 'Qwen 已评分 '))+reviewed+' / '+total+' 条';
+    summary.textContent = (divFilter.value==='archived' ? '已归档表情包 ' : (data.v2?.enabled ? '已评分 ' : 'Qwen 已评分 '))+reviewed+' / '+total+' 条';
     panel.replaceChildren();
     let anchor = -1;
     const boxes = items.map((item,index) => {
       const row = node('article',undefined,'relay-item relay-card');
       const meta = actions();
       const input = check(meta,'第 '+(index+1)+' 条');
-      meta.append(badge(item.art_album?'打包图集':kinds[item.kind]),node('strong',groupName(data,item.gid)),
+      meta.append(badge(item.delivery_mode==='images_only'?'打包图集':kinds[item.kind]),node('strong',groupName(data,item.gid)),
         note([item.name,stamp(item.at)].filter(Boolean).join(' · ')));
       if (item.historical) meta.append(badge('历史'));
-      if (item.archived) meta.append(badge('已归档 · 仅测模型',false,true));
+      if (item.archived) meta.append(badge('已归档',false,true));
       if (item.excluded) meta.append(badge('已排除',false,true));
       if (item.incomplete) meta.append(badge('内容不全，仅预览',false,true));
       const state = reviewState(item);
       const pending = state==='pending';
       const reason = state && reviewReason(item);
       if (state) meta.append(badge(reviewLabels[state],false,pending));
-      if (item.queue?.status && !(state && ['category_mismatch','review_pending','skipped'].includes(item.queue.status))) meta.append(badge(queueLabels[item.queue.status]||item.queue.status,item.queue.status==='sent',['model_unavailable','delivery_failed','delivery_uncertain','missing_context'].includes(item.queue.status)));
+      if (item.queue?.status && !(item.archived && item.queue.status==='archived') && !(state && ['category_mismatch','review_pending','skipped'].includes(item.queue.status))) meta.append(badge(queueLabels[item.queue.status]||item.queue.status,item.queue.status==='sent',['model_unavailable','delivery_failed','delivery_uncertain','missing_context'].includes(item.queue.status)));
       input.onclick = e => {
         if (e.shiftKey && anchor>=0) range(anchor,index);
         anchor = index;
@@ -256,7 +256,7 @@ async function library(data) {
   const help = node('details');
   help.append(node('summary','自动评分与素材管理说明'),box('relay-stack',note(dynAutoReview),note(reviewPolicy),
     note(staging),note('一次只能预览发送一件素材。勾选首尾后点「连续选择」可批量排除、恢复或删除。')));
-  filters.append(head('素材库',more('sources','管理来源群')),controls,actions(summary,note(dynReviewScope)),help);
+  filters.append(head('素材库',more('reassessment','新旧评分对比'),more('sources','管理来源群')),controls,actions(summary,note(dynReviewScope)),help);
   if (!available(data)) filters.append(more('blind','完成盲测并选定模型后可发送'));
   await load(0);
   return box('relay-stack',...catchupBanners(data),filters,tools,panel,nav);

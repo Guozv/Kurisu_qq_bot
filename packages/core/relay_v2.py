@@ -10,7 +10,10 @@ from datetime import datetime, timedelta, timezone
 from .relay_art import PENDING_PORTRAIT, PORTRAIT_CATEGORIES, intake_subject
 
 BJ = timezone(timedelta(hours=8))
-PROMPT_VERSION = "relay-v2.4"
+PROMPT_VERSION = "relay-v2.5"
+# Previously rejected captures can receive a score, never a new automatic delivery.
+LIVE_SCORING_VERSION = 25
+LEGACY_PROMPT_VERSIONS = ("relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3", "relay-v2.4")
 FUN, ART = "屎", "涩图"
 LANE_CATEGORY = {"fun": FUN, "art": ART}
 ALL_CATEGORIES = (FUN, ART)
@@ -24,28 +27,36 @@ SHARE_GUIDE = (
     "屎（fun）有槽点就搬，不要求笑点、铺垫、反转或完整故事。"
     "看了想分享吐槽的梗、对话、尴尬名场面或奇葩新闻都可以。"
     "综合判断抽象程度、具体槽点、分享欲、上下文完整性和主人偏好，不固定加权。"
-    "一个具体细节就能让人想转给群友吐槽也可给高分。75至100值得直接分享，50至74有槽点可再看，"
-    "0至49平淡或信息不足。普通日常、普通照片、纯壁纸、单张反应表情和成套表情包不入选。"
-    "通知、文书、判决书、额度提醒等截图必须匹配同群匿名关联讨论，不得脑补。"
+    "一个具体细节就能让人想转给群友吐槽也可给高分。"
 )
 FUN_STANDARD = (
+    "有槽点就搬，不要求笑点。看完想发给群友吐槽的发言、截图、梗图、漫画、新闻、动图或图文打包都可以。"
+    "结合具体槽点、分享欲、上下文完整性和主人偏好独立评分。纯反应表情只归档，有独立梗或槽点的表情可选。"
+    "只有理解内容确实需要缺失的讨论时才补上下文。"
+)
+_LEGACY_FUN_STANDARD = (
     "有槽点就搬，不要求笑点。抽象、离谱、逆天发言、尴尬名场面、奇葩新闻、吃瓜材料、荒诞事件、怪图都算。"
     "留意打包记录、聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画、整活拼图和动图。"
     "综合看抽象程度、槽点、分享欲、上下文完整性和主人偏好。通知、判决书等文书和额度提醒截图必须匹配匿名关联讨论。"
     "排除普通日常、反应表情、普通照片和纯壁纸。"
 )
 LEGACY_FUN_STANDARDS = frozenset((
+    _LEGACY_FUN_STANDARD,
     "只选笑点完整、离开原群也能看懂的内容。优先选有反转的聊天记录或聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画和整活拼图。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。",
     "只选笑点完整、离开原群也能看懂的内容。留意打包记录里的妙答、聊天截图、抽象帖子配神评、抽象梗图、搞笑新闻、长图、漫画和整活拼图。一句双关、图文错位或动图里的动作反差也能构成笑点。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。",
 ))
-REACTION_CAP = 19
 REACTION_CATEGORIES = frozenset({"反应表情", "单纯情绪表达", "反应动图"})
 REACTION_GUIDE = (
-    "先判断整件素材是否主要用作聊天表情包。人物或动物特写、Q版贴纸、熊猫头、表情加短句、"
-    "复读刷屏、循环动作GIF，以及打包成套的反应图，只要主要用于代替一句回应或表达情绪，都算表情包。"
-    "例如笑哭、点头、无语、收到、卖萌、嘲讽。不要因可爱、画工精致、配字夸张或多图而当作高分梗图或写真。"
-    "有具体槽点或独立情节的漫画、聊天记录按完整内容判断，不因夹有表情而降分。"
+    "is_reaction=true 仅用于明确只代替一句回应或表达情绪的纯反应表情，标 skipped 归档。"
+    "具有独立梗、槽点或情节的表情、反应图和动图可选，填 false。看整件素材，不能因夹有表情而跳过。"
+    "所有分数按实际表现独立给出，待核或跳过也保留原分。"
 )
+CONTEXT_GUIDE = (
+    "requires_context=true 代表已确认必须补充匿名关联讨论。reply_hint 和 context_hint 只是线索。"
+    "引用、通知、文书或额度提醒等关键词不能决定是否需要上下文。"
+    "除此之外，只有缺少相关讨论就无法理解内容时才需要上下文，不得猜测或编造。"
+)
+
 
 # Historical aliases are read-only. Retain their original semantics for in-flight work.
 _LEGACY_TREE: dict[str, tuple[str, ...]] = {
@@ -126,6 +137,7 @@ JOB_STATUSES = (
     "category_mismatch",
     "review_pending",
     "skipped",
+    "archived",
     "missing_context",
     "outbound_below",
     "duplicate",
@@ -357,7 +369,7 @@ def normalize_v2_config(raw: dict | None) -> dict:
         if raw["retry_backoff"]:
             base["retry_backoff"] = list(raw["retry_backoff"][:6])
     if (isinstance(raw.get("prompt_version"), str) and 1 <= len(raw["prompt_version"]) <= 32
-            and raw["prompt_version"] not in ("relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3")):
+            and raw["prompt_version"] not in LEGACY_PROMPT_VERSIONS):
         base["prompt_version"] = raw["prompt_version"]
     return base
 
@@ -439,45 +451,64 @@ def next_bj_hour(now: float) -> float:
     return nxt.timestamp()
 
 
+class AssessmentJSONError(ValueError):
+    """Invalid JSON, with no provider content in the error message."""
+
+    error_code = "invalid_json"
+
+
+class AssessmentFieldError(ValueError):
+    """Only code-defined names may enter diagnostics, never model values or keys."""
+
+    error_code = "invalid_fields"
+
+    def __init__(self, field: str):
+        self.field = field
+        super().__init__(f"字段无效：{field}")
+
+
 def _strict_score(value, name: str) -> int:
+    if type(value) is float and value.is_integer():
+        value = int(value)
     if type(value) is not int or not 0 <= value <= 100:
-        raise ValueError(f"{name} must be an integer in 0..100")
+        raise AssessmentFieldError(name)
     return value
 
 
 def _strict_confidence(value) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0.0 <= float(value) <= 1.0:
-        raise ValueError("confidence must be a number in 0..1")
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        raise AssessmentFieldError("confidence")
     return round(float(value), 4)
 
 
-def _strict_str(value, max_len: int, name: str, *, allow_empty: bool = False) -> str:
+def _short_text(value, max_len: int, name: str) -> str:
     if not isinstance(value, str):
-        raise ValueError(f"{name} must be a string")
-    cleaned = value.strip()
-    if not allow_empty and not cleaned:
-        raise ValueError(f"{name} must not be empty")
-    if len(cleaned) > max_len:
-        raise ValueError(f"{name} exceeds {max_len} characters")
-    return cleaned
+        raise AssessmentFieldError(name)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise AssessmentFieldError(name) from None
+    return value.strip()[:max_len]
 
 
 def _review_fields(raw: dict) -> tuple[str, str, bool, bool]:
     category = raw.get("category")
     if not isinstance(category, str):
-        raise ValueError("category must be a string")
+        raise AssessmentFieldError("category")
     if category in ALL_CATEGORIES or not category:
         state = raw.get("review_status")
-        portrait, reaction = raw.get("is_portrait"), raw.get("is_reaction")
-        if state not in REVIEW_STATUSES or type(portrait) is not bool or type(reaction) is not bool:
-            raise ValueError("invalid review status or screening fields")
-        if not category and not state:
-            raise ValueError("missing category for a classified item")
-        return category, state, portrait, reaction
+        if state not in REVIEW_STATUSES:
+            raise AssessmentFieldError("review_status")
+        for key in ("is_portrait", "is_reaction"):
+            if type(raw.get(key)) is not bool:
+                raise AssessmentFieldError(key)
+        if not category and not state and not raw["is_reaction"]:
+            raise AssessmentFieldError("category")
+        return category, state, raw["is_portrait"], raw["is_reaction"]
     # Compatibility for already decoded legacy assessments. New prompt decoders
     # only admit the two current labels and never accept a category from stage 2.
     if category not in CATEGORY_TO_PRIMARY or "review_status" in raw:
-        raise ValueError(f"invalid category: {category!r}")
+        raise AssessmentFieldError("category")
     return category, "", category in PORTRAIT_CATEGORIES, category in REACTION_CATEGORIES
 
 
@@ -494,39 +525,35 @@ def validate_intake_assessment(
     if model not in ("qwen", "gpt", "manual"):
         raise ValueError("invalid model")
     category, review, portrait, reaction = _review_fields(raw)
-    description = _strict_str(raw.get("description"), 150, "description")
+    description = _short_text(raw.get("description", ""), 150, "description")
     share_score = _strict_score(raw.get("share_score", raw.get("humor_score")), "share_score")
     if "humor_score" in raw and _strict_score(raw["humor_score"], "humor_score") != share_score:
-        raise ValueError("conflicting share scores")
+        raise AssessmentFieldError("share_score/humor_score")
     art_score = _strict_score(raw.get("art_score"), "art_score")
-    quality_score = _strict_score(raw.get("quality_score"), "quality_score")
+    quality_score = _strict_score(raw["quality_score"], "quality_score") if "quality_score" in raw else None
     context_required = raw.get("context_required")
     if type(context_required) is not bool:
-        raise ValueError("context_required must be boolean")
+        raise AssessmentFieldError("context_required")
     context_required |= CATEGORY_TO_PRIMARY.get(category) in CONTEXT_PRIMARIES
-    context_reason = _strict_str(raw.get("context_reason", ""), 100, "context_reason", allow_empty=True)
-    tags = raw.get("tags")
-    if not isinstance(tags, list) or len(tags) > 5:
-        raise ValueError("tags must be a list of at most 5 strings")
-    clean_tags = [_strict_str(t, 24, "tag") for t in tags]
+    context_reason = _short_text(raw.get("context_reason", ""), 100, "context_reason")
+    tags = raw.get("tags", [])
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise AssessmentFieldError("tags")
+    clean_tags = [_short_text(tag, 24, "tags") for tag in tags if tag.strip()][:5]
     if "review_status" in raw:
         if reaction or review == "skipped":
             category, review = "", "skipped"
-        elif portrait and category != ART:
-            category, review = "", "pending"
-        elif category == ART and context_required:
+        elif (portrait and category != ART) or (category == ART and context_required):
             review = "pending"
-        if review:
+        if review == "skipped":
             context_required, context_reason = False, ""
     elif model != "manual":
         category = intake_subject(category, raw.get("art_subject"), description, clean_tags)
         portrait = category in (*PORTRAIT_CATEGORIES, PENDING_PORTRAIT)
-    if model != "manual" and reaction:
-        share_score = min(REACTION_CAP, share_score)
-        art_score = min(REACTION_CAP, art_score)
-        context_required, context_reason = False, ""
-    reason = _strict_str(raw.get("reason"), 100, "reason")
-    confidence = _strict_confidence(raw.get("confidence"))
+    if reaction:
+        review, context_required, context_reason = "skipped", False, ""
+    reason = _short_text(raw.get("reason", ""), 100, "reason")
+    confidence = _strict_confidence(raw["confidence"]) if "confidence" in raw else None
     return {
         "stage": "intake",
         "model": model,
@@ -542,7 +569,7 @@ def validate_intake_assessment(
         "humor_score": share_score,  # V2.1 readers
         "art_score": art_score,
         "quality_score": quality_score,
-        "score": art_score if CATEGORY_TO_PRIMARY.get(category) in ART_PRIMARIES else share_score,
+        "score": art_score if raw["category"] == ART or CATEGORY_TO_PRIMARY.get(category) in ART_PRIMARIES else share_score,
         "context_required": context_required,
         "context_reason": context_reason,
         "tags": clean_tags,
@@ -568,17 +595,15 @@ def validate_outbound_assessment(
     score = _strict_score(raw.get("score"), "score")
     recommend = raw.get("recommend")
     if type(recommend) is not bool:
-        raise ValueError("recommend must be boolean")
-    reason = _strict_str(raw.get("reason"), 100, "reason")
-    confidence = _strict_confidence(raw.get("confidence"))
+        raise AssessmentFieldError("recommend")
+    reason = _short_text(raw.get("reason", ""), 100, "reason")
+    confidence = _strict_confidence(raw["confidence"]) if "confidence" in raw else None
     if review or category == PENDING_PORTRAIT or not category:
         recommend = False
-    if portrait and category == FUN:
+    if portrait and category == FUN and not review:
         review, recommend = "pending", False
-    if model != "manual" and reaction:
-        score, recommend = min(REACTION_CAP, score), False
-        if "review_status" in raw:
-            review = "skipped"
+    if reaction:
+        review, recommend = "skipped", False
     return {
         "stage": "outbound",
         "model": model,
@@ -620,6 +645,7 @@ def build_cache_key(
     intake_positions=(),
     kind: str = "",
     context_required: bool = False,
+    reply_hint: bool = False,
     preview_limit: int = 5,
     image_ocr: bool = True,
     context_fp: str = "",
@@ -640,6 +666,7 @@ def build_cache_key(
         "mv": model_version,
         "s": stage,
         "pv": prompt_version,
+        "protocol": PROMPT_VERSION,
         "rv": rule_standard_ver,
         "pl": int(preview_limit),
         "ocr": bool(image_ocr),
@@ -650,6 +677,8 @@ def build_cache_key(
     if kind or context_required:
         body["kind"] = kind
         body["context_required"] = bool(context_required)
+    if reply_hint:
+        body["reply_hint"] = True
     if intake_positions:
         body["intake_positions"] = list(intake_positions)
     raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

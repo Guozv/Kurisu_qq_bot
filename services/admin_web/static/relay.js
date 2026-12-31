@@ -7,6 +7,7 @@ window.KurisuRelay = (() => {
     ['', '概览', () => import('./relay/overview.js')],
     ['sources', '来源群', () => import('./relay/overview.js')],
     ['library', '素材库', () => import('./relay/library.js')],
+    ['reassessment', '评分对比', () => import('./relay/reassessment.js')],
     ['review', '待审核', () => import('./relay/library.js')],
     ['rules', '转发规则', () => import('./relay/rules.js')],
     ['models', '模型与额度', () => import('./relay/models.js')],

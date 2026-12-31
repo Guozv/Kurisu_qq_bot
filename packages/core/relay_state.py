@@ -7,7 +7,10 @@ import secrets
 
 from .personal_delivery import put, state
 from .profile_memory import ProfileError, number, text
-from .relay_v2 import FUN_STANDARD, LEGACY_FUN_STANDARDS, OUTBOUND_MODELS, PROMPT_VERSION, display_category, normalize_v2_config
+from .relay_v2 import (
+    FUN_STANDARD, LEGACY_FUN_STANDARDS, LEGACY_PROMPT_VERSIONS, OUTBOUND_MODELS,
+    PROMPT_VERSION, display_category, normalize_v2_config,
+)
 
 BJ = timezone(timedelta(hours=8))
 KINDS = {"image", "forward"}
@@ -63,7 +66,7 @@ def _upgrade_scoring(cfg):
             rule["standard"] = FUN_STANDARD
             changed = True
     v2 = cfg.get("v2")
-    if isinstance(v2, dict) and v2.get("prompt_version") in ("relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3"):
+    if isinstance(v2, dict) and v2.get("prompt_version") in LEGACY_PROMPT_VERSIONS:
         v2["prompt_version"] = PROMPT_VERSION
         changed = True
     return changed

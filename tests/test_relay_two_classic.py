@@ -47,12 +47,12 @@ def test_selection_veto_clears_sendable_ids(lane, fields, accepted):
     assert result["ids"] == (["p"] if accepted else [])
     assert bool(result["review_status"]) != accepted
     if not accepted:
-        assert not result["score"] and not result["category"]
+        assert result["score"] == (99 if fields.get("is_reaction") else 0) and not result["category"]
 
 
 @pytest.mark.parametrize("fields", [
     {"is_portrait": "false"}, {"is_reaction": 0}, {"context_required": 1}, {"review_status": "approved"},
-    {"category": "漫画"}, {"category": ""}, {"score": False}, {"description": "x" * 13}, {"extra": 1}
+    {"category": "漫画"}, {"category": ""}, {"score": False}, {"description": False}, {"rewrite": "x"}
 ])
 def test_new_format_rejects_missing_ambiguous_and_legacy_fields(fields):
     index = {1: ("p", "image", True)}
@@ -75,7 +75,7 @@ def test_context_is_mandatory_even_if_model_disagrees_and_text_never_authorizes_
     assert _decode(raw, {}, diagnostics=True)["skip_code"] == "model_skip"
 
 
-def test_private_review_preserves_holds_context_and_reaction_cap(env):
+def test_private_review_preserves_holds_context_and_reaction_score(env):
     rows = [item(i, "", image=True, context_required=i == 3) for i in range(1, 5)]
     call, _, fmt, keys, rejected = review_request(env, env.cache, rows, image_ocr=False)
     assert not rejected and call.max_tokens == 512
@@ -91,20 +91,19 @@ def test_private_review_preserves_holds_context_and_reaction_cap(env):
     }))
     held, reaction, notice, skipped = [scores[key] for key in keys.values()]
     assert held["category"] == "涩图" and held["review_status"] == "pending" and held["is_portrait"]
-    assert reaction["score"] == 19 and reaction["is_reaction"] and not reaction["context_required"]
+    assert reaction["score"] == 99 and reaction["is_reaction"] and not reaction["context_required"]
     assert notice["context_required"] and "名字甲" not in notice["reason"]
     assert reaction["review_status"] == skipped["review_status"] == "skipped"
     assert not reaction["category"] and not skipped["category"]
 
 
-def test_private_review_no_pictures_or_conversation_cannot_be_a_photo_album(env):
+def test_private_review_allows_mixed_records_only_with_visible_images(env):
     rows = [item(1, "标题是公开成人写真"), bundle(2)]
-    call, _, _, _, _ = review_request(env, env.cache, rows, image_ocr=False)
-    for ordinal in ("1", "2"):
-        with pytest.raises(ValueError):
-            call.decode(json.dumps({"1": rating(), "2": rating()} | {
-                ordinal: rating(category="涩图", is_portrait=True),
-            }))
+    call, _, _, keys, _ = review_request(env, env.cache, rows, image_ocr=False)
+    with pytest.raises(ValueError):
+        call.decode(json.dumps({"1": rating(category="涩图", is_portrait=True), "2": rating()}))
+    result = call.decode(json.dumps({"1": rating(), "2": rating(category="涩图", is_portrait=True)}))
+    assert result[keys["2"]]["category"] == "涩图" and result[keys["2"]]["is_portrait"]
 
 
 @pytest.mark.parametrize("allowed,hold,send", [(False, "", False), (True, "pending", False),

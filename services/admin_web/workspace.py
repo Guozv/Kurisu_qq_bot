@@ -49,6 +49,12 @@ def install(app, settings, db, authenticated):
     def relay_overview():
         return call(relay.view)
 
+    @app.get("/api/workspace/relay/reassessment", dependencies=[Depends(authenticated)])
+    def relay_reassessment(offset: int = 0, limit: int = 30, recommended: bool = False):
+        from packages.core.relay_reassessment import comparison_view
+
+        return call(comparison_view, relay, offset, limit, recommended)
+
     @app.get("/api/workspace/relay/items", dependencies=[Depends(authenticated)])
     def relay_library(
         gid: str = "",

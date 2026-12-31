@@ -21,7 +21,7 @@ def response(*entries):
 
 
 @pytest.mark.parametrize("builder,entry", [(build_intake_request, INTAKE), (build_outbound_request, OUTBOUND)])
-def test_only_complete_current_wire_format_is_accepted(env, builder, entry):
+def test_strict_schema_and_per_item_validation(env, builder, entry):
     rows = [item(n, "", image=True) for n in (1, 2)]
     call, messages, fmt, keys, rejected, views = builder(env, env.cache, rows, model="qwen", image_ocr=False)
     assert not rejected and views == 2 and len(keys) == 2
@@ -42,16 +42,29 @@ def test_only_complete_current_wire_format_is_accepted(env, builder, entry):
     second = dict(entry, id="2")
     assert set(call.decode(response(second, entry))) == set(keys.values())
     for name in entry:
-        with pytest.raises(ValueError):
-            call.decode(response({k: v for k, v in entry.items() if k != name}, second))
+        without = {k: v for k, v in entry.items() if k != name}
+        if name == "id":
+            with pytest.raises(ValueError, match="id"):
+                call.decode(response(without, second))
+            continue
+        result = call.decode(response(without, second))
+        if name in {"description", "tags", "reason", "context_reason", "quality_score", "confidence"}:
+            assert not result.errors and set(result) == set(keys.values())
+        else:
+            assert list(result) == [keys["2"]] and name in result.errors[keys["1"]]
+    for bad in ("2", "3", True, False, 1.0, None, "1 ", "01", [], {}):
+        with pytest.raises(ValueError, match="id"):
+            call.decode(response(dict(entry, id=bad), second))
     for patch in (
-        {"id": 1}, {"id": "2"}, {"id": "3"}, {"is_portrait": 1}, {"is_reaction": "false"},
-        {"review_status": "approved"}, {"category": "怪图"}, {"art_subject": "其他"}, {"confidence": True},
+        {"is_portrait": 1}, {"is_reaction": "false"}, {"review_status": "approved"},
+        {"category": "怪图"}, {"art_subject": "其他"}, {"confidence": True},
     ):
+        result = call.decode(response(dict(entry, **patch), second))
+        assert list(result) == [keys["2"]] and list(result.errors) == [keys["1"]]
         with pytest.raises(ValueError):
-            call.decode(response(dict(entry, **patch), second))
-    with pytest.raises(ValueError):
-        call.decode(response(entry))
+            call.decode(response(dict(entry, **patch)))
+    incomplete = call.decode(response(entry))
+    assert list(incomplete) == [keys["1"]] and list(incomplete.errors) == [keys["2"]]
     with pytest.raises(ValueError):
         call.decode(json.dumps({"items": [entry, second], "category": "屎"}))
     with pytest.raises(ValueError):
@@ -70,7 +83,7 @@ def test_intake_separates_purpose_from_screening(env):
     archived = dict(INTAKE, category="", review_status="skipped", is_reaction=True)
     verdict = call.decode(response(archived))[row["id"]]
     assert not verdict["category"] and verdict["is_reaction"]
-    assert verdict["share_score"] == verdict["art_score"] == 19
+    assert (verdict["share_score"], verdict["art_score"], verdict["quality_score"]) == (93, 83, 89)
 
 
 @pytest.mark.parametrize("lane,category", [("fun", "屎"), ("art", "涩图"), ("art_extended", "涩图")])

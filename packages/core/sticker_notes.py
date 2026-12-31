@@ -5,8 +5,9 @@ import asyncio
 import json
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, nullcontext
 
+from packages.core.personal_delivery import put
 from packages.core.profile_memory import ProfileError, number, packed, state, text
 from packages.core.llm import LLMContentBlocked
 from packages.core.sticker_review import IMAGE_KINDS, review_reason
@@ -290,18 +291,19 @@ class StickerNotes:
             {"group_id":str(gid),"override":self.db.get_state("sticker_auto_policy",f"{self.settings.bot_qq}:group:{gid}",{}),
              "effective":self.policy(f"{self.settings.bot_qq}:group:{gid}")} for gid in groups]}
 
-    def set_policy(self,gid,enabled,level):
+    def set_policy(self,gid,enabled,level,*,conn=None):
         gid=number(gid,zero=True)
         if type(enabled) is not bool or not isinstance(level,str) or level not in LEVELS|{"default"}:
             raise ProfileError("自动配图设置无效。")
-        with closing(self.db.connect()) as conn:
-            if gid and gid not in state(conn,"access","groups",self.settings.group_ids):
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as tx:
+            if gid and gid not in state(tx,"access","groups",self.settings.group_ids):
                 raise ProfileError("群未获准。",403)
-        if not gid and level=="default":
-            raise ProfileError("全局档位不能继承。")
-        scope=f"{self.settings.bot_qq}:group:{gid}" if gid else f"{self.settings.bot_qq}:global"
-        self.db.set_state("sticker_auto_policy",scope,{"enabled":enabled,"level":level})
-        return self.policies()
+            if not gid and level=="default":
+                raise ProfileError("全局档位不能继承。")
+            scope=f"{self.settings.bot_qq}:group:{gid}" if gid else f"{self.settings.bot_qq}:global"
+            put(tx,"sticker_auto_policy",scope,{"enabled":enabled,"level":level})
+        if conn is None:
+            return self.policies()
 
     def diagnostics(self):
         with closing(self.db.connect()) as conn:

@@ -4,6 +4,7 @@ import hashlib
 import json
 import asyncio
 import logging
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -389,17 +390,23 @@ class SteamService:
         with self.db.transaction() as conn:
             return [dict(row) for row in conn.execute("SELECT * FROM steam_subscriptions ORDER BY target_kind,target_id")]
 
-    def subscribe(self, target_kind: str, target_id: int):
+    def subscribe(self, target_kind: str, target_id: int, *, conn=None):
         if target_kind not in {"private", "group"} or target_id <= 0:
             raise ValueError("Invalid QQ notification target")
         if target_kind == "private" and target_id != self.settings.owner_qq:
             raise ValueError("Private subscription is restricted to the owner")
-        with self.db.transaction() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             conn.execute("INSERT OR IGNORE INTO steam_subscriptions VALUES(?,?)", (target_kind, target_id))
 
-    def unsubscribe(self, target_kind: str, target_id: int):
-        with self.db.transaction() as conn:
+    def unsubscribe(self, target_kind: str, target_id: int, *, conn=None):
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             conn.execute("DELETE FROM steam_subscriptions WHERE target_kind=? AND target_id=?", (target_kind, target_id))
+            if target_kind == "group":
+                conn.execute(
+                    "UPDATE outbox SET status='cancelled' WHERE status='pending' AND target_kind='group' "
+                    "AND target_id=? AND (dedupe_key GLOB 'steam:digest:*' OR dedupe_key GLOB 'steam:new:*')",
+                    (target_id,),
+                )
 
     def _cached(self, conn, now: datetime, limit: int, query: str = "") -> list[dict]:
         rows = conn.execute(

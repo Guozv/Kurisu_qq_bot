@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
-import { ChevronDown, UsersRound, Search } from 'lucide-react'
+import { CheckCircle2, ChevronDown, UsersRound, Search, SlidersHorizontal, X } from 'lucide-react'
 import { useQueryPath } from '../api'
 import { Badge, Empty, Modal, PageHeader, Tabs } from '../ui'
 import {
@@ -20,6 +20,7 @@ import { Members, Memories } from './People'
 import { Subscriptions, Tasks } from './Services'
 import Quiz from './Quiz'
 import Advanced from './Advanced'
+import Batch from './Batch'
 import s from './groups.module.css'
 
 const tabs: Record<string, string> = {
@@ -43,7 +44,13 @@ function Picker({
   const [scope, filter] = useState('all')
   const [term, setTerm] = useState('')
   const action = useAction()
-  const count = data.items.filter((g) => g.allowed).length
+  const [selected, select] = useState<string[]>([])
+  const [editing, edit] = useState<Group[]>()
+  const [receipt, showReceipt] = useState('')
+  const allowed = data.items.filter((g) => g.allowed)
+  const count = allowed.length
+  const checked = new Set(selected)
+  const targets = allowed.filter((g) => checked.has(g.id))
   const filtered = data.items
     .filter(
       (g) =>
@@ -51,6 +58,17 @@ function Picker({
         (g.name + ' ' + g.id).toLowerCase().includes(term.trim().toLowerCase()),
     )
     .sort((a, b) => Number(b.allowed) - Number(a.allowed))
+  const visible = filtered.filter((g) => g.allowed)
+  const visibleCount = visible.filter((g) => checked.has(g.id)).length
+  const hidden = targets.length - visibleCount
+  function toggle(ids: string[], on: boolean) {
+    const next = new Set(targets.map((g) => g.id))
+    for (const id of ids) {
+      if (on) next.add(id)
+      else next.delete(id)
+    }
+    select([...next])
+  }
   const columns = [
     {
       header: '聊天后端',
@@ -114,6 +132,68 @@ function Picker({
           刷新群目录
         </button>
       </div>
+      {full && (
+        <div className={'between ' + s.batchBar}>
+          <div className="row">
+            <label className={s.check}>
+              <input
+                type="checkbox"
+                aria-label="全选已授权群"
+                disabled={!count}
+                checked={count > 0 && targets.length === count}
+                ref={(el) => {
+                  if (el) el.indeterminate = targets.length > 0 && targets.length < count
+                }}
+                onChange={(e) => select(e.target.checked ? allowed.map((g) => g.id) : [])}
+              />
+              全选已授权群
+            </label>
+            {visible.length > 0 && visible.length < count && (
+              <button
+                onClick={() =>
+                  toggle(
+                    visible.map((g) => g.id),
+                    visibleCount < visible.length,
+                  )
+                }
+              >
+                {visibleCount < visible.length ? '选中当前结果' : '取消当前结果'} · {visible.length}
+              </button>
+            )}
+            {targets.length > 0 && (
+              <button className="quiet" onClick={() => select([])}>
+                清空选择
+              </button>
+            )}
+          </div>
+          <div className="row">
+            <span className="small muted" aria-live="polite">
+              已选 {targets.length} / {count} 个群{hidden > 0 && '，其中 ' + hidden + ' 个未显示'}
+            </span>
+            <button
+              className="primary"
+              disabled={!targets.length || action.busy}
+              onClick={() => {
+                showReceipt('')
+                edit(targets)
+              }}
+            >
+              <SlidersHorizontal size={15} />
+              批量设置
+            </button>
+          </div>
+          {receipt && (
+            <div className={'between ' + s.receipt}>
+              <span role="status">
+                <CheckCircle2 size={16} /> {receipt}
+              </span>
+              <button className="quiet icon-btn" aria-label="关闭保存结果" onClick={() => showReceipt('')}>
+                <X size={15} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       <span className="small muted">
         {data.error || (data.stale ? '已缓存的群目录' : '群目录')} · {stamp(data.at)} · 共 {data.items.length}{' '}
         个群
@@ -125,9 +205,22 @@ function Picker({
           {
             header: '群聊',
             cell: ({ row: { original: g } }) => (
-              <button className={s.groupChoice} onClick={() => choose(g.id)}>
-                {g.name} · {g.id}
-              </button>
+              <div className={s.choiceRow}>
+                {full && (
+                  <label className={s.check} title={g.allowed ? '加入批量设置' : '仅可选择已授权群'}>
+                    <input
+                      type="checkbox"
+                      aria-label={'选择 ' + g.name + ' · ' + g.id}
+                      disabled={!g.allowed}
+                      checked={g.allowed && checked.has(g.id)}
+                      onChange={(e) => toggle([g.id], e.target.checked)}
+                    />
+                  </label>
+                )}
+                <button className={s.groupChoice} onClick={() => choose(g.id)}>
+                  {g.name} · {g.id}
+                </button>
+              </div>
             ),
           },
           { header: '成员', cell: ({ row }) => row.original.member_count ?? '—' },
@@ -143,6 +236,15 @@ function Picker({
           ...(full ? columns : []),
         ]}
       />
+      {full && editing && (
+        <Batch
+          groups={editing}
+          close={(message) => {
+            edit(undefined)
+            showReceipt(message || '')
+          }}
+        />
+      )}
     </div>
   )
 }
@@ -157,7 +259,10 @@ export default function Groups() {
   if (!gid) {
     return (
       <div className={'stack ' + s.workspace}>
-        <PageHeader title="群管理" subtitle="群目录 · 选择群聊查看设置，或从快捷入口进入对应栏目。" />
+        <PageHeader
+          title="群管理"
+          subtitle="勾选多个群或全选已授权群，统一修改设置和订阅。点击群名管理单个群。"
+        />
         <Picker full data={data} choose={(id) => nav('/groups/' + id + '/chat')} />
       </div>
     )

@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -24,6 +24,7 @@ from packages.core.link_intent import (
 )
 from packages.core.link_reader import LinkReadUnavailable, Page
 from packages.core.memory_privacy import contains_private_link, is_private_link_url, redact_privacy
+from packages.core.personal_delivery import put, state
 
 logger = logging.getLogger(__name__)
 
@@ -373,8 +374,9 @@ class UrlAutoSummaryStore:
     def _key(self, gid: int) -> str:
         return f"{self.bot}:group:{int(gid)}"
 
-    def config(self, gid: int) -> dict:
-        raw = self.db.get_state(_NAMESPACE, self._key(gid), {}) or {}
+    def config(self, gid: int, *, conn=None) -> dict:
+        key = self._key(gid)
+        raw = self.db.get_state(_NAMESPACE, key, {}) if conn is None else state(conn, _NAMESPACE, key, {})
         if not isinstance(raw, dict):
             raw = {}
         domains_raw = raw.get("blocked_domains")
@@ -397,30 +399,33 @@ class UrlAutoSummaryStore:
     def enabled(self, gid: int) -> bool:
         return self.config(gid)["enabled"]
 
-    def update(self, gid: int, changes: dict) -> dict:
+    def update(self, gid: int, changes: dict, *, conn=None) -> dict:
         if type(gid) is not int or not 0 < gid < 2 ** 63:
             raise ValueError("群号无效。")
         allowed = {"enabled", "cooldown", "include_share_cards", "blocked_domains"}
         if not isinstance(changes, dict) or not changes or set(changes) - allowed:
             raise ValueError("链接自动概括设置项无效。")
-        current = self.config(gid)
+        updates = {}
         if "enabled" in changes:
             if type(changes["enabled"]) is not bool:
                 raise ValueError("开关值无效。")
-            current["enabled"] = changes["enabled"]
+            updates["enabled"] = changes["enabled"]
         if "include_share_cards" in changes:
             if type(changes["include_share_cards"]) is not bool:
                 raise ValueError("分享卡片开关值无效。")
-            current["include_share_cards"] = changes["include_share_cards"]
+            updates["include_share_cards"] = changes["include_share_cards"]
         if "cooldown" in changes:
             val = changes["cooldown"]
             if isinstance(val, bool) or not isinstance(val, int) or not MIN_COOLDOWN <= val <= MAX_COOLDOWN:
                 raise ValueError(f"冷却秒数需在 {MIN_COOLDOWN} 到 {MAX_COOLDOWN} 之间。")
-            current["cooldown"] = val
+            updates["cooldown"] = val
         if "blocked_domains" in changes:
-            current["blocked_domains"] = _normalize_blocked_domains(changes["blocked_domains"])
-        self.db.set_state(_NAMESPACE, self._key(gid), current)
-        return current
+            updates["blocked_domains"] = _normalize_blocked_domains(changes["blocked_domains"])
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
+            current = self.config(gid, conn=conn)
+            current.update(updates)
+            put(conn, _NAMESPACE, self._key(gid), current)
+            return current
 
     def stats(self, gid: int) -> dict:
         gid = int(gid)

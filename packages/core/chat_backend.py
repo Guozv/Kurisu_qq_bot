@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
+from packages.core.personal_delivery import put, state
+
 VALID_BACKENDS = ("deepseek", "gpt")
 _NAMESPACE = "chat_backend"
 _LABELS = {"deepseek": "DeepSeek", "gpt": "GPT"}
@@ -30,8 +34,9 @@ class ChatBackendStore:
     def private_override(self) -> str | None:
         return _valid(self.db.get_state(_NAMESPACE, "private"))
 
-    def group_override(self, group_id: int) -> str | None:
-        return _valid(self.db.get_state(_NAMESPACE, f"group:{int(group_id)}"))
+    def group_override(self, group_id: int, *, conn=None) -> str | None:
+        key = f"group:{int(group_id)}"
+        return _valid(self.db.get_state(_NAMESPACE, key) if conn is None else state(conn, _NAMESPACE, key))
 
     def resolve(self, scope) -> str:
         if scope.kind == "private":
@@ -55,14 +60,15 @@ class ChatBackendStore:
             raise ValueError("Invalid chat backend")
         self.db.set_state(_NAMESPACE, "private", backend)
 
-    def set_group(self, group_id: int, backend: str | None):
+    def set_group(self, group_id: int, backend: str | None, *, conn=None):
         key = f"group:{int(group_id)}"
-        if backend is None:
-            self._delete(key)
-            return
-        if backend not in VALID_BACKENDS:
+        if backend is not None and backend not in VALID_BACKENDS:
             raise ValueError("Invalid chat backend")
-        self.db.set_state(_NAMESPACE, key, backend)
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
+            if backend is None:
+                conn.execute("DELETE FROM state WHERE namespace=? AND key=?", (_NAMESPACE, key))
+            else:
+                put(conn, _NAMESPACE, key, backend)
 
     def clear_group(self, group_id: int):
         self._delete(f"group:{int(group_id)}")

@@ -8,6 +8,7 @@ import {
   Grid,
   Pager,
   Status,
+  TIBO_SECTIONS,
   Toggle,
   params,
   stamp,
@@ -51,7 +52,7 @@ export function Subscriptions({ data }: { data: Data }) {
           <strong>Tibo 额度与新功能公告</strong>
           <Choices
             label="本群 Tibo 公告板块"
-            items={{ off: '不接收', reset: '重置相关', product: 'GPT / Codex 动态', all: '全部公告' }}
+            items={TIBO_SECTIONS}
             value={sub.tibo ? sub.tibo_section || 'all' : 'off'}
             disabled={disabled}
             onChange={(section) =>

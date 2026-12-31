@@ -8,7 +8,7 @@ import logging
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime
 
 from packages.core import tibo_archive as archive
@@ -169,13 +169,13 @@ class TiboService:
             if row["group_id"] in allowed
         ]
 
-    def subscribe(self, groups, *, section=None):
+    def subscribe(self, groups, *, section=None, conn=None):
         if section is not None and (not isinstance(section, str) or section not in LABELS):
             raise ValueError("请选择重置相关、GPT / Codex 动态或全部公告。")
         groups = list(dict.fromkeys(groups))
         if not groups or any(type(gid) is not int or not 0 < gid < 2**63 for gid in groups):
             raise ValueError("请填写有效的 QQ 群号。")
-        with self.db.transaction() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             if any(gid not in _allowed(self.settings, conn) for gid in groups):
                 raise ValueError("存在未获准的群，请先用 #group allow 群号 加入允许名单。")
             added = sum(

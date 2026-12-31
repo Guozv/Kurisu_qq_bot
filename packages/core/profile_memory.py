@@ -5,7 +5,7 @@ import hashlib
 import json
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, nullcontext
 
 from packages.core import memory_events, memory_trace, profile_policy as policy
 from packages.core.group_context import suspect_summary
@@ -410,7 +410,7 @@ class ProfileMemory:
                 "evidence":(existing or {}).get("evidence",[]),"updated_at":self.clock(),
                 "expires_at":self.clock()+lifetime if lifetime else None}
 
-    def mutate(self,gid,uid,operation,payload,*,actor,expected_revision,operation_id):
+    def mutate(self,gid,uid,operation,payload,*,actor,expected_revision,operation_id,conn=None):
         gid,uid,actor=number(gid),number(uid,zero=True),number(actor)
         if not isinstance(operation,str):
             raise ProfileError("操作类型无效。")
@@ -425,7 +425,7 @@ class ProfileMemory:
         if not operation_id:
             raise ProfileError("缺少操作编号。")
         fingerprint=hashlib.sha256(packed([gid,uid,operation,payload,actor,expected_revision]).encode()).hexdigest()
-        with self.db.transaction() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             if not self._allowed(conn,gid):
                 raise ProfileError("此群未获准。",403)
             previous=conn.execute("SELECT fingerprint,result FROM profile_operations WHERE bot=? AND operation_id=?",

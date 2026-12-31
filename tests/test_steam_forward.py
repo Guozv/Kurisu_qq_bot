@@ -286,3 +286,55 @@ async def test_revoked_group_cannot_receive_an_already_queued_packet(tmp_path):
     db.set_state("access", "groups", [])
     await dispatcher.tick()
     assert queued(db)[0]["status"] == "cancelled" and transport.sent == []
+
+
+async def test_batch_unsubscribe_cancels_only_selected_group_bulletins(tmp_path):
+    from packages.core.admin_group_batch import preview
+    from packages.core.admin_management import ManagementStore, process
+    from packages.core.admin_workspace import workspace
+
+    settings, db, _, service = setup(tmp_path)
+    db.set_state("access", "groups", [100, 101])
+    service.subscribe("group", 101)
+    router = Router(settings, db)
+    router.steam = service
+    dispatcher = Dispatcher(settings, db, None)
+    for key in ("steam:digest:today:group:100", "steam:new:low:group:100:part:1", "steam:query:q:group:100"):
+        db.enqueue(key, "group", 100, "notice")
+    db.enqueue("steam:digest:today:group:101", "group", 101, "other group")
+    db.enqueue("steam:new:low:private:900", "private", 900, "owner")
+
+    with pytest.raises(RuntimeError, match="rollback"):
+        with db.transaction() as conn:
+            service.unsubscribe("group", 100, conn=conn)
+            assert conn.execute("SELECT count(*) FROM outbox WHERE status='cancelled'").fetchone()[0] == 2
+            raise RuntimeError("rollback")
+    assert all(row["status"] == "pending" and dispatcher.permitted(row) for row in queued(db))
+
+    jobs = ManagementStore(settings, db)
+    before = preview(workspace(router), ["100"])
+    jobs.submit("batch-steam-off", "ui.group.batch", {
+        "groups": ["100"], "revision": before["revision"], "changes": {"steam": False},
+    }, confirmed=True)
+    await process(router)
+    assert jobs.job("batch-steam-off")["state"] == "done"
+    assert service.subscriptions() == [{"target_kind": "group", "target_id": 101}]
+    assert [(row["status"], dispatcher.permitted(row)) for row in queued(db)] == [
+        ("cancelled", False), ("cancelled", False), ("pending", True), ("pending", True), ("pending", True),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["new", "digest"])
+async def test_steam_unsubscribe_during_rate_limit_wait_blocks_claimed_bulletin(tmp_path, monkeypatch, kind):
+    db, transport, dispatcher = delivery(tmp_path)
+    service = SteamService(dispatcher.settings, db)
+    db.enqueue(f"steam:{kind}:queued:group:100", "group", 100, "bulletin")
+
+    async def unsubscribe_before_send():
+        assert queued(db)[0]["status"] == "sending"
+        service.unsubscribe("group", 100)
+
+    monkeypatch.setattr(dispatcher, "_reserve_send", unsubscribe_before_send)
+    await dispatcher.tick()
+    assert queued(db)[0]["status"] == "cancelled"
+    assert transport.sent == transport.plain == []

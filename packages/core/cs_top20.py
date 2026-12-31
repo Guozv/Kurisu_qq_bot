@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import unicodedata
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -290,10 +290,10 @@ class CsTop20Service:
         rows = conn.execute("SELECT group_id, created_at FROM cs_top20_subscriptions ORDER BY group_id").fetchall()
         return [dict(r) for r in rows if r["group_id"] in allowed]
 
-    def subscribe(self, group_id: int) -> bool:
+    def subscribe(self, group_id: int, *, conn=None) -> bool:
         if not _identifier(group_id):
             raise ValueError("请填写有效的 QQ 群号。")
-        with self.db.transaction() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             if group_id not in self._allowed_groups(conn):
                 raise ValueError("群号不在允许名单中。")
             return bool(
@@ -303,10 +303,10 @@ class CsTop20Service:
                 ).rowcount
             )
 
-    def unsubscribe(self, group_id: int) -> bool:
+    def unsubscribe(self, group_id: int, *, conn=None) -> bool:
         if not _identifier(group_id):
             raise ValueError("请填写有效的 QQ 群号。")
-        with self.db.transaction() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             changed = conn.execute("DELETE FROM cs_top20_subscriptions WHERE group_id=?", (group_id,)).rowcount
             conn.execute(
                 "UPDATE outbox SET status='cancelled' WHERE target_kind='group' AND target_id=? "

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import Any
 from packages.core.group_context import suspect_summary
 from packages.core.memory_privacy import redact_privacy
@@ -258,8 +259,8 @@ class GroupProfileStore:
             "enabled_groups": enabled,
         }
 
-    def set_enabled(self, group_id: int, enabled: bool) -> dict[str, Any]:
-        with self.db.transaction() as conn:
+    def set_enabled(self, group_id: int, enabled: bool, *, conn=None) -> dict[str, Any]:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             group = self.memory._group(conn,group_id)
             group["enabled"] = bool(enabled)
             conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",(NAMESPACE,str(group_id),packed(group)))

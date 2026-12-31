@@ -279,7 +279,9 @@ export async function recordedPost<T>(path: string, body: object): Promise<T> {
   return inflight.get(key)!
 }
 
-async function runJob(key: string, action: string, params: object, confirmation?: string) {
+// A dedicated review dialog can supply the user's explicit confirmation instead of a second prompt.
+type JobConfirmation = string | { reviewed: true }
+async function runJob(key: string, action: string, params: object, confirmation?: JobConfirmation) {
   const active = epoch
   pendingJobs()
   const prior = pending.get(key)
@@ -295,11 +297,15 @@ async function runJob(key: string, action: string, params: object, confirmation?
     }
   }
   if (!result) {
-    if (confirmation && !window.confirm(confirmation)) throw new Error('已取消')
+    const confirmed =
+      typeof confirmation === 'string'
+        ? !!confirmation && window.confirm(confirmation)
+        : confirmation?.reviewed === true
+    if (confirmation && !confirmed) throw new Error('已取消')
     if (active !== epoch) throw new Error('会话已切换')
     remember(key, id)
     try {
-      result = await post(jobsBase, { id, action, params, confirmed: Boolean(confirmation) })
+      result = await post(jobsBase, { id, action, params, confirmed })
     } catch (e) {
       if (!prior && e instanceof ApiError && [400, 403, 404, 409, 413, 422, 429].includes(e.status)) {
         remember(key)
@@ -328,7 +334,7 @@ async function runJob(key: string, action: string, params: object, confirmation?
 export async function job<T = any>(
   action: string,
   params: Record<string, unknown>,
-  options?: { confirm?: string },
+  options?: { confirm?: JobConfirmation },
 ): Promise<T> {
   const active = epoch
   const key = await opKey(action, params)

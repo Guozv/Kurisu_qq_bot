@@ -7,6 +7,14 @@ import s from './groups.module.css'
 
 export const GROUPS = '/api/workspace/groups'
 export const FREQUENCY = { default: '跟随全局', restrained: '克制', normal: '适中', active: '活跃' }
+export const EAGERNESS = { low: '低', normal: '标准', high: '高' }
+export const BACKENDS = { default: '跟随全局', deepseek: 'DeepSeek', gpt: 'GPT' }
+export const TIBO_SECTIONS = {
+  off: '不接收',
+  reset: '重置相关',
+  product: 'GPT / Codex 动态',
+  all: '全部公告',
+}
 export type Group = {
   id: string
   name: string
@@ -24,7 +32,10 @@ export const params = (values: Record<string, string | number>) =>
   new URLSearchParams(Object.entries(values).map(([k, v]) => [k, String(v)])).toString()
 export const validId = (id: string) => /^[1-9][0-9]{0,18}$/.test(id)
 
-export function useAction(domain: 'groups' | 'stickers' | 'system' = 'groups') {
+export function useAction(
+  domain: 'groups' | 'stickers' | 'system' = 'groups',
+  feedback: 'toast' | 'inline' = 'toast',
+) {
   const writable = useWritable(domain)
   const cache = useQueryClient()
   const notify = useNotify()
@@ -54,18 +65,19 @@ export function useAction(domain: 'groups' | 'stickers' | 'system' = 'groups') {
             '/api/workspace/tasks',
             '/api/workspace/reasoning/',
             '/api/workspace/events',
+            '/api/workspace/cs-directory',
             '/api/profiles/',
             '/api/management/stickers',
             '/api/workspace/global',
           ].some((prefix) => path.startsWith(prefix))
         },
       })
-      notify(message || value?.result || '已更新', 'ok')
+      if (feedback === 'toast') notify(message || value?.result || '已更新', 'ok')
       return true
     } catch (e) {
       const error = e instanceof Error ? e : new Error('未能完成操作')
       setFailure(error)
-      notify(error.message, 'error')
+      if (feedback === 'toast') notify(error.message, 'error')
       return false
     } finally {
       setBusy(false)

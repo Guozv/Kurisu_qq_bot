@@ -45,6 +45,7 @@ const actionLabels: Record<string, string> = {
   'ui.hybrid.resume': '恢复分流',
   'ui.hybrid.check': '辅助模型测试',
   'ui.group.autoreply': '自动接话',
+  'ui.group.batch': '批量修改群设置',
   'ui.group.stickers': '聊天配图',
   'ui.group.profiles': '群友画像',
   'ui.group.learning': '画像学习',

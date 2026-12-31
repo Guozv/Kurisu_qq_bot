@@ -4,7 +4,7 @@ import time
 from contextlib import closing
 
 from fastapi import Depends, HTTPException, Response
-from packages.core import tibo_admin
+from packages.core import admin_group_batch, tibo_admin
 from packages.core.admin_workspace import WorkspaceStore
 from packages.core.group_context_history import GroupContextArchive
 from packages.core.group_memory_store import GroupMemoryStore
@@ -171,6 +171,10 @@ def install(app, settings, db, authenticated):
     @app.get("/api/workspace/groups", dependencies=[Depends(authenticated)])
     async def groups():
         return store.groups()
+
+    @app.get("/api/workspace/groups/batch", dependencies=[Depends(authenticated)])
+    def group_batch(ids: str):
+        return call(admin_group_batch.preview, store, ids.split(","))
 
     @app.get("/api/workspace/groups/{gid}", dependencies=[Depends(authenticated)])
     async def group(gid: str):

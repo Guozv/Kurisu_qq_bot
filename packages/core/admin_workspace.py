@@ -7,8 +7,9 @@ import json
 import time
 from contextlib import closing
 from dataclasses import asdict
+from functools import partial
 
-from packages.core import tibo_admin, tibo_sections
+from packages.core import admin_group_batch, tibo_admin, tibo_sections
 from packages.core.autoreply import (
     AutoReplyStore,
     MIN_COOLDOWN,
@@ -40,6 +41,7 @@ DIRECTORIES = ("groups", "members", "models", "events")
 OPERATIONS = {
     "ui.refresh": ({"kind"}, {"group", "force"}, False),
     "ui.group.access": ({"group", "enabled"}, set(), True),
+    "ui.group.batch": ({"groups", "revision", "changes"}, set(), True),
     "ui.group.hybrid": ({"group", "changes"}, set(), False),
     "ui.hybrid.enabled": ({"enabled"}, set(), False),
     "ui.hybrid.check": ({"kind"}, set(), False),
@@ -91,6 +93,8 @@ def validate_operation(action, params, confirmed=False):
         raise ProfileError("目录类型无效。")
     if action == "ui.group.access" and params.get("enabled") is True:
         danger = False
+    if action == "ui.group.batch":
+        admin_group_batch.validate(params)
     if action == "ui.group.hybrid":
         try:
             validate_changes(params["changes"])
@@ -221,12 +225,13 @@ class WorkspaceStore:
             "attempted_at": cached.get("attempted_at", 0),
         }
 
-    def flags(self):
+    def flags(self, *, conn=None):
         from packages.core.admin_management import FEATURES
 
+        read = self.db.get_state if conn is None else partial(state, conn)
         return {
             key: bool(
-                self.db.get_state(
+                read(
                     "features",
                     key,
                     getattr(
@@ -662,6 +667,8 @@ async def execute(app, action, params, operation_id):
     from packages.core.chat import ConversationScope
 
     store = workspace(app)
+    if action == "ui.group.batch":
+        return await asyncio.to_thread(admin_group_batch.apply, app, store, params, operation_id)
     owner = app.settings.owner_qq
     message = "设置已保存。"
     data = {}

@@ -8,7 +8,7 @@ import math
 import re
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -255,10 +255,10 @@ class CsResults:
         with closing(self.db.connect()) as conn:
             return self._subscriber_groups(conn)
 
-    def add_subscriber_group(self, group_id: int) -> bool:
+    def add_subscriber_group(self, group_id: int, *, conn=None) -> bool:
         if not _identifier(group_id):
             raise ValueError("请填写有效的 QQ 群号。")
-        with self.db.transaction() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             if group_id not in self._allowed_groups(conn):
                 raise ValueError("群号不在允许名单中。")
             groups = set(self._subscriber_groups(conn))
@@ -268,10 +268,10 @@ class CsResults:
                          (_json(sorted(groups)),))
             return added
 
-    def remove_subscriber_group(self, group_id: int) -> bool:
+    def remove_subscriber_group(self, group_id: int, *, conn=None) -> bool:
         if not _identifier(group_id):
             raise ValueError("请填写有效的 QQ 群号。")
-        with self.db.transaction() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             groups = set(self._subscriber_groups(conn))
             if group_id not in groups:
                 return False
@@ -280,19 +280,19 @@ class CsResults:
                          (_json(sorted(groups)),))
             return True
 
-    def subscribe(self, group_id, kind, source_id):
+    def subscribe(self, group_id, kind, source_id, *, conn=None):
         if not _identifier(group_id) or not _identifier(source_id) or kind not in {"team", "event"}:
             raise ValueError("无效的赛事订阅。")
-        with self.db.transaction() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             if group_id not in self._allowed_groups(conn):
                 raise ValueError("群号不在允许名单中。")
             return bool(conn.execute("INSERT OR IGNORE INTO cs_subscriptions VALUES(?,?,?,?)",
                                      (group_id, kind, source_id, self.clock())).rowcount)
 
-    def unsubscribe(self, group_id, kind, source_id):
+    def unsubscribe(self, group_id, kind, source_id, *, conn=None):
         if not _identifier(group_id) or not _identifier(source_id) or kind not in {"team", "event"}:
             raise ValueError("无效的赛事订阅。")
-        with self.db.transaction() as conn:
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
             return bool(conn.execute("DELETE FROM cs_subscriptions WHERE group_id=? AND kind=? AND source_id=?",
                                      (group_id, kind, source_id)).rowcount)
 

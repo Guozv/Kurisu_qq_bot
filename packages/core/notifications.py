@@ -93,6 +93,15 @@ class Dispatcher:
         enabled = self.db.get_state("features", feature, getattr(self.settings, feature + "_enabled", True))
         if not permitted or not enabled:
             return False
+        if row["target_kind"] == "group" and row["dedupe_key"].startswith(("steam:digest:", "steam:new:")):
+            # An automatic bulletin may already be waiting for a send slot when the group unsubscribes.
+            with closing(self.db.connect()) as conn:
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='steam_subscriptions'").fetchone():
+                    return False
+                if not conn.execute(
+                    "SELECT 1 FROM steam_subscriptions WHERE target_kind='group' AND target_id=?", (row["target_id"],)
+                ).fetchone():
+                    return False
         return row["target_kind"] != "group" or self.blacklist.notification_allowed(row["dedupe_key"], row["target_id"])
 
     def _expire(self, conn, now):

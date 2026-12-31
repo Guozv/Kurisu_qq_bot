@@ -69,7 +69,12 @@ export interface Entry {
   keywords: string
 }
 export const entries: Entry[] = [
-  { title: '群聊设置', path: '/groups', icon: Users, keywords: '群管理 接话 配图 频率 群目录' },
+  {
+    title: '群聊设置',
+    path: '/groups',
+    icon: Users,
+    keywords: '群管理 接话 配图 频率 群目录 批量设置 全选 多群',
+  },
   { title: '素材审核', path: '/relay/review', icon: CircleCheckBig, keywords: '审核 AI 精选 待审' },
   { title: '表情库', path: '/stickers', icon: Smile, keywords: '贴图 梗图 共享 上传' },
   { title: '全部任务', path: '/agent/tasks', icon: ListChecks, keywords: '任务中心 委托 研究 定时 监控' },

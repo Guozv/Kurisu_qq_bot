@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,7 @@ from packages.core.group_view import GroupView
 from packages.core.hybrid import LocalCall, auxiliary
 from packages.core.llm import LLMUnavailable
 from packages.core.memory_privacy import redact_private_links
+from packages.core.personal_delivery import put, state
 from packages.core.share_cards import render_share_cards
 
 DEFAULT_COOLDOWN = 60
@@ -132,8 +134,9 @@ class AutoReplyStore:
     def _key(self, group_id: int) -> str:
         return f"group:{int(group_id)}"
 
-    def config(self, group_id: int) -> dict:
-        raw = self.db.get_state(_NAMESPACE, self._key(group_id))
+    def config(self, group_id: int, *, conn=None) -> dict:
+        key = self._key(group_id)
+        raw = self.db.get_state(_NAMESPACE, key) if conn is None else state(conn, _NAMESPACE, key)
         return self._normalize(raw)
 
     @staticmethod
@@ -159,8 +162,7 @@ class AutoReplyStore:
     def enabled(self, group_id: int) -> bool:
         return bool(self.config(group_id)["enabled"])
 
-    def update(self,group_id,changes):
-        import json
+    def update(self, group_id, changes, *, conn=None):
         if type(group_id) is not int or not 0<group_id<2**63 or not isinstance(changes,dict) or not changes or set(changes)-{"enabled","cooldown","check_interval","level"}:
             raise ValueError("群接话设置无效。")
         if "enabled" in changes and type(changes["enabled"]) is not bool:
@@ -170,11 +172,10 @@ class AutoReplyStore:
                 raise ValueError(f"时间请设置在 {low}-{high} 秒之间。")
         if "level" in changes and changes["level"] not in VALID_LEVELS:
             raise ValueError("接话档位无效。")
-        with self.db.transaction() as conn:
-            row=conn.execute("SELECT value FROM state WHERE namespace=? AND key=?",(_NAMESPACE,self._key(group_id))).fetchone()
-            config=self._normalize(json.loads(row[0]) if row else None)
+        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
+            config = self.config(group_id, conn=conn)
             config.update(changes)
-            conn.execute("INSERT OR REPLACE INTO state VALUES(?,?,?)",(_NAMESPACE,self._key(group_id),json.dumps(config)))
+            put(conn, _NAMESPACE, self._key(group_id), config)
             return config
 
     def set_enabled(self, group_id: int, enabled: bool) -> dict:

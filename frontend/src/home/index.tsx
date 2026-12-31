@@ -95,6 +95,7 @@ const actions: Record<string, string> = {
   'ui.refresh': '刷新目录',
   'ui.group.access': '调整群授权',
   'ui.group.autoreply': '更新自动接话',
+  'ui.group.batch': '批量修改群设置',
   'ui.group.subscription': '修改群订阅',
   'ui.group.backend': '调整群模型',
   'ui.group.learning': '调整画像学习',

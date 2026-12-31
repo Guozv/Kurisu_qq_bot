@@ -212,7 +212,63 @@ button.groupChoice:hover:not(:disabled) {
   width: 1%;
   white-space: nowrap;
 }
+.directory tbody tr:has(input:checked) {
+  background: var(--accent-soft);
+}
+.batchBar {
+  position: sticky;
+  top: var(--bar);
+  z-index: 2;
+  padding: 9px 13px;
+  border-radius: 8px;
+  background: var(--raised);
+}
+.receipt {
+  width: 100%;
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+  color: var(--green);
+  font-size: 13px;
+}
+.receipt span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+}
+.directory :is(input, button, a) {
+  scroll-margin-top: 120px;
+}
+@media (max-height: 510px) {
+  .batchBar {
+    position: static;
+  }
+}
+.check,
+.choiceRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.check {
+  color: var(--text);
+  padding: 7px;
+  margin: -6px;
+  min-height: 32px;
+  font-size: 14px;
+}
+.check:not(:has(input:disabled)),
+.check input:enabled {
+  cursor: pointer;
+}
+.choiceRow button {
+  min-width: 0;
+}
 @media (max-width: 720px) {
+  .batchBar > div {
+    width: 100%;
+    justify-content: space-between;
+  }
   .directory table,
   .directory tbody {
     display: block;
@@ -228,7 +284,7 @@ button.groupChoice:hover:not(:disabled) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    padding: 12px 0;
+    padding: 12px 7px;
     gap: 7px;
     border-bottom: 1px solid var(--line);
   }

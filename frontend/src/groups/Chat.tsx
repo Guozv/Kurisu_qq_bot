@@ -2,7 +2,17 @@ import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { Image, Link2, MessagesSquare, ContactRound } from 'lucide-react'
 import { Badge } from '../ui'
-import { Choices, FREQUENCY, Metrics, Toggle, stamp, useAction, type Data } from './common'
+import {
+  BACKENDS,
+  Choices,
+  EAGERNESS,
+  FREQUENCY,
+  Metrics,
+  Toggle,
+  stamp,
+  useAction,
+  type Data,
+} from './common'
 import s from './groups.module.css'
 
 function Delay({
@@ -131,7 +141,7 @@ export default function Chat({ data }: { data: Data }) {
             接话积极度
             <Choices
               label="接话积极度"
-              items={{ low: '低', normal: '标准', high: '高' }}
+              items={EAGERNESS}
               value={auto.level}
               disabled={disabled}
               onChange={(level) => update({ level })}
@@ -268,7 +278,7 @@ export default function Chat({ data }: { data: Data }) {
             聊天后端
             <Choices
               label="聊天后端"
-              items={{ default: '跟随全局', deepseek: 'DeepSeek', gpt: 'GPT' }}
+              items={BACKENDS}
               value={backend.override}
               disabled={disabled}
               onChange={(backend) => save('backend', { backend })}

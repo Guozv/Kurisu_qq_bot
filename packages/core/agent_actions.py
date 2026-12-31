@@ -23,7 +23,6 @@ from . import (
 )
 from .agent_metrics import ZONE
 from .agent_registry import Tool, _claim, error
-from .agent_store import offline
 from .private_hybrid import owner
 from .personal_tools import NEG
 
@@ -174,7 +173,7 @@ async def _reconcile(turn, args):
     keys = args["topics"]
     if keys == ["previous"] and (plans := task_tools.previous(turn)):
         return await task_tools.prepare(turn, dict(plans=plans, add_missing=args["add_missing"]))
-    if args["add_missing"] and offline(req.text):
+    if args["add_missing"] and (turn.offline or "public" in turn.restrictions):
         raise ValueError("本次要求离线，未创建公开追踪。")
     if keys == ["previous"]:
         ref = task_followup._reference(app, req)
@@ -208,8 +207,10 @@ def _sources(turn, sources):
             if src["target"] not in {"notice", "timetable", "exam"}:
                 raise ValueError("持续巡查仅支持教学通知、课表或考试安排。")
             src = patrol_dialogue.target_site(turn.app, src["target"])
-        if src["kind"] not in {"ddl", "health", "project"} and offline(turn.req.text):
-            raise ValueError("本次要求离线，未创建联网任务。")
+        if src["kind"] not in {"ddl", "health", "project"}:
+            domain = {"site": "academic", "gmail": "mail"}.get(src["kind"], "public")
+            if turn.offline or domain in turn.restrictions:
+                raise ValueError("本次已限制该来源，未创建联网任务。")
         result.append(src)
     return result
 
@@ -217,15 +218,22 @@ def _sources(turn, sources):
 async def _goal(turn, args):
     app = turn.app
     params = dict(args, sources=_sources(turn, args["sources"]))
+    params.setdefault("screening", "semantic")
     for key in ("starts", "ends"):
         if key in params:
             params[key] = _at(params[key])
     spec = app.goals.preview(params)
-    for row in task_inventory.items(app, recurring=True):
+    rows = task_inventory.items(app, recurring=True)
+    status, matches = await task_tools.candidates(turn, rows, "goal", app.goals._spec(params), args, 0)
+    if status in {"possible_duplicate", "conflict"}:
+        return error("疑似重复或规则冲突，未新增。请核对已有任务 " + task_inventory.describe(matches[0]))
+    for row in rows:
         if row["kind"] != "goal" or row["state"] == "unavailable":
             continue
         item = app.goals.detail(row["id"])
-        if all(item["spec"][k] == v for k, v in spec.items() if k in params or k not in {"starts", "ends"}):
+        if all(
+            item["spec"].get(k) == v for k, v in spec.items() if k in params or k not in {"starts", "ends"}
+        ):
             return review.receipt(
                 goal_dialogue._summary(app, turn.req, item), pending=item["state"] == "awaiting"
             )
@@ -272,7 +280,11 @@ async def _patrol(turn, args):
         if not direct:
             return review.preview(turn, "patrol", dict(rule=params, validated=spec, project=project), summary)
     else:
-        for row in task_inventory.items(app, recurring=True):
+        rows = task_inventory.items(app, recurring=True)
+        status, matches = await task_tools.candidates(turn, rows, "patrol", spec, args, project)
+        if status in {"possible_duplicate", "conflict"}:
+            return error("疑似重复或规则冲突，未新增。请核对已有任务 " + task_inventory.describe(matches[0]))
+        for row in rows:
             if row["kind"] == "patrol" and row["state"] != "unavailable":
                 item = app.store.get(row["id"])
                 if item["project_id"] == project and json.loads(item["spec"]) == spec:
@@ -328,7 +340,7 @@ async def _research(turn, args):
     app, req = turn.app, turn.req
     s = app.settings
     query, urls = args.get("query", ""), args.get("urls", [])
-    if offline(req.text) or NEG.search(req.text) or bool(query) == bool(urls):
+    if turn.offline or "public" in turn.restrictions or bool(query) == bool(urls):
         raise ValueError("请指定单一公开检索主题或一至五个公开原文网址。")
     if not app.db.get_state("features", "linkreader", s.linkreader_enabled):
         raise ValueError("网页读取已关闭。")
@@ -351,14 +363,26 @@ async def _research(turn, args):
         params = dict(kind="read", title=title, url=addresses[0], additional=addresses[1:])
     if not turn.allowed():
         raise ValueError("授权已变化。")
-    if "depth" in args:
-        params["depth"] = args["depth"]
+    params["depth"] = args.get("depth", "standard")
     return review.receipt(
         app.store.create(params, epoch=app.memory.epoch(), mid=turn.mid, project=_project(turn))
     )
 
 
-def _tool(category, name, description, properties, required, handler, *, write=False, common=False):
+def _tool(
+    category,
+    name,
+    description,
+    properties,
+    required,
+    handler,
+    *,
+    write=False,
+    common=False,
+    parallel=False,
+    needs_network=False,
+    retry_safe=False,
+):
     if write:
         properties = dict(
             properties,
@@ -399,7 +423,19 @@ def _tool(category, name, description, properties, required, handler, *, write=F
             return error("请核对必填字段、目标和操作参数。")
         return result
 
-    return Tool(category, name, description, properties, required, checked, common=common, write=write)
+    return Tool(
+        category,
+        name,
+        description,
+        properties,
+        required,
+        checked,
+        common=common,
+        write=write,
+        parallel=parallel,
+        needs_network=needs_network,
+        retry_safe=retry_safe,
+    )
 
 
 def _enum(*values):
@@ -448,6 +484,11 @@ _GOAL_RULE = dict(
     additionalProperties=False,
     properties=dict(
         objective=_STRING,
+        screening=dict(
+            type="string",
+            enum=["semantic", "cash_contest"],
+            description="默认 semantic 按含义判定更新。主人明确要求有现金奖金的比赛时选 cash_contest，按原文硬条件核验。",
+        ),
         condition=_STRING,
         starts=_DATE,
         ends=_DATE,
@@ -483,7 +524,7 @@ TOOLS = [
     _tool(
         "schedule",
         "compare_tasks",
-        "核对任意主题的周期计划。每项给一个 goal 或 patrol 完整规则。existing 已有，conflict 同名待核对，missing 缺项。先列出现有任务判断语义重复。",
+        "核对任意主题的周期计划。每项给一个 goal 或 patrol 完整规则。existing 已有，conflict 同名待核对，possible_duplicate 须对照用途和来源判断语义重复，missing 缺项。先列出现有任务判断语义重复。",
         dict(plans=_PLANS),
         ["plans"],
         task_tools.compare,
@@ -521,7 +562,9 @@ TOOLS = [
         dict(recurring=_BOOL),
         [],
         _tasks,
+        retry_safe=True,
         common=True,
+        parallel=True,
     ),
     _tool(
         "schedule", "get_agent_task", "按编号查询任务状态、目标进展及版本。", dict(id=_TASK_ID), ["id"], _task
@@ -578,6 +621,7 @@ TOOLS = [
         [],
         _research,
         write=True,
+        needs_network=True,
     ),
     _tool(
         "schedule",
@@ -586,7 +630,9 @@ TOOLS = [
         {},
         [],
         review.list_ddl,
+        retry_safe=True,
         common=True,
+        parallel=True,
     ),
     _tool(
         "schedule",

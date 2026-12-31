@@ -129,6 +129,7 @@ def contest_params(areas=(), *, strict=True):
         "运筹优化": "运筹优化 组合优化 算法竞赛",
     }
     return dict(
+        screening="cash_contest",
         objective="持续追踪"
         + "、".join(topics)
         + "比赛，"

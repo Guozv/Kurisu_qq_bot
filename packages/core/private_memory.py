@@ -191,7 +191,7 @@ class PrivateMemory:
         # Old inbox work cannot recreate forgotten records or leak their text after revocation.
         c.execute("DELETE FROM private_work WHERE scope=?", (self.scope,))
         c.execute(
-            "DELETE FROM state WHERE namespace IN ('agent_working_turns','private_action_previews','agent_work_index') AND key=?",
+            "DELETE FROM state WHERE namespace IN ('agent_working_turns','private_action_previews','agent_work_index','agent_work_methods') AND key=?",
             (self.scope,),
         )
         return change(

@@ -1,0 +1,72 @@
+{
+  "adaptive_followups": [
+    "test_goal_replans_from_verified_counts_once_without_exposing_selectors",
+    "test_goal_reuses_adjustment_after_interruption",
+    "test_patrol_reads_surrounding_text_only_when_needed",
+    "test_patrol_rejects_new_url_and_keeps_change_pending",
+    "test_mail_can_find_a_date_outside_the_initial_excerpts_but_not_invent_one",
+    "test_mail_cannot_continue_after_revocation"
+  ],
+  "agent_autonomy": [
+    "test_request_local_directory_and_precise_discovery",
+    "test_documents_can_drive_next_query_and_be_reopened",
+    "test_adaptive_research_reuses_evidence_and_only_original_search",
+    "test_model_cannot_supply_new_url_via_expansion"
+  ],
+  "agent_sources": [
+    "test_hub_detail_only_by_call_and_revocable",
+    "test_hub_date_and_private_guards",
+    "test_delivered_copy_does_not_expand_scope",
+    "test_export_uses_original_pages_and_verified_receipt",
+    "test_mail_worker_and_attachment_scope",
+    "test_missing_file_question_survives_confirmed_clarification",
+    "test_mail_excel_review_and_delivery_with_no_raw_sheet_in_chat"
+  ],
+  "agent_runtime": [
+    "test_natural_text_before_business_rules",
+    "test_discovery_and_combinations",
+    "test_no_call_no_effect_and_real_receipts_only",
+    "test_budget_includes_final_and_history_commit",
+    "test_parallel_reads_and_invalid_batch",
+    "test_network_credentials_never_enter_model",
+    "test_partial_recovery_keeps_evidence_and_no_writes"
+  ],
+  "agent_actions": [
+    "test_pending_control_and_distinct_approvals",
+    "test_ddl_confirm_is_single_use_and_version_bound",
+    "test_management_preview_needs_delivery_and_separate_owner_confirmation",
+    "test_denial_with_intervening_time_cannot_grant_a_reminder",
+    "test_refusal_vetoes_each_write_even_with_an_exact_copy"
+  ],
+  "work_index": [
+    "test_persists_outline_only_after_real_delivery_and_recovers_after_restart",
+    "test_reset_clears_work_and_fences_existing_turn",
+    "test_no_cross_project_and_no_model_text_in_titles",
+    "test_expired_files_are_not_replaced_with_later_uploads",
+    "test_generic_previous_comparison_requires_sent_receipt_and_never_uses_quote_text",
+    "test_progress_is_invisible_to_groups_and_other_users"
+  ],
+  "work_acceptance": [
+    "test_model_fixes_missing_evidence_and_uses_only_real_calls",
+    "test_cannot_claim_unchecked_work_even_if_model_repeats_it",
+    "test_only_retry_unsent_synthesis_and_never_repeat_verified_read",
+    "test_trimmed_results_can_be_recovered_but_invented_proof_is_rejected",
+    "test_complex_answer_checked_without_full_conversation_or_write_tools"
+  ],
+  "agent_plan_tools": [
+    "test_compare_and_reconcile_arbitrary_batch",
+    "test_all_plans_validated_before_creating_any_drafts",
+    "test_revision_needs_two_distinct_confirmations_and_fences_stale_version",
+    "test_repeated_reconciliation_recovers_versioned_approval_without_duplication"
+  ],
+  "private_agent_entry": [
+    "test_owner_text_and_image_share_agent_context",
+    "test_disabled_or_failed_agent_never_falls_back",
+    "test_safe_retry_requires_same_agent"
+  ],
+  "v7_agent": [
+    "test_credit_requires_credit_evidence",
+    "test_resuming_without_new_reads_retains_history_but_not_new_proof",
+    "test_reworded_subscription_not_missing"
+  ]
+}

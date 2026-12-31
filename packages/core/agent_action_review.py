@@ -11,6 +11,8 @@ import unicodedata
 
 from . import agent_mode, agent_quality, ddl_tool, patrol, private_entities, private_memory
 from . import goal_dialogue, owner_tools
+from .agent_registry import error
+from .search_evidence import without_source_limits
 from .personal_delivery import put, state
 
 DRAFTS = "private_action_previews"
@@ -30,15 +32,17 @@ CONTROL = dict(pause="暂停", resume="恢复", retry="重试", cancel="取消",
 DECISION = re.compile(r"(确认|取消)操作\s+([a-f0-9]{16})")
 
 
-# An explicit veto always wins over a proposed write, including when dates,
-# amounts or targets separate the negation from the action. This check cannot
-# select a tool, supply any argument or authorize any operation.
-_VETO = re.compile(
-    r"不要|不用|不必|不许|不准|请勿|禁止|不允许|不希望|不想|不需要|无需|无须|暂不|先不|别再|先别|"
-    r"(?<![分识个性特判区类级差])别(?![的人名处])|"
-    r"假如|假设|假使|如果我(?:说|想|让|要|叫|请)|举例|示例|比如|例子|演示|仅讨论|只讨论|只是问|"
-    r"转述|引用|原话|翻译|改写|这句话|[他她你]说|别人说|[说写][道着]?:|"
-    r"^[“‘「『`\"]|(?:怎么|如何)(?:才能|可以|设置|创建|操作)"
+# The outer instruction can deny authorization. A word inside a task title
+# (e.g. a translation assignment) is not itself an instruction to the bot.
+_REFUSAL = re.compile(
+    r"不要|不必|不许|不准|请勿|禁止|不允许|不希望|不想|不需要|无需|无须|暂不|先不|先别|"
+    r"^不用$|不用(?!$)|(?<![分识个性特判区类级差错])别(?![的人名处])"
+)
+_FRAME = re.compile(
+    r"(?:^|[,。!?！？])(?:请|帮我|给我|麻烦你|先|仅|只){0,5}"
+    r"(?:假如|假设|假使|如果我(?:说|想|让|要|叫|请)|举例|比如|讨论|只是问|"
+    r"转述|引用|原话|(?:翻译|改写|演示|示例|例子)(?=[:：这那下给一下如何怎么「“])|这句话|[他她你]说|别人说|[说写][道着]?:|"
+    r"[“‘「『\x60\"]|(?:怎么|如何)(?:才能|可以|设置|创建|操作))"
 )
 _ENGLISH_VETO = re.compile(
     r"\b(?:do\s+not|don['’]t|never|hypothetically|what\s+if|for\s+example|suppose)\b", re.I
@@ -47,10 +51,12 @@ _ENGLISH_VETO = re.compile(
 
 def veto(text):
     raw = unicodedata.normalize("NFKC", text)
-    compact = "".join(c for c in raw if not c.isspace() and unicodedata.category(c) != "Cf")
-    # "不要联网" restricts independent network capabilities and leaves local
-    # work (such as a requested offline calculation) available.
-    return bool(_VETO.search(owner_tools._NO_NET.sub("", compact)) or _ENGLISH_VETO.search(raw))
+    raw = "".join(c for c in raw if unicodedata.category(c) != "Cf")
+    compact = owner_tools._NO_NET.sub("", "".join(raw.split())).lstrip("，,。 ")
+    instruction = without_source_limits(compact).strip(",")
+    return not instruction or bool(
+        _REFUSAL.search(instruction) or _FRAME.search(instruction) or _ENGLISH_VETO.search(raw)
+    )
 
 
 def receipt(text, *, pending=False):
@@ -188,8 +194,28 @@ async def manage_ddl(turn, args):
             authorize=turn.allowed,
             message_id=req.message_id,
         )
-        result = tool.call(args, call_id=turn.mid)
-        return receipt(ddl_tool.format_ddl_receipt([result])) if result.get("ok") else result
+        if set(args) - {"action", "title", "due_at", "remind_minutes"}:
+            return error("新增提醒不使用现有提醒编号或版本。")
+        # Only a fully matched command can write directly. A typed proposal
+        # with valid parameters can always be *reviewed* by its owner.
+        if "create" in tool._authorization().actions:
+            result = tool.call(args, call_id=turn.mid)
+            if result.get("ok"):
+                return receipt(ddl_tool.format_ddl_receipt([result]))
+            return result
+        now = time.time()
+        proposed = service._validate(args["title"], args["due_at"], args.get("remind_minutes"), now)
+        if not ddl_tool.DdlTool._has_future_window(proposed["due_at"], proposed["remind_minutes"], now):
+            return error("提醒时间已过，请重新核对。")
+        if not turn.safe(proposed["title"]) or any(c in proposed["title"] for c in "\r\n"):
+            return error("提醒标题含敏感信息或换行，请重新核对。")
+        return preview(
+            turn,
+            "ddl",
+            dict(action="create", **proposed),
+            f"新增私人提醒 · {proposed['title']} · {service._format_time(proposed['due_at'])}"
+            f" · 提前分钟 {proposed['remind_minutes']}",
+        )
     rid = args["reminder_id"]
     if type(rid) is not int or rid <= 0:
         raise ValueError("请使用清单中的提醒编号。")
@@ -223,7 +249,20 @@ async def manage_ddl(turn, args):
 
 def _apply_ddl(app, p, mid):
     service = _ddl(app)
-    uid, rid = app.settings.owner_qq, p["reminder_id"]
+    uid = app.settings.owner_qq
+    if p["action"] == "create":
+        if not ddl_tool.DdlTool._has_future_window(p["due_at"], p["remind_minutes"], time.time()):
+            raise ValueError("提醒时间已过，请重新核对。")
+        row, _ = service.create_with_snapshot(
+            uid,
+            p["title"],
+            p["due_at"],
+            p["remind_minutes"],
+            require_feature=True,
+            idempotency=(app.memory.scope, mid, "create:confirmed"),
+        )
+        return f"已新增 DDL #{row['id']} · {row['title']} · {service._format_time(row['due_at'])}"
+    rid = p["reminder_id"]
     options = dict(
         expected_revision=p["revision"],
         require_feature=True,
@@ -374,7 +413,28 @@ def _apply_control(app, req, p, mid):
     item = task(app, p["id"])
     if item["state"] != p["state"] or item["version"] != p["version"] or item["kind"] != p["kind"]:
         raise ValueError("任务已变化，请重新核对。")
-    if item["kind"] == "goal":
-        return goal_dialogue._summary(app, req, app.goals.control(p["id"], p["version"], p["action"]))
-    action = "run_now" if p["action"] == "check" else p["action"]
-    return app.store.control(p["id"], action, p["version"], mid=mid)
+    action = p["action"]
+    is_goal = item["kind"] == "goal"
+    if is_goal:
+        response = app.goals.control(p["id"], p["version"], action)
+    else:
+        response = app.store.control(
+            p["id"], "run_now" if action == "check" else action, p["version"], mid=mid
+        )
+    # Never re-submit when a scheduler or another owner operation raced the receipt.
+    expected = {
+        "pause": {"paused"},
+        "cancel": {"cancelled"},
+        "complete": {"done"},
+        "resume": {"queued", "running"},
+        "retry": {"queued", "running"},
+        "check": {"queued", "running"},
+    }
+    try:
+        actual = task(app, p["id"])
+        version = response["version"] if is_goal else p["version"] + int(action != "check")
+        if actual["version"] == version and actual["state"] in expected[action]:
+            return goal_dialogue._summary(app, req, actual) if is_goal else response
+    except (ValueError, PermissionError, KeyError):
+        pass
+    return f"#{p['id']} 的操作结果待核对，请查看当前状态。未自动重试。"

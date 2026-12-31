@@ -276,6 +276,8 @@ def _scope(src):
 
 
 def _summary(app, req, g):
+    from packages.agent.goal_screen import LABELS
+
     gid, version = g["id"], g["version"]
     with closing(app.db.connect()) as c:
         scope = app.goals.get(c, gid, version)["spec"]
@@ -283,6 +285,7 @@ def _summary(app, req, g):
         f"长期目标 #{gid} · 版本 {version} · {_STATES[g['state']]}",
         scope["objective"],
         "完成条件 · " + scope["condition"],
+        *([LABELS[scope["screening"]]] if scope.get("screening") in LABELS else []),
         "北京时间 " + timing.stamp(scope["starts"]) + " 至 " + timing.stamp(scope["ends"]) + "，到期停止。",
         (f"每 {scope['normal_minutes']} 分钟检查。"
          if scope["fast_minutes"] == scope["normal_minutes"]

@@ -50,4 +50,6 @@ async def autonomous_context(app, req):
         if result is not None:
             return result
     req.personal = {**await app.memory.prepare(req), **(req.personal or {})}
-    app.dialogue.enrich(req)
+    # Prior conversation is already available. An unquoted report is a model-selected read.
+    if req.reply_message_id:
+        app.dialogue.enrich(req)

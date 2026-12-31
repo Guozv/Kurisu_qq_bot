@@ -135,9 +135,11 @@ class QuestionRetry:
             or req.has_quoted_share_card
             or text.startswith(("#", "/"))
             or any((req.personal or {}).get(key) for key in ("documents", "artifact", "report"))
-            or CURRENT_TIME.search(text)
-            or _EXCLUDE.search(text)
-            or not _QUESTION.search(text)
+            # Autonomous retries run a strictly local, read-only catalog. A noun
+            # in a question says nothing about whether a write was attempted.
+            or (getattr(req, "_autonomous_revision", None) is None and (
+                CURRENT_TIME.search(text) or _EXCLUDE.search(text) or not _QUESTION.search(text)
+            ))
             or not clean(text, self.app.settings, limit=6000, for_model=True)
         ):
             return False

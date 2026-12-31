@@ -133,7 +133,12 @@ def _observations(c, settings, cfg, now, record):
 
     bot, owner = cfg["bot"], cfg["owner"]
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    from packages.agent.initiative import clash,conflicts
     today = _day(now)
+    if not getattr(settings,"bot_qq",None) and hasattr(settings,"model_copy"):
+        settings=settings.model_copy(update={"bot_qq":bot})
+    marks=conflicts(c,settings,cfg,now,tables)
+    calendar={"hub_snapshots":True} if "hub_snapshots" in tables else {}
     if "ddl_reminders" in tables and state(c, "features", "ddl", cfg["ddl"]):
         rows = c.execute(
             """SELECT * FROM ddl_reminders WHERE owner_id=? AND
@@ -162,6 +167,8 @@ def _observations(c, settings, cfg, now, record):
                 "later": "日程更新",
             }[stage]
             label = f"{title} · {_moment(r['due_at']):%m-%d %H:%M} {_line(r['title'])}"
+            if not done:
+                label+=clash(c,settings,now,r["due_at"],marks,calendar,exclude=r["id"])
             # Explicit DDL delivery owns the actual alarm; proactive DDL is digest only.
             yield (r["id"], r["revision"], stage), 2 if stage != "later" else 3, "ddl", r["updated_at"], label
     if "personal_mail" in tables:
@@ -206,6 +213,7 @@ def _observations(c, settings, cfg, now, record):
             text = (
                 "邮件改期待确认" if d["reminder"] else "邮件待办未确认"
             ) + f" · {_moment(d['due']):%m-%d %H:%M} {_line(d['title'])}"
+            text+=clash(c,settings,now,d["due"],marks,calendar,exclude=d["reminder"])
             yield (d["id"], level), level, "draft", d["stamp"], text
     if {"agent_goals", "agent_events", "agent_goal_drafts", "agent_goal_grants"} <= tables:
         from packages.core.goal_progress import observations

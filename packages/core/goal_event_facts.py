@@ -185,12 +185,13 @@ def extract(s, goal, item, now):
     if kind in {"search", "web"}:
         from . import goal_contests
 
-        if goal_contests.accepts(objective):
+        if goal_contests.accepts(spec):
             if not item.get("truncated"):
                 yield from goal_contests.extract(s, objective, evidence, body, now)
             return
     body = " ".join(unicodedata.normalize("NFKC", body[:60000]).split())
-    interests = set(_TOPIC.findall(objective))
+    # For screened sources only the model decides relevance. Match text below solely to parse dates/events.
+    interests = set() if "screening" in spec else set(_TOPIC.findall(objective))
     if item.get("attachment_only"):
         yield dict(
             kind="附件",

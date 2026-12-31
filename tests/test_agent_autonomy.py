@@ -74,7 +74,11 @@ async def test_documents_can_drive_next_query_and_be_reopened(agent, monkeypatch
 @pytest.mark.parametrize("team", [True, False])
 async def test_adaptive_research_reuses_evidence_and_only_original_search(agent, team):
     goal = "交叉核验芯片" if team else "查询芯片"
-    agent.store.create(dict(kind="research", title=goal, query="芯片性能"), epoch=0, mid="lookup")
+    agent.store.create(
+        dict(kind="research", title=goal, query="芯片性能", depth="team" if team else "standard"),
+        epoch=0,
+        mid="lookup",
+    )
     job = agent.store.claim()
     client = agent.router.chat.gpt_llm.complete_message
     first, second = "https://example.org/one", "https://example.org/two"
@@ -149,7 +153,7 @@ async def test_model_selects_review_strategy_with_legacy_compatibility(agent, de
     assert response["ok"], response
     job = agent.store.claim()
     assert Research(agent, job).parallel == (depth == "team")
-    assert complex_goal({"title": "对比参数", "kind": "research"})
+    assert not complex_goal({"title": "对比参数", "kind": "research"})
     assert complex_goal({"title": "读记录", "kind": "read", "additional": ["a"], "depth": "standard"})
 
 
@@ -194,7 +198,9 @@ async def test_unauthorized_or_duplicate_document_read_never_runs(agent, monkeyp
 
 @pytest.mark.parametrize("limit", ["steps", "replans", "team"])
 async def test_optional_search_leaves_room_for_independent_review(agent, limit):
-    agent.store.create(dict(kind="research", title="交叉核验芯片", query="芯片性能"), epoch=0, mid="team")
+    agent.store.create(
+        dict(kind="research", title="交叉核验芯片", query="芯片性能", depth="team"), epoch=0, mid="team"
+    )
     job = agent.store.claim()
     work = Research(agent, job)
     if limit == "team":

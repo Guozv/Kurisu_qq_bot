@@ -10,7 +10,7 @@ import shlex
 import time
 
 from . import agent_mode, mail_reader, owner_tools, personal_hub, site_reader
-from .agent_metrics import ZONE
+from .agent_metrics import ZONE, today
 from .agent_registry import Tool, error
 from .agent_source_files import REQUEST, bound_request, TOOLS as FILE_TOOLS, bind_files, ingest as ingest
 from .message_images import _message_id
@@ -23,6 +23,52 @@ def _data(turn, data):
         return error("本轮授权已变更。")
     turn.req._private_tool_used = True
     return {"ok": True, "data": data}
+
+
+async def read_gpt_usage(turn, args):
+    """One private response only. No polling, user identifiers or shared quota cache."""
+    metrics = turn.app.metrics
+    day = today()
+    with closing(turn.app.db.connect()) as c:
+        row = c.execute(
+            "SELECT requests FROM agent_usage WHERE bot=? AND owner=? AND day=?",
+            (metrics.bot, metrics.owner, day),
+        ).fetchone()
+    limit = turn.app.db.get_state("agent_limits", metrics.key, {}).get("limit", 0)
+    windows = []
+    for item in turn.refs.get("rate_limits", []):
+        if item["reset_at"] > time.time():
+            reset = datetime.fromtimestamp(item["reset_at"], ZONE).isoformat(timespec="seconds")
+            windows.append(
+                dict(
+                    window=item["window"],
+                    reset_beijing=reset,
+                    minutes=item.get("minutes"),
+                    used_percent=item.get("used_percent"),
+                )
+            )
+    return _data(
+        turn,
+        dict(
+            source="机器人当前登录账号的 Codex 响应。本地后台计数与服务商额度独立。",
+            windows=windows,
+            note="每个窗口分别列出，不代表其他产品或统一重置。"
+            if windows
+            else "本轮没有有效的账号重置时间，不能推算。",
+            local_background=dict(day_beijing=day, requests=row[0] if row else 0, daily_limit=limit or None),
+        ),
+    )
+
+
+async def read_tibo_notice(turn, args):
+    app = turn.app
+    service = getattr(app.router, "tibo", None)
+    if service is None or not app.db.get_state("features", "tibo", app.settings.tibo_enabled):
+        return error("Tibo 公告监控未开启。")
+    turn.guard(lambda: app.db.get_state("features", "tibo", app.settings.tibo_enabled))
+    return _data(
+        turn, dict(source="本地留存的最近一条 Tibo 公开公告，不代表个人额度", notice=service.latest())
+    )
 
 
 async def read_hub(turn, args):
@@ -248,12 +294,17 @@ async def _mail(turn, kind, args):
     ref = f"M{len(ids) + 1}"
     ids[ref] = rid
     data = mail_reader.output(row)
+    if kind == "search":
+        turn.refs.setdefault("mail_queries", {})[ref] = params["query"]
     result = {"id": ref}
     if kind in ("search", "thread"):
         result["items"] = [dict(index=i, **_mail_headers(s, m)) for i, m in enumerate(data["items"], 1)]
     elif kind == "open":
         result.update(_mail_headers(s, data))
         text = clean(data["text"], s, limit=100000)
+        query = turn.refs.get("mail_queries", {}).get(args["id"])
+        if query and text and not data["truncated"] and len(text) <= 4800:
+            turn.refs.setdefault("opened_mail", set()).add(query)
         result.update(
             text=text[:4800] or "（无可安全展示的正文）",
             truncated=bool(data["truncated"] or len(text) > 4800),
@@ -290,6 +341,8 @@ async def run_mail_workflow(turn, args):
         return error("请核对主人本条邮件处理委托，不能从引用或附件发起。")
     try:
         query = _mail_query(turn, args["query"])
+        if args["operation"] == "summary" and query in turn.refs.get("opened_mail", ()):
+            return error("本轮已有该查询的完整正文，可直接归纳。若需继续处理附件可选择附件或表格操作。")
         selectors = {}
         for part in shlex.split(query):
             key, sep, val = part.partition(":")
@@ -393,6 +446,28 @@ _INDEX = {
 }
 TOOLS = [
     Tool(
+        "management",
+        "read_gpt_usage",
+        "查看机器人当前 GPT 账号的 Codex 用量窗口和北京时间重置时间（若服务端提供），另列本地后台计数。",
+        {},
+        [],
+        read_gpt_usage,
+        retry_safe=True,
+        common=True,
+        parallel=True,
+        cacheable=False,
+    ),
+    Tool(
+        "management",
+        "read_tibo_notice",
+        "查看本地最近的 Tibo 公开公告，可涉及额度、套餐或新功能。",
+        {},
+        [],
+        read_tibo_notice,
+        retry_safe=True,
+        parallel=True,
+    ),
+    Tool(
         "academic",
         "read_hub",
         "查询一个已授权 HUB 栏目。课表按北京日期逐日查，其他栏目返回列表。实时读取失败可返回课表、考试安排或学分的本地留档，须说明留档时间及非实时性。缺失或不完整不能推断无课。",
@@ -408,7 +483,9 @@ TOOLS = [
         },
         ["target"],
         read_hub,
+        needs_network=True,
         common=True,
+        parallel=True,
     ),
     Tool(
         "memory",
@@ -434,6 +511,7 @@ TOOLS = [
         _MAIL,
         ["query"],
         search_mail,
+        needs_network=True,
     ),
     Tool(
         "mail",
@@ -442,6 +520,7 @@ TOOLS = [
         {**_INDEX, "thread": {"type": "boolean"}},
         ["id", "index"],
         read_mail,
+        needs_network=True,
     ),
     Tool(
         "mail",
@@ -450,6 +529,8 @@ TOOLS = [
         _INDEX,
         ["id", "index"],
         read_attachment,
+        needs_network=True,
+        exclusive=True,
     ),
     Tool(
         "mail",
@@ -470,6 +551,7 @@ TOOLS = [
         },
         ["query", "operation", "request"],
         run_mail_workflow,
+        needs_network=True,
         write=True,
     ),
     Tool(

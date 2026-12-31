@@ -15,10 +15,11 @@ from functools import cached_property
 from jsonschema import Draft202012Validator
 
 from packages.platform import usage
+from packages.agent import experience
 
 from . import agent_metrics, agent_mode
 from .agent_store import Stale
-from .personal_hub import denied
+from .search_evidence import network_restrictions
 from .private_hybrid import clean, owner
 
 log = logging.getLogger(__name__)
@@ -37,6 +38,10 @@ class Tool:
     public: bool = False
     parallel: bool = False
     timeout: int = 60
+    exclusive: bool = False  # A terminal reply or resource import must be requested on its own.
+    needs_network: bool = False  # Private network reads are not public lookups.
+    cacheable: bool = True
+    retry_safe: bool = False  # Explicit opt-in for side-effect-free, local evidence only.
 
     @cached_property
     def schema(self):
@@ -58,7 +63,7 @@ class Tool:
 
 
 def tools():
-    from packages.agent import acceptance, work
+    from packages.agent import acceptance, graph, work
     from . import agent_actions, agent_sources, agent_web, private_images
 
     return [
@@ -68,6 +73,7 @@ def tools():
         *private_images.TOOLS,
         *work.TOOLS,
         acceptance.TOOL,
+        graph.TOOL,
     ]
 
 
@@ -119,7 +125,8 @@ class Turn:
         self.app, self.req, self.authorize = app, req, authorize
         self.mid = "qq:" + str(req.message_id)
         self.read_only = read_only
-        self.offline = denied(req.text)
+        self.restrictions = network_restrictions(req.text)
+        self.offline = "*" in self.restrictions
         self.guards = []
         self.refs = {}
         self.pages = {}
@@ -146,12 +153,16 @@ class Turn:
                     entries.extend(plugin.agent_tools)
         self.categories = sorted({t.category for t in entries})
         self.catalog = {t.name: t for t in entries}
-        if len(entries) != len(self.catalog):
+        if len(entries) != len(self.catalog) or self.catalog.keys() & {
+            "discover_tools",
+            "read_tool",
+            "read_private_context",
+        }:
             raise ValueError("duplicate agent tool")
         self.discovery = Tool(
             "catalog",
             "discover_tools",
-            "按 names 精确加载工具或按 categories 加载类别，可组合。下一轮才能调用。",
+            "按 names 或 categories 加载完整参数定义。只读工具的简要用法见 read_tool。",
             {
                 "categories": {
                     "type": "array",
@@ -199,50 +210,116 @@ class Turn:
         )
 
     def enabled(self, t):
-        if t.name == "verify_work" and not self.work:
+        if t.name in {"verify_work", "revise_work"} and not self.work:
             return False
         if self.work and t.name in {"plan_work", "resume_work"}:
             return False
-        if self.read_only and (t.write or t.name not in {"discover_tools", "read_private_context"}):
+        if self.read_only and (not t.retry_safe or t.write or t.exclusive or t.public or t.needs_network):
             return False
         if t.name in {"list_images", "view_images", "get_reply_context"}:
             return bool(self.pictures and self.pictures.offered(t.name))
-        # Searching/reading an email synchronously must not spawn an unsolicited
-        # second job as a fallback. Explicit background work is a separate path.
-        if t.name == "run_mail_workflow" and "read_mail" in self.success:
-            return False
         if t.write and not self.req.text.strip():
             return False
-        if self.offline and (
-            t.public
-            or t.category in ("mail", "academic")
-            or t.name in ("start_research", "run_mail_workflow")
-        ):
-            return False
+        if t.public or t.needs_network:
+            domain = "public" if t.public or t.category == "research" else t.category
+            if self.offline or domain in self.restrictions:
+                return False
         return True
 
     def specs(self):
+        from packages.agent import graph
+
         # Generate the index from the active catalog, including optional plugins.
         # Never mutate a Tool's cached schema, which can be shared across turns.
-        offered, directory = [], {}
+        offered, directory, reads = [], {}, {}
         for t in self.catalog.values():
             if not self.enabled(t):
                 continue
+            direct_read = graph.bindable(t)
+            if direct_read and not t.common:
+                reads[t.name] = ""  # A previously loaded read still accepts the original call form.
             if (
-                t.common
+                self.read_only
+                or t.common
                 or t.category in self.loaded
                 or t.name in self.loaded_names
                 or (t == self.read_page and self.pages)
             ):
-                offered.append(t.spec())
+                spec = t.spec()
+                if self.work and direct_read:
+                    params = spec["function"]["parameters"]
+                    spec["function"]["parameters"] = dict(
+                        params,
+                        properties=dict(
+                            params["properties"],
+                            work_step=dict(
+                                type="integer",
+                                minimum=1,
+                                maximum=len(self.work["checks"]),
+                                description="本次读取对应的就绪步骤编号。无关的前置查询可省略。",
+                            ),
+                        ),
+                    )
+                offered.append(spec)
             else:
-                directory.setdefault(t.category, []).append(t.name)
+                summary = t.description.split("。", 1)[0][:34]
+                if direct_read:
+                    reads[t.name] = f"{t.name}({', '.join(t.required)}) {summary}"
+                label = t.name if direct_read else f"{t.name} {summary.split('，', 1)[0][:16]}"
+                directory.setdefault(t.category, []).append(label)
         if directory:
             listing = "；".join(f"{k}：{', '.join(v)}" for k, v in directory.items())
             for spec in offered:
                 if spec["function"]["name"] == self.discovery.name:
                     spec["function"]["description"] += " 尚未加载的工具：" + listing
+        if reads and not self.read_only:
+            offered.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read_tool",
+                        "description": "按名称直接调用只读工具。args 是参数对象，无参数可省略。未展开的工具在括号中列出必填项。"
+                        + "；".join(filter(None, reads.values())),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "enum": list(reads)},
+                                "args": {"type": "object", "properties": {}, "additionalProperties": True},
+                            },
+                            "required": ["name"],
+                            "additionalProperties": False,
+                        },
+                        "strict": False,
+                    },
+                }
+            )
         return offered
+
+    def resolve_calls(self, calls, specs):
+        """Expand only reads offered in this exact request. Keep normal batch validation."""
+        functions = {s["function"]["name"]: s["function"] for s in specs}
+        reader = functions.pop("read_tool", None)
+        offered = set(functions)
+        resolved = []
+        for call in calls:
+            fn = call["function"]
+            if reader and fn["name"] == "read_tool":
+                try:
+                    obj = parse(fn.get("arguments"))
+                    if Draft202012Validator(reader["parameters"]).is_valid(obj):
+                        name = obj["name"]
+                        tool = self.catalog[name]
+                        if not tool.write and not tool.exclusive and self.enabled(tool):
+                            body = json.dumps(obj.get("args", {}), ensure_ascii=False, allow_nan=False)
+                            call = dict(call, function=dict(fn, name=name, arguments=body))
+                            offered.add(name)
+                            # Supply the exact schema on the next turn, including on a bad argument.
+                            self.loaded_names.add(name)
+                except (TypeError, ValueError, RecursionError, OverflowError):
+                    pass
+                # Invalid wrappers stay unoffered and block the batch without executing it.
+            resolved.append(call)
+        return resolved, offered
 
     async def discover(self, args):
         categories = set(args.get("categories", ()))
@@ -270,6 +347,16 @@ class Turn:
         return {"ok": True, **args, "pages": len(pages), "data": pages[pos - 1]}
 
     def record(self, name, number, started, status):
+        if name in self.catalog:
+            self.refs.setdefault("traces", []).append(
+                dict(
+                    tool=name,
+                    sequence=number,
+                    ms=round(1000 * (time.monotonic() - started)),
+                    status=status,
+                    step=self.refs.get("steps", {}).get(number),
+                )
+            )
         try:
             agent_metrics.record_tool(
                 self.app, self.req, name, number, round(1000 * (time.monotonic() - started)), status
@@ -278,12 +365,18 @@ class Turn:
             log.warning("Agent trace skipped (%s)", type(exc).__name__)
 
     async def call(self, t, raw, number):
+        from packages.agent import graph
+
         started = time.monotonic()
         status = "invalid"
         outcome = None  # Rejected and cached calls never enter the handler.
         try:
             try:
                 args = parse(raw)
+                try:
+                    graph.bind(self, t, args, number)
+                except ValueError as exc:
+                    return error(str(exc))
                 bad = next(t.validator.iter_errors(args), None)
                 encoded = json.dumps(args, sort_keys=True, ensure_ascii=False, allow_nan=False)
                 encoded.encode()
@@ -296,11 +389,17 @@ class Turn:
             if not self.allowed() or not self.enabled(t):
                 return error("工具权限已变化。")
             key = (t.name, encoded)
+            if number in self.refs.get("steps", {}):
+                self.refs.setdefault("step_keys", {})[key] = self.refs["steps"][number]
             if self.pictures and self.pictures.is_lookup(t.name):
                 self.pictures.stats["lookups"] += 1
             if key in self.cache:
                 status = "skipped"
                 return self.cache[key]
+            failure = self.refs.get("failed_calls", {}).get(key)
+            if self.work and failure in {"network", "uncertain", "permission", "unavailable", "repeat"}:
+                status = "skipped"
+                return dict(error(experience.HINTS["repeat"]), reason="repeat", previous=failure)
             if self.calls > 32:
                 return error("本轮工具调用次数已用完。")
             if t.write:
@@ -310,6 +409,9 @@ class Turn:
             if not t.public and t != self.discovery:
                 self.private = True
             status = "error"
+            if self.work and not t.write and t.category != "work":
+                self.refs.setdefault("read_order", []).append(t.name)
+                self.refs.setdefault("method_steps", {})[t.name] = self.refs.get("steps", {}).get(number)
             with agent_metrics.span("tool"):
                 async with asyncio.timeout(t.timeout):
                     outcome = False
@@ -326,12 +428,13 @@ class Turn:
             status = "ok" if result["ok"] else "failed"
             if result["ok"]:
                 self.success.add(t.name)
-                # A second view may restore a picture evicted from the model input.
-                if t.name not in {"view_images", "verify_work"}:
+                if t.cacheable:
                     self.cache[key] = result
             if result.get("pending"):
                 status = "pending"
             outcome = result["ok"]
+            if not outcome and self.work:
+                return experience.failed(self, t, key, result)
             return result
         except (Stale, agent_metrics.BudgetExceeded):
             raise
@@ -343,7 +446,15 @@ class Turn:
             log.warning("Agent tool %s failed (%s)", t.name, type(exc).__name__)
             if t.write:
                 self.receipt = "本次操作状态待核对，未自动重复执行。"
-            return error(self.receipt or "工具暂时不可用，请检查来源或换用其他可用方法。")
+            result = error(self.receipt or "工具暂时不可用，请检查来源或换用其他可用方法。")
+            if self.work and "key" in locals():
+                code = (
+                    "uncertain"
+                    if t.write
+                    else ("network" if isinstance(exc, (OSError, TimeoutError)) else "unavailable")
+                )
+                return experience.failed(self, t, key, result, code)
+            return result
         finally:
             if outcome is not None:
                 usage.record(self.app.db, "tool", t.name, started, outcome)
@@ -371,6 +482,9 @@ class Turn:
         return bool(clean("资料 " + text, self.app.settings, limit=1))
 
     def output(self, result):
+        if self.work and not result.get("ok") and "reason" not in result:
+            reason = experience.classify(result.get("error", ""))
+            result = dict(result, reason=reason, next_action=experience.HINTS[reason])
         text = json.dumps(result, ensure_ascii=False, default=str, separators=(",", ":"))
         if not self.safe(text):
             return json.dumps(error("工具返回资料含敏感凭据或过长，已停止转交。"), ensure_ascii=False)

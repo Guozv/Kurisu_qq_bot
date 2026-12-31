@@ -238,11 +238,11 @@ async def read(app, goal, index, source, checkpoint, allowed, ask, *, preview=Fa
         else:
             from . import goal_dynamic
 
-            rows = await goal_dynamic.collect(app, source, current, ask)
+            rows = await goal_dynamic.collect(app, source, current, ask, goal=goal)
             if kind in {"search", "web"}:
                 from . import goal_contests
 
-                if goal_contests.accepts(goal["spec"].get("objective", "")):
+                if goal_contests.accepts(goal["spec"]):
                     # An omitted paragraph can contain mandatory finals or team restrictions.
                     # Do not checkpoint a partial read as if it were a complete rules page.
                     rows = [row for row in rows if not row.get("truncated")]

@@ -23,6 +23,25 @@ _CONNECT_BACKOFF = (1.0, 2.0, 4.0, 8.0, 12.0)
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
 
+def _rate_limits(headers):
+    """Only expose numeric Codex window data, never copy HTTP headers into a message."""
+    windows = []
+    for name in ("primary", "secondary"):
+        prefix = f"x-codex-{name}-"
+        reset = headers.get(prefix + "reset-at", "")
+        if not re.fullmatch(r"[0-9]{1,11}", reset) or int(reset) <= time.time():
+            continue
+        window = dict(window=name, reset_at=int(reset))
+        minutes = headers.get(prefix + "window-minutes", "")
+        if re.fullmatch(r"[0-9]{1,7}", minutes) and int(minutes):
+            window["minutes"] = int(minutes)
+        used = headers.get(prefix + "used-percent", "")
+        if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,8})?", used) and float(used) <= 100:
+            window["used_percent"] = float(used)
+        windows.append(window)
+    return windows
+
+
 def _connection_diagnostic(exc):
     """Report safe cause types/errno without request URLs, headers or bodies."""
     parts, seen = [], set()
@@ -334,7 +353,7 @@ class ChatGPTLLMClient(ResponsesPool):
     async def _request_with_budget(
         self, messages, *, network, tools=None, tool_choice=None, model=None,
         web_search: bool = False, reasoning_effort=None,
-        include_web_sources: bool = False, timeout_seconds=90,
+        include_web_sources: bool = False, timeout_seconds=90, include_rate_limits=False,
     ):
         from packages.core.search_evidence import remaining
         deadline = time.monotonic() + timeout_seconds
@@ -562,7 +581,10 @@ class ChatGPTLLMClient(ResponsesPool):
             if strict:
                 raise GPTFailure("unknown")
             raise LLMUnavailable("ChatGPT 未返回完整响应，请稍后再试。")
-        return _to_assistant_message(result, include_web_sources=include_web_sources)
+        message = _to_assistant_message(result, include_web_sources=include_web_sources)
+        if include_rate_limits:
+            message["rate_limits"] = _rate_limits(response.headers)
+        return message
 
     async def complete(
         self, messages, *, model=None, max_tokens=1024, temperature=0.7,
@@ -586,7 +608,7 @@ class ChatGPTLLMClient(ResponsesPool):
         thinking: str | None = None,
         reasoning_effort=None,
         web_search: bool = False,
-        include_web_sources: bool = False, timeout_seconds=90,
+        include_web_sources: bool = False, timeout_seconds=90, include_rate_limits=False,
     ):
         return await self._request(
             messages,
@@ -596,4 +618,5 @@ class ChatGPTLLMClient(ResponsesPool):
             web_search=web_search,
             reasoning_effort=reasoning_effort,
             include_web_sources=include_web_sources, timeout_seconds=timeout_seconds,
+            include_rate_limits=include_rate_limits,
         )

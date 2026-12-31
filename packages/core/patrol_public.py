@@ -21,11 +21,12 @@ from packages.core.link_reader import LinkReadUnavailable, LinkReader
 from packages.core.memory_privacy import contains_private_link, is_private_link_url
 from packages.core.private_hybrid import clean
 from packages.core.watch_changes import NOISE
+from packages.core.search_evidence import network_restrictions
 
 MAX_PAGES = 8
 _FORBIDDEN = re.compile(
     r"@|(?:\d[ ().-]*){7,}|私聊|内部|公司内部|个人资料|通讯录|家庭住址|学号|成绩单|群号|微信号|手机号|身份证|"
-    r"邮件|邮箱|日程|聊天记录|我的|我们的|朋友的|之前说|上次说|记忆里|密码|登录凭据|账号|附件|"
+    r"邮件|邮箱|日程|聊天记录|私人资料|个人信息|我的(?:课表|学分|成绩|文件|资料|记录|地址|电话)|我们的|朋友的|之前说|上次说|记忆里|密码|登录凭据|账号|附件|"
     r"\b(?:my|our|private|gmail|password|credential|passcode|cookie|token)\b",
     re.I,
 )
@@ -65,7 +66,7 @@ def _address(value):
 
 def _topic(value):
     text = _field(value, 300)
-    if len(text) < 2 or _FORBIDDEN.search(text) or offline(text) or re.search(r"https?://|\[CQ:", text, re.I):
+    if len(text) < 2 or _FORBIDDEN.search(text) or network_restrictions(text) & {"*", "public"} or re.search(r"https?://|\[CQ:", text, re.I):
         raise ValueError(_BAD_TARGET)
     return text
 
@@ -300,6 +301,13 @@ async def candidates(app, term, *, allowed, ask):
     return [dict(title=r["title"], url=r["url"]) for r in hits.rows.values()][:5]
 
 
+class SearchRecords(list):
+    """Current public batch and its remaining page budget. Only rows are serialized."""
+    def __init__(self, pages):
+        super().__init__(pages.rows.values())
+        self.pages = pages
+
+
 async def collect(app, source, *, allowed, ask):
     src = validate(source)
     kind, target = src["kind"], src["target"]
@@ -315,7 +323,7 @@ async def collect(app, source, *, allowed, ask):
         return [dict(r,links=batch.links) for r in batch.rows.values()]
     if kind == "search":
         hits = await _find(app, target, allowed=allowed, ask=ask)
-        return list(hits.rows.values())
+        return SearchRecords(hits)
 
     def valid():
         return _permit(app, allowed, kind)

@@ -12,11 +12,13 @@ from packages.core.agent_registry import Tool, error
 from packages.core.personal_delivery import put, state
 from packages.core.private_hybrid import clean, owner
 from packages.core.profile_memory import ProfileError
+from . import graph, experience
 
 NS = "agent_work_index"
 TTL = 7 * 86400
 CAP = 32
 INTERNAL = {
+    "revise_work",
     "plan_work",
     "list_work",
     "resume_work",
@@ -33,6 +35,9 @@ def _rows(c, app):
 
 
 def purge(c, app):
+    methods = state(c, experience.NS, app.memory.scope, [])
+    if methods and (active := experience.rows(c, app.memory.scope, app.store.clock())) != methods:
+        put(c, experience.NS, app.memory.scope, active)
     rows = state(c, NS, app.memory.scope, [])
     if rows and (fresh := _rows(c, app)) != rows:
         put(c, NS, app.memory.scope, fresh)
@@ -65,7 +70,7 @@ def _visible(turn):
     with closing(app.db.connect()) as c:
         c.execute("BEGIN")
         stamp = _stamp(c, app, project)
-        return [r for r in reversed(_rows(c, app)) if stamp and r["grant"] == stamp]
+        return [r for r in reversed(_rows(c, app)) if stamp and r["grant"] == stamp and not r.get("paused")]
 
 
 def _label(turn, value):
@@ -84,6 +89,10 @@ async def plan(turn, args):
         return error("标题和核对项须为本条主人原文中的不同短语，请勿包含身份编号和私密信息。")
     if turn.work:
         return error("本轮已有任务，请继续现有任务。")
+    try:
+        edges = graph.validate(len(checks), args.get("dependencies", []))
+    except ValueError as exc:
+        return error(str(exc))
     project = _project(turn)
     with closing(turn.app.db.connect()) as c:
         grant = _stamp(c, turn.app, project)
@@ -91,8 +100,27 @@ async def plan(turn, args):
     identifier = secrets.token_hex(6)
     while re.search(r"\d{6}", identifier):
         identifier = secrets.token_hex(6)
-    turn.work = dict(id=identifier, title=title, checks=checks, grant=grant, version=0, previous=[], files=[])
-    return dict(ok=True, data=dict(checks=checks, persistent=bool(grant)))
+    turn.work = dict(
+        id=identifier,
+        title=title,
+        checks=checks,
+        edges=edges,
+        risk=args.get("review", "auto"),
+        grant=grant,
+        version=0,
+        previous=[],
+        files=[],
+        verified=[],
+    )
+    return dict(
+        ok=True,
+        data=dict(
+            **graph.status(turn),
+            persistent=bool(grant),
+            method_hints=experience.recall(turn),
+            available_evidence={k: v[0] for k, v in turn.evidence.items()},
+        ),
+    )
 
 
 async def listing(turn, args):
@@ -118,6 +146,59 @@ async def listing(turn, args):
 
 def _still_current(turn, row):
     return any(r["id"] == row["id"] and r["version"] == row["version"] for r in _visible(turn))
+
+
+async def _recheck_files(turn, row, docs):
+    """Recover limited prior evidence from the same live version, never from saved text."""
+    from . import acceptance
+
+    live = {(doc["id"], doc["version"]) for doc in docs}
+    if (
+        not live
+        or turn.req.reply_message_id
+        or turn.req.quoted_text
+        or getattr(turn.req, "_agent_upload_refs", None)
+        or "read_file" not in turn.catalog
+    ):
+        return []
+    tool = turn.catalog["read_file"]
+    if not turn.enabled(tool):
+        return []
+    restored = []
+    checked = {}
+    for key, proof in row.get("proofs", {}).items():
+        i = int(key)
+        if (
+            tuple(proof.get("file", [])) not in live
+            or "position" not in proof
+            or i not in graph.ready(turn.work, turn.verified)
+            or i in turn.refs.get("invalidated", ())
+            or len(restored) >= 4
+        ):
+            continue
+        ident, offset = proof["file"][0], proof["offset"]
+        if (ident, offset) not in checked:
+            if len(checked) >= 2 or turn.calls >= 31:
+                break
+            params = dict(id=ident, offset=offset)
+            turn.calls += 1
+            result = await turn.call(tool, json.dumps(params), turn.calls)
+            data = result.get("data", {})
+            if not result.get("ok") or result.get("receipt") or data.get("file", {}).get("id") != ident:
+                break
+            visible = json.loads(acceptance.observe(turn, tool.name, result, params))
+            checked[ident, offset] = (visible.get("evidence_ref"), data.get("passages", []))
+        ref, parts = checked[ident, offset]
+        pos, start, length = proof["position"]
+        if not ref or not 0 <= pos < len(parts):
+            continue
+        quote = parts[pos]["text"][start : start + length]
+        if len(quote) != length or not turn.safe(quote):
+            continue
+        check = await acceptance.verify(turn, dict(matches=[dict(step=i, ref=ref, quote=quote)]))
+        if check["ok"]:
+            restored.append(dict(step=i, ref=ref, quote=quote))
+    return restored
 
 
 async def resume(turn, args):
@@ -151,13 +232,32 @@ async def resume(turn, args):
         agent_source_files._remember(turn, docs)
     turn.guard(lambda: _still_current(turn, row))
     turn.work = dict(row)
+    # Keep the history separate from fresh proof. Changed files invalidate only
+    # the checks bound to their exact revision, plus the dependent checks.
+    available = {(d["id"], d["version"]) for d in docs}
+    stale = [
+        int(i)
+        for i, p in row.get("proofs", {}).items()
+        if p.get("file") and tuple(p["file"]) not in available
+    ]
+    if stale:
+        graph.invalidate(turn, stale)
+    recovered = await _recheck_files(turn, row, docs) if args.get("reuse_files") else []
     return dict(
         ok=True,
         data={
             "title": row["title"],
             "checks": row["checks"],
-            "previously_verified": row["verified"],
+            "previously_verified": sorted(set(row["verified"]) - turn.refs.get("invalidated", set())),
+            "stale": sorted(turn.refs.get("invalidated", set())),
+            "dependencies": row.get("edges", []),
+            "methods": row.get("methods", {}),
+            "ready": graph.ready(row, turn.verified),
+            "history_sources": row.get("proofs", {}),
+            "recovered": recovered,
             "previous_reads": row["previous"],
+            "method_hints": experience.recall(turn),
+            "previous_failures": row.get("failures", {}),
             "available_file_ids": [d["id"] for d in docs],
             "unavailable_files": len(row["files"]) - len(docs),
             "note": "历史进度只供定位。需要事实时按原授权重新核实，不补授权、重复写入或改用其他文件。",
@@ -178,11 +278,38 @@ def stage(turn):
         ref = turn.refs.get("files", {}).get(meta.get("id"))
         if ref and not meta.get("copy"):
             files[ref["id"]] = ref
+    invalid = turn.refs.get("invalidated", set())
+    keep = set(row.get("verified", ())) - invalid
+    proofs = {str(i): v for i, v in row.get("proofs", {}).items() if int(i) in keep}
+    # Citations awaiting an independent check are not confirmed progress.
+    accepted = turn.verified if turn.refs.get("accepted") else {}
+    for i, (ref, quote) in accepted.items():
+        proof = dict(turn.refs.get("provenance", {}).get(ref, {"tool": turn.evidence[ref][0]}))
+        if "file" in proof and "offset" in proof:
+            for index, text in enumerate(turn.refs.get("passages", {}).get(ref, [])):
+                if quote in text:
+                    proof["position"] = [index, text.index(quote), len(quote)]
+                    break
+        proofs[str(i)] = proof
+    turn.req._method_candidate = experience.proposal(turn, accepted)
     turn.req._work_candidate = dict(
         row,
         files=list(files.values())[-8:],
         previous=sorted((set(row["previous"]) | turn.success) - INTERNAL)[:32],
-        verified=sorted(turn.verified),
+        verified=sorted(keep | set(accepted)),
+        proofs=proofs,
+        stats=dict(
+            calls=turn.calls,
+            requests=turn.refs.get("requests", 0),
+            reviews=turn.refs.get("reviews", 0),
+            replans=turn.refs.get("replans", 0),
+            level=turn.refs.get("level", 2),
+            retries=turn.refs.get("retries", 0),
+            ms=turn.refs.get("elapsed_ms", 0),
+        ),
+        traces=turn.refs.get("traces", [])[:32],
+        fresh=sorted(accepted),
+        failures=turn.refs.get("failures", {}),
     )
 
 
@@ -224,6 +351,7 @@ def confirm(app, req, result):
         rows = [r for r in rows if r["id"] != row["id"]]
         rows.append(dict(row, version=row["version"] + 1, at=app.store.clock()))
         put(c, NS, app.memory.scope, rows[-CAP:])
+        experience.record(c, app, row, getattr(req, "_method_candidate", None))
 
 
 _LABEL = dict(type="string", minLength=2, maxLength=80)
@@ -231,8 +359,13 @@ TOOLS = [
     Tool(
         "work",
         "plan_work",
-        "需多项查证的任务，提取原文短标题和 1 至 6 个原文核对项。本轮只选一个计划。只保存送达后的进度索引，不启动后台任务。",
-        dict(title=_LABEL, checks=dict(type="array", items=_LABEL, minItems=1, maxItems=6, uniqueItems=True)),
+        "需多项查证的任务，提取原文短标题和 1 至 12 个原文核对项。dependencies 为依赖边，编号从 1 开始。涉及重要判断时使用 independent 独立复核。本轮只选一个计划。只保存送达后的进度索引，不启动后台任务。",
+        dict(
+            title=_LABEL,
+            checks=dict(type="array", items=_LABEL, minItems=1, maxItems=graph.MAX_CHECKS, uniqueItems=True),
+            dependencies=graph.EDGES,
+            review=dict(type="string", enum=["auto", "independent"]),
+        ),
         ["title", "checks"],
         plan,
         common=True,
@@ -250,7 +383,14 @@ TOOLS = [
         "work",
         "resume_work",
         "按 list_work 的编号和版本恢复一个任务，只取目标、核对项与仍有效的文件编号。歧义先问。",
-        dict(id=dict(type="string", pattern="^[0-9a-f]{12}$"), version=dict(type="integer", minimum=1)),
+        dict(
+            id=dict(type="string", pattern="^[0-9a-f]{12}$"),
+            version=dict(type="integer", minimum=1),
+            reuse_files=dict(
+                type="boolean",
+                description="需要原文件依据时可为真。仅从仍有效的原件版本重新定位旧引文，最多两次本地读取。",
+            ),
+        ),
         ["id", "version"],
         resume,
     ),

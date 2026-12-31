@@ -76,6 +76,12 @@ export const entries: Entry[] = [
   { title: '账号授权', path: '/accounts', icon: Link2, keywords: '账号连接 登录 ChatGPT Gmail Pixiv' },
   { title: '运行监控', path: '/system/analytics', icon: Activity, keywords: '运行分析 性能 诊断' },
   { title: '素材库', path: '/relay/library', icon: Image, keywords: '图片 评分 搬屎 转发' },
+  {
+    title: '私聊进度',
+    path: '/agent/tasks/work',
+    icon: ListChecks,
+    keywords: 'Agent 工作记忆 证据 复核 补充资料',
+  },
   { title: '私人提醒', path: '/agent/tasks/reminders', icon: AlarmClock, keywords: 'DDL 提醒 截止' },
   { title: '待处理', path: '/agent/pending', icon: Inbox, keywords: '待审批 确认 草稿' },
   { title: '长期目标', path: '/agent/goals', icon: Target, keywords: '追踪 事件 证据' },

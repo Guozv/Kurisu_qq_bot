@@ -87,25 +87,27 @@ async def test_history_on_demand_actual_pixels_and_bot_reply_inherits_selection(
         reply(call("view_images", 2, image_ids=["P2"])),
         {"content": "第二张中间是倒影"},
         reply(call("get_reply_context", 3, depth=3)),
+        reply(call("view_images", 4, image_ids=["P2"])),
         {"content": "再检查了一下"},
     )
     await deliver(live, incoming(live, 1, "在江边", 1, 2))
     await deliver(live, incoming(live, 2, "森林", 3))
     await deliver(live, incoming(live, 3, "从前面挑张有倒影的"))
     await deliver(live, incoming(live, 4, "中间还有什么", quote=1003))
-    a, b, c, d, e, f, g = model.await_args_list
+    a, b, c, d, e, f, g, h = model.await_args_list
     assert pixels(a) == urls(1, 2) and pixels(b) == urls(3)
     assert not (names(a) & NAMES) and NAMES <= names(c)
     assert not pixels(c) and not pixels(d)
     result = json.loads(d.args[0][-1]["content"])
     assert [r["image_id"] for r in result["images"]] == ["P2"]
-    assert pixels(e) == pixels(f) == pixels(g) == urls(2)
+    assert not pixels(f) and not pixels(g)
+    assert pixels(e) == pixels(h) == urls(2)
     assert "M1" in str(e.args[0][-1]) and "第2张" in str(e.args[0][-1])
     context = json.loads(next(m["content"] for m in g.args[0] if m["role"] == "tool"))
     assert context["messages"][0]["image_ids"] == ["P2"]
     assert "第二张中间是倒影" not in str(ordinary(live))
     assert "opaque-private" not in str(model.await_args_list)
-    assert metrics(live, 3)["model_calls"] == 3 and metrics(live, 4)["mode"] == "quote"
+    assert metrics(live, 3)["model_calls"] == 3 and metrics(live, 4)["mode"] == "tool"
 
 
 @pytest.mark.parametrize("mode", ["expired", "revoke", "reset", "reauthorize"])
@@ -115,13 +117,15 @@ async def test_authorized_private_image_only_and_recheck(live, mode):
         reply(call("read_hub", 1, target="timetable", date=DAY)),
         {"content": "教务答案不应出现在历史中"},
         {"content": "纯图轮次私人答案"},
+        reply(call("view_images", 2, image_ids=["P2"])),
         {"content": "继续核实"},
         {"content": "新的话题"},
     )
     await deliver(live, incoming(live, 11, "今天上课位置", 1))
     await deliver(live, incoming(live, 12, "", 2))
     await deliver(live, incoming(live, 13, "右下角有什么", quote=1012))
-    assert pixels(model.await_args_list[2]) == pixels(model.await_args_list[3]) == urls(2)
+    assert not pixels(model.await_args_list[3])
+    assert pixels(model.await_args_list[2]) == pixels(model.await_args_list[4]) == urls(2)
     assert not ordinary(live)
     saved = live.db.get_state(agent_dialogue.NS, SCOPE.key)
     assert len(live.dialogue.image_ids()) == 2
@@ -194,7 +198,15 @@ async def test_lower_limit_swap_back_and_unrelated_skip(live):
 
 
 async def test_cache_expiry_disabled_and_wrong_scope_do_not_send_pixels(live):
-    model = fake(live, {"content": "海边"}, {"content": "船"}, {"content": "已过期"}, {"content": "关闭"})
+    model = fake(
+        live,
+        {"content": "海边"},
+        reply(call("view_images", 1, image_ids=["P1"])),
+        {"content": "船"},
+        reply(call("view_images", 2, image_ids=["P1"])),
+        {"content": "已过期"},
+        {"content": "关闭"},
+    )
     await deliver(live, incoming(live, 51, "海边", 1))
     await deliver(live, incoming(live, 52, "图里有什么"))
     spoof = incoming(live, 53, "再看", quote=1052)
@@ -204,9 +216,10 @@ async def test_cache_expiry_disabled_and_wrong_scope_do_not_send_pixels(live):
     await deliver(live, incoming(live, 54, "这张图里还有什么"))
     live.db.set_state("features", "multimodal", False)
     await deliver(live, incoming(live, 55, "这张图里是什么"))
-    assert pixels(model.await_args_list[1]) == urls(1)
-    assert not pixels(model.await_args_list[2]) and metrics(live, 54)["failed"] == 1
-    assert not names(model.await_args_list[3]) & NAMES and not pixels(model.await_args_list[3])
+    assert not pixels(model.await_args_list[1]) and pixels(model.await_args_list[2]) == urls(1)
+    assert not pixels(model.await_args_list[3]) and not pixels(model.await_args_list[4])
+    assert metrics(live, 54)["failed"] == 1
+    assert not names(model.await_args_list[5]) & NAMES and not pixels(model.await_args_list[5])
 
 
 async def test_quoted_original_loaded_once_and_context_redacted(live):
@@ -299,6 +312,7 @@ async def test_short_followup_uses_last_choice_instead_of_newest_image(live):
         {"content": "两张图"},
         reply(call("view_images", 1, image_ids=["P1"])),
         {"content": "第一张"},
+        reply(call("view_images", 2, image_ids=["P1"])),
         {"content": "在右下角"},
         {"content": "无图回答"},
     )
@@ -306,6 +320,9 @@ async def test_short_followup_uses_last_choice_instead_of_newest_image(live):
     await deliver(live, incoming(live, 102, "仔细看第一张"))
     await deliver(live, incoming(live, 103, "右下角有什么"))
     await deliver(live, incoming(live, 104, "不用再看这张图"))
+    assert not pixels(model.await_args_list[-3]) and "最近选图[\u0027P1\u0027]" in str(
+        model.await_args_list[-3].args[0][0]["content"]
+    )
     assert pixels(model.await_args_list[-2]) == urls(3)
     assert metrics(live, 103)["focus"] is True
     assert not pixels(model.await_args_list[-1]) and not metrics(live, 104)["focus"]
@@ -320,6 +337,7 @@ async def test_bot_receipt_is_only_a_hint_for_multi_image_or_unrelated_replies(l
         reply(call("view_images", 2, image_ids=["P2"])),
         {"content": "第二张有船"},
         {"content": "今天是星期三"},
+        reply(call("view_images", 3, image_ids=["P2"])),
         {"content": "船上有两个人"},
     )
     await deliver(live, incoming(live, 111, "湖边", 1, 2, 3, 4))
@@ -338,6 +356,7 @@ async def test_bot_receipt_is_only_a_hint_for_multi_image_or_unrelated_replies(l
         [],
         [],
         urls(2),
+        [],
         [],
         urls(2),
     ]

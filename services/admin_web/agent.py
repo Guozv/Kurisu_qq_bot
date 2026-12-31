@@ -81,6 +81,8 @@ def install(app, settings, db, authenticated):
     install_goals(app,settings,db,store,auth,base)
     from .tasks import install_tasks
     install_tasks(app,settings,db,store,auth,base)
+    from .work import install as install_work
+    install_work(app,settings,db,store,memory,auth,base)
 
     @app.get(base + "/stability", dependencies=auth)
     def stability(hours: int = 24):

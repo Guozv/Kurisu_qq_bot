@@ -17,7 +17,8 @@ def observations(c, s, cfg, now):
     for row in c.execute(
         """SELECT * FROM agent_goals WHERE bot=? AND owner=? AND updated>?
         AND (state IN ('done','expired')
-          OR (state IN ('running','queued') AND starts<=? AND ends>? AND changes>0))
+          OR (state IN ('running','queued') AND starts<=? AND ends>? AND
+              (changes>0 OR (last_check-created>=604800 AND changes=0))))
         ORDER BY updated DESC LIMIT 30""",
         (s.bot_qq, s.owner_qq, now - DAY, now, now),
     ):
@@ -31,14 +32,23 @@ def observations(c, s, cfg, now):
         if blocked and not counts["total"]:
             continue
         status = {"done": "已结束", "expired": "已到期"}.get(goal["state"], "跟进中")
+        dormant=goal["state"] in goal_store.ACTIVE and not goal["changes"]
         key = (goal["id"], goal["version"], goal["changes"], status)
+        if dormant:
+            key += ("quiet-week",int((goal["last_check"]-goal["created"])//(7*DAY)))
         objective = goal_tools.safe_text(goal["spec"]["objective"], s, 36) or "#" + goal["id"]
         parts = [f"长期目标 · {objective} · {status}", f"已核实 {counts['verified']} 项"]
+        if dormant:
+            parts.append("连续一周未取得新进展，可复核来源或查询条件")
         if counts["open_issues"]:
             parts.append(f"待核对 {counts['open_issues']} 项")
         if goal["state"] in goal_store.ACTIVE:
             pending = counts["pending"]
             if pending:
                 parts.append(f"待确认提醒 {pending} 项")
+        if goal["state"] in goal_store.ACTIVE and c.execute(
+            "SELECT 1 FROM agent_goal_sources WHERE goal=? AND failures>=3 LIMIT 1",(goal["id"],)
+        ).fetchone():
+            parts.append("部分来源连续读取失败，建议在目标详情核对或更换来源")
         # Priority 2 participates only in morning and evening collections.
         yield key, 2, "goal", goal["updated"], "，".join(parts)

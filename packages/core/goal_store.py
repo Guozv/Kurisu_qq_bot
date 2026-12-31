@@ -315,6 +315,7 @@ class Goals:
         now = self.clock()
         if not isinstance(params, dict) or set(params) - {
             "objective",
+            "screening",
             "condition",
             "starts",
             "ends",
@@ -331,6 +332,10 @@ class Goals:
                 raise ValueError("请填写有效的目标和完成条件，不要包含凭据。")
             return value.strip()
 
+        from packages.agent.goal_screen import LABELS
+
+        if "screening" in params and (not isinstance(params["screening"], str) or params["screening"] not in LABELS):
+            raise ValueError("请核对目标的资料筛选方式。")
         start = params.get("starts", now)
         end = params.get("ends", now + 30 * 86400)
         fast = params.get("fast_minutes", 60)
@@ -351,6 +356,7 @@ class Goals:
             grants = _grants(c, self.s, sources, links)
         return dict(
             objective=field("objective"),
+            **({"screening": params["screening"]} if "screening" in params else {}),
             condition=field("condition", "持续跟进至目标到期"),
             starts=start,
             ends=end,

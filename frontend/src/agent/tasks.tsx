@@ -37,6 +37,7 @@ import { GoalEditor } from './goals'
 import { wallTime } from './rules'
 import { PatrolEditor } from './patrol'
 import { Exports, Feedback, Recovery, Tools } from './tools'
+import Work from './work'
 import css from './agent.module.css'
 
 const categoryNames = {
@@ -896,13 +897,16 @@ export default function Tasks({ part, item }: { part: string; item: string }) {
         current={part || 'list'}
         items={{
           list: '统一列表',
+          work: '私聊进度',
           reminders: '日程与 DDL',
           recovery: '接续与恢复',
           exports: 'PDF 核验',
           tools: '工具与权限',
         }}
       />
-      {part === 'reminders' ? (
+      {part === 'work' ? (
+        <Work />
+      ) : part === 'reminders' ? (
         <Reminders key={item} selected={item} />
       ) : part === 'recovery' ? (
         <Recovery />

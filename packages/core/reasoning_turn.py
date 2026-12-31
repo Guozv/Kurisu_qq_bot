@@ -156,11 +156,11 @@ class ReasoningTurn:
             self.requested = "local"
         self.completed = True
 
-    def choose(self, settings, db, text, *, images, previous, replying_to_bot, reminder):
+    def choose(self, settings, db, text, *, images, previous, replying_to_bot, reminder, autonomous=False):
         self.completed = False
         if self.route:
             return
-        match = shortcut(
+        match = None if autonomous else shortcut(
             text, images=images, previous=previous, automatic=self.automatic, replying_to_bot=replying_to_bot
         )
         if reminder:

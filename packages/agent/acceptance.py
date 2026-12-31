@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from . import graph
 
 from packages.core.agent_registry import Tool, error, parse
 from packages.core.private_hybrid import clean
@@ -31,7 +32,7 @@ def _strings(value):
                 yield from _strings(item)
 
 
-def observe(turn, name, result):
+def observe(turn, name, result, arguments=None):
     """Expose only what the model actually got, after privacy screening and truncation."""
     rendered = turn.output(result)
     tool = turn.catalog.get(name)
@@ -64,10 +65,49 @@ def observe(turn, name, result):
     texts = tuple(text for text in _strings(value) if text.strip())
     if not texts:
         return rendered
-    ref = next((key for key, entry in turn.evidence.items() if entry == (name, texts)), None)
+    ref = next(
+        (
+            key
+            for key, entry in turn.evidence.items()
+            if entry == (name, texts) and key not in turn.refs.get("obsolete", set())
+        ),
+        None,
+    )
     if ref is None:
         ref = f"E{len(turn.evidence) + 1}"
         turn.evidence[ref] = (name, texts)
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    meta = {
+        "tool": name,
+        "checked_at": int(turn.app.store.clock()),
+        "partial": bool(shown.get("partial") or data.get("partial") or data.get("complete") is False),
+    }
+    if name == "read_private_context":
+        meta = turn.refs.get("page_meta", {}).get(result.get("ref"), meta)
+    if isinstance(arguments, dict) and type(arguments.get("work_step")) is int:
+        meta["step"] = arguments["work_step"]
+    if name == "read_hub":
+        meta["archived"] = bool(data.get("archived_at"))
+        if isinstance(arguments, dict) and arguments.get("target") in {
+            "timetable",
+            "grade",
+            "credit",
+            "exam",
+            "notice",
+        }:
+            meta["target"] = arguments["target"]
+    if name == "read_file":
+        doc = turn.refs.get("files", {}).get(data.get("file", {}).get("id"))
+        if doc and not data["file"].get("copy"):
+            meta["file"] = [doc["id"], doc["version"]]
+            if isinstance(arguments, dict) and not arguments.get("query"):
+                meta["offset"] = arguments.get("offset", 0)
+                turn.refs.setdefault("passages", {})[ref] = [
+                    part["text"] for part in data.get("passages", [])
+                ]
+    if shown.get("partial") and isinstance(shown.get("ref"), str):
+        turn.refs.setdefault("page_meta", {})[shown["ref"]] = meta
+    turn.refs.setdefault("provenance", {})[ref] = meta
     if not turn.work:
         return rendered
     shown["evidence_ref"] = ref
@@ -78,6 +118,27 @@ def missing(turn):
     if not turn.work:
         return []
     return [i for i in range(1, len(turn.work["checks"]) + 1) if i not in turn.verified]
+
+
+# Review depends on the model's plan and the evidence actually returned, never topic words.
+def level(turn):
+    if turn.written:
+        return 4
+    if not turn.work:
+        return int(bool(turn.evidence))
+    row = turn.work
+    if row.get("risk") == "independent" or len(row["checks"]) >= 3 or row.get("edges"):
+        return 3
+    for i, (ref, quote) in turn.verified.items():
+        name = turn.evidence[ref][0]
+        info = turn.refs.get("provenance", {}).get(ref, {})
+        if info.get("partial") or info.get("archived"):
+            return 3
+        if name in {"list_agent_tasks", "list_ddl"} and quote == "当前列表为空":
+            continue
+        if row["checks"][i - 1] not in quote:
+            return 3
+    return 2
 
 
 async def verify(turn, args):
@@ -99,9 +160,26 @@ async def verify(turn, args):
             or any(k != i and other == (ref, quote) for k, other in valid.items())
         ):
             return error("编号或逐字引文不匹配，或证据重复。请换用本轮真实工具结果。")
+        meta = turn.refs.get("provenance", {}).get(ref, {})
+        if turn.work.get("methods", {}).get(str(i), source[0]) != source[0]:
+            return error("请引用本步骤指定读取方法的结果。")
+        if ref in turn.refs.get("obsolete", set()) or meta.get("step", i) != i:
+            return error("依据属于其他步骤或已被重做，请使用新结果。")
+        if meta.get("tool") != source[0]:
+            return error("该引文缺少本轮读取来源，请重新核实。")
         valid[i] = (ref, quote)
+    if any(e["step"] in valid and not set(e["after"]) <= valid.keys() for e in turn.work.get("edges", [])):
+        return error("依赖项尚未核对，先核实上游步骤。")
+    changed = {i for i, v in turn.verified.items() if valid[i] != v}
+    if changed:
+        supplied = {m["step"] for m in args["matches"]}
+        for step in graph.invalidate(turn, changed) - supplied:
+            valid.pop(step, None)
     turn.verified = valid
-    return dict(ok=True, data=dict(verified=sorted(valid), missing=missing(turn)))
+    turn.refs["accepted"] = False
+    return dict(
+        ok=True, data=dict(cited=sorted(valid), missing=missing(turn), ready=graph.ready(turn.work, valid))
+    )
 
 
 def review_input(turn, answer):
@@ -119,6 +197,7 @@ def review_input(turn, answer):
                 step=i,
                 check=label,
                 source=name,
+                provenance=turn.refs.get("provenance", {}).get(ref, {}),
                 quote=quote,
                 context=text[max(0, offset - 100) : offset + len(quote) + 100],
             )
@@ -166,7 +245,7 @@ def incomplete(turn):
         return ""
     items = []
     for i, label in enumerate(turn.work["checks"], 1):
-        if i in turn.verified:
+        if i in turn.verified and turn.refs.get("accepted"):
             quote = clean(turn.verified[i][1], turn.app.settings, limit=180)
             if quote:
                 items.append(f"已找到依据 · {label} — {quote}")
@@ -218,14 +297,14 @@ TOOL = Tool(
         matches=dict(
             type="array",
             minItems=1,
-            maxItems=6,
+            maxItems=graph.MAX_CHECKS,
             uniqueItems=True,
             items=dict(
                 type="object",
                 additionalProperties=False,
                 required=["step", "ref", "quote"],
                 properties=dict(
-                    step=dict(type="integer", minimum=1, maximum=6),
+                    step=dict(type="integer", minimum=1, maximum=graph.MAX_CHECKS),
                     ref=dict(type="string", pattern="^E[1-9][0-9]?$"),
                     quote=dict(type="string", minLength=2, maxLength=200),
                 ),
@@ -235,4 +314,5 @@ TOOL = Tool(
     ["matches"],
     verify,
     common=True,
+    cacheable=False,
 )

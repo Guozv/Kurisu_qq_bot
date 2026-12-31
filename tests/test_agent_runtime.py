@@ -273,5 +273,12 @@ async def test_unnecessary_background_email_fallback_blocked(live):
     t.loaded.add("mail")
     assert "run_mail_workflow" in {f["function"]["name"] for f in t.specs()}
     t.success.add("read_mail")
-    assert "run_mail_workflow" not in {f["function"]["name"] for f in t.specs()}
+    t.refs["opened_mail"] = {"资料"}
+    assert "run_mail_workflow" in {f["function"]["name"] for f in t.specs()}
+    result = await t.call(
+        t.catalog["run_mail_workflow"],
+        json.dumps(dict(operation="summary", query="资料", request=t.req.text)),
+        1,
+    )
+    assert not result["ok"] and "正文" in result["error"] and live.store.claim() is None
     assert "read_attachment" in {f["function"]["name"] for f in t.specs()}

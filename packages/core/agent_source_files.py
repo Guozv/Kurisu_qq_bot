@@ -400,6 +400,7 @@ TOOLS = [
         [],
         read_file,
         timeout=120,
+        parallel=True,
     ),
     Tool(
         "document",

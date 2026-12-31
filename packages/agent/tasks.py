@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import closing
 
+from .goal_screen import LABELS
 from packages.core import agent_action_review as review
 from packages.core import goal_dialogue, patrol, patrol_schedule, task_inventory
 from packages.core.personal_delivery import put
@@ -18,6 +19,7 @@ def _rule(turn, plan):
     params = dict(plan[kind])
     params["sources"] = _sources(turn, params.get("sources", []))
     if kind == "goal":
+        params.setdefault("screening", "semantic")
         for key in ("starts", "ends"):
             if key in params:
                 params[key] = _at(params[key])
@@ -45,6 +47,7 @@ def _describe(kind, spec):
         [
             spec["objective"],
             spec["condition"],
+            *([LABELS[spec["screening"]]] if spec.get("screening") in LABELS else []),
             f"北京时间 {patrol_schedule.stamp(spec['starts'])} 至 {patrol_schedule.stamp(spec['ends'])}",
             f"间隔 {spec['normal_minutes']} 分钟，临期 {spec['fast_minutes']} 分钟",
             *[goal_dialogue._scope(src) for src in spec["sources"]],
@@ -52,9 +55,20 @@ def _describe(kind, spec):
     )
 
 
+def _signature(spec, skip=()):
+    """Compare bound selectors, mode, cadence and expiry independent of source order."""
+    if not spec.get("sources"):
+        return None  # Two reminders at 08:00 can be wholly unrelated.
+    value = {k: v for k, v in spec.items() if k not in {"title", "objective", *skip}}
+    value["sources"] = sorted(json.dumps(s, sort_keys=True) for s in spec["sources"])
+    return json.dumps(value, sort_keys=True)
+
+
 def _existing(turn, rows, kind, spec, original, project):
     """Compare live plans including grants, not just a normalized display name."""
-    same, conflicts = [], []
+    same, conflicts, related = [], [], []
+    skip = {"starts", "ends"} - original.keys() if kind == "goal" else set()
+    signature = _signature(spec, skip)
     for row in rows:
         if row["kind"] != kind:
             continue
@@ -68,19 +82,51 @@ def _existing(turn, rows, kind, spec, original, project):
                 job = turn.app.goals.get(c, row["id"], row["version"])
                 current = job["spec"]
         # An omitted start or end never implicitly renews an existing subscription.
-        if _name(current).strip().casefold() != _name(spec).strip().casefold():
+        renamed = _name(current).strip().casefold() != _name(spec).strip().casefold()
+        if renamed and (not signature or signature != _signature(current, skip)):
             continue
         if job["version"] != row["version"] or row["state"] not in {job["state"], "unavailable"}:
             raise ValueError("任务已变化，请重新核对。")
-        skip = {"starts", "ends"} - original.keys() if kind == "goal" else set()
+        if renamed:
+            related.append(dict(row, current_spec=current))
+            continue
         equal = all(current.get(k) == value for k, value in spec.items() if k not in skip)
         dest = same if equal and row["state"] != "unavailable" else conflicts
         # Retain the actual dates for a repeated approval, never fresh defaults.
         dest.append(dict(row, current_spec=current))
-    return ("existing", same) if same else ("conflict", conflicts) if conflicts else ("missing", [])
+    if same:
+        return "existing", same
+    if conflicts:
+        return "conflict", conflicts
+    return ("possible_duplicate", related) if related else ("missing", [])
 
 
-def _compare(turn, plans):
+async def candidates(turn, rows, kind, spec, original, project):
+    status, matches = _existing(turn, rows, kind, spec, original, project)
+    if status != "missing" or not spec.get("sources"):
+        return status, matches
+    # Optional local similarity over safe titles only. No network or new permission.
+    sem = getattr(turn.app.memory, "semantic", None)
+    if not getattr(sem, "ready", False):
+        return status, matches
+    others = [
+        r
+        for r in rows
+        if r["kind"] == kind and (kind != "patrol" or turn.app.store.get(r["id"])["project_id"] == project)
+    ][:24]
+    if others:
+        titles = [task_inventory._title(_name(spec), turn.app.settings, kind), *[r["title"] for r in others]]
+        vectors = await sem._encode(titles, 0.16)
+        if vectors is not None:
+            close = [
+                row for row, vec in zip(others, vectors[1:], strict=True) if float(vec @ vectors[0]) >= 0.93
+            ]
+            if close:
+                return "possible_duplicate", close
+    return status, matches
+
+
+async def _compare(turn, plans):
     from packages.core.agent_actions import _project
 
     project = _project(turn)
@@ -88,17 +134,22 @@ def _compare(turn, plans):
     seen, results = set(), []
     for plan in plans:
         kind, params, spec = _rule(turn, plan)
+        signature = _signature(spec, {"starts", "ends"} - plan[kind].keys() if kind == "goal" else ())
+        if signature and signature in seen:
+            raise ValueError("同批有来源和规则相同的计划，请先核对重复项。")
+        if signature:
+            seen.add(signature)
         key = kind, _name(spec).strip().casefold()
         if key in seen:
             raise ValueError("同批有同名计划，请先合并或区分。")
         seen.add(key)
-        status, matches = _existing(turn, rows, kind, spec, plan[kind], project)
+        status, matches = await candidates(turn, rows, kind, spec, plan[kind], project)
         results.append((kind, params, spec, status, matches))
     return project, results
 
 
 async def compare(turn, args):
-    project, results = _compare(turn, args["plans"])
+    project, results = await _compare(turn, args["plans"])
     turn.req._compared_plans = dict(
         plans=args["plans"],
         project=project,
@@ -160,11 +211,14 @@ def previous(turn):
         ).fetchall()
         if not deliveries or draft["delivery"] != deliveries[0]["id"]:
             return None
-        if quote and c.execute(
-            """SELECT 1 FROM personal_receipts WHERE mid=? UNION ALL
+        if (
+            quote
+            and c.execute(
+                """SELECT 1 FROM personal_receipts WHERE mid=? UNION ALL
                SELECT 1 FROM agent_goal_replies WHERE bot=? AND owner=? AND mid=? LIMIT 1""",
-            (quote, *app.store.scope, quote),
-        ).fetchone():
+                (quote, *app.store.scope, quote),
+            ).fetchone()
+        ):
             raise ValueError("引用回执不唯一，请重新核对。")
         if (
             deliveries[0]["state"] != "sent"
@@ -180,14 +234,16 @@ def previous(turn):
 async def prepare(turn, args):
     if not args["add_missing"]:
         return await compare(turn, args)
-    project, results = _compare(turn, args["plans"])
+    project, results = await _compare(turn, args["plans"])
     app = turn.app
     lines, pending = [], False
     # Validate the complete batch before creating any drafts. One command per
     # slot gives the existing domain stores a durable idempotency key.
     for i, (kind, params, spec, status, matches) in enumerate(results, 1):
         if matches:
-            label = "已有" if status == "existing" else "同名规则不同或不可用，未新增"
+            label = {"existing": "已有", "possible_duplicate": "疑似重复，未新增"}.get(
+                status, "同名规则不同或不可用，未新增"
+            )
             details = [task_inventory.describe(m) for m in matches]
             if status == "existing" and len(matches) == 1 and matches[0]["state"] == "awaiting":
                 match = matches[0]

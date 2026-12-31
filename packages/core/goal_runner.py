@@ -72,6 +72,13 @@ def _stage(c, g, index, facts, mark):
     )
 
 
+async def source_facts(app, goal, items, ask):
+    from packages.agent.goal_screen import select
+
+    selected = await select(app.settings, goal["spec"], items, ask)
+    return [f for row in selected for f in extract(app.settings, goal, row, app.goals.clock())]
+
+
 async def _read(app, g, i, previous, ask):
     sources = g["spec"]["sources"]
     source = sources[i] if i < len(sources) else None
@@ -98,7 +105,7 @@ async def _read(app, g, i, previous, ask):
                 c.execute("BEGIN")
                 now = _require(c, app, g)
                 items, mark = goal_graph.linked(c, app.settings, app.db, g, i, previous, now=now)
-        facts = [f for item in items for f in extract(app.settings, g, item, app.goals.clock())]
+        facts = await source_facts(app, g, items, partial(ask, source_index=i))
     except SearchSkipped:
         return  # The timed-out read already has a durable checkpoint.
     except (SiteExpired, MailExpired):

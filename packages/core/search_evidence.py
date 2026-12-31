@@ -2,6 +2,7 @@
 import json
 import logging
 import math
+import unicodedata
 import re
 import time
 from collections import Counter
@@ -61,6 +62,56 @@ CURRENT_TIME = re.compile(r"现在|目前|当前|如今|今天|明天|本周|本
                           r"\b(?:latest|today|current|tomorrow)\b", re.I)
 VOLATILE = re.compile(CURRENT_TIME.pattern + r"|现任|这次|这届|本届|本赛季|这赛季|夺冠|晋级|淘汰|出局|风评|口碑|"
                       r"现价|继任|稳定版|补丁|版本|价格|赛程|排名|\b(?:price|version|ranking|release)\b", re.I)
+
+
+# Negative permissions only. A topic never selects a tool or grants access.
+_DOMAINS = {
+    "mail": ("邮箱", "邮件", "gmail"),
+    "academic": ("教务系统", "教务", "课表", "hub"),
+    "public": ("搜索引擎", "网页搜索", "网络搜索", "公开搜索", "网上搜索", "web search"),
+}
+_ACCESS = {alias: domain for domain, aliases in _DOMAINS.items() for alias in aliases}
+_SOURCE = re.compile("|".join(map(re.escape, _ACCESS)), re.I)
+_RESOURCE = rf"(?:我的|个人|学校)?(?:{_SOURCE.pattern})"
+_DENIED_SOURCE = re.compile(
+    r"(?:不要|别|不用|无需|不需要|不想|禁止|不许|不必|不准|不允许|不得|请勿|勿|不)"
+    r"(?:再|去|帮我|给我|直接|使用|用|打开|访问|查阅|查找|查询|查看|检查|看|查|读|搜|检索|调取|读取|\s){0,10}"
+    rf"{_RESOURCE}(?:[、和或及]{_RESOURCE})*", re.I
+)
+_LOCAL_ONLY = re.compile(
+    r"(?:全程|保持|仅限|完全|只用|仅用|请|^|[，,。 ])\s*离线(?:处理|操作|完成|模式|回答|运行|即可|$|[，,。 ])|"
+    r"(?:只|仅)(?:能|允许|限)?(?:在|用|使用)?本地(?:处理|运行|查询|查|资料|数据|完成|计算|文件|$|[，,。 ])|"
+    r"(?:别|不要|禁止|不允许|无需|不许|不能|请勿|不得|不可)\s*(?:访问|连接|使用)?(?:外网|互联网|网络|上网|联网|搜索)|"
+    r"\b(?:offline only|no internet|without (?:the )?internet|local only)\b", re.I
+)
+
+
+def _permission_text(text):
+    # A quoted instruction, a polite question or the last syllable of a word
+    # such as “分别” must not turn an ordinary request into a refusal.
+    text = unicodedata.normalize("NFKC", text)
+    text = "".join(c for c in text if unicodedata.category(c) != "Cf")
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
+    text = re.sub(r"能不能|可不可以", "", _QUOTED.sub(" ", text))
+    return re.sub(r"(?<=[分识个性特判区类级差错])别", "·", text)
+
+
+def network_restrictions(text):
+    """A narrow refusal cannot erase another refusal or enable a source."""
+    instruction = _permission_text(text)
+    blocked = set()
+    for refusal in _DENIED_SOURCE.finditer(instruction):
+        blocked.update(_ACCESS[m[0].casefold()] for m in _SOURCE.finditer(refusal[0]))
+    rest = _DENIED_SOURCE.sub(" ", instruction)
+    if _NO_SEARCH.search(rest) or _LOCAL_ONLY.search(rest):
+        blocked.add("*")
+    return frozenset(blocked)
+
+
+def without_source_limits(text):
+    """Only isolate complete, delimited access clauses. Never remove a write denial."""
+    parts = re.split(r"[,，。；;]", text)
+    return ",".join(p for p in parts if not _DENIED_SOURCE.fullmatch(p))
 
 
 def network_forbidden(text):

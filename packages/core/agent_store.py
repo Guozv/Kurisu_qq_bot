@@ -9,7 +9,7 @@ from contextlib import closing, nullcontext
 from packages.core.agent_schedule import describe_time, next_time
 from packages.core.private_hybrid import clean
 from packages.core.link_intent import normalize_link_url
-from packages.core.search_evidence import network_forbidden
+from packages.core.search_evidence import network_forbidden, network_restrictions
 
 
 def offline(text):
@@ -98,7 +98,7 @@ def definition(s, data):
     title = field("title", 800)
     if kind not in KINDS or not title:
         raise ValueError("请提供任务类型和明确目标。")
-    if offline(title) or offline(field("query", 300)):
+    if any(network_restrictions(v) & {"*", "public"} for v in (title, field("query", 300))):
         raise ValueError("任务要求禁止联网，无法创建公开检索任务。")
     recurring = kind in {"watch", "github", "schedule"}
     minutes = data.get("minutes", 0)

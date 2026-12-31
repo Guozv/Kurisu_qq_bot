@@ -11,7 +11,11 @@ from .goal_event_facts import fingerprint
 from .goal_tools import safe_text
 
 
-def accepts(objective):
+def accepts(spec):
+    if "screening" in spec:
+        return spec["screening"] == "cash_contest"
+    # Preserve the existing verification contract of previously authorized, untyped subscriptions.
+    objective = spec.get("objective", "")
     return bool(re.search("奖金|现金", objective) and re.search("比赛|竞赛|赛事|挑战赛|黑客松", objective))
 
 

@@ -73,7 +73,7 @@ def contest_index(spec, text):
     """Only a fixed, public, one-query-per-topic subscription can skip a timed-out read."""
     from .goal_intent import contest_params
 
-    if spec.get("links"):
+    if spec.get("links") or spec.get("screening") == "semantic":
         return None
     template = contest_params()
     sources = goal_tools.inputs(spec.get("sources", []))
@@ -105,7 +105,7 @@ def _settle(app, g, unknown, skipped=None):
             c.execute("UPDATE agent_goal_runs SET inflight=0 WHERE goal=? AND run=?", (g["id"], g["run"]))
 
 
-async def ask(app, g, instruction, content, *, web=False):
+async def ask(app, g, instruction, content, *, web=False, source_index=None):
     """Reserve before submission. A lost lease cannot settle a newer worker's request."""
     if web and not any(src["kind"] == "search" and src["target"] == content for src in g["spec"]["sources"]):
         raise PermissionError("公开检索词未获授权。")
@@ -124,15 +124,23 @@ async def ask(app, g, instruction, content, *, web=False):
     if not all(clean(text, app.settings, limit=12000, for_model=True) for text in (instruction, content)):
         raise ValueError("资料不适合提交模型。")
 
+    def permitted(c):
+        remaining = _permit(c, app, g, web)
+        if source_index is not None:
+            sources = g["spec"]["sources"]
+            if not 0 <= source_index < len(sources) or not goal_tools.allowed(c, app.settings, sources[source_index]):
+                raise PermissionError("来源授权已变化。")
+        return remaining
+
     def guard():
         with closing(app.db.connect()) as c:
             c.execute("BEGIN")
-            _permit(c, app, g, web)
+            permitted(c)
             return True
 
     async with app.metrics.bg_slots:
         with app.db.transaction() as c:
-            remaining = _permit(c, app, g, web)
+            remaining = permitted(c)
             if not c.execute(
                 "UPDATE agent_goal_runs SET inflight=1 WHERE goal=? AND run=? AND inflight=0",
                 (g["id"], g["run"]),

@@ -78,7 +78,7 @@ def _documents(app, project, hits):
     return rows
 
 
-async def collect(app, source, current, ask):
+async def collect(app, source, current, ask, *, goal=None):
     if not current():
         raise Stale
     kind = source["kind"]
@@ -101,6 +101,10 @@ async def collect(app, source, current, ask):
             records = batch.rows.values()
         else:
             records = await patrol_public.collect(app, src, allowed=current, ask=ask)
+            if kind=="search" and isinstance(records,patrol_public.SearchRecords):
+                from packages.agent.initiative import follow
+                await follow(app,goal,records.pages,src["target"],current,ask)
+                records = records.pages.rows.values()
         keyword = source.get("keyword", "").casefold()
         rows = []
         for row in records:

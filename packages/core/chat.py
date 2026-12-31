@@ -35,7 +35,7 @@ from packages.core.group_context import (
 from packages.core.group_focus import shared_records
 from packages.core.group_threads import RecentInputs
 from packages.core.group_view import GroupView, discussion_request
-from packages.core.memory_privacy import redact_private_links
+from packages.core.memory_privacy import redact_private_links, safe_display_name
 
 
 logger = logging.getLogger(__name__)
@@ -269,7 +269,7 @@ class ChatService:
     async def reply(self, scope, user_id, name, text, *, attachments=(), prepared_media=None,
                     attachment_context="", message_id=None, group_context=None, sticker_labels=(), inline_faces=False,
                     reply_message_id=None, authorize_tools=None, defer_commit=False, backend=None,
-                    auto_reply=False, share_cards=(), mentioned_user_ids=()):
+                    auto_reply=False, share_cards=(), mentioned_user_ids=(), mention_only=False):
         async with self.lock(scope):
             if group_context is not None:
                 group_context.validate(scope)
@@ -294,10 +294,13 @@ class ChatService:
             image_only = group_images and not effective
             if not effective and images and not group_images:
                 effective = "请理解这张图片，概括主要内容；如果有文字，也请识别并解释。"
-            bare_mention = bool(scope.kind == "group" and not auto_reply and not effective and not images
-                                and not (attachments or attachment_context or reply_message_id or mentioned_user_ids)
-                                and group_context and group_context.recent_images)
-            if not effective and not image_only and not bare_mention:
+            empty_group_turn = (scope.kind == "group" and not auto_reply and not effective and not images
+                                and not (attachments or attachment_context or reply_message_id or mentioned_user_ids))
+            mention_only = mention_only and empty_group_turn
+            if mention_only:
+                name = safe_display_name(name, user_id, known_ids=(scope.bot_id, scope.target_id), limit=100)
+            legacy_image_turn = bool(empty_group_turn and not mention_only and group_context and group_context.recent_images)
+            if not (effective or image_only or mention_only or legacy_image_turn):
                 return "\n".join(prepared.notes) if prepared and prepared.notes else "请发送文字、图片或语音。"
             if len(effective) > 6000:
                 return "文字和语音转写较长，请分段后再发送。"
@@ -313,7 +316,7 @@ class ChatService:
             display_sources = show_sources(effective, self.settings.websearch_show_sources)
             vision_enabled = (self.settings.vision_enabled and
                               self.db.get_state("features", "multimodal", self.settings.multimodal_enabled))
-            group_view = GroupView(scope.bot_id, user_id) if scope.kind == "group" else None
+            group_view = GroupView(scope.bot_id, user_id, mention_only=mention_only) if scope.kind == "group" else None
             image_tool = None
             original_attachment = attachment_context
             if (group_view and vision_enabled and group_context
@@ -339,9 +342,9 @@ class ChatService:
                     images = (*images, *image_tool.images)
                     prepared = replace(prepared, images=images) if prepared else PreparedMedia(images=images)
                     group_images = True
-                    image_only = bare_mention or image_only
+                    image_only = legacy_image_turn or image_only
                     attachment_context = image_tool.attachment()
-            if bare_mention and not images:
+            if legacy_image_turn and not images:
                 return "请发送文字、图片或语音。"
             from packages.agent.context import CURRENT
             autonomous = getattr(CURRENT.get(), "_autonomous_revision", None) is not None
@@ -355,12 +358,18 @@ class ChatService:
             image_limit = max(0, min(4, self.settings.media_max_images) - len(images)) if vision_enabled and not autonomous else 0
             image_history = view
             if focus:
-                image_history = focus.pictures if vision_enabled else ()
+                image_history = focus.pictures if vision_enabled and not mention_only else ()
             rendered_history, history_images, missing_history = await asyncio.to_thread(
                 self._render_history, scope, image_history, image_limit, display_sources, group_view,
             )
 
             async def finish(draft):
+                if mention_only:
+                    draft.metrics["mention_only"] = True
+                    # Keep an echoed display name out of reusable history, without labelling
+                    # every answer to a mention as an identity reply.
+                    if name and name in draft.assistant["content"]:
+                        draft.assistant["identity"] = True
                 if image_tool:
                     image_tool.record(draft)
                 await vision_diagnostics.completed(

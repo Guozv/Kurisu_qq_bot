@@ -20,7 +20,9 @@ def user_input(
     text_quote_only,
     image_only,
 ):
-    stored = effective
+    # Persist the actual event, never a guessed prompt copied out of group history.
+    mention_only = bool(group_view and group_view.mention_only)
+    stored = "[单独@机器人]" if mention_only else effective
     if card_context:
         stored += "\n\n" + card_context
     count = image_tool.initial_count if image_tool else len(images)
@@ -33,7 +35,9 @@ def user_input(
     if group_view:
         history = GroupLine(user_id, name[:100], history).envelope()
         stored = group_view.line(GroupLine(user_id, name[:100], effective))
-    if image_only:
+    if mention_only:
+        stored = "成员1 单独 @ 了你，本条未附文字。"
+    elif image_only:
         stored = "成员1 本轮附图，未附文字。"
     return {"role": "user", "content": history}, stored
 

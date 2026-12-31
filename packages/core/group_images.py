@@ -556,6 +556,9 @@ class GroupImageTool:
                 await self._read(self.quoted)
             return
         self.mode, self.reason = "tool", "not_requested"
+        if self.view.mention_only:
+            # The catalogue is ready. Only the model can resolve a bare call's subject.
+            return
         if self.reply_id or attachment:
             if len(self.quoted) == 1 and reply_needs_image(question, anchors):
                 self.mode = "quote"

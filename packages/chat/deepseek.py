@@ -37,6 +37,7 @@ from packages.core.personas import (
     self_contained_example,
 )
 
+from packages.chat.group_timeline import build_group_timeline
 from packages.chat.messages import user_input, parse_answer, finalize
 
 
@@ -161,47 +162,54 @@ async def run_deepseek(
                 turn.bound_name = name[:100]
             if focus.linked_id:
                 turn.quoted_inputs = self.recent_inputs.get(scope, user_id, focus.linked_id)
-        if not (focus.resolved or ctx.recall or (turn.personal and not turn.integrated_group)):
-            if not focus.explicit and not history_images:
-                dialogue, recent, active = group_view.dialogue(
-                    active,
-                    recent,
-                    time.time(),
-                    ctx.row["updated_at"] if ctx.row else 0,
-                    as_of=group_context.as_of if group_context else None,
-                    image_turn=ctx.image_only,
-                )
-                if ctx.image_only and dialogue:
-                    # A bare reaction can resume our exchange even after
-                    # other people have interjected. Keep the sender's own updates.
-                    recent = [m for m in recent if m.get("speaker_id") == user_id]
-                    active = [
-                        m
-                        for m in active
-                        if m.get("role") == "user" and GroupLine.stored_user(m).speaker == user_id
-                    ]
-                turn.room_pairs = group_view.room_pairs
-                turn.room_times = group_view.room_times
-                turn.previous_inputs = tuple(
-                    self.recent_inputs.get(scope, user_id, mid) for mid in group_view.dialogue_ids
-                )
-            view = history_projection(active, fresh=ctx.fresh)
-        records = group_view.recent(
-            view,
-            recent,
-            effective,
-            ctx.reply_message_id,
-            ctx.recall,
-            parent_id=focus.parent_id,
-            explicit=focus.explicit,
-            resolved=focus.resolved,
-            image_turn=ctx.image_only
-            and bool(focus.bot_reply)
-            and not any(r.get("image_numbers") for r in refs),
-            for_selection=turn.integrated_group
-            and not (ctx.available_images or turn.personal)
-            and generation.get("thinking") == "enabled",
-        )
+        if group_view.mention_only:
+            # There is no query text for lexical selection. Use the same speaker-labelled
+            # timeline as GPT, including bot replies and interleaved speaker turns.
+            records, dialogue, _, _ = build_group_timeline(
+                scope, group_view, group_context, ctx.history, None, user_id, now,
+            )
+        else:
+            if not (focus.resolved or ctx.recall or (turn.personal and not turn.integrated_group)):
+                if not focus.explicit and not history_images:
+                    dialogue, recent, active = group_view.dialogue(
+                        active,
+                        recent,
+                        time.time(),
+                        ctx.row["updated_at"] if ctx.row else 0,
+                        as_of=group_context.as_of if group_context else None,
+                        image_turn=ctx.image_only,
+                    )
+                    if ctx.image_only and dialogue:
+                        # A bare reaction can resume our exchange even after
+                        # other people have interjected. Keep the sender's own updates.
+                        recent = [m for m in recent if m.get("speaker_id") == user_id]
+                        active = [
+                            m
+                            for m in active
+                            if m.get("role") == "user" and GroupLine.stored_user(m).speaker == user_id
+                        ]
+                    turn.room_pairs = group_view.room_pairs
+                    turn.room_times = group_view.room_times
+                    turn.previous_inputs = tuple(
+                        self.recent_inputs.get(scope, user_id, mid) for mid in group_view.dialogue_ids
+                    )
+                view = history_projection(active, fresh=ctx.fresh)
+            records = group_view.recent(
+                view,
+                recent,
+                effective,
+                ctx.reply_message_id,
+                ctx.recall,
+                parent_id=focus.parent_id,
+                explicit=focus.explicit,
+                resolved=focus.resolved,
+                image_turn=ctx.image_only
+                and bool(focus.bot_reply)
+                and not any(r.get("image_numbers") for r in refs),
+                for_selection=turn.integrated_group
+                and not (ctx.available_images or turn.personal)
+                and generation.get("thinking") == "enabled",
+            )
         archived = group_view.archived_attachment(focus.archive)
         attachment = group_view.attachment(ctx.attachment_context) if ctx.attachment_context else ""
         turn.use_speaker_material(group_view.authors.get(group_view.member(user_id), ()))
@@ -241,6 +249,7 @@ async def run_deepseek(
         if group_view.image_reply and not turn.supplied:
             request_messages.append({"role": "assistant", "content": group_view.image_reply})
             api_content = "成员1 给你的回复（只发图，未附文字）。如果是表情包台词，是成员1在对你说。"
+        request_messages.extend(group_view.mention_context(name))
         nicknames = group_view.nickname_table(turn.body, name)
         turn.author_names = dict(group_view.names)
         if nicknames:
@@ -263,7 +272,7 @@ async def run_deepseek(
         if (
             turn.integrated_group
             and generation.get("thinking") == "enabled"
-            and not (nicknames or turn.has_images or focus.archive)
+            and not (group_view.mention_only or nicknames or turn.has_images or focus.archive)
         ):
             cutoff = group_context.as_of if group_context and group_context.as_of is not None else time.time()
             candidates = ctx.history

@@ -118,7 +118,8 @@ class GroupTurns:
         blocks = []
         topic = ""
         rows = context.messages if context else ()
-        if config["topics"]:
+        # A bare @ has no query to rank against. Let the writer see the intact timeline.
+        if config["topics"] and not getattr(req, "mention_only", False):
             turn.focus = await self.topics.select(
                 scope,
                 rows,

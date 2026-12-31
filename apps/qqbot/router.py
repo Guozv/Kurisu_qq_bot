@@ -95,6 +95,12 @@ class Request:
     _selection: Selection | None = field(default=None, init=False, repr=False, compare=False)
     management_receipt: str = field(default="", init=False, repr=False)
 
+    @property
+    def mention_only(self):
+        """An explicit QQ mention with no body. Intent belongs to the chat model."""
+        return (self.kind == "group" and self.addressed and self.explicit_at and not self.text.strip()
+                and not self.mentioned_user_ids and not self.has_nonchat_segments and not select(self).has_media)
+
 
 @dataclass
 class Context:
@@ -562,7 +568,8 @@ class Router:
             if response is not None:
                 return response
         if not text and not selection.has_media:
-            if req.kind == "group" and req.addressed and self.group_history.configured and not req.has_nonchat_segments:
+            if req.mention_only or (req.kind == "group" and req.addressed and self.group_history.configured
+                                    and not req.has_nonchat_segments):
                 return await self._chat_turn(req, text="", defer_commit=defer_commit)
             return "请发送文字、图片或语音。"
         if len(text) > 6000:
@@ -744,6 +751,8 @@ class Router:
             image_attachments = tuple(ref for ref in req.attachments if ref.kind == "image") if auto_reply else req.attachments
             kwargs = {"attachments": image_attachments} if ((not auto_reply or prepared is not None) and image_attachments) else {}
             if req.kind == "group":
+                if not auto_reply and req.mention_only:
+                    kwargs["mention_only"] = True
                 if prefetched_group_context is not None:
                     kwargs["group_context"] = prefetched_group_context
                 elif self.group_history.configured:

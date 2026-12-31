@@ -1,0 +1,15 @@
+[Unit]
+Description=Sample NeroNet resources and guard idle recovery
+After=docker.service kurisu-qq-supervisor.service
+
+[Service]
+Type=oneshot
+Environment=KURISU_NERONET_RECOVERY_ID=
+EnvironmentFile=-%h/.config/kurisu-neronet-guard.conf
+ExecStart=/usr/bin/python3 -IB %h/.local/share/kurisu-neronet-guard/neronet_guard.py --tick
+TimeoutStartSec=330
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX

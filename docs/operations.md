@@ -70,7 +70,7 @@ systemctl --user status kurisu-qq-supervisor.service
 .venv/bin/python -m services.qq_supervisor --report
 ```
 
-NeroNet 模式只通过 OneBot 检查连接。客户端掉线时请检查 QQ 登录、NeroNet 进程以及双向网络。监管服务不调用旧网关的原生恢复操作，也不通过邮件发送登录二维码。
+NeroNet 模式下，QQ 监管服务通过 OneBot 检查连接。客户端掉线时请检查 QQ 登录、NeroNet 进程以及双向网络。监管服务不调用旧网关的原生恢复操作，也不通过邮件发送登录二维码。需要按资源用量做预防性维护时，可单独启用下方的资源监控。
 
 SMTP 配置仅在宿主机 `secrets/qq-alert-mail.env` 中，权限须为 600，发件人为 `<机器人QQ>@qq.com`，收件人为 `<主人QQ>@qq.com`。`SMTP_USER`、`MAIL_FROM` 和 `MAIL_TO` 留空时，服务根据 `BOT_QQ` 和 `OWNER_QQ` 推导邮箱。显式配置必须与这两个账号一致，迁移部署后请核对旧文件。安装脚本只生成空授权码模板，不覆盖已有配置。在机器人 QQ 邮箱开启 SMTP 后填写 `SMTP_AUTH_CODE`（邮箱授权码），监管会自动重载，无需重启 QQ。普通应用容器只挂载 Gmail 专用凭据目录，不挂载该 SMTP 文件。[QQ 邮箱授权说明](https://help.mail.qq.com/detail/106/985)
 
@@ -86,6 +86,27 @@ SMTP 配置仅在宿主机 `secrets/qq-alert-mail.env` 中，权限须为 600，
 观测记录保留七天，报告中的无探测时间段计为未知，不计作在线。部署后先持续观察 48 小时，邮件送达及真实 QQ 收发需分别验收。服务端撤销登录授权时仍可能需要手机扫码；记录失效证据，不承诺永久免扫码。停止监管可执行 `systemctl --user stop kurisu-qq-supervisor.service`，QQ 和后台任务继续独立运行。
 
 QQ 心跳只能确认本地消息连接。业务探测还检查登录账号、在线状态，以及最近的真实消息或网络查询结果。
+
+### NeroNet 资源监控与空闲恢复
+
+适用于运行在 `~/myllm` 的 Linux 用户级 Docker 部署，需要 cgroup v2、Python 3.12、用户级 systemd、`kurisu-neronet`、`myllm-qqbot-qqbot-1` 和已启用的 QQ 在线监管。安装脚本先做只读预检。单独安装时默认仅采集，启用重启保护需显式选择。
+
+```bash
+bash deploy/install-neronet-guard.sh --observe-only
+# 如需自动恢复，用下面这条替代上一条
+bash deploy/install-neronet-guard.sh --auto-recover
+systemctl --user list-timers kurisu-neronet-guard.timer
+python3 -IB ~/.local/share/kurisu-neronet-guard/neronet_guard.py --report
+```
+
+每分钟采集一次，在 `~/.local/state/kurisu-neronet-guard/guard.sqlite3` 保留 30 天。报告按同一次 QQ 进程启动计算 1 小时、24 小时和 7 天的变化，包含实际采样跨度和样本数。采样只保存进程、容器标识和资源计数，不记录消息或文件路径。8 MiB 可写匿名区与相邻的 4 KiB 保护页配对，只用于估算疑似线程栈的数量。
+
+- 当前容器运行满 24 小时，同一 QQ 进程持续至少 15 分钟达到任一门槛才考虑重启。门槛为指向自身 maps 的描述符 16,000 个、疑似线程栈 32,000 对或 QQ 主进程匿名常驻内存 1,280 MiB。采样间隔超过 90 秒会重新计时。
+- 如果固定门槛尚未触发，还会在同一进程过去 24 小时内对比两个分开的采样窗口。取至少 30 分钟前的 16 个连续样本作为基准，对比最近 15 分钟的最低值。指向自身 maps 的描述符至少 4,096 个且比基准最高值多 64 个以上，同时映射对数及扣除活跃线程后的对数均增加至少 96，扣除后仍有至少 8,192 对时，再核对这些映射的实际内存用量。只有合计 RSS 和交换空间占用达到 256 MiB 才尝试恢复。这些值是预防性维护门槛，无法据此确定泄漏根因。
+- 仅在北京时间 03:00 至 06:00 前执行。检查部署锁、QQ 探活、最近 3 分钟的收发和近期任务，等待 10 秒后再次检查。有竞争或指标不可用时跳过。期间有极短的消息到达竞态，重启可能导致短暂离线，必要时要人工扫码。
+- 只对启用时绑定的容器 ID 执行一次重启。容器重建后要重新预检并启用。尝试先落盘，7 天内不再执行。恢复后检查容器和 QQ 的新启动时间、在线状态和资源用量。所有固定指标都要低于门槛，触发指标至少下降一半。增长触发时还要核对 maps 描述符、映射对数、相关内存占用三项是否均至少下降一半。报告中的 `last_check` 记录回收前后的读数，`stack_kib` 为上述映射的 RSS 加交换空间。失败或中断后暂停自动恢复，保留原有掉线告警。
+- `last_restart` 中的 `still_high` 表示 QQ 已上线但资源没有充分回落。遇到该状态、`manual_check` 或 `unconfirmed` 时，先核对 QQ 登录和资源占用，避免连续重启。确认后执行 `python3 -IB ~/.local/share/kurisu-neronet-guard/neronet_guard.py --confirm-restored 时间戳`，时间戳取报告中 `last_restart` 的首项。程序会再次核对在线状态并保留冷却期。
+- 切回仅监控时重新执行 `--observe-only` 安装命令，关闭后续采样可用 `systemctl --user disable --now kurisu-neronet-guard.timer`。查看最近运行结果可用 `journalctl --user -u kurisu-neronet-guard.service -n 20`。
 
 ### 日常检查
 

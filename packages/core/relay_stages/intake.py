@@ -8,7 +8,7 @@ from contextlib import closing
 from ..relay_ratings import batch_origin, origin
 from ..relay_ai import RelayAIError
 from ..relay_delivery import available
-from ..relay_reactions import mark, record_check
+from ..relay_reactions import apply_prescreen, mark, record_check
 from ..relay_state import config
 from ..relay_topics import eligible
 from ..relay_v2 import (
@@ -158,7 +158,8 @@ class IntakeStage:
                 auth_scope=f"{self._auth_scope(gid)}:{rev}:{version}:{origin(j, item)}:{bool(v2.get('use_preferences', True))}",
                 model_version=repr((identity, True, v2.get("gpt_reasoning_effort"))),
             )
-            cached = None if is_manual else self.cache.lookup_assessment_cache(ckey, gid=gid)
+            hold = item.get("purpose_gate") == "disputed"
+            cached = None if is_manual or hold else self.cache.lookup_assessment_cache(ckey, gid=gid)
             if cached:
                 if not self._is_job_valid(j, gid, rev, rule_id=j["rule_id"], rule_rev=j.get("rule_rev", 0),
                                           model=model, require_images=_has_image(item)):
@@ -199,9 +200,15 @@ class IntakeStage:
 
     async def _exec_intake_batch(self, gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys):
         level, rows = _model_rows(model, items_to_eval)
+        example_ids = []
         batch_has_images = any(_has_image(r) for r in rows)
         reserved_at = self.rt.clock()
-        pref_text = self.prefs.retrieve_examples(gid=gid) if v2.get("use_preferences", True) else ""
+        pref_text = (
+            self.prefs.retrieve_examples(
+                gid=gid, exclude_item_ids=[r["id"] for r in rows], selected_item_ids=example_ids,
+            )
+            if not level and v2.get("use_preferences", True) else ""
+        )
         expected_intake_ver = int(v2.get("intake_config_version", v2.get("config_version", 1)))
         req_timeout = int(v2.get("qwen_timeout", 90) if model == "qwen" else v2.get("gpt_timeout", 90))
         self._intake_state = "working"
@@ -230,7 +237,8 @@ class IntakeStage:
 
         try:
             def request_allowed():
-                return allowed() and self._batch_active(items_to_eval)
+                return (allowed() and self._batch_active(items_to_eval)
+                        and (not example_ids or self.prefs.examples_allowed(gid, example_ids)))
 
             if not self._batch_ready(items_to_eval, "intake", model, request_allowed):
                 self.quota.complete(model=model, stage="intake", gid=gid, reserved_at=reserved_at)
@@ -338,6 +346,7 @@ class IntakeStage:
                     continue
             if iid in results:
                 res = results[iid]
+                apply_prescreen(fresh_item, res)
                 if model == "qwen" and res.get("is_reaction") and res.get("category") in ("", "屎", "涩图"):
                     if res.get("reaction_conflict"):
                         mark(res, "disputed")

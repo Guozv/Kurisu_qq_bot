@@ -17,7 +17,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from packages.platform.read_view import ProjectionPending, read_view
-from . import relay_correction, relay_labels, relay_ratings
+from . import relay_correction, relay_labels, relay_prescreen_queue, relay_ratings
 from .relay_v2 import (
     ALL_CATEGORIES,
     ART,
@@ -250,7 +250,21 @@ CREATE TABLE IF NOT EXISTS relay_comparison_items(
  FOREIGN KEY(owner,batch) REFERENCES relay_comparisons(owner,id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS relay_comparison_due ON relay_comparison_items(owner,status,next_attempt_at);
-""" + relay_correction.SCHEMA
+-- Recent review batches are independent of the earlier rejected-item comparison.
+-- A review or vote never inserts a live assessment, candidate or delivery.
+CREATE TABLE IF NOT EXISTS relay_recent_batches(
+ owner TEXT NOT NULL, batch TEXT NOT NULL, requested INTEGER NOT NULL,
+ PRIMARY KEY(owner,batch),
+ FOREIGN KEY(owner,batch) REFERENCES relay_comparisons(owner,id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS relay_recent_votes(
+ feedback_id TEXT PRIMARY KEY REFERENCES relay_feedback(id) ON DELETE CASCADE,
+ owner TEXT NOT NULL, batch TEXT NOT NULL, item_id TEXT NOT NULL,
+ FOREIGN KEY(owner,batch) REFERENCES relay_recent_batches(owner,batch) ON DELETE CASCADE,
+ FOREIGN KEY(owner,batch,item_id) REFERENCES relay_comparison_items(owner,batch,item_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rrv_item ON relay_recent_votes(owner,batch,item_id);
+""" + relay_correction.SCHEMA + relay_prescreen_queue.SCHEMA
 
 _SELECT = """SELECT i.payload,i.scoring_version,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related FROM items i
  LEFT JOIN attachments a ON a.item_id=i.id"""
@@ -590,6 +604,7 @@ class RelayCache:
 
     def _prune(self, conn):
         now = self.clock()
+        relay_prescreen_queue.prune(conn, now - TTL)
         conn.execute(
             """UPDATE relay_feedback SET item_id=NULL, sample_summary='', note='', tags='[]'
                WHERE item_id IS NOT NULL AND item_id IN (SELECT id FROM items WHERE at<=?)""",
@@ -624,7 +639,7 @@ class RelayCache:
         start = datetime.fromtimestamp(now, self.zone).replace(hour=0, minute=0, second=0, microsecond=0)
         with self._db() as conn:
             archived = relay_correction.VISIBLE_ARCHIVE
-            return dict(conn.execute(
+            result = dict(conn.execute(
                 f"""SELECT count(*) FILTER (WHERE NOT {archived}) AS count,
                     count(*) FILTER (WHERE {archived}) AS archived_count,
                     coalesce(sum(i.size) FILTER (WHERE NOT {archived}),0) AS bytes,
@@ -633,6 +648,7 @@ class RelayCache:
                     WHERE i.kind IN ('image','forward') AND (i.at>? OR i.archived=1)""",
                 (start.timestamp(), self.owner, now - TTL),
             ).fetchone())
+            return result | relay_prescreen_queue.counts(conn, now, self.owner)
 
     def _filters(self, gids, query, kind, since, *, library=False):
         cutoff = self.clock() - TTL
@@ -749,7 +765,10 @@ class RelayCache:
             "WHEN ia.stage='legacy' AND ia.status='legacy' THEN ia.category END,"
             "json_extract(r.body,'$.review_status'))"
         )
-        status_expr = f"CASE WHEN lj.status='missing_context' THEN 'pending' ELSE {status_expr} END"
+        status_expr = (
+            "CASE WHEN lj.status='missing_context' OR json_extract(i.payload,'$.purpose_gate')='disputed' "
+            f"THEN 'pending' ELSE {status_expr} END"
+        )
         if review_status:
             where += f" AND {status_expr}=?"
             args.append(review_status)
@@ -983,6 +1002,8 @@ class RelayCache:
                 if row["ia_id"] or row["oa_id"] or row["review"] or row["display_category"]:
                     info = relay_labels.annotations(item.get("intake"), item.get("outbound"), item.get("review"))
                     item.update(info, display_category=row["display_category"], review_status=row["review_status"])
+                if item.get("purpose_gate") == "disputed":
+                    item.update(review_status="pending", review_reason="表情用途预检有分歧，待核")
                 if row["review_status"] != "pending" and row["ia_score"] is not None and row["oa_score"] is not None:
                     item["divergence"] = row["oa_score"] - row["ia_score"]
                 if row["manual_score"] is not None:
@@ -1121,11 +1142,13 @@ class RelayCache:
         rid = (rule or {}).get("id", "")
         with self._db() as conn:
             item = conn.execute(
-                f"""SELECT i.archived,rx.decision,{relay_correction.EXACT_DECISION} AS exact
+                f"""SELECT i.archived,rx.decision,{relay_correction.EXACT_DECISION} AS exact,
+                           json_extract(i.payload,'$.purpose_gate') AS gate
                     FROM items i {relay_correction.ITEM_JOIN} WHERE i.id=?""",
                 (self.owner, self.owner, item_id),
             ).fetchone()
-            if not item or item["archived"] or item["decision"] or item["exact"] == "reaction":
+            if (not item or item["archived"] or item["decision"] or item["exact"] == "reaction"
+                    or item["gate"] == "disputed"):
                 return False
             if rule and item["exact"] and item["exact"] != rule.get("lane", "fun"):
                 return False
@@ -1774,6 +1797,7 @@ class RelayCache:
         j_ph = ",".join("?" for _ in CANCELLABLE_JOB_STATUSES)
         c_ph = ",".join("?" for _ in CANCELLABLE_CANDIDATE_STATUSES)
         with self._db(write=True) as conn:
+            relay_prescreen_queue.cancel(conn, gid)
             if images_only:
                 img_clause = (
                     "AND (EXISTS (SELECT 1 FROM images m WHERE m.item_id=relay_evaluation_jobs.item_id) "
@@ -2715,6 +2739,7 @@ class RelayCache:
             return bool(changed)
 
     def _remove(self, conn, gid, mid):
+        relay_prescreen_queue.cancel(conn, gid, mid)
         conn.execute(
             """UPDATE relay_feedback SET item_id=NULL, sample_summary='', note='', tags='[]'
                WHERE item_id IN (SELECT id FROM items WHERE gid=? AND mid=?)""",
@@ -2737,12 +2762,26 @@ class RelayCache:
 
     def recall(self, gid, mid, *, active=True):
         with self._db(write=True) as conn:
-            if active or conn.execute("SELECT 1 FROM items WHERE gid=? AND mid=?", (gid, mid)).fetchone():
+            if (active or relay_prescreen_queue.pending(conn, gid, mid)
+                    or conn.execute("SELECT 1 FROM items WHERE gid=? AND mid=?", (gid, mid)).fetchone()):
                 self._remove(conn, gid, mid)
 
     def clear(self, gid):
         with self._db(write=True) as conn:
+            relay_prescreen_queue.cancel(conn, gid)
             return conn.execute("DELETE FROM items WHERE gid=?", (str(gid),)).rowcount
+
+    def discard_prescreen(self, gid, mid, prescreen_token=None):
+        """Finish a rejected capture without creating an item or storing its media."""
+        with self._db(write=True) as conn:
+            if prescreen_token is not None and not relay_prescreen_queue.pending(conn, gid, mid, prescreen_token, owner=self.owner):
+                return False
+            if self._known(conn, gid, mid):
+                return False
+            relay_prescreen_queue.cancel(conn, gid, mid)
+            relay_prescreen_queue.count_discard(conn, self.clock())
+            conn.execute("INSERT OR REPLACE INTO removed VALUES (?,?)", (_key(gid, mid), self.clock() + TTL))
+            return True
 
     def _known(self, conn, gid, mid):
         return bool(
@@ -2769,6 +2808,7 @@ class RelayCache:
         config_version=1,
         priority_tier=None,
         source_kind=None,
+        prescreen_token=None,
     ):
         """Commit a complete item (and optionally its intake job) atomically after checking consent."""
         gid, mid, at = item["gid"], item["mid"], item["at"]
@@ -2790,6 +2830,8 @@ class RelayCache:
         size = len(payload.encode()) + sum(len(body) for body, _, _ in images.values())
         with self._db(write=True) as conn:
             if not allowed() or at <= self.clock() - TTL or size > MAX_BYTES:
+                return "skipped"
+            if prescreen_token is not None and not relay_prescreen_queue.pending(conn, gid, mid, prescreen_token, owner=self.owner):
                 return "skipped"
             if self._known(conn, gid, mid):
                 return "duplicate"
@@ -2832,6 +2874,7 @@ class RelayCache:
             if not allowed():
                 conn.rollback()
                 return "skipped"
+            relay_prescreen_queue.cancel(conn, gid, mid)
             return (
                 "saved"
                 if conn.execute("SELECT 1 FROM items WHERE id=?", (identifier,)).fetchone()

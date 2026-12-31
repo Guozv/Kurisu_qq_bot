@@ -371,6 +371,8 @@ export function Overview() {
         <Metrics
           items={{
             今日采集: s.today_collected,
+            待预检: s.prescreen_pending ?? 0,
+            纯表情未入库: s.prescreen_dropped ?? 0,
             实时初评: f.intake_completed,
             初评通过: f.intake_passed,
             通过率: f.intake_completed ? f.intake_pass_rate + '%' : '—',

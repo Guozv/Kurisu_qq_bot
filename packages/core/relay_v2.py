@@ -10,10 +10,12 @@ from datetime import datetime, timedelta, timezone
 from .relay_art import PENDING_PORTRAIT, PORTRAIT_CATEGORIES, intake_subject
 
 BJ = timezone(timedelta(hours=8))
-PROMPT_VERSION = "relay-v2.6"
+PROMPT_VERSION = "relay-v2.7"
 # Previously rejected captures can receive a score, never a new automatic delivery.
 LIVE_SCORING_VERSION = 25
-LEGACY_PROMPT_VERSIONS = ("relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3", "relay-v2.4", "relay-v2.5")
+LEGACY_PROMPT_VERSIONS = (
+    "relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3", "relay-v2.4", "relay-v2.5", "relay-v2.6",
+)
 FUN, ART = "屎", "涩图"
 LANE_CATEGORY = {"fun": FUN, "art": ART}
 ALL_CATEGORIES = (FUN, ART)
@@ -24,14 +26,16 @@ REVIEW_STATUSES = ("", "pending", "skipped")
 # choose among them, or use them as destinations.
 SHARE_CATEGORIES = ("抽象发言", "离谱发言", "逆天发言", "尴尬名场面", "奇葩新闻", "吃瓜材料", "荒诞事件", "怪图")
 SHARE_GUIDE = (
-    "屎（fun）有槽点就搬，不要求笑点、铺垫、反转或完整故事。"
-    "看了想分享吐槽的梗、对话、尴尬名场面或奇葩新闻都可以。"
-    "综合判断抽象程度、具体槽点、分享欲、上下文完整性和主人偏好，不固定加权。"
-    "一个具体细节就能让人想转给群友吐槽也可给高分。"
+    "屎（fun）有槽点就搬，不要求笑点或完整故事。先想朋友收到后能聊哪件具体的事。"
+    "荒诞操作、尴尬名场面和奇葩新闻都可分享。重视人说的话和实际诉求之间的反差，"
+    "例如打感情牌却另有所求。也重视具体规则和实际利益冲突，如看似正常的安排却让人吃亏。"
+    "有这种具体细节，严肃或只有一句也能有很强分享欲。"
+    "仅靠名气、文字排得怪、拟人摆拍、热搜标题、事故严重程度或围观个人遭遇，缺乏独立看点就跳过。"
+    "结合上下文完整性和主人偏好，不固定加权。"
 )
 FUN_STANDARD = (
     "有槽点就搬，不要求笑点。看完想发给群友吐槽的发言、截图、梗图、漫画、新闻、动图或图文打包都可以。"
-    "结合具体槽点、分享欲、上下文完整性和主人偏好独立评分。纯反应表情只归档，有独立梗或槽点的表情可选。"
+    "结合具体槽点、分享欲、上下文完整性和主人偏好独立评分。纯反应表情不转发，有独立梗或槽点的表情可选。"
     "只有理解内容确实需要缺失的讨论时才补上下文。"
 )
 _LEGACY_FUN_STANDARD = (
@@ -42,23 +46,23 @@ _LEGACY_FUN_STANDARD = (
 )
 LEGACY_FUN_STANDARDS = frozenset((
     _LEGACY_FUN_STANDARD,
+    FUN_STANDARD.replace("纯反应表情不转发，有独立梗或槽点的表情可选", "纯反应表情只归档，有独立梗或槽点的表情可选"),
     "只选笑点完整、离开原群也能看懂的内容。优先选有反转的聊天记录或聊天截图、抽象帖子配神评、搞笑新闻、长图、漫画和整活拼图。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。",
     "只选笑点完整、离开原群也能看懂的内容。留意打包记录里的妙答、聊天截图、抽象帖子配神评、抽象梗图、搞笑新闻、长图、漫画和整活拼图。一句双关、图文错位或动图里的动作反差也能构成笑点。判决书、额度提醒等截图必须附上匿名关联讨论。排除反应表情、普通照片和壁纸。",
 ))
 REACTION_CATEGORIES = frozenset({"反应表情", "单纯情绪表达", "反应动图"})
 REACTION_GUIDE = (
-    "看整件素材。若只代替一句回应或表达当前情绪，包括动漫表情、情绪循环、通用反应模板，"
-    "就是纯反应表情，填 is_reaction=true、review_status=skipped。"
-    "区分循环回应和独立内容。单一表情变化、庆祝发财的循环动作、角色搭配流行数字接梗，"
-    "即使精致或好笑，主要用途仍是聊天回应。能具体转述的荒诞事件不因能当表情用而跳过。"
-    "表情或反应图能转述独立事件，或有具体可分享之处（如独立梗、槽点）才填 false。"
-    "不要因夹有表情跳过整件素材。GIF 切帧不能当成多格剧情，画工好也不等于独立插画。"
-    "所有分数按实际表现独立给出，待核或跳过也保留原分。"
+    "看整件用途。若只是替人回一句话，填 is_reaction=true、review_status=skipped。"
+    "动漫表情、人物神态加万能语录的反应图、庆祝发财或数字接梗的情绪循环，常是通用反应模板。"
+    "多句互不相关的表情语录拼在一起仍是表情合集。GIF 切帧不算多格剧情，画工好也不等于独立插画。"
+    "聊天记录按上下句连读，能说清当事人的具体诉求或反常动机就是独立事件，填 false。"
+    "具体矛盾、前后呼应的梗也可选，别把含有头像或表情的对话当表情包。"
+    "内容普通或分享欲低不等于纯反应表情。待核、跳过也照实给分。"
 )
 CONTEXT_GUIDE = (
-    "requires_context=true 代表已确认必须补充匿名关联讨论。reply_hint 和 context_hint 只是线索。"
-    "引用、通知、文书或额度提醒等关键词不能决定是否需要上下文。"
-    "除此之外，只有缺少相关讨论就无法理解内容时才需要上下文，不得猜测或编造。"
+    "requires_context=true 才是已确认必须补充匿名关联讨论。reply_hint 和 context_hint 只是线索。"
+    "图内能读出做法和影响就自足。核实真伪或了解更多背景不算缺上下文。"
+    "通知、文书、额度提醒等若缺了讨论才无法看懂，说明缺失之处，不能编造。"
 )
 
 

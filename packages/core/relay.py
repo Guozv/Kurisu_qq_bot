@@ -141,7 +141,7 @@ class RelayStore:
         self.key = scope(settings)
         self.cache = RelayCache(settings, clock=clock)
         self.quota = RelayQuota(self.cache, clock=clock)
-        self.prefs = RelayPreferences(self.cache, clock=clock)
+        self.prefs = RelayPreferences(self.cache, clock=clock, db=db, settings=settings)
         GroupReplyBlacklist(db, settings.bot_qq)
         db.execute_script(SCHEMA)
 
@@ -1173,10 +1173,16 @@ class RelayStore:
                 manual_score = data.get("manual_score")
                 if manual_score is not None:
                     require(type(manual_score) is int and 0 <= manual_score <= 100, "人工评分应为 0 至 100 整数。")
-                intake = self.cache.latest_assessment(item_id, "intake", valid_only=True)
-                outbound = self.cache.latest_assessment(item_id, "outbound", valid_only=True)
+                if "recent_batch" in data:
+                    from .relay_recent import recent_feedback
+
+                    intake, outbound = recent_feedback(self, c, cfg, item, data)
+                else:
+                    intake = self.cache.latest_assessment(item_id, "intake", valid_only=True)
+                    outbound = self.cache.latest_assessment(item_id, "outbound", valid_only=True)
                 fb = self.prefs.record(
                     item_id=item_id,
+                    recent_batch=data.get("recent_batch"),
                     gid=item["gid"],
                     signal=signal,
                     category=display_category((intake or {}).get("category") or ""),

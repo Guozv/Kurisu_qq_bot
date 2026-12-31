@@ -20,7 +20,7 @@ from .relay_context import related
 from .relay_decisions import MODEL_SKIPS, record_details
 from .relay_delivery import WEEK, active, available, enqueue, material
 from .relay_pipeline import RelayPipelineV2
-from .relay_state import config, ident, in_hours, migrate_scoring, require, save, targets
+from .relay_state import config, ident, image_ocr_required, in_hours, migrate_scoring, require, save, targets
 from .relay_pool import pool
 from .relay_topics import cluster, eligible
 from .relay_v2 import ART, FUN, display_category, is_portrait, review_status_for
@@ -116,6 +116,9 @@ class RelayRuntime(RelayStore):
             self.cache,
             self.source,
             intake_policy=self.v2.intake_policy,
+            prescreen_policy=self._prescreen_policy,
+            prescreen=self._prescreen,
+            prescreen_wait=self._prescreen_wait,
             on_saved=self._on_item_saved,
             on_paused_saved=self.v2.mark_backfill_pending,
         )
@@ -140,6 +143,34 @@ class RelayRuntime(RelayStore):
         self._first_pick = None
         # Release any expired leases left over from a prior process crash/restart.
         self.cache.recover_stale_leases()
+
+    def _prescreen_policy(self, gid, revision, historical):
+        """Keep a paused Qwen source pending without sending images anywhere."""
+        if not self.cache.owner or str(self.s.owner_qq) != self.cache.owner:
+            return None
+        with closing(self.db.connect()) as c:
+            cfg = config(c, self.s)
+            v2 = self.v2._v2(cfg)
+            if not v2["enabled"] or not active(c, self.s, cfg, gid, rev=revision):
+                return None
+        source = cfg["sources"][str(gid)]
+        model = v2["source_intake_models"].get(str(gid), v2["intake_model"])
+        if not (source["models"] and source["images"]) or model not in ("qwen", "paused"):
+            return None
+        if (model == "paused" or cfg["blind"].get("running") or v2["paused"]
+                or v2["intake_paused"] or (historical and v2["history_paused"])):
+            return "paused"
+        return "qwen"
+
+    def _prescreen_wait(self):
+        from .relay_precheck import busy
+
+        return busy(self) or (self.next_probe > self.clock() and not self.ai.vision_ready)
+
+    async def _prescreen(self, item, images, allowed):
+        from .relay_precheck import screen
+
+        return await screen(self, item, images, allowed)
 
     def _on_item_saved(self, _gid: str, *, historical: bool = False) -> None:
         self.v2.notify_intake()
@@ -626,9 +657,7 @@ class RelayRuntime(RelayStore):
 
     @staticmethod
     def _review_policy(cfg, gid):
-        # A disabled OCR rule for another group cannot lower this source's protection.
-        rules = [r for r in cfg["rules"].values() if r["enabled"] and gid in r["sources"]]
-        return not rules or any(r.get("image_ocr", True) is not False for r in rules)
+        return image_ocr_required(cfg, gid)
 
     async def _review_library(self, cfg):
         """One low-priority batch, independent of relay decisions and delivery."""

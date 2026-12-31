@@ -332,7 +332,7 @@ def test_relay_center(env, width):
         click("重新探测")
         pw.expect(app).to_contain_text("已探测")
         pw.expect(app).to_contain_text("文字盲测只使用已打包的聊天记录")
-        pw.expect(app).to_contain_text("纯反应表情只归档，有独立梗或槽点的表情可选")
+        pw.expect(app).to_contain_text("纯反应表情不转发，有独立梗或槽点的表情可选")
         if width == 375:
             click("从暂存库取样")
             click("确认取样", d)

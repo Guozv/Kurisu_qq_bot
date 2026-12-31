@@ -8,6 +8,7 @@ import { root, RelayContext, type WriteResult } from './shared'
 import type { Fields, RelayData } from './types'
 import { Library, initialLibrary } from './Library'
 import { Reassessment } from './Reassessment'
+import { RecentReview } from './RecentReview'
 import { Picks, Review } from './Review'
 import { Deliveries, Overview, QueuePanel } from './Queue'
 import { Rules, Sources, Decisions } from './Rules'
@@ -127,7 +128,11 @@ export default function Relay() {
           {page === 'library' && <Library state={library} update={setLibrary} scroll={scroll} />}
           {page === 'reassessment' && <Reassessment />}
           {page === 'overview' && <Overview />}
-          {page === 'review' && <Review state={review} update={setReview} />}
+          {page === 'review' && (
+            <RecentReview>
+              <Review state={review} update={setReview} />
+            </RecentReview>
+          )}
           {page === 'picks' && <Picks lane={lane} setLane={setLane} />}
           {page === 'queue' && <QueuePanel filters={queue} change={setQueue} />}
           {page === 'deliveries' && <Deliveries />}

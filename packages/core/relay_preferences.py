@@ -1,7 +1,7 @@
 """Personal aesthetic feedback & bounded example retrieval for Relay V2 (Part F).
 
-No model calls are made to learn preferences. Uses category stats and at most
-2 positive + 2 negative historical examples (<= 1000 Chinese chars total).
+No model calls are made to learn preferences. At most four examples are used,
+including at most two per feedback type (<= 1000 chars total).
 When source material expires after 72h, raw summary text is scrubbed while
 preserving anonymous statistics, category corrections, and feedback signals.
 """
@@ -12,8 +12,14 @@ import hashlib
 import json
 import secrets
 import time
+from collections.abc import Iterable
+from contextlib import closing
+from dataclasses import dataclass
+from itertools import pairwise
 
+from .relay_delivery import active, available
 from .relay_ratings import hydrate_feedback
+from .relay_state import config
 from .relay_v2 import CATEGORY_TO_PRIMARY, FEEDBACK_SIGNALS, LANE_CATEGORY, display_category
 
 POSITIVE_SIGNALS = frozenset(("like", "top_tier"))
@@ -25,10 +31,88 @@ def _item_hash(owner: str, item_id: str) -> str:
     return hashlib.sha256(f"{owner}:{item_id}".encode()).hexdigest()[:24]
 
 
+def _bigrams(value):
+    text = "".join(value.casefold().split())
+    return set(pairwise(text))
+
+
+def _similarity(a, b):
+    return len(a & b) / max(1, len(a | b))
+
+
+@dataclass
+class _Example:
+    item_id: str
+    summary: str
+    line: str
+    tags: set[str]
+    words: set[tuple[str, str]]
+    relevance: tuple[int, int, float, bool]
+    disagreement: float
+
+
+def _select(examples):
+    """Keep the closest match, then look for complementary owner evidence."""
+    first = max(examples, key=lambda e: e.relevance, default=None)
+    if not first:
+        return
+    yield first
+
+    def complement(e):
+        category, tags, text, _ = e.relevance
+        overlap = max(_similarity(first.tags, e.tags), _similarity(first.words, e.words))
+        value = (1 + tags + text + e.disagreement) * (1 - overlap)
+        return category, value, e.disagreement, e.relevance
+
+    others = (e for e in examples if e.summary.casefold() != first.summary.casefold())
+    if second := max(others, key=complement, default=None):
+        yield second
+
+
 class RelayPreferences:
-    def __init__(self, cache, *, clock=time.time):
+    def __init__(self, cache, *, clock=time.time, db=None, settings=None):
         self.cache = cache
         self.clock = clock
+        self.db = db
+        self.settings = settings
+
+    def _authorized_ids(self, conn, gid, item_ids):
+        """Check the source once and each distinct sender once per read snapshot."""
+        if not item_ids or (self.db is None and self.settings is None):
+            return set(item_ids)  # Standalone cache tests have no bot database.
+        s = self.settings
+        if self.db is None or s is None or not self.cache.owner or str(s.owner_qq) != self.cache.owner:
+            return set()
+        with closing(self.db.connect()) as main:
+            main.execute("BEGIN")
+            cfg = config(main, s)
+            if not active(main, s, cfg, gid) or not cfg["v2"]["use_preferences"]:
+                return set()
+            src = cfg["sources"][gid]
+            if not src.get("models"):
+                return set()
+            rows = conn.execute(
+                """SELECT i.id,json_extract(i.payload,'$.uid') AS uid FROM items i
+                   WHERE i.id IN (SELECT value FROM json_each(?)) AND i.gid=? AND i.excluded=0 AND i.at>?
+                     AND (? OR (i.kind='forward' AND NOT EXISTS (SELECT 1 FROM images m WHERE m.item_id=i.id)
+                       AND NOT EXISTS (SELECT 1 FROM json_each(i.payload,'$.nodes') n
+                                       WHERE json_array_length(n.value,'$.images')>0)))
+                     AND EXISTS (SELECT 1 FROM relay_feedback f WHERE f.owner=? AND f.item_id=i.id AND f.gid=i.gid
+                       AND f.active=1 AND f.sample_summary!=''
+                       AND (f.signal IN ('like','top_tier','dislike','not_funny') OR f.manual_score IS NOT NULL))""",
+                (json.dumps(list(item_ids)), gid, self.clock() - 72 * 3600, bool(src.get("images")), self.cache.owner),
+            ).fetchall()
+            senders = {r["uid"] for r in rows if r["uid"]}
+            permitted = {uid for uid in senders if available(main, s, gid, uid)}
+            return {r["id"] for r in rows if r["uid"] in permitted}
+
+    def examples_allowed(self, gid: str, selected_item_ids: Iterable[str]) -> bool:
+        """Recheck the selected examples at the request boundary."""
+        selected = set(selected_item_ids)
+        if not selected:
+            return True
+        with self.cache._db() as conn:
+            return self._authorized_ids(conn, str(gid), selected) == selected
 
     def record(
         self,
@@ -44,6 +128,7 @@ class RelayPreferences:
         intake_score: int | None = None,
         outbound_score: int | None = None,
         sample_summary: str = "",
+        recent_batch: str | None = None,
     ) -> dict:
         if signal not in FEEDBACK_SIGNALS:
             raise ValueError("invalid feedback signal")
@@ -107,8 +192,23 @@ class RelayPreferences:
                     now,
                 ),
             )
-            # The model may have finished between the initial UI read and this write.
-            hydrate_feedback(conn, owner, item_id)
+            if recent_batch is not None:
+                from .relay_recent import latest_batch
+                from .relay_state import require
+
+                current = latest_batch(conn, owner, recent=True)
+                require(current and current["id"] == recent_batch, "重审批次已更新，请刷新。", 409)
+                row = conn.execute(
+                    """INSERT INTO relay_recent_votes(feedback_id,owner,batch,item_id)
+                       SELECT ?,h.owner,h.batch,h.item_id FROM relay_comparison_items h JOIN items i ON h.item_id=i.id
+                       WHERE h.owner=? AND h.batch=? AND h.item_id=? AND h.status='completed'
+                         AND i.gid=? AND i.excluded=0 AND i.archived=0 AND i.at>?""",
+                    (fid, owner, recent_batch, item_id, str(gid), now - 72 * 3600),
+                )
+                require(row.rowcount == 1, "重审素材已变化，请刷新。", 409)
+            else:
+                # The model may have finished between the initial UI read and this write.
+                hydrate_feedback(conn, owner, item_id)
             if signal == "exclude":
                 conn.execute("UPDATE items SET excluded=1 WHERE id=?", (item_id,))
         return {"id": fid, "signal": signal, "manual_score": manual_score, "corrected_category": corrected_category}
@@ -131,92 +231,94 @@ class RelayPreferences:
         descriptions: list[str] | None = None,
         lane: str = "",
         gid: str = "",
+        exclude_item_ids: Iterable[str] = (),
+        selected_item_ids: list[str] | None = None,
     ) -> str:
-        """Return bounded preference context: at most 2 positive + 2 negative examples, <= 1000 chars."""
-        owner = self.cache.owner
+        """Only recent, same-source, active owner evidence belongs in a prompt."""
         targets = {c for c in [category, *(categories or [])] if c}
         primaries = {display_category(c) for c in targets}
         tag_set = {str(t).strip().casefold() for t in (tags or []) if str(t).strip()}
-
-        def bigrams(value):
-            text = "".join(value.casefold().split())
-            return set(zip(text, text[1:]))
-
-        words = bigrams(" ".join(descriptions or []))
-
-        def selected(cat):
-            if not lane:
-                return True
-            return display_category(cat) == LANE_CATEGORY.get(lane)
-
+        words = _bigrams(" ".join(descriptions or []))
+        # Bound the candidate pool by item, not by row. A score written much
+        # earlier than a vote must not fall off the end of a page of feedback.
+        by_item = {}
         with self.cache._db() as conn:
             rows = conn.execute(
-                """SELECT f.category,coalesce(nullif(c.corrected_category,''),f.corrected_category) AS corrected_category,
-                          f.signal,f.manual_score,f.note,f.tags,f.sample_summary
-                     FROM relay_feedback f JOIN items i ON i.id=f.item_id AND i.gid=f.gid
-                     LEFT JOIN relay_feedback c ON c.owner=f.owner AND c.item_id=f.item_id AND c.gid=f.gid
-                       AND c.active=1 AND c.signal='wrong_category'
-                    WHERE f.owner=? AND f.active=1 AND f.gid=? AND i.excluded=0 AND i.at>?
-                      AND f.signal IN ('like','top_tier','dislike','not_funny')
-                      AND (f.sample_summary!='' OR f.note!='')
-                    ORDER BY f.updated_at DESC,f.rowid DESC LIMIT 200""",
-                (owner, str(gid or ""), self.clock() - 72 * 3600),
-            ).fetchall()
-
-        def rank(row):
-            cat = row["corrected_category"] or row["category"]
-            related = 2 if cat in targets else int(display_category(cat) in primaries)
-            r_tags = {t.casefold() for t in json.loads(row["tags"] or "[]")}
-            sample = bigrams(row["sample_summary"])
-            similarity = len(sample & words) / max(1, len(words | sample))
-            return (related, len(tag_set & r_tags), similarity, row["signal"] == "top_tier")
-
-        positives, negatives = [], []
-        for row in rows:
-            if not selected(row["corrected_category"] or row["category"]):
-                continue
-            if row["signal"] in POSITIVE_SIGNALS:
-                positives.append(row)
-            elif row["signal"] in NEGATIVE_SIGNALS:
-                negatives.append(row)
-        positives.sort(key=rank, reverse=True)
-        negatives.sort(key=rank, reverse=True)
-
-        lines = []
-        stats = self.summary(gid=gid).get("by_category", [])
-        if stats:
-            top = [r for r in stats if selected(r["category"])][:4]
-            stat_text = "；".join(
-                f"{s['category']}:喜欢{s['positive']}/不喜欢{s['negative']}"
-                for s in top
-                if s["positive"] or s["negative"]
+                """WITH eligible AS (
+                       SELECT f.rowid AS seq,f.updated_at,f.item_id,f.category,f.signal,f.manual_score,
+                              f.tags,f.sample_summary,f.intake_score,f.outbound_score,
+                              coalesce(nullif(c.corrected_category,''),f.corrected_category) AS corrected_category
+                         FROM relay_feedback f JOIN items i ON i.id=f.item_id AND i.gid=f.gid
+                         LEFT JOIN relay_feedback c ON c.owner=f.owner AND c.item_id=f.item_id AND c.gid=f.gid
+                           AND c.active=1 AND c.signal='wrong_category'
+                        WHERE f.owner=? AND f.active=1 AND f.gid=? AND i.excluded=0 AND i.at>?
+                          AND (f.signal IN ('like','top_tier','dislike','not_funny') OR f.manual_score IS NOT NULL)
+                          AND f.item_id NOT IN (SELECT value FROM json_each(?))
+                   ), recent AS (
+                       SELECT item_id FROM eligible GROUP BY item_id HAVING max(sample_summary)!=''
+                       ORDER BY max(updated_at) DESC,max(seq) DESC LIMIT 200
+                   )
+                   SELECT * FROM eligible JOIN recent USING(item_id) ORDER BY updated_at DESC,seq DESC""",
+                (self.cache.owner, str(gid or ""), self.clock() - 72 * 3600, json.dumps(list(exclude_item_ids))),
             )
-            if stat_text:
-                lines.append(f"主人偏好统计：{stat_text}")
+            for row in rows:
+                by_item.setdefault(row["item_id"], []).append(row)
+            allowed = self._authorized_ids(conn, str(gid), by_item)
 
-        def format_example(row, label):
-            cat = display_category(row["corrected_category"] or row["category"])
-            desc = (row["sample_summary"] or row["note"] or "").strip()[:80]
-            if row["manual_score"] is not None:
-                desc = f"{desc}（人工{row['manual_score']}分）".strip()
-            if not desc:
-                return None
-            return f"- {label}[{cat}] {desc}" if cat else f"- {label} {desc}"
+        groups = {"喜欢": [], "不喜欢": [], "人工": []}
+        for item_id, records in by_item.items():
+            if item_id not in allowed:
+                continue
+            # A vote and an independent score can arrive in either order. Resolve
+            # them before ranking so the same item never takes two slots.
+            sample = next((r for r in records if r["sample_summary"].strip()), None)
+            if not sample:
+                continue
+            correction = next((r["corrected_category"] for r in records if r["corrected_category"]), "")
+            cat = correction or next((r["category"] for r in records if r["category"]), "")
+            primary = display_category(cat)
+            if lane and primary != LANE_CATEGORY.get(lane):
+                continue
+            vote = next((r for r in records if r["signal"] in POSITIVE_SIGNALS | NEGATIVE_SIGNALS), None)
+            manual = next((r["manual_score"] for r in records if r["manual_score"] is not None), None)
+            signal = vote["signal"] if vote else ""
+            label = "人工"
+            if vote:
+                label = "喜欢" if signal in POSITIVE_SIGNALS else "不喜欢"
+            # Old scores only rank potential counterexamples, never supply labels.
+            source = vote or records[0]
+            old = source["outbound_score" if lane else "intake_score"]
+            if old is None:
+                old = source["intake_score" if lane else "outbound_score"]
+            disagreement = 0
+            if old is not None:
+                if vote:
+                    disagreement = (100 - old if signal in POSITIVE_SIGNALS else old) / 100
+                else:
+                    disagreement = abs(old - manual) / 100
 
-        for examples, label in ((positives, "喜欢"), (negatives, "不喜欢")):
-            unique = set()
-            for row in examples:
-                line = format_example(row, label)
-                if line and line not in unique:
-                    unique.add(line)
-                    lines.append(line)
-                    if len(unique) == 2:
-                        break
+            desc = " ".join(sample["sample_summary"].split())[:80]
+            sample_tags = {t.casefold() for t in json.loads(sample["tags"] or "[]")}
+            sample_words = _bigrams(desc)
+            related = 2 if cat in targets else int(primary in primaries)
+            relevance = (related, len(tag_set & sample_tags), _similarity(words, sample_words), signal == "top_tier")
+            prefix = label if vote else f"人工{manual}分"
+            if primary:
+                prefix += f"[{primary}]"
+            suffix = f"（人工{manual}分）" if vote and manual is not None else ""
+            line = f"- {prefix} {desc}{suffix}"
+            groups[label].append(_Example(item_id, desc, line, sample_tags, sample_words, relevance, disagreement))
 
-        text = "\n".join(lines).strip()
-        if len(text) > MAX_PREF_CHARS:
-            text = text[: MAX_PREF_CHARS - 1] + "…"
-        return text
+        # A standalone score may occupy an existing slot, never expand a prompt
+        # beyond the original four examples. Keep at least one of each kind.
+        groups_selected = [list(_select(group)) for group in groups.values() if group]
+        chosen = [g[0] for g in groups_selected]
+        extras = [g[1] for g in groups_selected if len(g) == 2]
+        extras.sort(key=lambda e: (e.relevance, e.disagreement), reverse=True)
+        selected = (chosen + extras)[:4]
+        if selected_item_ids is not None:
+            selected_item_ids[:] = [e.item_id for e in selected]
+        return "\n".join(e.line for e in selected)[:MAX_PREF_CHARS]
 
     def summary(self, *, gid: str = "") -> dict:
         owner = self.cache.owner

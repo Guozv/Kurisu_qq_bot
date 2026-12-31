@@ -192,9 +192,11 @@ async def _evaluate(pipeline, jobs, cfg):
     gid = one["gid"]
     stage = one["status"].removeprefix("pending_")
     rule = cfg["rules"][next(iter(one["rules"]))] if stage == "outbound" else None
+    example_ids = []
 
     def allowed():
-        return not pipeline.stopping and comparison_allowed(rt, live)
+        return (not pipeline.stopping and comparison_allowed(rt, live)
+                and (not example_ids or pipeline.prefs.examples_allowed(gid, example_ids)))
 
     src = cfg["sources"][gid]
     if any(_has_image(j["item"]) for j in live) and not rt.ai.vision_ready:
@@ -211,7 +213,7 @@ async def _evaluate(pipeline, jobs, cfg):
         image_ocr=pipeline._ocr_policy(cfg, gid),
         timeout=v2["qwen_timeout"],
     )
-    prefs = {"gid": gid}
+    prefs = {"gid": gid, "exclude_item_ids": [j["item"]["id"] for j in live], "selected_item_ids": example_ids}
     if rule:
         first, item = one["new_intake"], one["item"]
         item["_intake_positions"] = (first.get("samples") or {}).get("positions", [])
@@ -234,7 +236,7 @@ async def _evaluate(pipeline, jobs, cfg):
             tags=first.get("tags", []),
             descriptions=[first.get("description", "")],
         )
-    if v2["use_preferences"] and (not rule or rule.get("preferences_enabled", True)):
+    if not one["input_level"] and v2["use_preferences"] and (not rule or rule.get("preferences_enabled", True)):
         kwargs["preferences"] = pipeline.prefs.retrieve_examples(**prefs)
     rows = [dict(j["item"], _qwen_input_level=j["input_level"]) for j in live]
     # Singletons have a bounded retry budget. Never replay an identical

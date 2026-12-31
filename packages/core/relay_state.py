@@ -93,6 +93,12 @@ def v2_config(cfg):
     return normalize_v2_config(cfg.get("v2"))
 
 
+def image_ocr_required(cfg, gid):
+    """Mixed or absent rules always keep OCR on for this source."""
+    rules = [r for r in cfg["rules"].values() if r["enabled"] and gid in r["sources"]]
+    return not rules or any(r.get("image_ocr", True) is not False for r in rules)
+
+
 def save(c, s, cfg):
     put(c, "relay", scope(s), cfg)
 

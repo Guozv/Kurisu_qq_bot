@@ -368,4 +368,9 @@ async function reviewQueue(data) {
   return panel;
 }
 
-export { library, reviewQueue as review };
+export async function review(data) {
+  const {reassessment} = await import('./reassessment.js');
+  return reassessment(data,reviewQueue);
+}
+
+export { library };

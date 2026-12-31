@@ -307,6 +307,7 @@ class OutboundStage:
 
     async def _exec_outbound_batch(self, gid, rev, model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys):
         level, rows = _model_rows(model, items_to_eval)
+        example_ids = []
         batch_has_images = any(_has_image(r) for r in rows)
         reserved_at = self.rt.clock()
         lane = rule.get("lane", "fun")
@@ -314,11 +315,13 @@ class OutboundStage:
         pref_text = (
             self.prefs.retrieve_examples(
                 gid=gid, lane=lane,
+                exclude_item_ids=[r["id"] for r in rows],
+                selected_item_ids=example_ids,
                 categories=[a["category"] for _, _, a in items_to_eval if a and a.get("category")],
                 tags=[tag for _, _, a in items_to_eval if a for tag in a.get("tags", [])],
                 descriptions=[a.get("description", "") for _, _, a in items_to_eval if a],
             )
-            if (v2.get("use_preferences", True) and rule.get("preferences_enabled", True))
+            if (not level and v2.get("use_preferences", True) and rule.get("preferences_enabled", True))
             else ""
         )
         expected_outbound_ver = int(v2.get("outbound_config_version", v2.get("config_version", 1)))
@@ -354,7 +357,8 @@ class OutboundStage:
 
         try:
             def request_allowed():
-                return allowed() and self._batch_active(items_to_eval)
+                return (allowed() and self._batch_active(items_to_eval)
+                        and (not example_ids or self.prefs.examples_allowed(gid, example_ids)))
 
             if not self._batch_ready(items_to_eval, "outbound", model, request_allowed):
                 self.quota.complete(model=model, stage="outbound", gid=gid, reserved_at=reserved_at)

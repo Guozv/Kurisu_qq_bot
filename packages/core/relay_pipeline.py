@@ -98,7 +98,7 @@ class RelayPipelineV2(
         self.rt = runtime
         self.cache = runtime.cache
         self.quota = RelayQuota(runtime.cache, clock=runtime.clock)
-        self.prefs = RelayPreferences(runtime.cache, clock=runtime.clock)
+        self.prefs = RelayPreferences(runtime.cache, clock=runtime.clock, db=runtime.db, settings=runtime.s)
         self.key = scope(runtime.s)
         # Lazy per-loop asyncio primitives
         self._loop = None

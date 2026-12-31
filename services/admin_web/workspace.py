@@ -55,6 +55,12 @@ def install(app, settings, db, authenticated):
 
         return call(comparison_view, relay, offset, limit, recommended)
 
+    @app.get("/api/workspace/relay/recent-review", dependencies=[Depends(authenticated)])
+    def relay_recent_review(offset: int = 0, limit: int = 20, recommended: bool = False, unrated: bool = False):
+        from packages.core.relay_reassessment import comparison_view
+
+        return call(comparison_view, relay, offset, limit, recommended, recent=True, unrated=unrated)
+
     @app.get("/api/workspace/relay/items", dependencies=[Depends(authenticated)])
     def relay_library(
         gid: str = "",

@@ -43,7 +43,7 @@ export function Models() {
   ] as const
   const flags = [
     ['enabled', '启用 V2 双阶段筛选'],
-    ['use_preferences', '参考审美偏好，最多 2 正 2 负样例'],
+    ['use_preferences', '参考同群的喜欢、不喜欢和人工评分，最多 4 条样例'],
   ] as const
   return (
     <>

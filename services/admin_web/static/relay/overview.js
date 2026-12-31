@@ -36,6 +36,7 @@ function overview(data) {
   funnelCard.append(head('素材处理漏斗',more('queue','查看队列')));
   const jc = funnel.job_counts || {};
   const stages = [
+    ['待预检',stats.prescreen_pending ?? 0],['纯表情未入库',stats.prescreen_dropped ?? 0],
     ['等待初评',jc.pending_intake || 0],['等待上下文',jc.pending_context || 0],
     ['等待复评',funnel.pending_outbound || 0],['待人工审核',funnel.pending_manual || 0],
     ['初评未达标',jc.intake_below || 0],['超出规则范围',jc.category_mismatch || 0],['待核',jc.review_pending || 0],['已跳过',jc.skipped || 0],

@@ -528,8 +528,10 @@ def _picture(data, settings, privacy, budget, image_ocr, *, complementary=False,
             continue
         count = 1
         if not sequence and picture.height > 2 * picture.width:
-            # Overlap cuts across speech bubbles.
-            count = min(4, budget, math.ceil(picture.height / 600))
+            # Use roughly square overlapping panels. Four narrow strips of a
+            # normal phone screen would force 8K preflight to shrink the text.
+            height = max(600, picture.width * 1.25)
+            count = min(4, budget, math.ceil(picture.height / height))
         for j in range(count):
             top = max(0, picture.height * j // count - 20)
             bottom = min(picture.height, picture.height * (j + 1) // count + 20)
@@ -1009,10 +1011,18 @@ class RelayAI:
                 priority="intake",
             )
             if model == "qwen" and result:
-                from .relay_reactions import check_purpose
+                from .relay_reactions import apply_prescreen, check_purpose
+
+                # Reuse the independent purpose vote already taken before
+                # storage. It is never sent as a hint to the scoring model.
+                pending = dict(keys)
+                by_id = {r["id"]: r for r in rows}
+                for ordinal, key in keys.items():
+                    if key in result and apply_prescreen(by_id[key], result[key]):
+                        pending.pop(ordinal)
 
                 audit = await check_purpose(
-                    self, int(rows[0]["gid"]), call, messages, keys, result, ready, auth, timeout
+                    self, int(rows[0]["gid"]), call, messages, pending, result, ready, auth, timeout
                 )
                 if audit:
                     meta["reaction_usage"] = audit

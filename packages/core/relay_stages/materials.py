@@ -7,7 +7,7 @@ from collections import Counter
 from contextlib import closing
 
 from ..relay_delivery import active
-from ..relay_state import config
+from ..relay_state import config, image_ocr_required
 from ..relay_v2 import CATEGORY_TO_PRIMARY, CONTEXT_PRIMARIES, effective_outbound_model
 
 
@@ -31,8 +31,7 @@ def _needs_context(item: dict, assessment: dict) -> bool:
 
 class MaterialStage:
     def _ocr_policy(self, cfg: dict, gid: str) -> bool:
-        rules = [r for r in cfg["rules"].values() if r["enabled"] and gid in r["sources"]]
-        return not rules or any(r.get("image_ocr", True) is not False for r in rules)
+        return image_ocr_required(cfg, gid)
 
     def _auth_scope(self, gid: str) -> str:
         return f"{self.key}:{gid}"

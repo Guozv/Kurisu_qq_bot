@@ -39,7 +39,7 @@ function modelsPanel(data) {
   const maxAge = field(maxAgeRow,'自动投递最大素材年龄（小时）','max_auto_age_hours',v2.max_auto_age_hours ?? 6,'number');
   maxAge.min = 1; maxAge.max = 72;
 
-  const usePref = check(form,'允许使用主人审美偏好（最多 2 正 2 负样例）',v2.use_preferences ?? true);
+  const usePref = check(form,'参考同群的喜欢、不喜欢和人工评分，最多 4 条样例',v2.use_preferences ?? true);
   form.append(note('初评确定分类。复评模型看不到初评分数和理由，只独立判断质量与投递适宜性。Qwen 初评与复评失败时自动排队重试，不会改用 GPT。'));
 
   const srcOverride = box('relay-stack');

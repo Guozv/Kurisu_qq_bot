@@ -30,7 +30,8 @@ def hydrate_feedback(conn, owner, item_id):
     """Fill only missing evidence. A later rescore never rewrites an earlier vote."""
     rows = conn.execute(
         "SELECT id,gid,category,sample_summary,tags,intake_score,outbound_score,manual_score,model_diff "
-        "FROM relay_feedback WHERE item_id=? AND owner=? AND active=1",
+        "FROM relay_feedback f WHERE item_id=? AND owner=? AND active=1 "
+        "AND NOT EXISTS (SELECT 1 FROM relay_recent_votes v WHERE v.feedback_id=f.id)",
         (item_id, owner),
     ).fetchall()
     if not rows:

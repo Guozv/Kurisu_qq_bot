@@ -1,4 +1,4 @@
-"""Passive QQ intake. No chat, model, message sending or long-term memory calls."""
+"""Passive QQ intake and authorized pre-save image checks. No message sending."""
 from __future__ import annotations
 
 import asyncio
@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from nonebot.adapters.onebot.v11 import Message
 from PIL import Image
 
-from . import relay_cache
+from . import relay_cache, relay_prescreen_queue as prescreen_queue
 from .group_history import _timestamp
 from .link_intent import LinkIntentError, _decoded_component, _strip_link_end, normalize_link_url
 from .media import MediaService, extract_media
@@ -57,6 +57,10 @@ MAX_TEXT = 16_000
 
 
 class _Skip(Exception):
+    pass
+
+
+class _Unavailable(_Skip):
     pass
 
 
@@ -396,6 +400,9 @@ class _Material:
                 raise _Skip
             try:
                 body, mime = await self.capture.media._image_bytes(ref, limit=_IMAGE_BYTES, fallback_to_file=True)
+            except Exception:
+                raise _Unavailable from None
+            try:
                 await _stage_io(images.add, key, body, mime)
                 del body
             except Exception:
@@ -403,10 +410,13 @@ class _Material:
 
 
 class RelayCapture:
-    def __init__(self, app, cache, source, *, intake_policy=None, on_saved=None, on_paused_saved=None):
+    def __init__(self, app, cache, source, *, intake_policy=None, on_saved=None, on_paused_saved=None,
+                 prescreen_policy=None, prescreen=None, prescreen_wait=None):
         self.settings, self.blacklist = app.settings, app.blacklist
         self.cache, self.source = cache, source
         self.intake_policy = intake_policy
+        self.prescreen_policy, self.prescreen = prescreen_policy, prescreen
+        self.prescreen_wait = prescreen_wait
         self.on_saved = on_saved
         self.on_paused_saved = on_paused_saved
         self.queue = asyncio.Queue(maxsize=256)
@@ -414,6 +424,8 @@ class RelayCapture:
         self.media = MediaService(self.settings, napcat=self.napcat)
 
     def _revision(self, gid):
+        if self.prescreen_policy and self.cache.owner != str(self.settings.owner_qq or ""):
+            return None
         row = self.source(gid)
         if row and row["enabled"] and str(row["gid"]) == str(gid):
             return row["rev"]
@@ -466,6 +478,8 @@ class RelayCapture:
         async with asyncio.TaskGroup() as group:
             for _ in range(2):
                 group.create_task(self._worker())
+            if self.prescreen_policy:
+                group.create_task(self._prescreen_worker())
             while True:
                 try:
                     await asyncio.to_thread(self.cache.prune)
@@ -480,8 +494,65 @@ class RelayCapture:
         scope = SimpleNamespace(kind="group", target_id=gid, bot_id=self.settings.bot_qq)
         return _same_scope(row, scope)
 
-    async def capture(self, gid, revision, row, *, historical=False):
-        if revision is None or not self._same_group(row, gid):
+    async def _prescreen_worker(self):
+        while True:
+            try:
+                if await self.retry_prescreen():
+                    continue
+            except Exception as exc:
+                logger.warning("Relay prescreen queue deferred (%s)", type(exc).__name__)
+            await asyncio.sleep(5)
+
+    async def _leased(self, gid, mid, token, work):
+        outcome = "deferred"
+        try:
+            outcome = await work
+        except _Unavailable:
+            pass
+        except _Skip:
+            outcome = "skipped"
+        except Exception as exc:
+            logger.warning("Relay prescreen deferred (%s)", type(exc).__name__)
+        finally:
+            # Successful save/discard consumes the lease in its own transaction.
+            if outcome != "saved":
+                await _stage_io(prescreen_queue.finish, self.cache, gid, mid, token,
+                                retry=outcome == "deferred")
+        return outcome
+
+    async def retry_prescreen(self):
+        if not self.cache.owner or self.cache.owner != str(self.settings.owner_qq):
+            return False
+        job = await asyncio.to_thread(prescreen_queue.claim, self.cache, TTL)
+        if not job:
+            return False
+        await self._leased(job["gid"], job["mid"], job["token"], self._refetch(job))
+        return True
+
+    async def _refetch(self, job):
+        gid, mid, rev = int(job["gid"]), job["mid"], job["rev"]
+        historical = bool(job["historical"])
+        self.check_sender(gid, int(job["uid"]))
+        if not await asyncio.to_thread(prescreen_queue.current, self.cache, gid, mid, job["token"]):
+            return "skipped"
+        policy = self.prescreen_policy(gid, rev, historical)
+        if not policy or job["at"] <= self.cache.clock() - TTL:
+            return "skipped"
+        if policy == "paused" or (self.prescreen_wait and self.prescreen_wait()):
+            return "deferred"
+        async with asyncio.timeout(20):
+            row = await self.napcat.call("get_msg", {"message_id": int(mid)},
+                                         timeout=15, max_response_bytes=_FORWARD_BYTES)
+        if not isinstance(row, dict) or not row:
+            return "deferred"
+        if (not self._same_group(row, gid) or _message_id(row.get("message_id")) != mid
+                or str(_sender(row)) != job["uid"] or _timestamp(row.get("time")) != job["at"]):
+            return "skipped"
+        return await self.capture(gid, rev, row, historical=historical, _job=job)
+
+    async def capture(self, gid, revision, row, *, historical=False, _job=None, _defer=False):
+        if (revision is None or not self._same_group(row, gid)
+                or any(row.get(key) for key in ("recalled", "is_recalled", "deleted", "is_deleted"))):
             return "skipped"
         segments, quoted = _standalone(row.get("message")) or (None, False)
         if not segments or (row.get("reply") and _segment(segments[0])[0] != "image"):
@@ -496,7 +567,8 @@ class RelayCapture:
 
         if not allowed():
             return "skipped"
-        if await asyncio.to_thread(self.cache.known, gid, mid):
+        token = _job["token"] if _job else None
+        if not await asyncio.to_thread(prescreen_queue.current, self.cache, gid, mid, token):
             return "duplicate"
         try:
             self.check_sender(gid, uid)
@@ -514,40 +586,106 @@ class RelayCapture:
                         historical=historical, incomplete=False)
             if kind == "image" and (row.get("reply") or quoted):
                 item["reply_hint"] = True
-            # Roll larger bundles to a private temporary file, closed on every exit path.
-            with tempfile.SpooledTemporaryFile(max_size=_IMAGE_BYTES, dir=self.cache.path.parent) as stream:
-                images = _StagedImages(stream)
-                # MediaService still enforces the configured per-image deadline.
-                async with asyncio.timeout(min(900, max(60, len(material.refs) * self.media.timeout))):
-                    await material.download(images)
-                self.check_sender(gid, uid)
-                for forwarded in material.speakers:
-                    if forwarded > 0:
-                        self.check_sender(gid, forwarded)
-                policy = self.intake_policy(str(gid)) if self.intake_policy else None
-                enqueue_intake = bool(policy and policy.get("enqueue"))
-                outcome = await _stage_io(
-                    self.cache.save,
-                    item,
-                    images,
-                    allowed,
-                    collected=now,
-                    enqueue_intake=enqueue_intake,
-                    intake_model=(policy or {}).get("model", "qwen"),
-                    config_version=int((policy or {}).get("config_version", 1)),
-                    priority_tier=3 if historical else 1,
-                    source_kind="history" if historical else "live",
-                )
-                if outcome == "saved":
-                    if enqueue_intake and self.on_saved:
-                        self.on_saved(str(gid), historical=historical)
-                    elif policy and policy.get("paused") and self.on_paused_saved:
-                        # Scene B fix: persist backfill marker after commit so even if the
-                        # source resumed & finished scanning before save(), this item is caught.
-                        self.on_paused_saved(str(gid))
-                return outcome
+            pure = bool(material.refs) and not any(node["text"].strip() for node in material.nodes)
+            if _job and (not pure or kind != _job["kind"] or len(material.refs) != _job["image_count"]):
+                return "skipped"
+
+            def policy_state():
+                if pure and self.prescreen_policy:
+                    return self.prescreen_policy(gid, revision, historical)
+
+            state = policy_state()
+            if _job:
+                if not state:
+                    return "skipped"
+                if state == "paused":
+                    return "deferred"
+            elif state:
+                token = await _stage_io(prescreen_queue.reserve, self.cache, item, revision, at,
+                                        len(material.refs), policy_state, defer=_defer)
+                if token is None:
+                    return "duplicate" if policy_state() else "skipped"
+                if not token:
+                    return "deferred"
+                return await self._leased(gid, mid, token, self._persist(
+                    material, item, now, token, policy_state, allowed))
+            return await self._persist(material, item, now, token, policy_state, allowed,
+                                       reaction_seen=bool(_job and _job["reaction_seen"]))
+        except _Unavailable:
+            if _job:
+                raise
+            return "skipped"
         except _Skip:
             return "skipped"
+
+    async def _persist(self, material, item, now, token, policy_state, allowed, *, reaction_seen=False):
+        gid, mid, uid = int(item["gid"]), item["mid"], int(item["uid"])
+        historical = item["historical"]
+
+        def check_senders():
+            self.check_sender(gid, uid)
+            for forwarded in material.speakers:
+                if forwarded > 0:
+                    self.check_sender(gid, forwarded)
+
+        def save_allowed():
+            try:
+                check_senders()
+            except _Skip:
+                return False
+            return (allowed() and item["at"] > self.cache.clock() - TTL
+                    and policy_state() == ("qwen" if token else None))
+
+        # Roll larger bundles to a private temporary file, closed on every exit path.
+        with tempfile.SpooledTemporaryFile(max_size=_IMAGE_BYTES, dir=self.cache.path.parent) as stream:
+            images = _StagedImages(stream)
+            # MediaService still enforces the configured per-image deadline.
+            async with asyncio.timeout(min(900, max(60, len(material.refs) * self.media.timeout))):
+                await material.download(images)
+            check_senders()
+            if token:
+                screen_allowed = prescreen_queue.Lease(self.cache, gid, mid, token, save_allowed,
+                                                       reaction_seen=reaction_seen)
+                if not screen_allowed():
+                    return "deferred" if policy_state() == "paused" else "skipped"
+                verdict = await self.prescreen(item, images, screen_allowed)
+                if not screen_allowed():
+                    return "deferred" if policy_state() == "paused" else "skipped"
+                if verdict == "reaction":
+                    await _stage_io(self.cache.discard_prescreen, gid, mid, token)
+                    return "skipped"
+                if verdict == "skipped":
+                    return "skipped"
+                if verdict not in ("standalone", "disputed"):
+                    return "deferred"
+                item["purpose_gate"] = verdict
+            policy = self.intake_policy(str(gid)) if self.intake_policy else None
+            enqueue_intake = bool(policy and policy.get("enqueue"))
+            if token and (not enqueue_intake or policy.get("model") != "qwen"):
+                return "deferred"
+            outcome = await _stage_io(
+                self.cache.save,
+                item,
+                images,
+                save_allowed,
+                collected=now,
+                enqueue_intake=enqueue_intake,
+                intake_model=(policy or {}).get("model", "qwen"),
+                config_version=int((policy or {}).get("config_version", 1)),
+                priority_tier=3 if historical else 1,
+                source_kind="history" if historical else "live",
+                prescreen_token=token,
+            )
+            if token and outcome == "skipped" and policy_state() == "paused":
+                return "deferred"
+            if outcome == "saved":
+                if enqueue_intake and self.on_saved:
+                    self.on_saved(str(gid), historical=historical)
+                elif policy and policy.get("paused") and self.on_paused_saved:
+                    # Scene B fix: persist backfill marker after commit so even if the
+                    # source resumed & finished scanning before save(), this item is caught.
+                    self.on_paused_saved(str(gid))
+            return outcome
 
     async def backfill(self, gid: int, count: int):
         if type(count) is not int or not 50 <= count <= 500:
@@ -600,7 +738,7 @@ class RelayCapture:
                 if revision != self._revision(gid):
                     return "来源授权已变更，补拉已中止。"
                 try:
-                    stats[await self.capture(gid, revision, row, historical=True)] += 1
+                    stats[await self.capture(gid, revision, row, historical=True, _defer=True)] += 1
                 except Exception:
                     stats["failed"] += 1
             if _timestamp(fresh[-1]["time"]) <= self.cache.clock() - TTL:
@@ -609,4 +747,4 @@ class RelayCapture:
         gap = count - len(seen)
         suffix = f"缺口 {gap} 条（{reason or '分页已达上限'}）。" if gap else ""
         return (f"已读取 {len(seen)}/{count} 条，新增 {stats['saved']} 条，重复或撤回 {stats['duplicate']} 条，"
-                f"过滤 {stats['skipped']} 条，失败 {stats['failed']} 条。{suffix}补拉素材不会自动发送。")
+                f"待预判 {stats['deferred']} 条，过滤 {stats['skipped']} 条，失败 {stats['failed']} 条。{suffix}补拉素材不会自动发送。")

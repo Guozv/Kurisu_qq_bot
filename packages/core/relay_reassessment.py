@@ -1,7 +1,7 @@
-"""Owner-only, one-shot comparison of rejected relay material.
+"""Owner-only comparisons and recent material review.
 
-The production queue is read only here. The only write targets are the two
-short-lived comparison tables. There is no fallback, approval or send action.
+The production queue is read only here. Votes use the normal feedback flow.
+There is no approval or send action in either comparison mode.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from .relay_delivery import POSSIBLY_SENT, active, anonymous, available
 from .relay_state import config, require
 from .relay_topics import eligible
 from .relay_v2 import display_category, effective_intake_model, review_status_for
+from .relay_recent import latest_batch, recent_review_view, recent_eligible, received_ids
 
 _PENDING = ("pending_intake", "pending_outbound")
 _STOP = {
@@ -60,13 +61,15 @@ def _rating(value):
     }
 
 
-def _blocked(main, store):
+def _blocked(main, store, *, allow_received=False):
     """Exclude all targets on any possible delivery, including a missing receipt."""
     return {
         row[0]
         for row in main.execute(
             "SELECT value FROM relay_deliveries d LEFT JOIN outbox o ON o.dedupe_key='relay:'||d.id, "
-            f"json_each(d.ids) WHERE d.scope=? AND {POSSIBLY_SENT}",
+            f"json_each(d.ids) WHERE d.scope=? AND {POSSIBLY_SENT}"
+            + (" AND (coalesce(d.receipt,'')='' OR o.status IN ('pending','sending','uncertain'))"
+               if allow_received else ""),
             (store.key,),
         )
     }
@@ -128,42 +131,61 @@ def _baseline(conn, owner, iid):
 
 def start_reassessment(store, batch_id, *, window_end=None):
     """Explicit operator entry point. Reusing an ID resumes the original fixed window."""
+    return _start_batch(store, batch_id, window_end)
+
+
+def start_recent_review(store, batch_id, *, limit=100, window_end=None):
+    """Operator only. One immutable sample of current non-archived items, including sent ones."""
+    require(type(limit) is int and 1 <= limit <= 100)
+    return _start_batch(store, batch_id, window_end, recent_count=limit)
+
+
+def _start_batch(store, batch_id, window_end, *, recent_count=0):
     now, owner = store.clock(), store.cache.owner
     end = now if window_end is None else float(window_end)
     require(owner and isinstance(batch_id, str) and 1 <= len(batch_id) <= 64 and now - 86400 <= end <= now)
+    start = now - 72 * 3600 if recent_count else end - 86400
     with closing(store.db.connect()) as main, store.cache._db(write=True) as conn:
         main.execute("BEGIN")
         cfg = config(main, store.s)
         require(cfg["v2"]["enabled"] and not cfg["blind"].get("running"), "请先启用双阶段筛选并完成盲测。")
         if not conn.execute(
             "INSERT OR IGNORE INTO relay_comparisons VALUES (?,?,?,?,?)",
-            (owner, batch_id, now, end - 86400, end),
+            (owner, batch_id, now, start, end),
         ).rowcount:
             return False
-        delivered = _blocked(main, store)
+        if recent_count:
+            conn.execute("INSERT INTO relay_recent_batches VALUES (?,?,?)", (owner, batch_id, recent_count))
+        delivered = _blocked(main, store, allow_received=bool(recent_count))
+        sent = received_ids(main, store.key) if recent_count else set()
         sources = {
             gid: src
             for gid, src in cfg["sources"].items()
             if src.get("models") and active(main, store.s, cfg, gid)
         }
+        added = 0
+        order = "at DESC,collected DESC,rowid DESC" if recent_count else "at"
         for row in conn.execute(
             "SELECT id,gid,archived,archive_reason,payload FROM items "
-            "WHERE at>=? AND at<? AND collected<=? AND excluded=0 ORDER BY at",
-            (end - 86400, end, end),
+            f"WHERE at>=? AND at<? AND collected<=? AND excluded=0 ORDER BY {order}",
+            (start, end, end),
         ):
             gid, iid = row["gid"], row["id"]
             if gid not in sources or iid in delivered:
                 continue
             item = json.loads(row["payload"])
+            if recent_count and (row["archived"] or effective_intake_model(cfg["v2"], gid) != "qwen"
+                                 or not recent_eligible(conn, owner, iid, iid in sent, item=item, cfg=cfg)):
+                continue
             if not eligible(item) or not available(main, store.s, gid, item["uid"]):
                 continue
             if any(n["images"] for n in item["nodes"]) and not sources[gid].get("images"):
                 continue
-            reason = _content_reason(conn, owner, row)
+            reason = ("已发送" if iid in sent else "未发送") if recent_count else _content_reason(conn, owner, row)
             if not reason:
                 continue
             rules = {r["id"]: r["rev"] for r in cfg["rules"].values() if r["enabled"] and gid in r["sources"]}
-            if not rules:
+            if not rules and not recent_count:
                 continue
             conn.execute(
                 """INSERT INTO relay_comparison_items
@@ -179,26 +201,26 @@ def start_reassessment(store, batch_id, *, window_end=None):
                     *_baseline(conn, owner, iid),
                 ),
             )
+            added += 1
+            if recent_count and added >= recent_count:
+                break
         return True
 
 
-def comparison_view(store, offset=0, limit=30, recommended=False):
+def comparison_view(store, offset=0, limit=30, recommended=False, *, recent=False, unrated=False):
     """Project the most recent batch. Never expose source message identifiers."""
     require(0 <= offset <= 10000000 and 1 <= limit <= 80)
     empty = {"batch": None, "total": 0, "items": []}
     with closing(store.db.connect()) as main:
         cfg = config(main, store.s)
         gids = [g for g, src in cfg["sources"].items() if src.get("models") and active(main, store.s, cfg, g)]
+        sent = received_ids(main, store.key) if recent else set()
     if not gids:
         return empty
     with store.cache._db() as conn:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='relay_comparisons'").fetchone():
             return empty
-        row = conn.execute(
-            "SELECT id,started_at,window_start,window_end FROM relay_comparisons "
-            "WHERE owner=? ORDER BY started_at DESC,id DESC LIMIT 1",
-            (store.cache.owner,),
-        ).fetchone()
+        row = latest_batch(conn, store.cache.owner, recent=recent)
         if not row:
             return empty
         batch = dict(row)
@@ -213,6 +235,16 @@ def comparison_view(store, offset=0, limit=30, recommended=False):
             " FROM relay_comparison_items h JOIN items i ON i.id=h.item_id "
             "WHERE h.owner=? AND h.batch=? AND i.excluded=0 AND (" + " OR ".join(clauses) + ")"
         )
+        if recent:
+            query += " AND i.archived=0 AND i.at>?"
+            args.append(store.clock() - 72 * 3600)
+            with closing(store.db.connect()) as main:
+                hidden = [iid for iid, gid, uid in conn.execute(
+                    "SELECT h.item_id,i.gid,json_extract(i.payload,'$.uid')" + query, args
+                ) if not available(main, store.s, gid, uid)]
+            if hidden:
+                query += " AND i.id NOT IN (SELECT value FROM json_each(?))"
+                args.append(json.dumps(hidden))
         batch.update(
             dict(
                 conn.execute(
@@ -234,6 +266,8 @@ def comparison_view(store, offset=0, limit=30, recommended=False):
         batch["status"] = (
             "completed" if batch["completed"] == batch["total"] else "paused" if paused else "running"
         )
+        if recent:
+            return recent_review_view(conn, batch, query, args, sent, offset, limit, recommended, unrated, _project)
         if recommended:
             query += " AND h.recommended=1"
         rows = []
@@ -243,35 +277,24 @@ def comparison_view(store, offset=0, limit=30, recommended=False):
             + " ORDER BY i.at DESC,h.item_id LIMIT ? OFFSET ?",
             (*args, limit, offset),
         ):
-            data = dict(record)
-            item = json.loads(data["payload"])
-            shown = {
-                name: data[name]
-                for name in (
-                    "at",
-                    "kind",
-                    "gid",
-                    "old_reason",
-                    "status",
-                    "reason",
-                    "attempts",
-                    "next_attempt_at",
-                )
-            }
-            try:
-                nodes = anonymous([dict(item, context_required=False)])[0]["nodes"]
-            except ProfileError:
-                nodes = [{"speaker": "", "text": "此素材无法匿名预览", "images": []}]
-            shown.update(
-                id=data["item_id"],
-                nodes=nodes,
-                archived=bool(data["archived"]),
-                recommended=bool(data["recommended"]),
-            )
-            for name in ("old_intake", "old_outbound", "new_intake", "new_outbound"):
-                shown[name] = _rating(json.loads(data[name])) if data[name] else None
-            rows.append(shown)
+            rows.append(_project(record))
         return {"batch": batch, "total": batch["recommended" if recommended else "total"], "items": rows}
+
+
+def _project(data):
+    item = json.loads(data["payload"])
+    shown = {name: data[name] for name in (
+        "at", "kind", "gid", "old_reason", "status", "reason", "attempts", "next_attempt_at",
+    )}
+    try:
+        nodes = anonymous([dict(item, context_required=False)])[0]["nodes"]
+    except ProfileError:
+        nodes = [{"speaker": "", "text": "此素材无法匿名预览", "images": []}]
+    shown.update(id=data["item_id"], nodes=nodes, archived=bool(data["archived"]),
+                 recommended=bool(data["recommended"]))
+    for name in ("old_intake", "old_outbound", "new_intake", "new_outbound"):
+        shown[name] = _rating(json.loads(data[name])) if data[name] else None
+    return shown
 
 
 def _due(owner, now):
@@ -309,6 +332,7 @@ def lease_comparison(cache, limit):
                 continue
             job = dict(row)
             item = json.loads(job.pop("payload"))
+            item.pop("purpose_gate", None)
             # Starting fresh must not inherit an obsolete automatic context
             # decision or the old archive flag. User feedback remains binding.
             if item.pop("context_required", False):
@@ -373,9 +397,21 @@ def comparison_allowed(store, jobs):
             or any(v2[k] for k in ("paused", "intake_paused", "outbound_paused", "history_paused"))
         ):
             return False
-        delivered = _blocked(main, store)
+        if not jobs or any(j["batch"] != jobs[0]["batch"] for j in jobs):
+            return False
+        recent = bool(conn.execute(
+            "SELECT 1 FROM relay_recent_batches WHERE owner=? AND batch=?",
+            (store.cache.owner, jobs[0]["batch"]),
+        ).fetchone())
+        delivered = _blocked(main, store, allow_received=recent)
+        sent = received_ids(main, store.key) if recent else set()
         for job in jobs:
             gid, iid, item = job["gid"], job["item_id"], job["item"]
+            if recent and (
+                effective_intake_model(v2, gid) != "qwen"
+                or not recent_eligible(conn, store.cache.owner, iid, iid in sent, item=item, cfg=cfg)
+            ):
+                return False
             if any(
                 conn.execute("SELECT 1 FROM removed WHERE key=? AND expires>?", (key, now)).fetchone()
                 for key in job.get("dependencies", ())
@@ -402,17 +438,19 @@ def comparison_allowed(store, jobs):
             if not conn.execute(
                 """SELECT 1 FROM relay_comparison_items h JOIN items i ON h.item_id=i.id
                    WHERE h.owner=? AND h.batch=? AND h.item_id=? AND h.lease=? AND h.lease_until>?
-                   AND i.gid=? AND i.at>? AND i.excluded=0 AND NOT EXISTS (
+                   AND i.gid=? AND i.at>? AND i.excluded=0 AND (?=0 OR i.archived=0) AND NOT EXISTS (
                      SELECT 1 FROM relay_candidates rc WHERE rc.owner=h.owner AND rc.item_id=h.item_id
-                     AND (rc.status IN ('cancelled','revoked','sent','partial_sent','delivery_uncertain',
+                     AND (rc.status IN ('cancelled','revoked','partial_sent','delivery_uncertain',
                          'pending_delivery','waiting_delivery_quota','in_outbox','waiting_manual')
+                         OR (rc.status='sent' AND ?=0)
                          OR (rc.status='excluded' AND i.archived=0)))
                    AND NOT EXISTS (
                      SELECT 1 FROM relay_evaluation_jobs j WHERE j.owner=h.owner AND j.item_id=h.item_id
-                     AND j.rule_id NOT LIKE 'manual:%' AND (j.paused=1 OR j.status IN
-                     ('cancelled','excluded','revoked','in_outbox','sending','sent','delivery_uncertain',
+                   AND j.rule_id NOT LIKE 'manual:%' AND (j.paused=1 OR (j.status='sent' AND ?=0) OR j.status IN
+                     ('cancelled','excluded','revoked','in_outbox','sending','delivery_uncertain',
                       'pending_delivery','waiting_delivery_quota','waiting_manual')))""",
-                (job["owner"], job["batch"], iid, job["lease"], now, gid, now - 72 * 3600),
+                (job["owner"], job["batch"], iid, job["lease"], now, gid, now - 72 * 3600,
+                 recent, iid in sent, iid in sent),
             ).fetchone():
                 return False
     return True

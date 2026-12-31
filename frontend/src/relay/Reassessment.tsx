@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { get } from '../api'
 import { Badge, Empty, ErrorState, Loading, Modal } from '../ui'
@@ -16,7 +16,7 @@ type Rating =
       recommend?: boolean | null
     })
   | null
-type Comparison = Pick<Material, 'id' | 'gid' | 'at' | 'kind' | 'nodes' | 'archived'> & {
+export type Comparison = Pick<Material, 'id' | 'gid' | 'at' | 'kind' | 'nodes' | 'archived'> & {
   old_intake: Rating
   old_outbound: Rating
   new_intake: Rating
@@ -28,7 +28,7 @@ type Comparison = Pick<Material, 'id' | 'gid' | 'at' | 'kind' | 'nodes' | 'archi
   attempts: number
   next_attempt_at: number
 }
-type Results = Page<Comparison> & {
+export type Results = Page<Comparison> & {
   batch: {
     id: string
     started_at: number
@@ -79,9 +79,25 @@ function Stage({ row, outbound = false }: { row: Comparison; outbound?: boolean 
   )
 }
 
-function ComparisonRow({ row }: { row: Comparison }) {
+export function ComparisonRow({
+  row,
+  sent,
+  children,
+}: {
+  row: Comparison
+  sent?: boolean
+  children?: ReactNode
+}) {
   const { group } = useRelay()
   const [open, setOpen] = useState(false)
+  const verdict =
+    sent == null
+      ? row.recommended
+        ? '新版会入选'
+        : '新版未入选'
+      : row.recommended
+        ? '重审推荐'
+        : '重审未推荐'
   return (
     <article className={css.comparisonRow}>
       <div className={css.comparisonSource}>
@@ -91,11 +107,10 @@ function ComparisonRow({ row }: { row: Comparison }) {
         </button>
         <div>
           <div className="row">
+            {sent != null && <Badge>{sent ? '曾发送' : '无发送记录'}</Badge>}
             {row.archived && <Badge>原记录已归档</Badge>}
             {row.status === 'completed' ? (
-              <Badge tone={row.recommended ? 'ok' : 'muted'}>
-                {row.recommended ? '新版会入选' : '新版未入选'}
-              </Badge>
+              <Badge tone={row.recommended ? 'ok' : 'muted'}>{verdict}</Badge>
             ) : (
               <Status value={row.status} />
             )}
@@ -115,7 +130,7 @@ function ComparisonRow({ row }: { row: Comparison }) {
       <Stage row={row} outbound />
       <div className={css.comparisonOutcome}>
         <span>
-          <b>原落选原因</b>　{row.old_reason || '未记录'}
+          <b>{sent == null ? '原落选原因' : '原判断'}</b>　{row.old_reason || '未记录'}
         </span>
         {row.reason && (
           <span>
@@ -123,6 +138,7 @@ function ComparisonRow({ row }: { row: Comparison }) {
           </span>
         )}
       </div>
+      {children}
       {open && (
         <Modal title="素材预览" onClose={() => setOpen(false)}>
           <Content item={row} anonymous />

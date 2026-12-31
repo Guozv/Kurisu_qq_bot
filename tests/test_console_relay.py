@@ -81,7 +81,11 @@ def seed_relay(env):
                 score=90 - i,
                 reason="前文与截图相关",
                 stage="intake",
-                samples={"total": 5, "positions": [1,5], "input_level": 2, "max_side":320},
+                samples=(
+                    {"total": 5, "positions": [1, 5], "input_level": 2, "max_side": 320}
+                    if i == 0 else
+                    {"total": 2, "positions": [1, 2], "input_level": 1, "max_side": 384, "preflight": True}
+                ),
             ),
             views=2,
         )
@@ -149,6 +153,8 @@ def test_relay_console_readonly_and_density(env):
         pw.expect(rows).to_have_count(12)
         rows.nth(1).click()
         pw.expect(detail).to_contain_text("前文与截图相关")
+        pw.expect(detail).to_contain_text("已按上下文预算精简输入")
+        pw.expect(detail).not_to_contain_text("HTTP 413")
         for path, text in [
             ("review", "离线审核"),
             ("picks", "此分类暂无精选"),

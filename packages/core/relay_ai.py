@@ -101,6 +101,7 @@ class RelayAIError(Exception):
         self.retry_at = retry_at
         self.error_code = error_code
         self.submitted_ids: frozenset[str] | None = None
+        self.precompacted = False
 
 
 def _qwen_error(aux, task, reason):
@@ -315,6 +316,7 @@ def _safe(text, settings, privacy):
 
 
 _PREVIEW_BUDGET = 5
+_PREVIEW_SIDES = (640, 384, 320, 256)
 
 
 def _sample_positions(count, limit=_PREVIEW_BUDGET, *, complementary=False, previous=()):
@@ -368,20 +370,26 @@ def _picture(data, settings, privacy, budget, image_ocr, *, complementary=False,
             bottom = min(picture.height, picture.height * (j + 1) // count + 20)
             panel = picture.crop((0, top, picture.width, bottom))
             panel.thumbnail((max_side, max_side))
-            buf = io.BytesIO()
-            panel.save(buf, "JPEG", quality=85 if max_side == 640 else 78)
-            parts.append(_part(buf.getvalue(), "image/jpeg"))
+            parts.append(panel)
     return parts, notice, sequence
+
+
+def _preview_part(panel, max_side=640):
+    if max_side < 640:
+        panel.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    panel.save(buf, "JPEG", quality=85 if max_side == 640 else 78)
+    return _part(buf.getvalue(), "image/jpeg")
 
 
 def _prepare(
     app, cache, gid, rows, standard, vision, lane, *, rejected=None, image_ocr=True, preview_limit=_PREVIEW_BUDGET,
-    complementary=False, samples=None, input_level=0,
+    complementary=False, samples=None, input_level=0, previews=None,
 ):
     if rejected is None:
         rejected = {}
     budget_limit = max(1, min(int(preview_limit or _PREVIEW_BUDGET), _PREVIEW_BUDGET))
-    max_side = (640, 384, 320, 256)[input_level]
+    max_side = _PREVIEW_SIDES[input_level]
     if input_level >= 2:
         budget_limit = min(budget_limit, 2 if input_level == 2 else 1)
     privacy = Privacy(app.db, app.settings, gid)
@@ -500,8 +508,15 @@ def _prepare(
         ),
     )
     messages = call.messages()
-    if parts:
-        messages[1]["content"] = [{"type": "text", "text": messages[1]["content"]}, *parts]
+    if previews is not None:
+        # V2 decides the final size after counting actual GIF frames and panels.
+        # Keep thumbnails in memory until then, without repeating OCR or JPEG encoding.
+        previews.extend(parts)
+    elif parts:
+        messages[1]["content"] = [
+            {"type": "text", "text": messages[1]["content"]},
+            *(_preview_part(panel, max_side) for panel in parts),
+        ]
     return call, messages, index
 
 
@@ -689,6 +704,7 @@ class RelayAI:
                         )
                     except RelayAIError as exc:
                         exc.submitted_ids = frozenset(submitted_ids)
+                        exc.precompacted = call.precompacted
                         raise
             in_tok = usage[0] if usage else None
             out_tok = usage[1] if usage else None

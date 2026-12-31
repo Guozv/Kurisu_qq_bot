@@ -46,6 +46,18 @@ from .relay_state import (
 from .reply_blacklist import GroupReplyBlacklist
 
 
+def _show_current_error(job):
+    """Keep retry history in storage without promising a retry on a finished job."""
+    from .relay_pipeline import INTAKE_ACTIVE_STATUSES, OUTBOUND_ACTIVE_STATUSES
+
+    if (
+        job["stage"] in ("intake", "outbound")
+        and job["status"] not in (*INTAKE_ACTIVE_STATUSES, *OUTBOUND_ACTIVE_STATUSES)
+        and job["last_error_code"] in ("busy", "offline", "connect_failed", "connect_timeout", "request_too_large")
+    ):
+        job["last_error_code"] = job["error"] = ""
+
+
 def _snapshot(item, *, with_context=False):
     result = {key: item[key] for key in ("gid", "id", "kind", "at", "nodes")}
     if with_context:
@@ -210,6 +222,9 @@ class RelayStore:
         if not total:
             return {"items": [], "total": 0}
         if rows:
+            for row in rows:
+                if row.get("queue"):
+                    _show_current_error(row["queue"])
             by_id = {row["id"]: row for row in rows}
             seen = set()
             marks = ",".join("?" for _ in rows)
@@ -552,6 +567,7 @@ class RelayStore:
         for job in summary["items"]:
             at = float(job.get("item_at") or 0)
             job["expires_at"] = at + 72 * 3600
+            _show_current_error(job)
             job["retry_scheduled"] = bool(
                 job["qwen_retry"] and job["status"] in (*INTAKE_ACTIVE_STATUSES, *OUTBOUND_ACTIVE_STATUSES)
             )

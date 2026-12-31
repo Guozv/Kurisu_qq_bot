@@ -144,7 +144,7 @@ function AssessmentBlock({ label, value }: { label: string; value?: Assessment }
       </div>
       {sample?.input_level ? (
         <p className="muted small">
-          HTTP 413 后已精简输入
+          {sample.preflight ? '已按上下文预算精简输入' : 'HTTP 413 后已精简输入'}
           {!!sample.positions?.length &&
             ` · 抽看 ${sample.positions.length}/${sample.total} 张原图 · 预览长边最多 ${sample.max_side} px`}
         </p>

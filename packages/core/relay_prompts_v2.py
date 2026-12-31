@@ -12,10 +12,11 @@ from __future__ import annotations
 import json
 import re
 import time
+from dataclasses import dataclass
 
 from . import llama_tasks
 from .hybrid import LocalCall
-from .relay_ai import _JSON_FENCE, _prepare, _unique
+from .relay_ai import _JSON_FENCE, _PREVIEW_SIDES, _prepare, _preview_part, _unique
 from .relay_v2 import (
     ALL_CATEGORIES,
     CATEGORY_TREE,
@@ -256,15 +257,21 @@ def decode_outbound_batch(
     return result
 
 
-def _fit_items(app, model, prompt, payload, index, per_item):
+@dataclass
+class _ScoringCall(LocalCall):
+    precompacted: bool = False
+
+
+def _fit_items(app, model, prompt, payload, index, per_item, samples, level):
     """Keep a whole prefix of the projected records. Deferred items stay in the queue.
 
     The gateway checks the entire context including the requested output. One
     image is budgeted as 1536 tokens (also for crops and animation frames).
-    Keep a single item intact for the first attempt, even if the estimate is high.
+    For a large singleton keep all views but downsize before the first request.
     """
     records = payload["items"]
     counts = {}
+    precompacted = False
     budget = getattr(app.settings, "local_llm_context_tokens", 8192)
     fixed = {k: v for k, v in payload.items() if k != "items"}
     # Reserve space for the template, JSON constraint and per-image labels.
@@ -272,19 +279,27 @@ def _fit_items(app, model, prompt, payload, index, per_item):
     for record in records:
         views = sum(len(n.get("images", ())) for n in record["nodes"])
         cost += per_item + 1536 * views + llama_tasks.size(json.dumps(record, ensure_ascii=False))
-        if model == "qwen" and counts and cost > budget:
-            break
+        if model == "qwen" and cost > budget:
+            if counts:
+                break
+            if not level and views:
+                precompacted = True
+                payload.pop("owner_preferences", None)
+                record.pop("intake_hint", None)
+                samples[record["id"]].update(input_level=1, max_side=_PREVIEW_SIDES[1], preflight=True)
         counts[record["id"]] = views
     del records[len(counts):]
     keys = {key: index[int(key)][0] for key in counts}
-    return keys, counts, sum(counts.values())
+    return keys, counts, sum(counts.values()), precompacted
 
 
-def _attach_image_parts(output: list[dict], messages: list[dict], views: int) -> list[dict]:
-    if views and isinstance(messages[1]["content"], list):
+def _attach_image_parts(call, previews, views, level):
+    output = call.messages()
+    if views:
+        max_side = _PREVIEW_SIDES[1 if call.precompacted else level]
         parts = [{"type": "text", "text": output[1]["content"]}]
-        for number, image in enumerate(messages[1]["content"][1:1 + views], 1):
-            parts.extend([{"type": "text", "text": f"图{number}"}, image])
+        for number, panel in enumerate(previews[:views], 1):
+            parts.extend([{"type": "text", "text": f"图{number}"}, _preview_part(panel, max_side)])
         output[1]["content"] = parts
     return output
 
@@ -313,7 +328,8 @@ def build_intake_request(
     rejected: dict[str, str] = {}
     samples = {}
     level = rows[0].get("_qwen_input_level", 0) if model == "qwen" and len(rows) == 1 else 0
-    original, messages, index = _prepare(
+    previews = []
+    original, _, index = _prepare(
         app,
         cache,
         int(rows[0]["gid"]),
@@ -326,6 +342,7 @@ def build_intake_request(
         preview_limit=preview_limit,
         samples=samples,
         input_level=level,
+        previews=previews,
     )
     if not index:
         return None, [], None, {}, rejected, 0
@@ -338,9 +355,11 @@ def build_intake_request(
     payload = {"items": records}
     if not level and (pref := _sanitize_pref(preferences)):
         payload["owner_preferences"] = pref
-    keys, counts, total_views = _fit_items(app, model, _INTAKE_PROMPT, payload, index, 512)
+    keys, counts, total_views, compact = _fit_items(
+        app, model, _INTAKE_PROMPT, payload, index, 512, samples, level
+    )
     max_tokens = 512 * len(records)
-    call = LocalCall(
+    call = _ScoringCall(
         _INTAKE_PROMPT,
         payload,
         max_tokens,
@@ -349,8 +368,9 @@ def build_intake_request(
             samples=samples, required_context=tuple(r["id"] for r in records if r.get("requires_context")),
         ),
         temperature=0,
+        precompacted=compact,
     )
-    output = _attach_image_parts(call.messages(), messages, total_views)
+    output = _attach_image_parts(call, previews, total_views, level)
     return call, output, intake_schema(list(keys)), keys, rejected, total_views
 
 
@@ -376,7 +396,8 @@ def build_outbound_request(
     rejected: dict[str, str] = {}
     samples = {}
     level = rows[0].get("_qwen_input_level", 0) if model == "qwen" and len(rows) == 1 else 0
-    original, messages, index = _prepare(
+    previews = []
+    original, _, index = _prepare(
         app,
         cache,
         int(rows[0]["gid"]),
@@ -390,6 +411,7 @@ def build_outbound_request(
         preview_limit=preview_limit,
         samples=samples,
         input_level=level,
+        previews=previews,
     )
     if not index:
         return None, [], None, {}, rejected, 0
@@ -410,9 +432,11 @@ def build_outbound_request(
     payload: dict = {"rule": rule_brief, "items": records}
     if not level and (pref := _sanitize_pref(preferences)):
         payload["owner_preferences"] = pref
-    keys, counts, total_views = _fit_items(app, model, _OUTBOUND_PROMPT, payload, index, 384)
+    keys, counts, total_views, compact = _fit_items(
+        app, model, _OUTBOUND_PROMPT, payload, index, 384, samples, level
+    )
     max_tokens = 384 * len(records)
-    call = LocalCall(
+    call = _ScoringCall(
         _OUTBOUND_PROMPT,
         payload,
         max_tokens,
@@ -421,6 +445,7 @@ def build_outbound_request(
             samples=samples, required_context=tuple(r["id"] for r in records if r.get("requires_context")),
         ),
         temperature=0.1,
+        precompacted=compact,
     )
-    output = _attach_image_parts(call.messages(), messages, total_views)
+    output = _attach_image_parts(call, previews, total_views, level)
     return call, output, outbound_schema(list(keys)), keys, rejected, total_views

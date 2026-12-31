@@ -77,6 +77,7 @@ export type Assessment = {
   recommend?: boolean | null
   samples?: {
     input_level?: number
+    preflight?: boolean
     max_side?: number
     positions?: number[]
     total: number

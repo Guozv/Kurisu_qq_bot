@@ -279,6 +279,7 @@ class IntakeStage:
                     self._handle_model_failure(
                         j, item, model, v2, msg_eff,
                         deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid, error_code=err_code,
+                        precompacted=exc.precompacted,
                     )
                 return True
         finally:
@@ -334,13 +335,14 @@ class IntakeStage:
                     continue
             if iid in results:
                 res = results[iid]
-                ckey = "" if level else cache_keys[iid]
+                compact = level or (res.get("samples") or {}).get("preflight")
+                ckey = "" if compact else cache_keys[iid]
                 ctx_fp = context_fingerprint(item.get("context"))
                 aid = self.cache.save_assessment(
                     iid, gid, res, allowed=allowed, job=j, cache_key=ckey,
                     rule_id=j.get("rule_id", ""),
                     config_version=expected_intake_ver, context_fp=ctx_fp,
-                    views=res.get("views", 0), origin=origin(j, item), preference_used=bool(pref_text) and not level,
+                    views=res.get("views", 0), origin=origin(j, item), preference_used=bool(pref_text) and not compact,
                     input_tokens=meta.get("input_tokens"),
                     output_tokens=meta.get("output_tokens"),
                     ms=meta.get("ms"),

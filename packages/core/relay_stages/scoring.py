@@ -203,7 +203,11 @@ class ScoringStage:
             self.notify_outbound()
         return True
 
-    def _handle_model_failure(self, job: dict, item: dict, model: str, v2: dict, error: str, *, deferred: bool = False, retry_at: float = 0.0, invalid: bool = False, error_code: str = ""):
+    def _handle_model_failure(
+        self, job: dict, item: dict, model: str, v2: dict, error: str, *,
+        deferred: bool = False, retry_at: float = 0.0, invalid: bool = False,
+        error_code: str = "", precompacted: bool = False,
+    ):
         expected_gen = int(job.get("cancel_generation", 0) or 0)
         if not self.cache.job_not_cancelled(job["id"], expected_gen):
             return
@@ -211,10 +215,10 @@ class ScoringStage:
         attempts = int(job["attempts"])
         max_attempts = int(v2.get("max_retries", 3))
         if error_code == "request_too_large" and model == "qwen":
-            level = int(job.get("input_level", 0))
+            level = max(int(job.get("input_level", 0)), int(precompacted))
             images = sum(len(node.get("images", ())) for node in item.get("nodes", ()))
-            # Isolate this item even after restart. Do not reduce the number of
-            # previews on the first retry, and never consume another job's lease.
+            # Only reduce the sample count once a smaller full set has failed.
+            # Keep the item isolated even if the worker restarts.
             if level < (3 if images else 1):
                 next_level = level + 1
                 hint = ("缩小预览并精简可选文字" if images else "精简可选文字",

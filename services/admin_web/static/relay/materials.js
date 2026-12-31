@@ -106,7 +106,7 @@ function scoreBar(label, score, reason='', modelLabel='') {
 }
 function samplingDetails(assessment) {
   const sample = assessment.samples;
-  const hint = sample?.input_level ? 'HTTP 413 后已精简输入 · ' : '';
+  const hint = sample?.preflight ? '已按上下文预算精简输入 · ' : sample?.input_level ? 'HTTP 413 后已精简输入 · ' : '';
   if (hint && !sample.positions?.length) return note(hint + '无图片预览');
   if (!sample?.positions?.length) return note(assessment.views ? '预览 '+assessment.views+' 张，未记录原图序号' : '无图片预览');
   const extra = (sample.views || []).filter(v => v.kind!=='image')

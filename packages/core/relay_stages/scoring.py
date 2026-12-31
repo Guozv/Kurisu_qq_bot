@@ -305,8 +305,10 @@ class ScoringStage:
             if next_tier == PRIORITY_LIVE:
                 next_tier = PRIORITY_RETRY
             # Keep a malformed result isolated without retrying its valid siblings.
-            separate = ({"batch_group": "field:" + job["id"], "batch_limit": 1}
-                        if error_code in {"invalid_fields", "bad_request"} else {})
+            isolate = error_code in {"invalid_fields", "bad_request"} or (
+                model == "qwen" and job["stage"] == "intake" and error_code == "invalid_json"
+            )
+            separate = {"batch_group": "field:" + job["id"], "batch_limit": 1} if isolate else {}
             self.cache.update_job_if_active(
                 job["id"],
                 expected_gen,

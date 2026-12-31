@@ -199,6 +199,10 @@ class IntakeStage:
     async def _exec_intake_batch(self, gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys):
         level = items_to_eval[0][0].get("input_level", 0) if model == "qwen" else 0
         rows = [dict(item, _qwen_input_level=level) if level else item for _, item, *_ in items_to_eval]
+        if model == "qwen" and len(rows) == 1:
+            job = items_to_eval[0][0]
+            if job.get("last_error_code") in {"invalid_json", "invalid_fields"}:
+                rows[0] = dict(rows[0], _qwen_format_retry=max(1, job["attempts"]))
         batch_has_images = any(_has_image(r) for r in rows)
         reserved_at = self.rt.clock()
         pref_text = self.prefs.retrieve_examples(gid=gid) if v2.get("use_preferences", True) else ""

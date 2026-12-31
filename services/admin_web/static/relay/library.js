@@ -5,7 +5,7 @@ import {
   reviewScope, select, signalLabels, staging, stamp, status, supported, U
 } from './shared.js';
 import {
-  canSend, category as categoryOf, reviewReason, reviewState, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
+  canSend, corrected, category as categoryOf, reviewReason, reviewState, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
   rescoreDialog, reviewLine, scoreBar
 } from './materials.js';
 
@@ -205,9 +205,9 @@ async function library(data) {
         button('缺少上下文',() => data.act('feedback',{item_id:item.id,signal:'needs_context'})),
         button('人工评分',() => feedbackScoreDialog(data,item)),
         button('重新评分',() => rescoreDialog(data,item)),
-        button('详情',() => itemDetailModal(data,item)),
-        button('手动发送',() => preview(data,item),{disabled:!canSend(data,[item])})
+        button('详情',() => itemDetailModal(data,item))
       );
+      if (!corrected(item)) quick.append(button('手动发送',() => preview(data,item),{disabled:!canSend(data,[item])}));
       row.append(meta,content(item),scores,quick);
       panel.append(row);
       return input;
@@ -229,8 +229,8 @@ async function library(data) {
         button('取消选择',() => { boxes.forEach(input => { input.checked = false; }); anchor = -1; update(); },{disabled}),
         button(restore?'恢复':'排除',() => data.act('exclude',{ids,excluded:!restore}),{disabled}),
         button('删除',() => confirmAction('删除素材','永久删除所选 '+ids.length+' 条素材？','确认删除',
-          d => data.act('delete',{ids,confirmed:true},d),dangerous),{danger:true,disabled}),
-        button('预览发送',() => preview(data,picked[0]),{primary:true,disabled:!canSend(data,picked)}));
+          d => data.act('delete',{ids,confirmed:true},d),dangerous),{danger:true,disabled}));
+      if (!picked.some(corrected)) tools.append(button('预览发送',() => preview(data,picked[0]),{primary:true,disabled:!canSend(data,picked)}));
     }
     update();
     if (!items.length) empty(panel,gid.value || kind.value || category.value || reviewStatus.value || intakeOrigin.value || query.value.trim()
@@ -316,7 +316,7 @@ async function reviewQueue(data) {
             node('span', row.target_names?.[tid] || groupName(data,tid)),
             badge(queueLabels[tst]||tst, tst==='sent', ['delivery_failed','delivery_uncertain'].includes(tst))
           );
-          if (tst === 'delivery_failed' && !state) {
+          if (tst === 'delivery_failed' && !state && !corrected(item)) {
             tRow.append(button('仅重试此群', async () => {
               if (!row.delivery_job_id) {
                 U.notice('未找到对应的投递任务，请刷新待审核页后重试。', true);
@@ -329,7 +329,8 @@ async function reviewQueue(data) {
         }
         cardRow.append(perTargetBox);
       }
-      cardRow.append(actions(
+      const controls = actions();
+      if (!corrected(item)) controls.append(
         button('批准发送',() => confirmAction(
           '批准发送至指定规则',
           '规则「'+row.rule_name+'」→ 目标群：'+(tList.map(t => row.target_names?.[t] || t).join('、') || '无')+'。确认加入发送队列？',
@@ -343,12 +344,15 @@ async function reviewQueue(data) {
             decision:'approve_send'
           },d)
         ),{...primary,disabled:!!state || row.status!=='waiting_manual' || !row.rule_enabled || !tList.length}),
+        button('预览发送',() => preview(data,item),{disabled:!!state || !canSend(data,[item])})
+      );
+      controls.append(
         button('仅喜欢',() => data.act('feedback',{item_id:row.item_id,signal:'like'})),
-        button('预览发送',() => preview(data,item),{disabled:!!state || !canSend(data,[item])}),
         button('重新评分',() => rescoreDialog(data,item)),
         button('拒绝本规则',() => data.act('manual_decision',{item_id:row.item_id,rule_id:row.rule_id,decision:'reject'}),dangerous),
         button('全局排除',() => confirmAction('全局排除素材','这将排除该素材在全部规则下的候选并取消所有待发送记录，确认继续？','确认全局排除',d => data.act('manual_decision',{item_id:row.item_id,decision:'exclude_global'},d),dangerous),dangerous)
-      ));
+      );
+      cardRow.append(controls);
       list.append(cardRow);
     }
     if (!rows.length) empty(list,'当前没有待人工审核的候选。');

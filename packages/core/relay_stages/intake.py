@@ -8,6 +8,7 @@ from contextlib import closing
 from ..relay_ratings import batch_origin, origin
 from ..relay_ai import RelayAIError
 from ..relay_delivery import available
+from ..relay_reactions import mark, record_check
 from ..relay_state import config
 from ..relay_topics import eligible
 from ..relay_v2 import (
@@ -298,6 +299,7 @@ class IntakeStage:
             output_tokens=meta.get("output_tokens"),
             reserved_at=reserved_at,
         )
+        record_check(self.quota, meta, v2=v2, gid=gid, origin=batch_origin(items_to_eval))
         if model == "qwen":
             self._record_qwen_success(v2)
         else:
@@ -336,6 +338,11 @@ class IntakeStage:
                     continue
             if iid in results:
                 res = results[iid]
+                if model == "qwen" and res.get("is_reaction") and res.get("category") in ("", "屎", "涩图"):
+                    if res.get("reaction_conflict"):
+                        mark(res, "disputed")
+                    elif (res.get("samples") or {}).get("reaction_check") != "confirmed":
+                        mark(res, "unavailable")
                 compact = level or (res.get("samples") or {}).get("preflight")
                 ckey = "" if compact else cache_keys[iid]
                 ctx_fp = context_fingerprint(item.get("context"))

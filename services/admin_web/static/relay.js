@@ -27,11 +27,11 @@ window.KurisuRelay = (() => {
     const [data, view] = await Promise.all([api('relay'), load()]);
     if (!live(token)) return;
     data.token = token;
-    data.post = (action,params) => api('relay/'+action,{...params,operation_id:crypto.randomUUID()});
-    data.act = async (action,params,d) => {
+    data.post = (action,params,operation_id=crypto.randomUUID()) => api('relay/'+action,{...params,operation_id});
+    data.act = async (action,params,d,operationId) => {
       data.pending = true;
       let result;
-      try { result = await data.post(action,params); }
+      try { result = await data.post(action,params,operationId); }
       finally { data.pending = false; }
       if (!live(token)) return;
       if (d) d.element.close();

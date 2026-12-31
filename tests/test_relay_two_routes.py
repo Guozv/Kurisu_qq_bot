@@ -160,8 +160,13 @@ async def test_declined_content_never_leaks_into_either_lane(lab, reaction, ambi
     ready(lab)
     key = lab.advance_new_item("", kind="image")
     state = "pending" if ambiguous else "skipped"
-    lab.ai.intake_fn = lambda *_: first("" if ambiguous else "屎", review_status=state, is_reaction=reaction,
-                                       share_score=91, reason="表情" if reaction else "不适合分享")
+    def verdict(*_):
+        result = first("" if (ambiguous or reaction) else "屎", review_status=state, is_reaction=reaction,
+                       share_score=91, reason="表情" if reaction else "不适合分享")
+        if reaction:
+            result["samples"] = {"reaction_check": "confirmed"}
+        return result
+    lab.ai.intake_fn = verdict
     assert await lab.rt.v2.step_intake()
     assert not await lab.rt.v2.step_outbound()
     assert not await lab.rt.v2.step_delivery()

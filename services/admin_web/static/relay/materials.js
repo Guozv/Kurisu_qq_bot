@@ -1,5 +1,5 @@
 import {
-  actions, allCats, available, badge, box, field, groupLabel, categoryLabel, reviewLabels, lanes, modal, models,
+  actions, allCats, available, badge, box, button, confirmAction, field, groupLabel, categoryLabel, reviewLabels, lanes, modal, models,
   multi, node, note, primary, queueLabels, select, stamp, supported, targets
 } from './shared.js';
 
@@ -30,13 +30,56 @@ function contextBlock(body, title, rows) {
   for (const row of rows) quote.append(box('relay-part',note(row.speaker),node('p',row.text)));
   body.append(quote);
 }
+const correctionCategories = {...lanes,reaction:'纯表情'};
+const correctionActions = {
+  fun:'不是纯表情，改为屎', art:'不是纯表情，改为涩图', reaction:'是纯表情，归档'
+};
+const checks = {
+  standalone: 'Qwen 独立复核 · 有独立内容',
+  confirmed:'Qwen 独立复核 · 两次均判为纯表情',
+  disputed:'Qwen 独立复核 · 两次判断不一致，待核',
+  unavailable:'Qwen 独立复核未完成，待核',
+  '':'未进行额外复核'
+};
+const corrected = item => !!(item.correction || item.reaction_corrected);
+function reactionInfo(parent,rating) {
+  if (rating?.is_reaction===true) parent.append(' ',badge('纯反应表情',false,true));
+  if (rating?.reaction_check!=null && Object.hasOwn(checks,rating.reaction_check)) {
+    parent.append(note(checks[rating.reaction_check]));
+  }
+}
+function correctionButtons(data,item,detail) {
+  const panel = actions();
+  panel.setAttribute('role','group');
+  panel.setAttribute('aria-label','纠正表情识别');
+  for (const [decision,title] of Object.entries(correctionActions)) {
+    // A retry from this detail view must reuse the receipt if the first response was lost.
+    const operationId = crypto.randomUUID();
+    panel.append(button(title,() => confirmAction(
+      '确认「'+title+'」？',
+      '仅在管理页纠正，保留原评分，取消未开始发送的待发任务。已发消息不会撤回，纠正后不自动补发。素材仅供审阅，不能直接发送。',
+      '确认纠正',async d => {
+        if (data.pending || !detail.element.open || data.writable===false) return;
+        await data.act('correct_reaction',{item_id:item.id,decision,confirmed:true},d,operationId);
+        detail.element.close();
+      }
+    ),{disabled:item.correction===decision || data.writable===false}));
+  }
+  return panel;
+}
+
 function deliveryHint(item) {
+  if (corrected(item)) return '';
   if (item.delivery_mode==='images_only') return '仅发全部原图，不含聊天文字。';
   if (item.kind==='forward') return '匿名整包发送，保留聊天和图片。';
   return item.context_required?'附带匿名关联讨论。':'';
 }
 function content(item,anonymous=false) {
   const body = box('relay-content');
+  if (corrected(item)) {
+    const who = item.correction?'主人纠正 · '+correctionCategories[item.correction]:'主人已纠正';
+    body.append(node('strong',who+' · 仅供审阅'));
+  }
   const hint = item.delivery_mode && deliveryHint(item);
   if (hint) body.append(note(hint));
   if (item.context_required && !item.context) body.append(note('关联讨论已失效，这张截图不能单独发送。'));
@@ -71,7 +114,7 @@ function reviewReason(item) {
   return item.review_reason || item.outbound?.reason || item.queue?.skip_reason || item.intake?.reason;
 }
 function canSend(data,items,pick) {
-  return available(data) && items.length===1 && !reviewState(items[0]) && !pick?.review_status &&
+  return available(data) && items.length===1 && !corrected(items[0]) && !reviewState(items[0]) && !pick?.review_status &&
     (!(items[0].context_required || pick?.context_required || pick?.category==='上下文截图') || !!items[0].context) && supported(items[0]) && !items[0].excluded && !items[0].archived && !items[0].incomplete &&
     data.sources.some(s => s.enabled && s.gid===items[0].gid);
 }
@@ -89,6 +132,7 @@ function preview(data,item,pick) {
     const result = await data.post('preview',body);
     if (!d.element.open) return;
     if (result.items.length!==1) throw new Error('一次只能发送一件素材，请重新选择。');
+    if (corrected(result.items[0])) throw new Error('主人已纠正，素材仅供审阅。');
     const state = reviewState(result.items[0]);
     if (state) throw new Error('素材'+reviewLabels[state]+'，不能发送。');
     const context = result.items[0].context;
@@ -148,7 +192,8 @@ function itemDetailModal(data, item) {
   const state = reviewState(item);
   const pending = state==='pending';
   const reason = state && reviewReason(item);
-  if (category(item)) meta.append(node('strong',category(item)));
+  meta.append(correctionButtons(data,item,d));
+  if (category(item) && !corrected(item)) meta.append(node('strong',category(item)));
   if (state) meta.append(actions(badge(reviewLabels[state],false,pending),note(reason||'')));
   if (item.intake) {
     meta.append(node('strong','入库初评 · '+(models[item.intake.model]||item.intake.model)+(item.intake.legacy?'（旧版）':'')),
@@ -159,14 +204,17 @@ function itemDetailModal(data, item) {
         ' / 审美 '+(item.intake.art_score??'—')+' / 质量 '+(item.intake.quality_score??'—')),
       samplingDetails(item.intake),
       note('理由：'+(item.intake.reason||item.intake.error||'—')));
+    reactionInfo(meta,item.intake);
     if (item.intake.tags?.length) meta.append(note('内容描述 · '+item.intake.tags.join('、')));
   } else if (item.review) {
     meta.append(reviewLine(item));
+    reactionInfo(meta,item.review);
   }
   if (item.outbound) {
     meta.append(node('strong','出库复评 · '+(models[item.outbound.model]||item.outbound.model)+(item.outbound.legacy?'（旧版）':'')),
       samplingDetails(item.outbound),
       note(pending ? '复评 —' : ['复评 '+(item.outbound.score??'—'),item.outbound.recommend?'推荐转发':'不推荐','置信度 '+(item.outbound.confidence??'—')].join(' · ')));
+    reactionInfo(meta,item.outbound);
     if (!pending) meta.append(note('理由：'+(item.outbound.reason||item.outbound.error||'—')));
   } else if (pending) meta.append(note('复评 —'));
   if (item.queue && !(state && ['category_mismatch','review_pending','skipped'].includes(item.queue.status))) {
@@ -203,6 +251,7 @@ function rescoreDialog(data, item) {
       : m === 'gpt_intake' ? '预计请求：GPT 1 次（计入独立额度）。仅更新评分，不会自动发送。'
       : m === 'outbound' ? '预计请求：'+(models[curOut]||curOut)+' 1 次。仅更新评分，不会自动发送。'
       : '预计请求：Qwen 1 次 + GPT 1 次（GPT 计入独立额度）。仅更新评分，不会自动发送。';
+    if (m === 'qwen_intake' || m === 'compare') estNote.textContent += '如需核实表情用途，会再请求一次 Qwen。';
   };
   mode.onchange = updateEst;
   updateEst();
@@ -227,6 +276,6 @@ function fixCategoryDialog(data, item) {
 }
 
 export {
-  canSend, category, reviewState, reviewReason, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
+  canSend, category, corrected, reactionInfo, reviewState, reviewReason, content, feedbackScoreDialog, fixCategoryDialog, itemDetailModal, preview,
   rescoreDialog, reviewLine, scoreBar, thumbnail
 };

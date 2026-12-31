@@ -38,11 +38,12 @@ _REVIEW_GUIDE = (
 )
 
 _INTAKE_PROMPT = (
-    _REVIEW_GUIDE
-    + "category 按主要分享目的选一个。靠梗、剧情或槽点选“屎”，不要求笑点。欣赏画面选“涩图”。"
-    "待核写真选“涩图”并照实评审美。两类难以区分时 category 填空串并待核。两类都不适用则跳过，"
-    '同时填写 review_status="skipped" 和 category=""，两个字段不能同时留空。'
-    "description（≤150字）、tags（至多5个短词）、share_score（分享价值）、art_score（审美）、"
+    "先看整件素材的独立分享价值，按主要分享目的填写 category，再选 review_status。"
+    '正常分享时，靠梗、剧情或槽点选“屎”，欣赏画面选“涩图”，review_status=""。'
+    '待核时 review_status="pending"，待核写真选“涩图”，两类难以区分填 category=""。'
+    '纯反应或其他应跳过的素材填 category=""、review_status="skipped"。两字段不能同时留空。'
+    + _REVIEW_GUIDE
+    + "description（≤150字）、tags（至多5个短词）、share_score（分享价值）、art_score（审美）、"
     "quality_score（清晰完整度），各分均为0到100整数。"
     "context_required（布尔）表示确实需要补充讨论，内容自足填 false。context_reason（≤100字或空串）。"
 )
@@ -62,17 +63,20 @@ _OUTBOUND_PROMPT = (
 def _item_fields(expected_ids: list[str], *, intake: bool) -> dict:
     fields = {
         "id": {"type": "string", "enum": expected_ids},
+    }
+    if intake:
+        fields["category"] = {"type": "string", "enum": [*ALL_CATEGORIES, ""]}
+    fields.update({
         "review_status": {"type": "string", "enum": list(REVIEW_STATUSES)},
         "is_portrait": {"type": "boolean"},
         "is_reaction": {"type": "boolean"},
         "reason": {"type": "string"},
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-    }
+    })
     score = {"type": "integer", "minimum": 0, "maximum": 100}
     if intake:
         return {
             **fields,
-            "category": {"type": "string", "enum": [*ALL_CATEGORIES, ""]},
             "description": {"type": "string"},
             "share_score": score,
             "art_score": score,
@@ -142,7 +146,7 @@ class AssessmentBatch(dict[str, dict]):
 def _wire_category(entry: dict):
     """Accept the two literal lane aliases used in the Qwen prompt, never infer content."""
     if "category" not in entry:
-        raise AssessmentFieldError("category")
+        raise AssessmentFieldError("category（缺失）")
     value = entry["category"]
     if isinstance(value, str):
         value = value.strip()
@@ -155,12 +159,16 @@ def _wire_category(entry: dict):
         return ""
     if state == "pending" and value in (None, "pending", "待核"):
         return ""
+    if not isinstance(value, str):
+        raise AssessmentFieldError("category（类型）")
+    if value not in (*ALL_CATEGORIES, ""):
+        raise AssessmentFieldError("category（枚举）")
     return value
 
 
 def _decode_batch(
     raw, keys, counts, *, model, model_version, prompt_version, samples, required_context,
-    category=None, portraits=False, available_context=(),
+    category=None, portraits=False, available_context=(), format_retry=0,
 ):
     data = _json_reply(raw, 16384)
     # Only unwrap a singleton. The original ID, field and action checks
@@ -194,6 +202,7 @@ def _decode_batch(
             failed_fields.append("id")
             continue
         entry = entries[ordinal]
+        undecided = False
         try:
             _check_extra_fields(entry, fields)
             if intake:
@@ -201,7 +210,13 @@ def _decode_batch(
                 # allow the current two labels or an explicit hold.
                 if model == "qwen":
                     entry["category"] = _wire_category(entry)
-                if entry.get("category") not in fields["category"]["enum"]:
+                    undecided = (entry["category"] == "" and entry.get("review_status") == ""
+                                 and entry.get("is_reaction") is False)
+                    if undecided:
+                        # Validate all remaining fields even when a second blank
+                        # decision will be held. Never infer a class from scores.
+                        entry["review_status"] = "pending"
+                elif entry.get("category") not in fields["category"]["enum"]:
                     raise AssessmentFieldError("category")
                 if ordinal in required_context and entry.get("context_required") is False:
                     entry["context_required"] = True
@@ -210,6 +225,10 @@ def _decode_batch(
             validated = validate(
                 entry, model=model, model_version=model_version, prompt_version=prompt_version,
             )
+            if undecided:
+                if format_retry < 1:
+                    raise AssessmentFieldError("category 和 review_status（双空）")
+                validated["reason"] = "模型未明确分类，待核"
         except AssessmentFieldError as exc:
             result.errors[key] = str(exc)
             failed_fields.append(exc.field)
@@ -221,6 +240,16 @@ def _decode_batch(
                                  reason="没有可核验的图片，无法确认分享目的")
             else:
                 validated.update(recommend=False, review_status="pending", reason="未看到图片，无法复评")
+        if intake and model == "qwen" and validated["is_reaction"] and (
+            entry["category"] or entry["review_status"] == "pending" or entry["is_portrait"]
+            or entry["context_required"]
+        ):
+            # The shared legacy validator clears the category for reactions.
+            # Keep the explicit model decision for independent review only.
+            validated.update(
+                reaction_conflict=True, review_status="pending", category=entry["category"],
+                primary_category=entry["category"], context_required=entry["context_required"],
+            )
         if not intake:
             if entry["is_portrait"] and not portraits:
                 validated["recommend"] = False
@@ -250,10 +279,11 @@ def decode_intake_batch(
     prompt_version: str = PROMPT_VERSION,
     samples: dict | None = None,
     required_context: tuple = (),
+    format_retry: int = 0,
 ) -> AssessmentBatch:
     return _decode_batch(
         raw, keys, counts, model=model, model_version=model_version, prompt_version=prompt_version,
-        samples=samples, required_context=required_context,
+        samples=samples, required_context=required_context, format_retry=format_retry,
     )
 
 
@@ -328,10 +358,16 @@ def _sanitize_pref(text: str) -> str:
     return cleaned[:1000]
 
 
+def _format_retry(model, rows):
+    if model == "qwen" and len(rows) == 1:
+        return rows[0].get("_qwen_format_retry", 0)
+    return 0
+
+
 def _stage_prompt(model, rows, records, *, intake):
     """Retry malformed singleton answers with stage-specific schema hints only."""
     prompt = _INTAKE_PROMPT if intake else _OUTBOUND_PROMPT
-    retry = rows[0].get("_qwen_format_retry", 0) if model == "qwen" and len(rows) == 1 else 0
+    retry = _format_retry(model, rows)
     if not retry:
         return prompt
     ordinal = records[0]["id"]
@@ -340,7 +376,8 @@ def _stage_prompt(model, rows, records, *, intake):
         '不要输出解释、代码围栏或尾逗号。review_status 只能为 ""、"pending" 或 "skipped"。'
     )
     if intake:
-        prompt += 'category 只填 "屎"、"涩图" 或 ""。填 "" 时必须同时给出 review_status="skipped" 或 "pending"。'
+        prompt += ('先填 category。只有“屎”和“涩图”能配空状态。'
+                   '未能明确分类时填 category=""、review_status="pending"，跳过则状态填 "skipped"。')
     else:
         prompt += '仅复评，给出 score 和 recommend，不要输出分类字段。'
     if retry >= 2:
@@ -400,6 +437,7 @@ def build_intake_request(
     if not level and (pref := _sanitize_pref(preferences)):
         payload["owner_preferences"] = pref
     prompt = _stage_prompt(model, rows, records, intake=True)
+    retry = _format_retry(model, rows)
     keys, counts, total_views, compact = _fit_items(
         app, model, prompt, payload, index, 512, samples, level
     )
@@ -410,7 +448,8 @@ def build_intake_request(
         max_tokens,
         lambda raw: decode_intake_batch(
             raw, keys, counts, model=model, model_version=model_version, prompt_version=prompt_version,
-            samples=samples, required_context=tuple(r["id"] for r in records if r.get("requires_context")),
+            format_retry=retry, samples=samples,
+            required_context=tuple(r["id"] for r in records if r.get("requires_context")),
         ),
         temperature=0,
         precompacted=compact,

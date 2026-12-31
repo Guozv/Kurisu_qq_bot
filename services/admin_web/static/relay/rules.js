@@ -5,7 +5,7 @@ import {
   supported, targets
 } from './shared.js';
 import { decisionHistory, decisionRow } from './records.js';
-import { canSend, content, preview, reviewState } from './materials.js';
+import { canSend, content, corrected, preview, reviewState } from './materials.js';
 
 const portraitStandard = '选非露骨的二次元插画、成人 Cosplay 和公开成人写真。按主体表现、造型、构图、光影和画质评分，无需笑点。排除生活随拍、私人影像、年龄或公开属性存疑的敏感照片、聊天截图和表情包。';
 const artDefaults = new Set(['',standards.art,portraitStandard,'只选二次元插画，按画面质量、构图和创意评分，不要求有笑点。排除聊天截图和表情包。']);
@@ -201,7 +201,7 @@ function picks(data) {
         actions(badge(lanes[lane]),note((material.art_album?'打包图集 · ':'')+stamp(pick.at)+' · '+(pick.score==null?'未评分':pick.score+' 分'))),
         node('p',pick.reason),content(material));
       const controls = actions();
-      if (pick.review_status!=='skipped' && ['trial','picked','queued'].includes(pick.status)) controls.append(button('预览发送',() => preview(data,material,pick),
+      if (!corrected(material) && pick.review_status!=='skipped' && ['trial','picked','queued'].includes(pick.status)) controls.append(button('预览发送',() => preview(data,material,pick),
         {disabled:!pick.id || !canSend(data,pick.items,pick)}));
       controls.append(button('排除素材',() => data.act('exclude',{ids:pick.ids,excluded:true})));
       item.append(controls);

@@ -3,6 +3,7 @@ import { useQueryPath } from '../api'
 import { Badge, Detail, Empty, ErrorState, Loading, Split } from '../ui'
 import {
   category,
+  corrected,
   reviewReason,
   reviewState,
   Content,
@@ -73,36 +74,38 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
                 onClose={() => update({ ...state, id: 'closed' })}
                 actions={
                   <div className={'row ' + css.ratings}>
-                    <button
-                      className="primary"
-                      disabled={
-                        !writable ||
-                        !!stateLabel ||
-                        !selected.rule_enabled ||
-                        !selected.targets.length ||
-                        selected.status !== 'waiting_manual'
-                      }
-                      onClick={() =>
-                        void act(
-                          'manual_decision',
-                          {
-                            item_id: selected.item_id,
-                            rule_id: selected.rule_id,
-                            rule_rev: selected.rule_rev,
-                            candidate_version: selected.candidate_version,
-                            targets: selected.targets,
-                            decision: 'approve_send',
-                          },
-                          '批准规则「' +
-                            selected.rule_name +
-                            '」发送至 ' +
-                            selected.targets.map((t) => group(t, true)).join('、') +
-                            '？',
-                        )
-                      }
-                    >
-                      批准发送
-                    </button>
+                    {!corrected(selected.item) && (
+                      <button
+                        className="primary"
+                        disabled={
+                          !writable ||
+                          !!stateLabel ||
+                          !selected.rule_enabled ||
+                          !selected.targets.length ||
+                          selected.status !== 'waiting_manual'
+                        }
+                        onClick={() =>
+                          void act(
+                            'manual_decision',
+                            {
+                              item_id: selected.item_id,
+                              rule_id: selected.rule_id,
+                              rule_rev: selected.rule_rev,
+                              candidate_version: selected.candidate_version,
+                              targets: selected.targets,
+                              decision: 'approve_send',
+                            },
+                            '批准规则「' +
+                              selected.rule_name +
+                              '」发送至 ' +
+                              selected.targets.map((t) => group(t, true)).join('、') +
+                              '？',
+                          )
+                        }
+                      >
+                        批准发送
+                      </button>
+                    )}
                     <button
                       disabled={!writable}
                       onClick={() =>
@@ -158,7 +161,7 @@ export function Review({ state, update }: { state: ReviewState; update: (s: Revi
                   {Object.entries(selected.target_statuses || {}).map(([tid, status]) => (
                     <div className="row" key={tid}>
                       {selected.target_names?.[tid] || group(tid)} <Status value={status} />
-                      {status === 'delivery_failed' && (
+                      {!corrected(selected.item) && status === 'delivery_failed' && (
                         <button
                           disabled={!writable || !!stateLabel || !selected.delivery_job_id}
                           onClick={() =>

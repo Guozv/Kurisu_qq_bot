@@ -7,6 +7,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 
+from . import relay_correction
 from .profile_memory import ProfileError, number, packed, state, text
 from .relay_art import accepts_art_item, is_art_album
 from .relay_cache import RelayCache
@@ -325,8 +326,10 @@ class RelayStore:
             rows = rc.execute(
                 f"SELECT i.id, i.gid, i.at, i.excluded, i.archived, i.payload, a.expires, a.body AS related "
                 f"FROM items i LEFT JOIN attachments a ON a.item_id=i.id "
-                f"WHERE i.kind IN ('image','forward') AND i.archived=0 AND i.at>? AND i.gid IN ({ph})",
-                (now - 72 * 3600, *sources),
+                f"WHERE i.kind IN ('image','forward') AND i.archived=0 AND i.at>? AND i.gid IN ({ph}) "
+                "AND NOT EXISTS (SELECT 1 FROM relay_reaction_corrections rx WHERE rx.owner=? AND rx.item_id=i.id) "
+                f"AND coalesce({relay_correction.EXACT_DECISION},?)=?",
+                (now - 72 * 3600, *sources, self.cache.owner, self.cache.owner, lane, lane),
             ).fetchall()
             cand_stops = {
                 r[0] for r in rc.execute(
@@ -491,6 +494,7 @@ class RelayStore:
         statuses = ("waiting_manual", "review_pending", "review_only", "missing_context", *QUOTA_WAIT_STATUSES, "waiting_vision", "partial_sent", "delivery_failed")
         rows, total = self.cache.review_candidates(list(sources), statuses=statuses, offset=offset, limit=limit)
         rules = cfg.get("rules", {})
+        self.cache.annotate_corrections([row["item"] for row in rows])
         enriched = []
         for row in rows:
             rule = rules.get(row["rule_id"], {})
@@ -757,6 +761,7 @@ class RelayStore:
                         status=row["status"],
                     )
                 )
+            self.cache.annotate_corrections([item for pick in picks for item in pick["items"]])
             # Console reads must never reconcile the delivery queue. The worker
             # already does this in DeliveryStage independently of the admin UI.
             from packages.platform.read_view import read_view
@@ -891,9 +896,11 @@ class RelayStore:
             ).fetchone()
             if prior:
                 require(prior["digest"] == digest, "操作编号不匹配。", 409)
+                if action == "correct_reaction":
+                    return {"message": prior["message"], "correction": data["decision"]}
                 return {"message": prior["message"]}
             cfg = config(c, self.s)
-            if action in ("source", "clear", "rule", "remove", "select_model", "send", "delete", "v2_settings", "rescore", "catchup_start"):
+            if action in ("source", "clear", "rule", "remove", "select_model", "send", "delete", "v2_settings", "rescore", "catchup_start", "correct_reaction"):
                 require(data.get("confirmed") is True, "请确认本次操作。", 409)
             status, params = "done", {}
             msg = "已保存。"
@@ -1139,6 +1146,20 @@ class RelayStore:
                 # P1-1: Normal pause/resume keeps unfinished tasks resumable without revoking them!
                 cfg["v2"] = cur_v2
                 msg = "已暂停自动评分。" if paused else "已恢复自动评分。"
+            elif action == "correct_reaction":
+                item_id = ids([data.get("item_id")], 1)[0]
+                decision = data.get("decision")
+                require(decision in ("fun", "art", "reaction"), "纠正目标无效。")
+                item = self.cache.get(item_id)
+                require(item and item["gid"] in cfg["sources"], "素材不存在或来源未登记。", 404)
+                require(active(c, self.s, cfg, item["gid"]), "来源授权已撤销。", 403)
+                # Hold the same bot DB lock as final transport authorization.
+                # The cache fence survives even if the outbox transaction fails.
+                self.cache.correct_reaction(op, item, decision)
+                relay_correction.cancel_pending(c, self.key, item_id)
+                extra["correction"] = decision
+                msg = ("已标记为纯表情并归档。" if decision == "reaction" else "已纠正分类，素材留在普通库仅供审阅。")
+                msg += "已停止待发送任务，已发出或已开始发送的消息无法撤回。"
             elif action == "feedback":
                 item_id = text(data.get("item_id"), 64)
                 item = self.cache.get(item_id)

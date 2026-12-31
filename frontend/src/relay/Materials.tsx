@@ -23,7 +23,7 @@ import {
   Targets,
   useRelay,
 } from './shared'
-import type { Assessment, Fields, Material, PickRow } from './types'
+import type { Assessment, Fields, Material, PickRow, Reaction } from './types'
 import css from './relay.module.css'
 
 export const images = (item: Material) => item.nodes.flatMap((node) => node.images)
@@ -90,7 +90,68 @@ export function Thumbnail({ item }: { item: Material }) {
     </div>
   )
 }
+const correctionCategories: Fields = { ...lanes, reaction: '纯表情' }
+const correctionActions = {
+  fun: '不是纯表情，改为屎',
+  art: '不是纯表情，改为涩图',
+  reaction: '是纯表情，归档',
+}
+const checks = {
+  standalone: 'Qwen 独立复核 · 有独立内容',
+  confirmed: 'Qwen 独立复核 · 两次均判为纯表情',
+  disputed: 'Qwen 独立复核 · 两次判断不一致，待核',
+  unavailable: 'Qwen 独立复核未完成，待核',
+  '': '未进行额外复核',
+}
+export function ReactionInfo({ rating }: { rating: Reaction }) {
+  const check = rating.reaction_check
+  return (
+    <>
+      {rating.is_reaction === true && <Badge tone="warn">纯反应表情</Badge>}
+      {check != null && (
+        <p className={check === 'disputed' || check === 'unavailable' ? 'small warn-text' : 'small muted'}>
+          {checks[check]}
+        </p>
+      )}
+    </>
+  )
+}
+
+export function corrected(item: Material) {
+  return !!(item.correction || item.reaction_corrected)
+}
+
+export function ownerLabel(item: Material) {
+  return item.correction ? '主人纠正 · ' + correctionCategories[item.correction] : ''
+}
+
+function ReactionActions({ item }: { item: Material }) {
+  const { act, writable } = useRelay()
+  return (
+    <div className={'row ' + css.ratings} role="group" aria-label="纠正表情识别">
+      {Object.entries(correctionActions).map(([decision, title]) => (
+        <button
+          key={decision}
+          disabled={!writable || item.correction === decision}
+          onClick={() =>
+            void act(
+              'correct_reaction',
+              { item_id: item.id, decision, confirmed: true },
+              '确认「' +
+                title +
+                '」？仅在管理页纠正，保留原评分，取消未开始发送的待发任务。已发消息不会撤回，纠正后不自动补发。素材仅供审阅，不能直接发送。',
+            )
+          }
+        >
+          {title}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 function deliveryHint(item: Material) {
+  if (corrected(item)) return ''
   if (item.delivery_mode === 'images_only') return '仅发全部原图，不含聊天文字。'
   if (item.kind === 'forward') return '匿名整包发送，保留聊天和图片。'
   return item.context_required ? '附带匿名关联讨论。' : ''
@@ -115,6 +176,7 @@ export function Content({ item, anonymous = false }: { item: Material; anonymous
   }
   return (
     <div className={css.content}>
+      {corrected(item) && <strong>{ownerLabel(item) || '主人已纠正'} · 仅供审阅</strong>}
       {hint && <p className="small muted">{hint}</p>}
       {item.context_required && !item.context && (
         <p className="warn-text">关联讨论缺失或已过期，不能单独发送。</p>
@@ -178,6 +240,7 @@ function AssessmentBlock({
           .filter(Boolean)
           .join(' · ')}
       </div>
+      <ReactionInfo rating={a} />
       {sample?.input_level ? (
         <p className="muted small">
           {sample.preflight ? '已按上下文预算精简输入' : 'HTTP 413 后已精简输入'}
@@ -253,7 +316,7 @@ export function ItemDetails({ item }: { item: Material }) {
       <div>
         <div className="row">
           <strong>{group(item.gid)}</strong>
-          {category(item) && <Badge>{category(item)}</Badge>}
+          {!corrected(item) && category(item) && <Badge>{category(item)}</Badge>}
           {state && <Badge tone={pending ? 'warn' : 'muted'}>{reviewLabels[state]}</Badge>}
           <Badge>{item.delivery_mode === 'images_only' ? '打包图集' : kinds[item.kind]}</Badge>
           {item.historical && <Badge>历史补拉</Badge>}
@@ -262,7 +325,13 @@ export function ItemDetails({ item }: { item: Material }) {
           {item.incomplete && <Badge tone="warn">内容不全</Badge>}
         </div>
         <p className="muted small">
-          {[item.name, stamp(item.at), item.archive_reason].filter(Boolean).join(' · ')}
+          {[
+            item.name,
+            stamp(item.at),
+            item.archived && (item.archive_reason === 'reaction' ? '按纯表情归档' : item.archive_reason),
+          ]
+            .filter(Boolean)
+            .join(' · ')}
         </p>
       </div>
       <div className={css.scoreline}>
@@ -279,13 +348,14 @@ export function ItemDetails({ item }: { item: Material }) {
           分歧 <b>{diff == null ? '—' : signed(diff)}</b>
         </span>
       </div>
+      <ReactionActions item={item} />
       {reason && <p className={pending ? 'warn-text' : ''}>{reason}</p>}
       {showQueue && (
         <section>
           <div className="row">
             <Status value={q.paused ? 'paused' : q.status} />
             <span>{stages[q.stage]}</span>
-            {canRetry(q) && !item.excluded && !(state && q.stage === 'delivery') && (
+            {!corrected(item) && canRetry(q) && !item.excluded && !(state && q.stage === 'delivery') && (
               <button
                 disabled={!writable}
                 onClick={() =>
@@ -354,6 +424,7 @@ export function ItemDetails({ item }: { item: Material }) {
 export function SendButton({ item, pick }: { item: Material; pick?: PickRow }) {
   const { data, writable } = useRelay()
   const [open, setOpen] = useState(false)
+  if (corrected(item)) return null
   const enabled =
     data.blind.model &&
     !data.blind.running &&
@@ -402,6 +473,7 @@ function SendModal({ item, pick, close }: { item: Material; pick?: PickRow; clos
       !selected.every((id) => res.targets.includes(id))
     )
       return notify('预览已变化，请重新选择。', 'error')
+    if (corrected(res.items[0])) return notify('主人已纠正，素材仅供审阅。', 'error')
     const review = reviewState(res.items[0])
     if (review) return notify('素材' + reviewLabels[review] + '，不能发送。', 'error')
     const ctx = res.items[0].context
@@ -531,7 +603,9 @@ export function RateActions({ item }: { item: Material }) {
                 <Choice label="重评方式" value={method} options={choices} change={setMethod} />
                 <p>
                   预计请求 Qwen {compare || model === 'qwen' ? 1 : 0} 次，GPT {model === 'gpt' ? 1 : 0}{' '}
-                  次。GPT 计入独立额度。仅更新评分，不会自动发送。
+                  次。GPT 计入独立额度。
+                  {(method === 'qwen' || compare) && '如需核实表情用途，会再请求一次 Qwen。'}
+                  仅更新评分，不会自动发送。
                 </p>
               </>
             ) : (

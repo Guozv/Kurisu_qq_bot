@@ -2,18 +2,20 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { get } from '../api'
 import { Badge, Empty, ErrorState, Loading, Modal } from '../ui'
-import { Content, Thumbnail } from './Materials'
+import { Content, Thumbnail, ReactionInfo } from './Materials'
 import { kinds, Pager, queryPath, reviewLabels, signed, stamp, Status, useRelay } from './shared'
-import type { Material, Page } from './types'
+import type { Material, Page, Reaction } from './types'
 import css from './relay.module.css'
 
-type Rating = {
-  category: string
-  score: number | null
-  reason: string
-  review_status: '' | keyof typeof reviewLabels
-  recommend?: boolean | null
-} | null
+type Rating =
+  | (Reaction & {
+      category: string
+      score: number | null
+      reason: string
+      review_status: '' | keyof typeof reviewLabels
+      recommend?: boolean | null
+    })
+  | null
 type Comparison = Pick<Material, 'id' | 'gid' | 'at' | 'kind' | 'nodes' | 'archived'> & {
   old_intake: Rating
   old_outbound: Rating
@@ -58,6 +60,7 @@ function Stage({ row, outbound = false }: { row: Comparison; outbound?: boolean 
         </b>
         {rating?.review_status && ' · ' + reviewLabels[rating.review_status]}
         {rating?.recommend != null && !rating.review_status && (rating.recommend ? ' · 推荐' : ' · 不推荐')}
+        {rating && <ReactionInfo rating={rating} />}
         {rating?.reason && <p className="muted">{rating.reason}</p>}
       </div>
     )
@@ -88,6 +91,7 @@ function ComparisonRow({ row }: { row: Comparison }) {
         </button>
         <div>
           <div className="row">
+            {row.archived && <Badge>原记录已归档</Badge>}
             {row.status === 'completed' ? (
               <Badge tone={row.recommended ? 'ok' : 'muted'}>
                 {row.recommended ? '新版会入选' : '新版未入选'}
@@ -95,7 +99,6 @@ function ComparisonRow({ row }: { row: Comparison }) {
             ) : (
               <Status value={row.status} />
             )}
-            {row.archived && <Status value="archived" />}
           </div>
           <strong>{group(row.gid)}</strong>
           <p className="small muted">
@@ -169,7 +172,7 @@ export function Reassessment() {
           最近 24 小时 · {stamp(batch.window_start)} 至 {stamp(batch.window_end)}（北京时间） ·{' '}
           {stamp(batch.started_at)} 开始
         </p>
-        <p>一次性对比，仅供审阅。保留原评分，不会发送素材。分差为新分减旧分。</p>
+        <p>一次性对比，仅供审阅。新版推荐不会改写原评分、解除归档或发送素材。分差为新分减旧分。</p>
       </section>
       <div className="between">
         <label>

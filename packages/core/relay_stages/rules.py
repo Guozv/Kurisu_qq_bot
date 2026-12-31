@@ -85,6 +85,16 @@ class RuleStage:
                 skip_reason="旧失败任务已补分，仅供审阅，不自动补发",
             )
             return
+        correction = self.cache.reaction_correction(item)
+        if correction == "reaction":
+            self.cache.archive_reaction_item(item["id"], reason="reaction")
+            return
+        if correction and (assessment.get("is_reaction") or assessment.get("category") != LANE_CATEGORY[correction]):
+            self.cache.update_job_if_active(
+                intake_job_id, expected_gen, status="review_only", lease_owner="", lease_until=0,
+                skip_reason="同群同一素材曾由主人纠正，当前判断有分歧，仅供审阅",
+            )
+            return
         if item.get("archived") or assessment.get("is_reaction") or assessment.get("category") in REACTION_CATEGORIES:
             self.cache.archive_reaction_item(item["id"], reason="reaction")
             self.cache.update_job_if_active(

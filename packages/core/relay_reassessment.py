@@ -46,7 +46,12 @@ _CONTENT = {
 def _rating(value):
     if not value:
         return None
+    samples = value.get("samples") or {}
+    if isinstance(samples, str):
+        samples = json.loads(samples)
     return {
+        "is_reaction": bool(value.get("is_reaction")),
+        "reaction_check": value.get("reaction_check") or samples.get("reaction_check", ""),
         "category": display_category(value.get("category")),
         "score": value.get("score"),
         "review_status": review_status_for(value),
@@ -109,7 +114,7 @@ def _content_reason(conn, owner, item):
 def _baseline(conn, owner, iid):
     values = {}
     for row in conn.execute(
-        """SELECT stage,category,score,status,review_status,is_reaction,recommend,reason
+        """SELECT stage,category,score,status,review_status,is_reaction,recommend,reason,samples
            FROM relay_assessments WHERE owner=? AND item_id=? AND status IN ('completed','legacy')
            AND stage IN ('intake','legacy','outbound') AND origin NOT IN ('manual','repair')
            AND rule_id NOT LIKE 'manual:%' ORDER BY (stage='legacy'),created_at DESC,rowid DESC""",

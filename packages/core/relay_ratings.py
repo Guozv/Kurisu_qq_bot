@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import secrets
 
+from . import relay_correction
 from .relay_v2 import CATEGORY_TO_PRIMARY, LEGACY_CATEGORY_MAP, LIVE_SCORING_VERSION, review_status_for
 
 
@@ -133,11 +134,11 @@ def reuse(conn, job, key, owner, now, cutoff, config_version):
     if not j:
         return None
     source = conn.execute(
-        """SELECT a.* FROM relay_assessments a JOIN items i ON a.item_id=i.id AND a.gid=i.gid
+        f"""SELECT a.* FROM relay_assessments a JOIN items i ON a.item_id=i.id AND a.gid=i.gid
            WHERE a.owner=? AND a.gid=? AND a.stage=? AND a.cache_key=?
              AND a.cached_from='' AND a.status='completed' AND a.score IS NOT NULL
              AND a.rule_id NOT LIKE 'manual:%' AND a.origin NOT IN ('manual','repair')
-             AND i.at>? AND i.excluded=0
+             AND i.at>? AND i.excluded=0 {relay_correction.CACHE_SCOPE}
            ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1""",
         (owner, j["gid"], job["stage"], key, cutoff),
     ).fetchone()
@@ -186,11 +187,12 @@ def _repair_missing(conn, owner, cutoff):
         return
     sources = {}
     for row in conn.execute(
-        """SELECT a.*,json_extract(i.payload,'$.fingerprint') AS fp
+        f"""SELECT a.*,json_extract(i.payload,'$.fingerprint') AS fp
              FROM relay_assessments a JOIN items i ON i.id=a.item_id AND i.gid=a.gid
             WHERE a.owner=? AND a.stage='intake' AND a.status='completed' AND a.context_fp=''
               AND a.score IS NOT NULL AND a.cache_key!='' AND a.cached_from=''
-              AND i.at>? AND i.excluded=0 ORDER BY a.created_at DESC,a.rowid DESC""",
+              AND i.at>? AND i.excluded=0 {relay_correction.CACHE_SCOPE}
+            ORDER BY a.created_at DESC,a.rowid DESC""",
         (owner, cutoff),
     ):
         src = dict(row)

@@ -872,7 +872,7 @@ class RelayAI:
                         )
                     except RelayAIError as exc:
                         exc.submitted_ids = frozenset(submitted_ids)
-                        exc.precompacted = call.precompacted
+                        exc.precompacted = getattr(call, "precompacted", False)
                         raise
             in_tok = usage[0] if usage else None
             out_tok = usage[1] if usage else None
@@ -1008,6 +1008,14 @@ class RelayAI:
                 timeout=timeout,
                 priority="intake",
             )
+            if model == "qwen" and result:
+                from .relay_reactions import check_purpose
+
+                audit = await check_purpose(
+                    self, int(rows[0]["gid"]), call, messages, keys, result, ready, auth, timeout
+                )
+                if audit:
+                    meta["reaction_usage"] = audit
             meta["views"] = total_views
             meta.setdefault("item_errors", getattr(result, "errors", {}))
             return result, rejected, meta

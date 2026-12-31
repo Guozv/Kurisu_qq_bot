@@ -17,7 +17,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from packages.platform.read_view import ProjectionPending, read_view
-from . import relay_labels, relay_ratings
+from . import relay_correction, relay_labels, relay_ratings
 from .relay_v2 import (
     ALL_CATEGORIES,
     ART,
@@ -28,6 +28,7 @@ from .relay_v2 import (
     CATEGORY_TO_PRIMARY,
     CONTEXT_PRIMARIES,
     LEGACY_CATEGORY_MAP,
+    LANE_CATEGORY,
     PRIORITY_HISTORY,
     PRIORITY_LIVE,
     PRIORITY_MANUAL,
@@ -249,7 +250,7 @@ CREATE TABLE IF NOT EXISTS relay_comparison_items(
  FOREIGN KEY(owner,batch) REFERENCES relay_comparisons(owner,id) ON DELETE CASCADE
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS relay_comparison_due ON relay_comparison_items(owner,status,next_attempt_at);
-"""
+""" + relay_correction.SCHEMA
 
 _SELECT = """SELECT i.payload,i.scoring_version,i.excluded,i.archived,i.archive_reason,a.expires,a.body AS related FROM items i
  LEFT JOIN attachments a ON a.item_id=i.id"""
@@ -353,6 +354,8 @@ class RelayCache:
             conn.execute("PRAGMA query_only=ON")
             conn.execute("BEGIN")
             if exists:
+                if not conn.execute("PRAGMA table_info(relay_reaction_corrections)").fetchone():
+                    raise ProjectionPending
                 jobs = {row["name"] for row in conn.execute("PRAGMA table_info(relay_evaluation_jobs)")}
                 scores = {row["name"] for row in conn.execute("PRAGMA table_info(relay_assessments)")}
                 if not {"qwen_retry", "paused", "last_error_code"} <= jobs or not {"origin", "samples", "review_status", "is_portrait", "is_reaction"} <= scores:
@@ -620,20 +623,21 @@ class RelayCache:
         now = self.clock()
         start = datetime.fromtimestamp(now, self.zone).replace(hour=0, minute=0, second=0, microsecond=0)
         with self._db() as conn:
-            return dict(
-                conn.execute(
-                    "SELECT count(*) FILTER (WHERE archived=0) AS count,"
-                    "count(*) FILTER (WHERE archived=1) AS archived_count,"
-                    "coalesce(sum(size) FILTER (WHERE archived=0),0) AS bytes, "
-                    "count(*) FILTER (WHERE archived=0 AND collected>=?) AS today_collected "
-                    "FROM items WHERE kind IN ('image','forward') AND (at>? OR archived=1)",
-                    (start.timestamp(), now - TTL),
-                ).fetchone()
-            )
+            archived = relay_correction.VISIBLE_ARCHIVE
+            return dict(conn.execute(
+                f"""SELECT count(*) FILTER (WHERE NOT {archived}) AS count,
+                    count(*) FILTER (WHERE {archived}) AS archived_count,
+                    coalesce(sum(i.size) FILTER (WHERE NOT {archived}),0) AS bytes,
+                    count(*) FILTER (WHERE NOT {archived} AND i.collected>=?) AS today_collected
+                    FROM items i {relay_correction.ITEM_JOIN}
+                    WHERE i.kind IN ('image','forward') AND (i.at>? OR i.archived=1)""",
+                (start.timestamp(), self.owner, now - TTL),
+            ).fetchone())
 
-    def _filters(self, gids, query, kind, since):
+    def _filters(self, gids, query, kind, since, *, library=False):
         cutoff = self.clock() - TTL
-        where, args = " WHERE i.kind IN ('image','forward') AND i.at>? AND i.at>=?", [cutoff, since]
+        age = "(i.at>? OR i.archived=1)" if library else "i.at>?"
+        where, args = f" WHERE i.kind IN ('image','forward') AND {age} AND i.at>=?", [cutoff, since]
         if gids is not None:
             where += " AND i.gid IN (" + ",".join("?" for _ in gids) + ")"
             args.extend(str(gid) for gid in gids)
@@ -690,23 +694,9 @@ class RelayCache:
         """Only the owner library may join review/V2 metadata. Keep get/list isolated."""
         if not gids:
             return [], 0, 0
-        if archived_only:
-            # Archived reaction stickers stay accessible for model testing even past 72h TTL.
-            where, args = " WHERE i.kind IN ('image','forward') AND i.archived=1", []
-            where += " AND i.gid IN (" + ",".join("?" for _ in gids) + ")"
-            args.extend(str(gid) for gid in gids)
-            if kind:
-                where += " AND i.kind=?"
-                args.append(kind)
-            if query:
-                where += """ AND (instr(lower(json_extract(i.payload,'$.name')),lower(?))
-                  OR json_extract(i.payload,'$.uid')=? OR i.mid=?
-                  OR EXISTS (SELECT 1 FROM json_each(i.payload,'$.nodes') n
-                             WHERE instr(lower(json_extract(n.value,'$.text')),lower(?))))"""
-                args += [query] * 4
-        else:
-            where, args = self._filters(tuple(gids), query, kind, 0)
-            where += " AND i.archived=0"
+        where, args = self._filters(tuple(gids), query, kind, 0, library=True)
+        where += f" AND {relay_correction.VISIBLE_ARCHIVE}=?"
+        args.append(int(archived_only))
         # Keep SQL clean with correlated subqueries for latest intake, outbound, manual feedback & job.
         intake_id_sql = (
             "(SELECT a.id FROM relay_assessments a WHERE a.item_id=i.id AND a.owner=? "
@@ -744,11 +734,15 @@ class RelayCache:
             "WHERE f.owner=? AND f.item_id=i.id AND f.signal='wrong_category' AND f.active=1 "
             "ORDER BY f.updated_at DESC,f.rowid DESC LIMIT 1)"
         )
-        args = [self.owner] * 5 + args
+        join += relay_correction.ITEM_JOIN
+        args = [self.owner] * 6 + args
         ci = ("CASE WHEN ia.status IN ('completed','legacy') THEN ia.category "
               "WHEN json_extract(r.body,'$.status')='scored' THEN json_extract(r.body,'$.category') END")
         co = "CASE WHEN oa.status='completed' THEN oa.category END"
-        category_expr = f"relay_label({ci},{co},cf.corrected_category)"
+        category_expr = (
+            "CASE rx.decision WHEN 'fun' THEN '屎' WHEN 'art' THEN '涩图' WHEN 'reaction' THEN '' "
+            f"ELSE relay_label({ci},{co},cf.corrected_category) END"
+        )
         status_expr = (
             f"relay_status({ci},ia.review_status,{co},oa.review_status,"
             "CASE WHEN json_extract(r.body,'$.status')='scored' THEN json_extract(r.body,'$.category') "
@@ -876,6 +870,7 @@ class RelayCache:
                 "ia.review_status AS ia_review,ia.is_portrait AS ia_portrait,ia.is_reaction AS ia_reaction,"
                 "oa.review_status AS oa_review,oa.is_portrait AS oa_portrait,oa.is_reaction AS oa_reaction,"
                 f"{category_expr} AS display_category, {status_expr} AS review_status,"
+                "rx.decision AS correction, rx.created_at AS corrected_at,"
                 "ia.description AS ia_desc,ia.humor_score AS ia_humor,ia.art_score AS ia_art,"
                 "ia.quality_score AS ia_qual,ia.score AS ia_score,ia.context_required AS ia_ctx,"
                 "ia.context_reason AS ia_ctx_reason,ia.tags AS ia_tags,ia.reason AS ia_reason,"
@@ -918,6 +913,7 @@ class RelayCache:
             items = []
             for row in rows:
                 item = _item(row, self.clock())
+                relay_correction.annotate(item, row)
                 if row["review"]:
                     item["review"] = json.loads(row["review"])
                 if row["ia_id"]:
@@ -981,6 +977,9 @@ class RelayCache:
                         "legacy": row["oa_pv"] in ("relay-v2.0", "relay-v2.1"),
                         "at": row["oa_at"],
                     }
+                for stage in ("intake", "outbound"):
+                    if stage in item:
+                        item[stage]["reaction_check"] = item[stage]["samples"].get("reaction_check", "")
                 if row["ia_id"] or row["oa_id"] or row["review"] or row["display_category"]:
                     info = relay_labels.annotations(item.get("intake"), item.get("outbound"), item.get("review"))
                     item.update(info, display_category=row["display_category"], review_status=row["review_status"])
@@ -1099,6 +1098,7 @@ class RelayCache:
             "SELECT a.* FROM relay_assessments a JOIN items i ON i.id=a.item_id AND i.gid=a.gid "
             "WHERE a.owner=? AND a.cache_key=? AND a.status='completed' AND a.score IS NOT NULL AND a.cached_from='' AND i.excluded=0 AND i.at>? "
             "AND a.rule_id NOT LIKE 'manual:%' AND a.origin NOT IN ('manual','repair')"
+            + relay_correction.CACHE_SCOPE
         )
         args = [self.owner, cache_key, self.clock() - TTL]
         if gid is not None:
@@ -1120,6 +1120,31 @@ class RelayCache:
             return True
         rid = (rule or {}).get("id", "")
         with self._db() as conn:
+            item = conn.execute(
+                f"""SELECT i.archived,rx.decision,{relay_correction.EXACT_DECISION} AS exact
+                    FROM items i {relay_correction.ITEM_JOIN} WHERE i.id=?""",
+                (self.owner, self.owner, item_id),
+            ).fetchone()
+            if not item or item["archived"] or item["decision"] or item["exact"] == "reaction":
+                return False
+            if rule and item["exact"] and item["exact"] != rule.get("lane", "fun"):
+                return False
+            # The purpose of an item does not vary per destination. A
+            # disagreement must stop any other target still awaiting delivery.
+            if rid and conn.execute(
+                """SELECT 1 FROM relay_assessments a
+                   WHERE a.owner=? AND a.item_id=? AND a.stage='outbound' AND a.status='completed'
+                     AND a.origin NOT IN ('manual','repair') AND a.rule_id NOT LIKE 'manual:%'
+                     AND json_extract(a.samples,'$.reaction_check') IN ('disputed','unavailable')
+                     AND a.id=(SELECT b.id FROM relay_assessments b
+                               WHERE b.owner=a.owner AND b.item_id=a.item_id AND b.stage=a.stage
+                                 AND b.rule_id=a.rule_id AND b.status='completed'
+                                 AND b.origin NOT IN ('manual','repair')
+                               ORDER BY b.created_at DESC,b.rowid DESC LIMIT 1)
+                   LIMIT 1""",
+                (self.owner, item_id),
+            ).fetchone():
+                return False
             records = conn.execute(
                 """SELECT stage,rule_id,category,context_required,is_portrait,is_reaction,review_status,origin
                    FROM relay_assessments WHERE owner=? AND item_id=? AND status IN ('completed','legacy')
@@ -1148,6 +1173,10 @@ class RelayCache:
             return False
         if ("intake", "") in latest and not review_status_for(latest.get(("legacy", ""))):
             latest.pop(("legacy", ""), None)
+        if item["exact"]:
+            intake = latest.get(("intake", "")) or latest.get(("legacy", ""))
+            if not intake or display_category(intake.get("category")) != LANE_CATEGORY[item["exact"]]:
+                return False
         for assessment in latest.values():
             if review_status_for(assessment) or assessment.get("is_reaction"):
                 return False
@@ -1210,6 +1239,7 @@ class RelayCache:
 
     @staticmethod
     def _assessment_dict(row):
+        samples = json.loads(row["samples"])
         return {
             "id": row["id"],
             "item_id": row["item_id"],
@@ -1230,7 +1260,8 @@ class RelayCache:
             "is_reaction": bool(row["is_reaction"]),
             "description": row["description"],
             "share_score": row["share_score"],
-            "samples": json.loads(row["samples"]),
+            "samples": samples,
+            "reaction_check": samples.get("reaction_check", ""),
             "humor_score": row["humor_score"],
             "art_score": row["art_score"],
             "quality_score": row["quality_score"],
@@ -1683,6 +1714,8 @@ class RelayCache:
                     FROM items i
                     WHERE i.kind IN ('image','forward') AND i.at>? AND i.archived=0 AND i.gid IN ({ph})
                       {cursor_clause}
+                      AND NOT EXISTS (SELECT 1 FROM relay_reaction_corrections rx
+                          WHERE rx.owner=? AND rx.item_id=i.id)
                       AND NOT coalesce(json_extract(i.payload,'$.incomplete'),0)
                       AND NOT EXISTS (
                           SELECT 1 FROM relay_evaluation_jobs j
@@ -1700,7 +1733,7 @@ class RelayCache:
                       )
                     ORDER BY i.at ASC, i.id ASC LIMIT ?""",
                 (self.owner, self.owner, cutoff, *[str(g) for g in gids], *cursor_args,
-                 self.owner, self.owner, self.owner, limit + 1),
+                 self.owner, self.owner, self.owner, self.owner, limit + 1),
             ).fetchall()
             has_more = len(rows) > limit
             page = rows[:limit]
@@ -2178,6 +2211,32 @@ class RelayCache:
                 )
             return cur.rowcount == 1
 
+    def annotate_corrections(self, items):
+        """Show the same lock on rule picks and manual review as in the library."""
+        keys = {item["id"] for item in items}
+        if not keys:
+            return
+        marks = ",".join("?" for _ in keys)
+        with self._db() as conn:
+            rows = {r["id"]: r for r in conn.execute(
+                f"""SELECT i.id,rx.decision AS correction,rx.created_at AS corrected_at
+                    FROM items i {relay_correction.ITEM_JOIN} WHERE i.id IN ({marks})""",
+                (self.owner, *keys),
+            )}
+        for item in items:
+            if item["id"] in rows:
+                relay_correction.annotate(item, rows[item["id"]])
+
+    def reaction_correction(self, item):
+        """Latest owner decision for this exact source and content, never a score."""
+        with self._db() as conn:
+            return relay_correction.latest(conn, self.owner, item)
+
+    def correct_reaction(self, operation, item, decision):
+        now = self.clock()
+        with self._db(write=True) as conn:
+            relay_correction.record(conn, self.owner, operation, item, decision, now, now - TTL)
+
     def archive_reaction_item(self, item_id, *, reason="reaction"):
         """Archive a reaction sticker out of the material library (kept solely for model testing)."""
         if not item_id:
@@ -2185,6 +2244,12 @@ class RelayCache:
         now = self.clock()
         msg = "表情包已归档（仅用于模型测试）"
         with self._db(write=True) as conn:
+            item = conn.execute("SELECT payload FROM items WHERE id=?", (item_id,)).fetchone()
+            if not item or conn.execute(
+                "SELECT 1 FROM relay_reaction_corrections WHERE owner=? AND item_id=?",
+                (self.owner, item_id),
+            ).fetchone() or relay_correction.latest(conn, self.owner, json.loads(item[0])) in ("fun", "art"):
+                return False
             cur = conn.execute(
                 "UPDATE items SET archived=1, archive_reason=? WHERE id=? AND archived=0",
                 (str(reason or "reaction")[:32], item_id),
@@ -2226,21 +2291,35 @@ class RelayCache:
             rows = conn.execute(
                 f"""SELECT DISTINCT i.id FROM items i
                     WHERE i.archived=0
+                      AND NOT EXISTS (SELECT 1 FROM relay_reaction_corrections rx
+                          WHERE rx.owner=? AND rx.item_id=i.id)
+                      AND coalesce({relay_correction.EXACT_DECISION},'') NOT IN ('fun','art')
                       AND (
                           EXISTS (
                               SELECT 1 FROM relay_assessments a
-                              WHERE a.item_id=i.id AND a.owner=? AND a.stage IN ('intake','legacy')
+                              WHERE a.item_id=i.id AND a.owner=? AND a.stage IN ('intake','legacy','outbound')
                                 AND a.id=(
                                     SELECT b.id FROM relay_assessments b
-                                    WHERE b.item_id=i.id AND b.owner=? AND b.stage=a.stage
-                                      AND b.origin!='manual' AND b.rule_id NOT LIKE 'manual:%'
-                                    ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1
+                                    WHERE b.item_id=i.id AND b.owner=a.owner
+                                      AND b.stage IN ('intake','outbound','legacy')
+                                      AND b.origin NOT IN ('manual','repair') AND b.rule_id NOT LIKE 'manual:%'
+                                    ORDER BY (b.stage='legacy'),b.created_at DESC,b.rowid DESC LIMIT 1
                                 )
+                                AND a.status IN ('completed','legacy')
+                                AND (json_extract(a.samples,'$.reaction_check')='confirmed'
+                                     OR (json_extract(a.samples,'$.reaction_check') IS NULL
+                                         AND (a.stage='legacy' OR a.model!='qwen' OR a.prompt_version IN
+                                             ('relay-v2.0','relay-v2.1','relay-v2.2','relay-v2.3','relay-v2.4','relay-v2.5'))))
                                 AND (a.category IN ({ph}) OR a.is_reaction=1)
                           )
                           OR EXISTS (
                               SELECT 1 FROM reviews r
                               WHERE r.item_id=i.id AND r.owner=?
+                                AND json_extract(r.body,'$.status')='scored'
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM relay_assessments b
+                                    WHERE b.item_id=i.id AND b.owner=r.owner AND b.stage IN ('intake','outbound')
+                                      AND b.origin NOT IN ('manual','repair') AND b.rule_id NOT LIKE 'manual:%')
                                 AND (json_extract(r.body,'$.category') IN ({ph}) OR json_extract(r.body,'$.is_reaction')=1)
                           )
                       )
@@ -2251,7 +2330,7 @@ class RelayCache:
                             AND f.corrected_category!=''
                             AND f.corrected_category NOT IN ({ph})
                       )""",
-                (self.owner, self.owner, *cats, self.owner, *cats, self.owner, *cats),
+                (self.owner, self.owner, self.owner, *cats, self.owner, *cats, self.owner, *cats),
             ).fetchall()
             ids_ = [r[0] for r in rows]
             if not ids_:

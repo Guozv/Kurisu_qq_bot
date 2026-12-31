@@ -50,7 +50,11 @@ export type Feedback = {
   updated_at?: number
   manual_score?: number | null
 }
-export type Assessment = {
+export type Reaction = {
+  is_reaction?: boolean
+  reaction_check?: 'standalone' | 'confirmed' | 'disputed' | 'unavailable' | ''
+}
+export type Assessment = Reaction & {
   model?: string
   category?: string
   primary_category?: string
@@ -133,6 +137,9 @@ export type Material = ReviewInfo & {
   incomplete?: boolean
   archived?: boolean
   archive_reason?: string
+  correction?: 'fun' | 'art' | 'reaction' | ''
+  reaction_corrected?: boolean
+  review_only?: boolean
   excluded?: boolean
   manual_score?: number | null
   feedback?: Feedback[]

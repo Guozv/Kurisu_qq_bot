@@ -21,6 +21,8 @@ import {
 } from './shared'
 import {
   category,
+  corrected,
+  ownerLabel,
   delta,
   intake,
   ItemDetails,
@@ -110,7 +112,7 @@ const columns: ColumnDef<Material>[] = [
       const art = intake(row.original)?.art_score
       return (
         <div className={css.category}>
-          {category(row.original) || '—'}
+          {ownerLabel(row.original) || category(row.original) || '—'}
           {art != null && <div>审美 {art}</div>}
         </div>
       )
@@ -138,6 +140,7 @@ const columns: ColumnDef<Material>[] = [
     header: '状态',
     cell: ({ row }) => {
       const i = row.original
+      if (corrected(i)) return <Status value="review_only" />
       const state = reviewState(i)
       if (state && !i.archived && !i.excluded) {
         return <Badge tone={state === 'pending' ? 'warn' : 'muted'}>{reviewLabels[state]}</Badge>

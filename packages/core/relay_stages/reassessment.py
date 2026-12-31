@@ -9,6 +9,7 @@ from ..relay_ai import RelayAIError
 from ..relay_art import model_lane
 from ..relay_cache import _key
 from ..relay_context import related
+from ..relay_reactions import mark, record_check
 from ..relay_reassessment import comparison_allowed, lease_comparison, update_comparison
 from ..relay_state import config
 from ..relay_v2 import (
@@ -269,6 +270,7 @@ async def _evaluate(pipeline, jobs, cfg):
                 split=code in _SPLITTABLE_CODES and len(submitted) > 1,
             )
         return
+    record_check(pipeline.quota, meta, v2=v2, gid=gid, origin="reassessment")
     errors = meta.get("item_errors", {})
     if results or errors:
         pipeline.quota.reserve(**ledger, v2=v2)
@@ -286,6 +288,8 @@ async def _evaluate(pipeline, jobs, cfg):
         if not comparison_allowed(rt, [job]):
             update_comparison(cache, job, status="skipped", reason="授权、规则、素材或投递状态已变化")
         elif iid in results:
+            if rule and results[iid].get("is_reaction"):
+                mark(results[iid], "disputed")
             _finish(pipeline, job, results[iid], cfg)
         elif iid in errors:
             _defer(pipeline, job, "invalid_fields", errors[iid])

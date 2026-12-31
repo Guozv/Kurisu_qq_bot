@@ -119,13 +119,15 @@ def install(app, settings, db, authenticated):
         batch_size = (relay.view().get("v2") or {}).get("outbound_batch_size" if stage != "intake" else "intake_batch_size", 4)
         batches = (len(item_ids) + max(1, batch_size) - 1) // max(1, batch_size) if item_ids else 0
         if stage == "compare":
-            return {"items": len(item_ids), "stage": stage, "estimated_requests": batches * 2, "qwen_requests": batches, "gpt_requests": batches}
+            return {"items": len(item_ids), "stage": stage, "estimated_requests": batches * 2, "qwen_requests": batches, "gpt_requests": batches,
+                    "optional_qwen_checks": batches}
         return {
             "items": len(item_ids),
             "stage": stage,
             "model": model,
             "estimated_requests": batches,
             "qwen_requests": batches if model == "qwen" else 0,
+            "optional_qwen_checks": batches if model == "qwen" and stage == "intake" else 0,
             "gpt_requests": batches if model == "gpt" else 0,
         }
 

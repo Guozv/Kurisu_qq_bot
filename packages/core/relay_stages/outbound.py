@@ -9,6 +9,7 @@ from ..relay_ratings import batch_origin, origin
 from ..relay_ai import RelayAIError
 from ..relay_art import accepts_art_item, model_lane
 from ..relay_delivery import available
+from ..relay_reactions import mark
 from ..relay_state import config
 from ..relay_v2 import (
     build_cache_key,
@@ -454,6 +455,10 @@ class OutboundStage:
                     continue
             if iid in results:
                 res = results[iid]
+                # The intake did not mark this as a reaction. An independent
+                # review disagreeing with it must never archive the original.
+                if res.get("is_reaction") and not is_manual_job:
+                    mark(res, "disputed")
                 compact = level or (res.get("samples") or {}).get("preflight")
                 aid = self.cache.save_assessment(
                     iid, gid, res, allowed=allowed, job=j, cache_key="" if compact else cache_keys[iid],

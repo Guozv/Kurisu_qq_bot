@@ -10,10 +10,10 @@ from datetime import datetime, timedelta, timezone
 from .relay_art import PENDING_PORTRAIT, PORTRAIT_CATEGORIES, intake_subject
 
 BJ = timezone(timedelta(hours=8))
-PROMPT_VERSION = "relay-v2.5"
+PROMPT_VERSION = "relay-v2.6"
 # Previously rejected captures can receive a score, never a new automatic delivery.
 LIVE_SCORING_VERSION = 25
-LEGACY_PROMPT_VERSIONS = ("relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3", "relay-v2.4")
+LEGACY_PROMPT_VERSIONS = ("relay-v2.0", "relay-v2.1", "relay-v2.2", "relay-v2.3", "relay-v2.4", "relay-v2.5")
 FUN, ART = "屎", "涩图"
 LANE_CATEGORY = {"fun": FUN, "art": ART}
 ALL_CATEGORIES = (FUN, ART)
@@ -47,8 +47,12 @@ LEGACY_FUN_STANDARDS = frozenset((
 ))
 REACTION_CATEGORIES = frozenset({"反应表情", "单纯情绪表达", "反应动图"})
 REACTION_GUIDE = (
-    "is_reaction=true 仅用于明确只代替一句回应或表达情绪的纯反应表情，标 skipped 归档。"
-    "具有独立梗、槽点或情节的表情、反应图和动图可选，填 false。看整件素材，不能因夹有表情而跳过。"
+    "看整件素材。若只代替一句回应或表达当前情绪，包括动漫表情、情绪循环、通用反应模板，"
+    "就是纯反应表情，填 is_reaction=true、review_status=skipped。"
+    "区分循环回应和独立内容。单一表情变化、庆祝发财的循环动作、角色搭配流行数字接梗，"
+    "即使精致或好笑，主要用途仍是聊天回应。能具体转述的荒诞事件不因能当表情用而跳过。"
+    "表情或反应图能转述独立事件，或有具体可分享之处（如独立梗、槽点）才填 false。"
+    "不要因夹有表情跳过整件素材。GIF 切帧不能当成多格剧情，画工好也不等于独立插画。"
     "所有分数按实际表现独立给出，待核或跳过也保留原分。"
 )
 CONTEXT_GUIDE = (

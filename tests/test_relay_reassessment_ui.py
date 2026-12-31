@@ -38,10 +38,10 @@ def test_rating_comparison(env, legacy, width):
         archived=True,
         nodes=[dict(speaker="群友 A", text="打包记录正文", images=["sketch"])],
         old_reason="曾被当作反应表情",
-        old_intake=old,
-        old_outbound=dict(old, score=92),
-        new_intake=new,
-        new_outbound=dict(new, score=85, recommend=True),
+        old_intake=dict(old, is_reaction=True, reaction_check="confirmed"),
+        old_outbound=dict(old, score=92, reaction_check=""),
+        new_intake=dict(new, reaction_check="disputed"),
+        new_outbound=dict(new, score=85, recommend=True, is_reaction=False, reaction_check="unavailable"),
         status="completed",
         reason="达到入选门槛",
         recommended=True,
@@ -54,7 +54,7 @@ def test_rating_comparison(env, legacy, width):
         archived=False,
         old_reason="审核状态待核",
         old_intake=None,
-        old_outbound=dict(old, review_status="pending"),
+        old_outbound=dict(old, review_status="pending", reaction_check="standalone"),
         new_outbound=None,
         status="pending_outbound",
         reason="",
@@ -104,7 +104,11 @@ def test_rating_comparison(env, legacy, width):
         rows = page.locator("article").filter(has=page.get_by_role("button", name="预览素材"))
         pw.expect(rows).to_have_count(2)
         for text in (
-            "已归档",
+            "原记录已归档",
+            "Qwen 独立复核 · 两次均判为纯表情",
+            "Qwen 独立复核 · 两次判断不一致，待核",
+            "Qwen 独立复核未完成，待核",
+            "未进行额外复核",
             "新版会入选",
             "曾被当作反应表情",
             "屎 · 0",
@@ -116,16 +120,34 @@ def test_rating_comparison(env, legacy, width):
         ):
             pw.expect(rows.first).to_contain_text(text)
         pw.expect(rows.first.locator("b").filter(has_text="原文")).to_have_count(0)
+        pw.expect(rows.first.get_by_text("已归档", exact=True)).to_have_count(0)
+        pw.expect(rows.first.get_by_text("纯反应表情", exact=True)).to_have_count(1)
+        pw.expect(rows.first.get_by_text("旧", exact=True).first.locator("..")).to_contain_text("纯反应表情")
+        pw.expect(rows.last).not_to_contain_text("原记录已归档")
+        pw.expect(rows.last).not_to_contain_text("纯反应表情")
         pw.expect(rows.last).to_contain_text("等待复评")
+        pw.expect(rows.last).to_contain_text("Qwen 独立复核 · 有独立内容")
         pw.expect(rows.last).to_contain_text("屎 · —")
         pw.expect(rows.last).not_to_contain_text("屎 · 0")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert rows.evaluate_all("rows=>rows.every(r=>r.scrollWidth<=r.clientWidth)")
         if folder := os.getenv("KURISU_RELAY_SCREENSHOTS"):
             page.screenshot(path=Path(folder) / f"comparison-{legacy}-{width}.png", animations="disabled")
+        pending.update(
+            status="completed",
+            old_outbound=dict(old, is_reaction=True),
+            new_intake=dict(old, is_reaction=True),
+            new_outbound=dict(old, is_reaction=True, recommend=False),
+        )
         batch.update(completed=31, status="completed")
         page.clock.fast_forward(6000)
         pw.expect(bar).to_have_attribute("value", "31")
+        pw.expect(rows.last).to_contain_text("新版未入选")
+        pw.expect(rows.last).not_to_contain_text("原记录已归档")
+        pw.expect(rows.last.get_by_text("纯反应表情", exact=True)).to_have_count(3)
+        pw.expect(rows.last.get_by_text("旧", exact=True).first.locator("..")).not_to_contain_text(
+            "纯反应表情"
+        )
         page.clock.fast_forward(6000)
         assert requests == [(0, "false"), (0, "false")]
         rows.first.get_by_role("button", name="预览素材").click()
@@ -140,5 +162,14 @@ def test_rating_comparison(env, legacy, width):
         pw.expect(rows).to_have_count(1)
         assert requests[-2:] == [(30, "false"), (0, "true")]
         assert not writes
-        for action in ("预览发送", "确认发送", "重新评分", "批准发送", "补发未发素材"):
+        for action in (
+            "预览发送",
+            "确认发送",
+            "重新评分",
+            "批准发送",
+            "补发未发素材",
+            "改为屎",
+            "改为涩图",
+            "是纯表情，归档",
+        ):
             pw.expect(page.get_by_role("button", name=action)).to_have_count(0)

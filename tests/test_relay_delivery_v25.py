@@ -229,7 +229,9 @@ async def test_reaction_is_archived_even_with_high_score_and_old_queue_status(la
     iid = lab.add_item("", kind="image", img_count=1)
 
     async def intake(*args, **kwargs):
-        return {iid: first("屎", is_reaction=True, share_score=97)}, {}, {}
+        result = first("", is_reaction=True, review_status="skipped", share_score=97)
+        result["samples"] = {"reaction_check": "confirmed"}
+        return {iid: result}, {}, {}
 
     lab.ai.intake_handler = intake
     assert await lab.rt.v2.step_intake()

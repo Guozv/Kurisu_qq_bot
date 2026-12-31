@@ -2,7 +2,7 @@ import {
   actions, api, badge, box, button, card, check, empty, groupName, head, kinds, live,
   modal, more, node, note, queueLabels, reviewLabels, stamp, statuses, U
 } from './shared.js';
-import { content, thumbnail } from './materials.js';
+import { content, reactionInfo, thumbnail } from './materials.js';
 
 const size = 30;
 function stage(label,old,current) {
@@ -17,6 +17,7 @@ function stage(label,old,current) {
     const row = box('',node('span',version+' ','relay-note'),node('b',(rating?.category || '—')+' · '+(score(rating) ?? '—')));
     if (rating?.review_status) row.append(' · '+reviewLabels[rating.review_status]);
     else if (rating?.recommend!=null) row.append(rating.recommend?' · 推荐':' · 不推荐');
+    reactionInfo(row,rating);
     if (rating?.reason) row.append(note(rating.reason));
     return row;
   }
@@ -35,7 +36,7 @@ function comparison(data,row) {
   const tags = actions(row.status==='completed'
     ? badge(row.recommended?'新版会入选':'新版未入选',row.recommended)
     : badge(queueLabels[row.status] || statuses[row.status] || row.status,false,row.status==='failed'));
-  if (row.archived) tags.append(badge('已归档'));
+  if (row.archived) tags.prepend(badge('原记录已归档'));
   const meta = box('',tags,node('strong',groupName(data,row.gid)),note(kinds[row.kind]+' · '+stamp(row.at)));
   if (row.status.startsWith('pending_') && row.attempts>0) {
     meta.append(note('尝试 '+row.attempts+' 次 · 下次 '+stamp(row.next_attempt_at)));
@@ -57,7 +58,7 @@ function progress(batch) {
     box('relay-head',actions(badge(labels[batch.status],batch.status==='completed'),node('strong',batch.completed+' / '+batch.total)),
       note('新版会入选 '+batch.recommended+' · 跳过 '+batch.skipped+' · 失败 '+batch.failed)),
     bar,note('最近 24 小时 · '+stamp(batch.window_start)+' 至 '+stamp(batch.window_end)+'（北京时间） · '+stamp(batch.started_at)+' 开始'),
-    note('一次性对比，仅供审阅。保留原评分，不会发送素材。分差为新分减旧分。'));
+    note('一次性对比，仅供审阅。新版推荐不会改写原评分、解除归档或发送素材。分差为新分减旧分。'));
 }
 
 export async function reassessment(data) {

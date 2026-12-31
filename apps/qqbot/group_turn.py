@@ -33,6 +33,7 @@ class GroupTurns:
     def __init__(self, chat):
         self.chat = chat
         self.semantic = SemanticMemory(chat.group_memory)
+        self.vector_ready: bool | None = None
         if getattr(chat,"group_archive",None) is not None:
             chat.group_archive.semantic = self.semantic
         self.topics = TopicTracker(self.semantic)
@@ -168,7 +169,7 @@ class GroupTurns:
         return context
 
     async def maintain(self):
-        await self.semantic.warmup()
+        self.vector_ready = await self.semantic.warmup()
         cleanup_at = 0
         while True:
             try:

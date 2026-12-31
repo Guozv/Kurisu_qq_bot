@@ -407,3 +407,64 @@ def test_old_mail_or_digest_confirmation_cannot_requeue_new_attempt(synthetic):
         assert client.post(path, json=action, headers=hdr).status_code == 409
         with closing(env.db.connect()) as c:
             assert tuple(c.execute("SELECT status,attempts FROM outbox").fetchone()) == ("uncertain", 1)
+
+
+def seed_vector_probe(synthetic, monkeypatch):
+    from packages.core.group_memory_store import GroupMemoryStore
+    from packages.core.semantic_memory import SemanticMemory
+
+    host = synthetic.s.data_dir / "admin-model"
+    monkeypatch.setenv("KURISU_VECTOR_DIR", str(host))
+    host.mkdir()
+    for file in ["model_int8.onnx", "tokenizer.json"]:
+        (host / file).write_bytes(b"placeholder, not a model")
+    store = GroupMemoryStore(synthetic.s, synthetic.db)
+    SemanticMemory(store).close()
+    with synthetic.db.transaction() as db:
+        db.execute(
+            "INSERT INTO group_memory_vectors(bot,gid,memory_id,model,version,vector) VALUES(800,101,51,'sample',1,x'1234')"
+        )
+    return host
+
+
+def test_workbench_separates_bot_encoder_from_preview_files(synthetic, monkeypatch):
+    host = seed_vector_probe(synthetic, monkeypatch)
+    with TestClient(console_app(synthetic), base_url=ORIGIN) as client:
+        sign_in(client)
+
+        def vector_status():
+            r = client.get("/console/api/console/workbench")
+            assert r.status_code == 200
+            return r.json()["vector_ready"], r.json()["vector_files"]
+
+        for value, age, expected in [
+            (False, 1, False),
+            (True, 1, True),
+            (False, 75, None),
+            (True, 75, None),
+            ("True", 1, None),
+            (None, 1, None),
+        ]:
+            synthetic.db.set_state(
+                "health", "qqbot", {"at": time.time() - age, "status": "running", "vector_ready": value}
+            )
+            assert vector_status() == (expected, True)
+        (host / "model_int8.onnx").unlink()
+        synthetic.db.set_state(
+            "health", "qqbot", {"at": time.time(), "status": "running", "vector_ready": True}
+        )
+        assert vector_status() == (True, False)
+
+
+def test_missing_worker_model_visible_with_healthy_admin_files(synthetic, monkeypatch):
+    seed_vector_probe(synthetic, monkeypatch)
+    synthetic.db.set_state("health", "qqbot", {"at": time.time(), "status": "running", "vector_ready": False})
+    with console_page(synthetic) as page:
+        page.get_by_text("机器人未能加载记忆向量模型", exact=True).wait_for()
+        page.get_by_text("加载失败", exact=True).wait_for()
+        synthetic.db.set_state(
+            "health", "qqbot", {"at": time.time(), "status": "running", "vector_ready": True}
+        )
+        page.reload()
+        page.get_by_text("已加载", exact=True).wait_for()
+        assert not page.get_by_text("机器人未能加载记忆向量模型", exact=True).count()

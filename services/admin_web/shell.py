@@ -140,8 +140,14 @@ def install(app, s, db, authenticated):
             source_ids = list(state(c, "relay", f"{scope[0]}:{scope[1]}", {}).get("sources", {}))
             if (c.execute("SELECT 1 FROM sqlite_master WHERE name='group_memory_vectors'").fetchone()
                     and c.execute("SELECT 1 FROM group_memory_vectors WHERE bot=? LIMIT 1", (scope[0],)).fetchone()):
-                # This is a file-presence check. The worker verifies hashes and
-                # initializes the encoder, never an HTTP handler.
+                # The admin host and the bot may have different filesystems.
+                # Only a fresh bot heartbeat can attest to a warmed encoder.
+                beat = state(c, "health", "qqbot", {})
+                beat = beat if isinstance(beat, dict) else {}
+                stamp = beat.get("at")
+                ready = beat.get("vector_ready")
+                fresh = isinstance(stamp, (float, int)) and 0 <= now - stamp < 60
+                view["vector_ready"] = ready if fresh and type(ready) is bool and beat.get("status") == "running" else None
                 folder = vector_dir() if os.environ.get("KURISU_VECTOR_DIR") else s.data_dir / "models" / vector_dir().name
                 view["vector_files"] = all((folder / f).is_file() for f in ("model_int8.onnx", "tokenizer.json"))
             view["recent"] = [dict(r) for r in c.execute(

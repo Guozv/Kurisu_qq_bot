@@ -92,7 +92,10 @@ def main():
         async def heartbeat():
             while True:
                 try:
-                    db.set_state("health", "qqbot", {"at": time.time(), "status": "running"})
+                    db.set_state("health", "qqbot", {
+                        "at": time.time(), "status": "running",
+                        "vector_ready": router.turns.vector_ready,
+                    })
                 except Exception as exc:
                     logger.warning("Heartbeat unavailable: {}", type(exc).__name__)
                 await asyncio.sleep(15)

@@ -37,6 +37,7 @@ type Snapshot = {
   expired?: number
   issues?: number
   vector_files?: boolean
+  vector_ready?: boolean | null
   incomplete: string[]
   groups?: number
   counts: Record<string, number>
@@ -179,10 +180,18 @@ function alerts(data: Snapshot, qq: Health): Alert[] {
       '/system/models/hybrid',
       Server,
     )
-  if (data.vector_files === false)
+  if (data.vector_ready === false)
     add(
-      '记忆向量模型文件缺失',
-      '已保存的记忆仍在，可检查语义索引覆盖情况',
+      '机器人未能加载记忆向量模型',
+      '目前使用关键词检索，请检查机器人容器内的 BGE 文件及依赖',
+      '查看索引',
+      '/system/analytics',
+      CircleAlert,
+    )
+  else if (data.vector_files === false)
+    add(
+      '管理页缺少记忆预览模型',
+      '请检查管理服务的 BGE 文件，机器人的加载状态单独显示',
       '查看索引',
       '/system/analytics',
       CircleAlert,
@@ -530,6 +539,16 @@ export default function Home({ chooseGroup }: { chooseGroup: (key: string) => vo
               {health('QQ 连接', '/accounts/qq', connected)}
               {health('GPT 专线', '/system/analytics/network', network[data.network])}
               {health('Qwen 分流', '/system/models/hybrid', local[data.local])}
+              {data.vector_ready !== undefined &&
+                health(
+                  '群记忆向量模型',
+                  '/system/analytics',
+                  data.vector_ready == null
+                    ? { label: '等待心跳', tone: 'muted' }
+                    : data.vector_ready
+                      ? { label: '已加载', tone: 'ok' }
+                      : { label: '加载失败', tone: 'warn' },
+                )}
               {health(
                 '个人助手',
                 '/agent',

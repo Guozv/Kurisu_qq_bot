@@ -1155,3 +1155,99 @@ async def test_privacy_url_scanner_catches_colon_and_equals_prefixed_links(env):
     assert extract_auto_url(Request(800, 201, "group", 101, eq_public, addressed=False, message_id=2)) is None
     assert extract_auto_url(Request(800, 201, "group", 101, f"链接：{public_url}", addressed=False, message_id=3)) == public_url
     assert extract_auto_url(Request(800, 201, "group", 101, f"链接: {public_url}", addressed=False, message_id=4)) == public_url
+
+
+@pytest.mark.parametrize("broken", [
+    _ds_response(summary="奶蛙工坊通过重排原图像素的方式，生成一只"),
+    _ds_response(summary="图" * 300 + "。"),
+    '{"summary":"未完成',
+])
+async def test_link_summary_rewrites_instead_of_cutting_or_sending_fragments(env, broken):
+    from packages.core.url_auto_summary import summarize_url_with_deepseek
+
+    complete = "上传图片后，奶蛙工坊会把原图像素重排成一只奶蛙。"
+    env.llm.complete.side_effect = [
+        broken, _ds_response("奶蛙工坊", complete, ["奶蛙工坊", "像素重排"])
+    ]
+    result = await summarize_url_with_deepseek(
+        env.llm, env.s, _page(title="奶蛙工坊", text=complete), allowed=lambda: True
+    )
+    assert result.summary == complete and result.tags == ("奶蛙工坊", "像素重排")
+    first, second = env.llm.complete.await_args_list
+    assert first.args[0][1] == second.args[0][1]
+    assert first.args[0][0] != second.args[0][0]
+    assert broken not in str(second.args)
+    assert "像素重排" not in first.args[0][0]["content"]
+
+
+async def test_link_summary_preserves_full_text_and_single_specific_tag(env):
+    from packages.core.url_auto_summary import summarize_url_with_deepseek
+
+    full = "甲" * 296 + "完成了。"
+    env.llm.complete.return_value = _ds_response(summary=full, tags=["FP8"])
+    result = await summarize_url_with_deepseek(env.llm, env.s, _page())
+    assert result.summary == full and result.tags == ("FP8",)
+    assert env.llm.complete.await_count == 1
+
+
+async def test_link_summary_bad_retry_is_silent_and_not_marked_sent(env):
+    env.llm.complete.return_value = _ds_response(summary="这项更新将允许用户在")
+    req = Request(800, 201, "group", 101, "https://example.org/fragment", addressed=False, message_id=11123)
+    send = AsyncMock()
+    assert await env.router.handle(req, send=send) is None
+    assert not send.called and env.llm.complete.await_count == 2
+    assert not env.router.url_auto_summary.is_duplicate(101, canonical_dedupe_key(req.text))
+
+
+async def test_link_summary_rechecks_access_before_rewrite(env):
+    from packages.core.url_auto_summary import summarize_url_with_deepseek
+    from packages.core.hybrid import Revoked
+
+    env.llm.complete.return_value = _ds_response(summary="该研究给出的结论是")
+    with pytest.raises(Revoked):
+        await summarize_url_with_deepseek(
+            env.llm, env.s, _page(), allowed=lambda: env.llm.complete.await_count == 0
+        )
+    assert env.llm.complete.await_count == 1
+
+
+async def test_link_summary_hybrid_fallback_exhausts_retry(env):
+    from packages.core.url_auto_summary import summarize_url_with_deepseek
+
+    fragment = _ds_response(summary="这是一个可以帮助你")
+    env.llm.complete.return_value = fragment
+
+    async def run(gid, task, original, prepare, allowed, **kwargs):
+        identity = lambda text, limit: text[:limit]
+        call = prepare(SimpleNamespace(required=identity, text=identity))
+        assert call.decode(fragment) is None
+        call.before_fallback()
+        return await original()
+
+    hybrid = SimpleNamespace(settings=SimpleNamespace(hybrid_enabled=True), run=run)
+    result = await summarize_url_with_deepseek(
+        env.llm, env.s, _page(), hybrid=hybrid, gid=101, allowed=lambda: True
+    )
+    assert result is None and env.llm.complete.await_count == 1
+
+
+async def test_link_summary_qwen_specific_tags_and_no_cloud_call(env):
+    from packages.core.url_auto_summary import summarize_url_with_deepseek
+
+    async def run(gid, task, original, prepare, allowed, **kwargs):
+        identity = lambda text, limit: text[:limit]
+        call = prepare(SimpleNamespace(required=identity, text=identity))
+        assert call.payload["source_type"] == "网页"
+        assert "有区分度" in call.system and "自检" in call.system
+        assert "文章" not in call.payload["source_type"]
+        return call.decode(_ds_response(
+            summary="新版本提升了 FP8 推理性能。",
+            tags=["#PyTorch", "pytorch", "这是一个过长而不应被截成残缺词的标签", "FP8"],
+        ))
+
+    hybrid = SimpleNamespace(settings=SimpleNamespace(hybrid_enabled=True), run=run)
+    result = await summarize_url_with_deepseek(
+        env.llm, env.s, _page(), hybrid=hybrid, gid=101, allowed=lambda: True
+    )
+    assert result.tags == ("PyTorch", "FP8")
+    env.llm.complete.assert_not_awaited()

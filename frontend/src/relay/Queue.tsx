@@ -379,6 +379,7 @@ export function Overview() {
                 : '—',
             预检媒体失败: s.prescreen_media_failed ?? '未上报',
             预检模型失败: s.prescreen_model_failed ?? '未上报',
+            '单图超限 · 停止重试': s.prescreen_oversized ?? '未上报',
             纯表情未入库: s.prescreen_dropped ?? 0,
             实时初评: f.intake_completed,
             初评通过: f.intake_passed,

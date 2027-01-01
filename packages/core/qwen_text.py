@@ -22,17 +22,22 @@ _KEY = (
     r"(?:api[ _-]?key|(?:access[ _-]?|refresh[ _-]?|id[ _-]?)?token|(?:client[ _-]?)?secret"
     r"|password|passwd|session(?:id)?|authorization|cookie|otp|验证码|动态码|校验码|短信码|密码|口令|授权码|私钥|密钥)"
 )
-_CODE_LABEL = r"(?:验证码|动态码|校验码|短信码|一次性密码|otp|verification code|security code)"
+_CODE_LABEL = (
+    r"(?:验证码|动态码|校验码|短信码|安全码|认证码|登录码|一次性密码|otp|passcode|pin code"
+    r"|(?:verification|security|login|verify|sign.in|authentication|sms|email) code)"
+)
 _CODE_DIGITS = r"[0-9](?:[ -]?[0-9]){3,11}(?![a-z0-9])"
 _ASSIGNMENT = re.compile(
     rf"""{_CODE_LABEL}["']?\s*(?:是|为|is)?\s*[:：=]?\s*(?:{_CODE_DIGITS}|[a-z0-9-]{{4,12}}(?![a-z0-9-]))"""
     rf"|{_CODE_DIGITS}\s*(?:是|为|is)\s*(?:你的|您的|your )?{_CODE_LABEL}"
     rf"""|{_KEY}["']?\s*(?:[:：=]|是|为)\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s，。！？；、<>]+)"""
-    r"|(?:密码|口令|授权码|私钥|密钥|password|passwd|api[ _-]?key|sessionid)\s+[a-z0-9_./~+=!-]{4,}"
+    r"|(?:密码|口令|授权码|私钥|密钥)[a-z0-9_./~+=!-]{3,}"
+    r"|(?:密码|口令|授权码|私钥|密钥|password|passwd|api[ _-]?key|sessionid)\s+[^\s，。！？；、<>]+"
     r"|(?:token|secret)\s+[a-z0-9_./~+=-]{12,}",
     re.I,
 )
 _KEY_FIELD = re.compile(_KEY, re.I)
+_BARE_FIELD = re.compile(rf"(?<![a-z]){_KEY}(?![a-z]|\s*[:=：]|\s+[a-z0-9_./~+-])", re.I)
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u2060\ufeff]")
 
 
@@ -75,6 +80,11 @@ def clean_fields(value):
 
 def has_content(value: str) -> bool:
     return bool(value.replace(HIDDEN, "").replace(PRIVATE_LINK_PLACEHOLDER, "").strip())
+
+
+def hide_labels(text: str) -> str:
+    """Permit ordinary field names, never discard a key label and expose its value."""
+    return _BARE_FIELD.sub("[…]", text.replace(HIDDEN, "[…]"))
 
 
 def has_credential(value: str, settings) -> bool:

@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from packages.platform.read_view import ProjectionPending, read_view
 from . import relay_correction, relay_labels, relay_prescreen_queue, relay_ratings
+from .relay_input import InputBuffer
 from .relay_v2 import (
     ALL_CATEGORIES,
     ART,
@@ -308,7 +309,11 @@ class RelayCache:
         self.zone = ZoneInfo(getattr(settings, "timezone", "Asia/Hong_Kong"))
         self.path = settings.data_dir / "relay" / f"{int(settings.bot_qq)}.sqlite3"
         self._ready = False
+        self._qwen_inputs = InputBuffer()
         self._init_lock = threading.Lock()
+
+    def qwen_inputs(self, item, policy):
+        return self._qwen_inputs.get(item, policy, self.clock() - TTL)
 
     def _prepare(self):
         # qqbot may run as container root while the host UI runs as the data owner.
@@ -634,6 +639,7 @@ class RelayCache:
     def prune(self):
         with self._db(write=True) as conn:
             self._prune(conn)
+            self._qwen_inputs.prune(conn, self.clock() - TTL)
 
     def stats(self):
         now = self.clock()
@@ -2740,6 +2746,7 @@ class RelayCache:
             return bool(changed)
 
     def _remove(self, conn, gid, mid):
+        self._qwen_inputs.drop(gid, mid)
         relay_prescreen_queue.cancel(conn, gid, mid)
         conn.execute(
             """UPDATE relay_feedback SET item_id=NULL, sample_summary='', note='', tags='[]'
@@ -2769,6 +2776,7 @@ class RelayCache:
 
     def clear(self, gid):
         with self._db(write=True) as conn:
+            self._qwen_inputs.drop(gid)
             relay_prescreen_queue.cancel(conn, gid)
             return conn.execute("DELETE FROM items WHERE gid=?", (str(gid),)).rowcount
 
@@ -2810,6 +2818,7 @@ class RelayCache:
         priority_tier=None,
         source_kind=None,
         prescreen_token=None,
+        qwen_inputs=None,
     ):
         """Commit a complete item (and optionally its intake job) atomically after checking consent."""
         gid, mid, at = item["gid"], item["mid"], item["at"]
@@ -2876,8 +2885,10 @@ class RelayCache:
                 conn.rollback()
                 return "skipped"
             relay_prescreen_queue.cancel(conn, gid, mid)
-            return (
-                "saved"
-                if conn.execute("SELECT 1 FROM items WHERE id=?", (identifier,)).fetchone()
-                else "skipped"
-            )
+            if not conn.execute("SELECT 1 FROM items WHERE id=?", (identifier,)).fetchone():
+                return "skipped"
+            if qwen_inputs and enqueue_intake and intake_model == "qwen":
+                policy, texts = qwen_inputs
+                if texts and policy.allows_plain(item):
+                    self._qwen_inputs.put(identifier, item, policy, texts)
+            return "saved"

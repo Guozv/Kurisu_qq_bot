@@ -128,6 +128,7 @@ function LiveMetrics({ live }: { live: Live }) {
                   relay?.prescreen_oldest_seconds == null ? unknown : relay.prescreen_oldest_seconds + ' 秒',
                 搬运媒体失败: relay?.prescreen_media_failed ?? unknown,
                 搬运模型失败: relay?.prescreen_model_failed ?? unknown,
+                '单图超限 · 停止重试': relay?.prescreen_oversized ?? unknown,
               }),
         }}
       />

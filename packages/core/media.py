@@ -30,6 +30,10 @@ class MediaDownloadUnavailable(MediaUnavailable):
     """A QQ CDN link failed, so an authenticated media-ID lookup may help."""
 
 
+class MediaTooLarge(MediaUnavailable):
+    """A declared or observed payload exceeds the local byte limit."""
+
+
 @dataclass(frozen=True)
 class MediaRef:
     kind: str
@@ -140,12 +144,14 @@ def _decode_base64(value, limit):
         if not separator or not header.endswith(";base64"):
             raise MediaUnavailable("附件数据无效，请重新发送。")
     if len(value) > ((limit + 2) // 3) * 4:
-        raise MediaUnavailable("附件过大，请压缩或分段后再发送。")
+        raise MediaTooLarge("附件过大，请压缩或分段后再发送。")
     try:
         decoded = base64.b64decode(value, validate=True)
     except (ValueError, binascii.Error):
         raise MediaUnavailable("附件数据无效，请重新发送。") from None
-    if not decoded or len(decoded) > limit:
+    if len(decoded) > limit:
+        raise MediaTooLarge("附件为空或过大，请重新发送。")
+    if not decoded:
         raise MediaUnavailable("附件为空或过大，请重新发送。")
     return decoded
 
@@ -210,14 +216,16 @@ class MediaService:
         declared = response.headers.get("content-length")
         if declared is not None:
             try:
-                if int(declared) > limit or int(declared) < 0:
+                if int(declared) > limit:
+                    raise MediaTooLarge("附件过大，请压缩或分段后再发送。")
+                if int(declared) < 0:
                     raise MediaUnavailable("附件过大，请压缩或分段后再发送。")
             except ValueError:
                 raise MediaUnavailable("附件响应无效，请重新发送。") from None
         body = bytearray()
         async for chunk in response.aiter_bytes(64 * 1024):
             if len(body) + len(chunk) > limit:
-                raise MediaUnavailable("附件过大，请压缩或分段后再发送。")
+                raise MediaTooLarge("附件过大，请压缩或分段后再发送。")
             body.extend(chunk)
         if not body:
             raise MediaUnavailable("附件为空，请重新发送。")
@@ -301,7 +309,7 @@ class MediaService:
         if declared is not None:
             try:
                 if int(declared) > limit:
-                    raise MediaUnavailable("附件过大，请压缩或分段后再发送。")
+                    raise MediaTooLarge("附件过大，请压缩或分段后再发送。")
             except (ValueError, TypeError):
                 pass
         if data.get("base64"):

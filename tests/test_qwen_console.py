@@ -131,7 +131,7 @@ def test_global_snapshot_does_not_create_relay_cache_or_return_content(env):
     before = cache.path.stat().st_mtime_ns
     assert snapshot()["relay"] == {
         "prescreen_waiting": 1, "prescreen_pending": 3, "prescreen_oldest_seconds": 14,
-        "prescreen_media_failed": 1, "prescreen_model_failed": 1,
+        "prescreen_media_failed": 1, "prescreen_model_failed": 1, "prescreen_oversized": 0,
     }
     assert cache.path.stat().st_mtime_ns == before
     env.db.set_state("personal_delivery", "active", {"bot": 800, "owner": 901})

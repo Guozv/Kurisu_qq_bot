@@ -410,7 +410,7 @@ def _qwen_live(conn, settings, now, gid, context_setting):
                     backlog = counts(rc, now, cache.owner)
                     result["relay"] = {k: backlog[k] for k in (
                         "prescreen_pending", "prescreen_waiting", "prescreen_media_failed",
-                        "prescreen_model_failed", "prescreen_oldest_seconds",
+                        "prescreen_model_failed", "prescreen_oldest_seconds", "prescreen_oversized",
                     ) if _numeric(backlog.get(k))}
                     if not backlog.get("prescreen_pending"):
                         result["relay"].pop("prescreen_oldest_seconds", None)

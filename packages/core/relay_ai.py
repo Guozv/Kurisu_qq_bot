@@ -615,13 +615,14 @@ def _prepare(
         notice = False
         pending, cursor = len(positions), 0
         plain = policy is not None and policy.allows_plain(item)
+        overlay = cache.qwen_inputs(item, policy) if plain and hasattr(cache, "qwen_inputs") else {}
         try:
-            for node in item["nodes"]:
-                text = (plain_text(node["text"], app.settings) if plain
+            for position, node in enumerate(item["nodes"]):
+                text = (plain_text(overlay.get(position, node["text"]), app.settings) if plain
                         else _safe(node["text"], app.settings, privacy))
                 if omit and not node["text"].strip():
                     continue
-                if (not text or (plain and not has_content(text))) and (omit or not node["images"]):
+                if not text and (omit or not node["images"]):
                     raise UnsafePayload()
                 entry = dict(speaker=speakers.setdefault(node["speaker"], len(speakers) + 1), text=text)
                 if not omit and node["images"]:
@@ -655,6 +656,8 @@ def _prepare(
                         images.extend(views)
                     entry["images"] = refs
                 nodes.append(entry)
+            if plain and not images and not any(has_content(node["text"]) for node in nodes):
+                raise UnsafePayload()
         except UnsafePayload:
             rejected[key] = "privacy"
             continue

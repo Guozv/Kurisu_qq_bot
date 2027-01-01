@@ -42,6 +42,7 @@ function overview(data) {
     ['预检等待中',stats.prescreen_waiting ?? '未上报'],
     ['预检最长等待',stats.prescreen_pending && stats.prescreen_oldest_seconds!=null ? stats.prescreen_oldest_seconds+' 秒':'—'],
     ['预检媒体失败',stats.prescreen_media_failed ?? '未上报'],['预检模型失败',stats.prescreen_model_failed ?? '未上报'],
+    ['单图超限 · 停止重试',stats.prescreen_oversized ?? '未上报'],
     ['等待初评',jc.pending_intake || 0],['等待上下文',jc.pending_context || 0],
     ['等待复评',funnel.pending_outbound || 0],['待人工审核',funnel.pending_manual || 0],
     ['初评未达标',jc.intake_below || 0],['超出规则范围',jc.category_mismatch || 0],['待核',jc.review_pending || 0],['已跳过',jc.skipped || 0],

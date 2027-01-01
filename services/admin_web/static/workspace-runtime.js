@@ -179,6 +179,7 @@ window.KurisuRuntime = (() => {
         ['搬运待预检',relay.prescreen_pending ?? '未上报'],['搬运等待中',relay.prescreen_waiting ?? '未上报'],
         ['搬运最长等待',relay.prescreen_pending && relay.prescreen_oldest_seconds!=null ? relay.prescreen_oldest_seconds+' 秒':'—'],
         ['搬运媒体失败',relay.prescreen_media_failed ?? '未上报'],['搬运模型失败',relay.prescreen_model_failed ?? '未上报'],
+        ['单图超限 · 停止重试',relay.prescreen_oversized ?? '未上报'],
       ]));
     }
     routed.append(U.node('h3','前台群聊任务'));

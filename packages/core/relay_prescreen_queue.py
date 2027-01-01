@@ -20,6 +20,11 @@ CREATE TABLE IF NOT EXISTS relay_prescreen_retry(
     PRIMARY KEY(gid,mid),
     FOREIGN KEY(gid,mid) REFERENCES relay_prescreen_queue(gid,mid) ON DELETE CASCADE
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS relay_prescreen_oversized(
+    gid TEXT NOT NULL, mid TEXT NOT NULL,
+    PRIMARY KEY(gid,mid),
+    FOREIGN KEY(gid,mid) REFERENCES relay_prescreen_queue(gid,mid) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS relay_prescreen_totals(
     day INTEGER PRIMARY KEY, dropped INTEGER NOT NULL
 );
@@ -63,15 +68,23 @@ def count_discard(conn, now):
 
 def counts(conn, now, owner):
     result = dict(prescreen_pending=0, prescreen_dropped=0, prescreen_waiting=0,
-                  prescreen_media_failed=0, prescreen_model_failed=0, prescreen_oldest_seconds=0)
+                  prescreen_media_failed=0, prescreen_model_failed=0, prescreen_oldest_seconds=0,
+                  prescreen_oversized=0)
     columns = {r[1] for r in conn.execute("PRAGMA table_info(relay_prescreen_queue)")}
     if not columns:
         return result
     # A read-only dashboard may run before the first worker migrates the cache.
     seen = "coalesce(nullif(first_seen,0),at)" if "first_seen" in columns else "at"
-    pending_count, oldest = conn.execute(
-        f"SELECT count(*),min({seen}) FROM relay_prescreen_queue WHERE owner=?", (owner,)
-    ).fetchone()
+    if conn.execute("PRAGMA table_info(relay_prescreen_oversized)").fetchone():
+        pending_count, oldest, result["prescreen_oversized"] = conn.execute(
+            f"""SELECT count(*) FILTER (WHERE o.mid IS NULL),min({seen}) FILTER (WHERE o.mid IS NULL),count(o.mid)
+                FROM relay_prescreen_queue q LEFT JOIN relay_prescreen_oversized o USING(gid,mid)
+                WHERE q.owner=?""", (owner,)
+        ).fetchone()
+    else:
+        pending_count, oldest = conn.execute(
+            f"SELECT count(*),min({seen}) FROM relay_prescreen_queue WHERE owner=?", (owner,)
+        ).fetchone()
     result["prescreen_pending"] = pending_count
     result["prescreen_oldest_seconds"] = max(0, int(now - oldest)) if oldest is not None else 0
     if conn.execute("PRAGMA table_info(relay_prescreen_retry)").fetchone():
@@ -156,15 +169,16 @@ def reserve(cache, item, rev, at, count, policy_state, *, defer=False):
 def claim(cache, ttl):
     """Lease just one due message, giving live retries priority over backfills."""
     now = cache.clock()
+    due = """FROM relay_prescreen_queue q WHERE owner=? AND due<=? AND at>?
+             AND NOT EXISTS (SELECT 1 FROM relay_prescreen_oversized o WHERE o.gid=q.gid AND o.mid=q.mid)"""
     with cache._db() as conn:
         if not conn.execute(
-            "SELECT 1 FROM relay_prescreen_queue WHERE owner=? AND due<=? AND at>?", (cache.owner, now, now - ttl)
+            "SELECT 1 " + due, (cache.owner, now, now - ttl)
         ).fetchone():
             return None
     with cache._db(write=True) as conn:
         row = conn.execute(
-            """SELECT * FROM relay_prescreen_queue WHERE owner=? AND due<=? AND at>?
-               ORDER BY historical,due LIMIT 1""", (cache.owner, now, now - ttl)
+            "SELECT * " + due + " ORDER BY historical,due LIMIT 1", (cache.owner, now, now - ttl)
         ).fetchone()
         if row is None:
             return None
@@ -188,6 +202,16 @@ def finish(cache, gid, mid, token, *, retry):
             )
             return
         if not pending(conn, gid, mid, token, owner=cache.owner):
+            return
+        if isinstance(retry, Retry) and retry.reason == "oversized":
+            # Keep the owner, original age, historical flag and checkpoint. The
+            # existing TTL and recall cleanup also apply to this terminal state.
+            conn.execute("DELETE FROM relay_prescreen_retry WHERE gid=? AND mid=?", (gid, mid))
+            conn.execute("INSERT OR IGNORE INTO relay_prescreen_oversized VALUES(?,?)", (gid, mid))
+            conn.execute(
+                """UPDATE relay_prescreen_queue SET due=?,token=''
+                   WHERE owner=? AND gid=? AND mid=? AND token=?""", (retry.retry_at, *args)
+            )
             return
         # Legacy attempts also counted every resource wait. Keep the old counter
         # for continuity, but only use observed failures for exponential backoff.

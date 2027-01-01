@@ -17,11 +17,11 @@ from types import SimpleNamespace
 from nonebot.adapters.onebot.v11 import Message
 from PIL import Image
 
-from . import relay_cache, relay_prescreen_queue as prescreen_queue
+from . import qwen_text, relay_cache, relay_prescreen_queue as prescreen_queue
 from .group_history import _timestamp
 from .link_intent import LinkIntentError, _decoded_component, _strip_link_end, normalize_link_url
-from .media import MediaService, extract_media
-from .memory_privacy import _PRIVACY_URL_RE, contains_private_link, safe_display_name
+from .media import MediaService, MediaTooLarge, extract_media
+from .memory_privacy import PRIVATE_LINK_PLACEHOLDER, _PRIVACY_URL_RE, contains_private_link, safe_display_name
 from .message_images import (
     MAX_DEPTH, MAX_LOOKUPS, MAX_SEGMENTS, _PRIVATE_RESULT, _forward_id, _integer,
     _message_id, _same_scope, _segment, _segments,
@@ -30,6 +30,7 @@ from .napcat import NapCatClient
 from .private_hybrid import clean
 from .relay_cache import TTL
 from .relay_prescreen_queue import Retry
+from .relay_state import source_text_policy
 from .relay_topics import GAME_SHARE, MAX_NODES, eligible
 from .share_cards import MAX_CARD_BYTES, SHARE_CARD_TYPES, parse_share_card
 
@@ -85,6 +86,35 @@ def _sensitive(text, settings):
     # Public article paths often contain long numeric IDs.
     plain = _PRIVACY_URL_RE.sub("", value).strip()
     return bool(plain and (_PRIVATE.search(plain) or not clean(plain, settings, for_model=True)))
+
+
+_CONTACT = re.compile(
+    r"(?i)[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)\+?\d(?:[\s.()-]?\d){4,}(?!\d)"
+    r"|(?:QQ号?|微信号?|微鑫|v信|vx|群号|手机(?:号)?|电话|联系方式|邮箱)\s*[:：=]?\s*[a-z0-9._-]*"
+    r"|@[\w.-]+"
+)
+_NON_WEB = re.compile(r"(?:file|javascript|data|ftp|mqqapi|weixin|alipays?|tg|intent):|\[cq:", re.I)
+
+
+def _forward_text(text, settings):
+    """Separate Qwen's input from what may reach the spool or a different group."""
+    normal = unicodedata.normalize("NFKC", text)
+    if _PRIVATE_RESULT.search(normal) or _NON_WEB.search(normal):
+        raise _Skip
+    original = qwen_text.plain_text(text, settings)
+    original = _PRIVACY_URL_RE.sub(
+        lambda m: PRIVATE_LINK_PLACEHOLDER if _sensitive(m[0], settings) else m[0], original,
+    )
+    if not _sensitive(original, settings):
+        return original, original
+    # Keep existing restrictions for stored and delivered text. Only the model
+    # may see the additional contact fields. Protocol labels are not secrets.
+    public = _CONTACT.sub("[…]", original)
+    if _sensitive(public, settings):
+        public = qwen_text.hide_labels(public)
+    if _sensitive(public, settings):
+        raise _Skip
+    return public, original
 
 
 def _image_hash(body):
@@ -250,8 +280,10 @@ class _StagedImages(Mapping):
 class _Material:
     """An ephemeral parse tree. Only sanitized nodes and opaque image IDs reach SQLite."""
 
-    def __init__(self, capture, gid, allowed):
+    def __init__(self, capture, gid, allowed, *, policy=None):
         self.capture, self.gid, self.allowed = capture, gid, allowed
+        self.policy = policy
+        self.qwen_inputs = {}
         self.prefix = secrets.token_hex(6)
         self.nodes = []
         self.refs = {}
@@ -267,7 +299,13 @@ class _Material:
         if len(self.nodes) >= MAX_NODES:
             raise _Skip
         self.chars += len(text)
-        if self.chars > MAX_TEXT or _sensitive(text, self.capture.settings):
+        if self.chars > MAX_TEXT:
+            raise _Skip
+        if self.policy and str(speaker).startswith("f:") and text:
+            text, original = _forward_text(text, self.capture.settings)
+            if text != original:
+                self.qwen_inputs[len(self.nodes)] = (text, original)
+        elif _sensitive(text, self.capture.settings):
             raise _Skip
         self.nodes.append({"speaker": speaker, "text": text, "images": images})
 
@@ -294,9 +332,17 @@ class _Material:
                 parsed[1] = "text", {"text": text[mention.end():]}
                 raw = raw[mention.end():]
                 parts.append("[提及群友]")
-        if (_COMMAND.search(unicodedata.normalize("NFKC", _clean(raw)))
-                or _sensitive(raw, self.capture.settings)):
+        normalized = unicodedata.normalize("NFKC", _clean(raw))
+        if _COMMAND.search(normalized) or _PRIVATE_RESULT.search(normalized):
             raise _Skip
+        if _sensitive(raw, self.capture.settings) or qwen_text.has_credential(raw, self.capture.settings):
+            if not (depth and self.policy):
+                raise _Skip
+            # Adjacent text segments are joined by _append before masking.
+            # Never allow a credential split across node or media boundaries.
+            indexes = [i for i, (k, d) in enumerate(parsed) if k == "text" and d.get("text")]
+            if indexes and any(k != "text" for k, _ in parsed[indexes[0]:indexes[-1]]):
+                raise _Skip
         for segment, (kind, data) in zip(segments, parsed, strict=True):
             if kind == "reply":
                 continue
@@ -404,6 +450,8 @@ class _Material:
                 raise _Skip
             try:
                 body, mime = await self.capture.media._image_bytes(ref, limit=_IMAGE_BYTES, fallback_to_file=True)
+            except MediaTooLarge:
+                raise
             except Exception:
                 raise _Unavailable from None
             try:
@@ -419,6 +467,7 @@ class RelayCapture:
     def __init__(self, app, cache, source, *, intake_policy=None, on_saved=None, on_paused_saved=None,
                  prescreen_policy=None, prescreen=None, prescreen_wait=None, prescreen_turn=nullcontext):
         self.settings, self.blacklist = app.settings, app.blacklist
+        self.db = getattr(app, "db", None)
         self.cache, self.source = cache, source
         self.intake_policy = intake_policy
         self.prescreen_policy, self.prescreen = prescreen_policy, prescreen
@@ -436,6 +485,16 @@ class RelayCapture:
         row = self.source(gid)
         if row and row["enabled"] and str(row["gid"]) == str(gid):
             return row["rev"]
+
+    def _input_policy(self, gid, revision, first_seen):
+        if not (self.db and self.intake_policy and self.settings.hybrid_enabled):
+            return None
+        if not self.db.get_state("hybrid", str(self.settings.bot_qq), {}).get("enabled", True):
+            return None
+        source = source_text_policy(self.db, self.settings, gid)
+        if (source and source.source_rev == revision and source.allows_plain({"first_seen": first_seen})
+                and self.intake_policy(str(gid)).get("model") == "qwen"):
+            return source
         return None
 
     def check_sender(self, gid, uid):
@@ -598,15 +657,22 @@ class RelayCapture:
             return "duplicate"
         try:
             self.check_sender(gid, uid)
-            material = _Material(self, gid, allowed)
+            first_seen = _job["first_seen"] if _job else min(now, row.get("_first_seen", now))
+            policy = None
+            if not _job and _segment(segments[0])[0] != "image":
+                policy = self._input_policy(gid, revision, first_seen)
+            material = _Material(self, gid, allowed, policy=policy)
             async with asyncio.timeout(60):
                 await material.parse(segments, str(uid))
                 kind = "forward" if material.forward else "image"
                 if not eligible({"kind": kind, "nodes": material.nodes}):
                     return "skipped"
+                if policy and not material.refs and not any(
+                    qwen_text.has_content(n["text"].replace("[…]", "")) for n in material.nodes
+                ):
+                    return "skipped"
             sender = row.get("sender") if isinstance(row.get("sender"), dict) else {}
             name = safe_display_name(sender.get("card") or sender.get("nickname"), uid, known_ids=(gid,))
-            first_seen = _job["first_seen"] if _job else min(now, row.get("_first_seen", now))
             item = dict(gid=str(gid), mid=mid, uid=str(uid), at=min(at, now), first_seen=first_seen,
                         name="" if _sensitive(name, self.settings) else name,
                         reply="", kind=kind, nodes=material.nodes,
@@ -637,6 +703,7 @@ class RelayCapture:
                 return await self._leased(gid, mid, token, self._persist(
                     material, item, now, token, policy_state, allowed))
             return await self._persist(material, item, now, token, policy_state, allowed,
+                                       qwen_inputs=(policy, material.qwen_inputs) if policy and material.qwen_inputs else None,
                                        reaction_seen=bool(_job and _job["reaction_seen"]))
         except _Unavailable:
             if _job:
@@ -645,7 +712,7 @@ class RelayCapture:
         except _Skip:
             return "skipped"
 
-    async def _persist(self, material, item, now, token, policy_state, allowed, *, reaction_seen=False):
+    async def _persist(self, material, item, now, token, policy_state, allowed, *, reaction_seen=False, qwen_inputs=None):
         gid, mid, uid = int(item["gid"]), item["mid"], int(item["uid"])
         historical = item["historical"]
 
@@ -660,6 +727,8 @@ class RelayCapture:
                 check_senders()
             except _Skip:
                 return False
+            if qwen_inputs and qwen_inputs[0] != self._input_policy(gid, self._revision(gid), item["first_seen"]):
+                return False
             return (allowed() and item["at"] > self.cache.clock() - TTL
                     and policy_state() == ("qwen" if token else None))
 
@@ -669,8 +738,12 @@ class RelayCapture:
         with tempfile.SpooledTemporaryFile(max_size=_IMAGE_BYTES, dir=self.cache.path.parent) as stream:
             images = _StagedImages(stream)
             # MediaService still enforces the configured per-image deadline.
-            async with asyncio.timeout(min(900, max(60, len(material.refs) * self.media.timeout))):
-                await material.download(images)
+            try:
+                async with asyncio.timeout(min(900, max(60, len(material.refs) * self.media.timeout))):
+                    await material.download(images)
+            except MediaTooLarge:
+                # Backoff cannot make an oversized original pass the same local cap.
+                return Retry("oversized", item["at"] + TTL) if token else "skipped"
             check_senders()
             if token:
                 screen_allowed = prescreen_queue.Lease(self.cache, gid, mid, token, save_allowed,
@@ -708,6 +781,7 @@ class RelayCapture:
                 priority_tier=3 if historical else 1,
                 source_kind="history" if historical else "live",
                 prescreen_token=token,
+                qwen_inputs=qwen_inputs,
             )
             if token and outcome == "skipped" and policy_state() == "paused":
                 return Retry()

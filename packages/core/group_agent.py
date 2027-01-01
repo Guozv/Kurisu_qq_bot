@@ -1287,6 +1287,8 @@ async def _obtain(turn, calls, offered, seen, stage):
 
 async def reply(turn, messages, gen, reminder, decoration):
     """A first lookup is optional. The model writing the actual reply can still request one."""
+    from packages.chat import governance
+
     llm = turn.llm
     options = {"max_tokens": turn.chat.settings.llm_max_tokens, **gen}
     if turn.integrated_group and gen.get("thinking") == "enabled" and hasattr(llm, "complete_message"):
@@ -1425,12 +1427,15 @@ async def reply(turn, messages, gen, reminder, decoration):
             writing = _writing_messages([*writing[:-1], *post_tool.prompt(), writing[-1]])
         if details and details.available and ddl_allowed_stage and hasattr(llm, "complete_message"):
             stage_offered = [*stage_offered, group_details.SCHEMA]
+        extra_tools = governance.tools(turn.scope) if ddl_allowed_stage and hasattr(llm, "complete_message") else []
         active_offered = stage_offered
         try:
             async with asyncio.timeout(remaining(turn.chat.settings.llm_timeout_seconds, 4)):
-                if stage_offered:
-                    response = await llm.complete_message(writing, tools=stage_offered, **generation)
+                if stage_offered or extra_tools:
+                    sent = [*stage_offered, *extra_tools]
+                    response = await llm.complete_message(writing, tools=sent, **generation)
                     text, calls = response.get("content"), response.get("tool_calls")
+                    governance.select(turn.scope, calls, sent, seen)
                 else:
                     text, calls = await llm.complete(writing, **voice), None
             if turn.count and not turn.evidence_allowed():

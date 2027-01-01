@@ -51,6 +51,7 @@ class ProfileLearner:
     def __init__(self,memory,llm,*,clock=time.time):
         self.memory,self.db,self.llm,self.clock=memory,memory.db,llm,clock
         self.lock=asyncio.Lock()
+        self.interactions = None
         self.db.execute_script(HISTORY_JOBS_SCHEMA)
 
     def offer(self,req):
@@ -130,6 +131,7 @@ class ProfileLearner:
             documents={uid:doc for uid,doc in documents.items() if uid in seen}
             bases={uid:base for uid,base in bases.items() if uid in seen}
             current={uid:facts for uid,facts in current.items() if uid in seen}
+            edges = self.interactions.habit_candidates(conn, gid, rows) if self.interactions else {}
             lease=uuid.uuid4().hex
             conn.execute("UPDATE profile_jobs SET last_attempt=?,lease_until=?,lease=?,error='' WHERE bot=? AND gid=?",
                          (now,now+120,lease,m.bot,gid))
@@ -150,6 +152,20 @@ class ProfileLearner:
             {"message_id":r["message_id"],"user_id":uid_to_alias[int(r["uid"])],"text":redacted_texts[r["message_id"]],"at":r["at"]}
             for r in rows
         ]
+        prompt = PROMPT
+        if edges:
+            from packages.core.interaction import HABITS
+
+            markers = {mid: f"D{i}" for i, mid in enumerate(edges, 1)}
+            for msg in messages:
+                if msg["message_id"] in markers:
+                    msg["direct_event"] = markers[msg["message_id"]]
+            prompt += (
+                '\n对带有 direct_event 的直接互动，另可返回 "habits":{"D1":"标签代号"}。'
+                '每条只选一个有原文依据的互动方式或谈话主题。没有合适标签就省略该条。'
+                '这只描述本次互动，不是身份、关系、长期偏好或行为授权。标签表为'
+                + packed({k:v for k,v in HABITS.items() if k != "direct"})
+            )
         sanitized_bases={}
         sanitized_current={}
         for uid_str,base in bases.items():
@@ -242,13 +258,21 @@ class ProfileLearner:
                 fact=m._fact(sanitized_item,source="auto",evidence=verified)
                 fact["evidence"]=verified
                 proposals.append((uid,fact))
-            return proposals
+            return proposals, data.get("habits")
 
         async def original_call():
-            result = await self.llm.complete([{"role":"system","content":PROMPT},
-                {"role":"user","content":packed({"messages":messages,"base":sanitized_bases,"current":sanitized_current})}],
+            batch, sources = messages, None
+            if edges:
+                # Interaction labels and their evidence use only per-request references.
+                batch, sources = [], {}
+                for i, msg in enumerate(messages, 1):
+                    mid = f"msg_{i}"
+                    batch.append({**msg, "message_id": mid})
+                    sources[mid] = {"original_id": msg["message_id"], "text": msg["text"]}
+            result = await self.llm.complete([{"role":"system","content":prompt},
+                {"role":"user","content":packed({"messages":batch,"base":sanitized_bases,"current":sanitized_current})}],
                 max_tokens=3500,temperature=.1,thinking="disabled")
-            return parse(json_object(result))
+            return parse(json_object(result), sources)
 
         def prepare(privacy):
             # Never forward the manual profile, aliases, original IDs, or evidence metadata.
@@ -259,11 +283,13 @@ class ProfileLearner:
                 mid = f"msg_{idx}"
                 body = privacy.required(msg["text"])
                 projected.append({"message_id": mid, "user_id": msg["user_id"], "text": body})
+                if "direct_event" in msg:
+                    projected[-1]["direct_event"] = msg["direct_event"]
                 sources[mid] = {"original_id": msg["message_id"], "text": body}
             topics = {alias: [{"topic": privacy.text(f["topic"], 80), "kind": f["kind"]}
                                for f in facts if f["source"] == "auto" and f["status"] == "active"
                                and not f["pinned"]][:20] for alias, facts in sanitized_current.items()}
-            return LocalCall(PROMPT, {"messages": projected, "current": topics}, 3500,
+            return LocalCall(prompt, {"messages": projected, "current": topics}, 3500,
                              lambda raw: parse(json_object(raw), sources))
 
         def current_batch():
@@ -276,7 +302,7 @@ class ProfileLearner:
 
         try:
             async with asyncio.timeout(45):
-                proposals = await auxiliary(getattr(self, "hybrid", None), gid, "learning",
+                proposals, habits = await auxiliary(getattr(self, "hybrid", None), gid, "learning",
                                             original_call, prepare, current_batch)
         except Exception as exc:
             with self.db.transaction() as conn:
@@ -287,6 +313,8 @@ class ProfileLearner:
             current_lease=conn.execute("SELECT lease FROM profile_jobs WHERE bot=? AND gid=?",(m.bot,gid)).fetchone()
             if not current_lease or current_lease[0]!=lease or not m.learning(conn,gid):
                 return
+            if edges and self.interactions:
+                self.interactions.label_habits(conn, gid, rows, edges, habits)
             changed={}
             for uid,fact in proposals:
                 doc=changed.get(uid) or m._doc(conn,gid,uid)

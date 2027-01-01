@@ -2,7 +2,7 @@
 import re
 from datetime import datetime
 
-from apps.qqbot.quiz_draft import KINDS, draft, natural_request
+from apps.qqbot.quiz_draft import KINDS, draft
 from apps.qqbot.registry import BackgroundTaskSpec, PluginSpec
 from packages.core import quiz_cards
 from packages.core.qq_commands import split_command
@@ -45,11 +45,6 @@ def argument(app, req):
     if command or req.bot_id != app.settings.bot_qq or req.user_id == req.bot_id:
         return None
     text = req.text.strip()
-    if (req.user_id == app.settings.owner_qq and (req.kind == "private" or req.explicit_at)
-            and (result := natural_request(text)) is not None):
-        if not app.db.get_state("features", "bot_management", True):
-            return "自然语言管理已关闭"
-        return result
     if (req.kind == "group" and req.reply_message_id is not None and SHORTCUT.fullmatch(text)
             and req.target_id in app.groups and not app.blacklist.blocked(req.target_id, req.user_id)):
         qid = app.quiz.quoted(req.target_id, req.reply_message_id)
@@ -64,7 +59,8 @@ def hidden_from_history(app, gid, message):
         return text.startswith("【竞猜】")
     if split_command(text)[0] == "竞猜":
         return True
-    if message["speaker_id"] == app.settings.owner_qq and natural_request(text) is not None:
+    uid = message["speaker_id"]
+    if uid == app.settings.owner_qq and app.quiz.saved_draft(gid, uid, message.get("message_id")):
         return True
     reply = message["reply_to_message_id"]
     return bool(reply and SHORTCUT.fullmatch(text) and app.quiz.quoted(gid, reply) is not None)
@@ -199,8 +195,6 @@ def _execute(ctx, body):
     req, store = ctx.request, ctx.router.quiz
     uid = req.user_id
     owner = uid == ctx.settings.owner_qq
-    if body == "自然语言管理已关闭":
-        return "自然语言管理已关闭，请使用 #竞猜 出题 或管理网页。"
     if body in {"帮助", "?", "help"}:
         return guide(owner)
     if req.kind == "private":

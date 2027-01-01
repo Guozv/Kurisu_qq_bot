@@ -97,7 +97,7 @@ def _purge(c, now):
     )
 
 
-def new(app, req, actions, snapshot, *, preview=False, window=WINDOW):
+def new(app, req, actions, snapshot, *, preview=False, window=WINDOW, delegated=False):
     """Atomically claim an inbound turn before any writes, transfer or delivery."""
     key = secrets.token_hex(6)
     now = time.time()
@@ -114,7 +114,7 @@ def new(app, req, actions, snapshot, *, preview=False, window=WINDOW):
                 0 if preview else scope(req),
                 now,
                 now + (window if preview else RECENT),
-                "preview" if preview else "running",
+                "delegated" if delegated else "preview" if preview else "running",
                 packed(actions),
                 snapshot,
                 turn_key(req),
@@ -123,6 +123,15 @@ def new(app, req, actions, snapshot, *, preview=False, window=WINDOW):
         if not changed.rowcount:
             raise ProfileError("这条消息已处理，未重复执行。")
     return key
+
+
+def reserve_tool(app, req):
+    """Fence an owner message across tools, including a restart before the QQ receipt.
+
+    A delegated call owns its own audit and undo record. No profile/quiz data
+    or uncertain operation is ever replayed by the admin confirmation path.
+    """
+    return new(app, req, [], "", delegated=True)
 
 
 def seen(app, req):

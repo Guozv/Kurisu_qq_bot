@@ -248,3 +248,29 @@ async def test_dispatcher_cancels_already_queued_reply_for_blocked_user(router):
     assert client.sent == []
     with router.db.transaction() as conn:
         assert conn.execute("SELECT status FROM outbox").fetchone()[0] == "cancelled"
+
+
+def test_reply_access_and_backend_use_fresh_single_snapshots(router, monkeypatch):
+    req = group("核对一下")
+    router.blacklist.add(req.user_id, req.target_id)
+    backend = router.chat.backends
+    backend.set_default("gpt")
+    original = router.db.connect
+    calls = []
+
+    def connect():
+        calls.append(True)
+        return original()
+
+    monkeypatch.setattr(router.db, "connect", connect)
+    assert router.blacklist.blocked(req.target_id, req.user_id)
+    assert backend.resolve(req) == "gpt"
+    assert len(calls) == 2
+    router.db.set_state("features", "blacklist", False)
+    backend.set_group(req.target_id, "deepseek")
+    calls.clear()
+    assert not router.blacklist.blocked(req.target_id, req.user_id)
+    assert router.blacklist.blocked(req.target_id, req.user_id, respect_feature=False)
+    assert backend.resolve(req) == "deepseek"
+    assert backend.resolve(private("核对一下")) == "gpt"
+    assert len(calls) == 4

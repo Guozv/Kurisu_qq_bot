@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import unicodedata
 from urllib.parse import urljoin, urlsplit
 
@@ -38,41 +37,6 @@ ERRORS = {
     "no_results": "没有找到合适的图片，请换个公开关键词。",
     "no_image": "找到了图片结果，但缩略图暂时无法读取，请换个关键词或稍后再试。",
 }
-
-# Keep ordinary questions, image analysis and third-person statements on the chat path.
-_PREFIX = r"(?:请\s*)?(?:帮我\s*)?(?:(?:上网|网上|联网)\s*)?"
-_IMPERATIVE_QUERY = re.compile(_PREFIX + r"(?:搜图|找图|搜索图片)(?:\s+|\s*[:：]\s*)(?P<query>.+)")
-_IMAGE_ITEM = r"(?P<query>.+?)(?:的\s*)?(?:图片|照片|相片|图像|图)"
-_REQUEST_PICTURE = re.compile(
-    _PREFIX + r"(?:搜索|搜|找|查找)\s*(?:一下\s*)?(?:[一1]?\s*张|[一1]?\s*幅)\s*"
-    + _IMAGE_ITEM + r"(?:\s*(?:并|然后)?\s*(?:发过来|发来|发给我(?:看)?|给我看|给我))?"
-)
-_REQUEST_SEND = re.compile(
-    _PREFIX + r"(?:搜索|搜|找|查找)\s*(?:一下\s*)?"
-    + _IMAGE_ITEM + r"\s*(?:并|然后)?\s*(?:发过来|发来|发给我(?:看)?|给我看)"
-)
-_SEND_FIRST = re.compile(_PREFIX + r"(?:给我发|发给我|发我|发)\s*(?:[一1]?\s*张|[一1]?\s*幅)\s*" + _IMAGE_ITEM)
-_UPLOADED_REFERENCE = re.compile(
-    r"^(?:(?:刚才|前面|上面|下面|前一条|上一条|引用)\s*)?(?:这|那)(?:个|张|幅|些|里的)|"
-    r"^(?:刚发|原来|之前发|刚上传|引用|原图|(?:图|截图|照片|图片)(?:里|中|上))"
-)
-_NO_SEARCH = re.compile(r"(?:不要|不用|无需|别|不需要)\s*(?:联网|上网|搜索|搜图|找图|搜|查)")
-
-
-def extract_image_query(text: str) -> str | None:
-    """Return the current explicit public-image intent, without reading chat context."""
-    if not isinstance(text, str) or not 1 <= len(text) <= 512:
-        return None
-    text = text.strip().rstrip("。！？?!~～").rstrip()
-    if _NO_SEARCH.search(text):
-        return None
-    text = re.sub(r"(?:可以吗|好不好|谢谢|行吗|吧|嘛|吗)$", "", text).rstrip("，, ")
-    for pattern in (_IMPERATIVE_QUERY, _REQUEST_PICTURE, _REQUEST_SEND, _SEND_FIRST):
-        if match := pattern.fullmatch(text):
-            query = match["query"].strip()
-            if query and not _UPLOADED_REFERENCE.match(query):
-                return query
-    return None
 
 
 def _public_query(query: str) -> str | None:

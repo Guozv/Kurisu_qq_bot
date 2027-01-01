@@ -5,7 +5,7 @@ can reach a prompt. Observations never create or edit profile facts.
 """
 from __future__ import annotations
 
-import re
+from dataclasses import dataclass
 import time
 from contextlib import closing
 from datetime import datetime
@@ -39,34 +39,36 @@ CREATE TABLE IF NOT EXISTS interaction_feedback (
 CREATE INDEX IF NOT EXISTS interaction_status ON interaction_feedback(bot,gid,status,kind);
 """
 
-# Mention of a subject, never an assertion of ownership, identity or affinity.
+# Earlier authorized labels remain readable. New passive observations only
+# record direct QQ interactions. A message alone cannot establish a habit.
 HABITS = {
-    "address": ("称呼“大佬”", r"^大佬(?:[，,！!？?\s]|$|求|能|请|帮)"),
-    "casual": ("称呼“老哥”", r"^老哥(?:[，,！!？?\s]|$|求|能|请|帮)"),
-    "mentor": ("称呼“老师”", r"^老师(?:[，,！!？?\s]|$|求|能|请|帮)"),
-    "serious": ("认真回答的请求", r"认真说|严肃点|别开玩笑|先别玩梗|不要玩梗"),
-    "irony": ("反串玩笑", r"我(?:在|这是)反串|反串一下|反串的[，,。.！! ]*$"),
-    "banter": ("互相打趣", r"又在互损|互损一下|咱们互损|我在损你"),
-    "meme": ("接梗", r"接梗|这个梗|这梗|又玩梗|老梗|玩梗"),
-    "tease": ("轻松调侃", r"开个玩笑|逗你玩|调侃一下"),
-    "laugh": ("笑声回应", r"哈哈哈|笑死我了"),
-    "brief": ("简短回复的请求", r"说短点|简短点|长话短说|直接说结论|我喜欢简短"),
-    "detailed": ("详细解释的请求", r"请详细|展开讲讲|说详细点|多讲一点|具体说说"),
-    "tone": ("轻松语气的请求", r"轻松点说|随意点说|不用这么正式|别这么严肃|语气随和点"),
-    "spoiler": ("避免剧透的请求", r"别剧透|不要剧透|我怕剧透"),
-    "hardware": ("电脑硬件", r"显卡|主板|装机|散热器|处理器|内存条"),
-    "games": ("游戏", r"游戏|排位|开黑|上分|打副本"),
-    "code": ("编程", r"编程|写代码|调试|编译|开源项目"),
-    "food": ("美食", r"美食|菜谱|做菜|火锅|烧烤"),
-    "music": ("音乐", r"音乐|歌单|演唱会|新专辑"),
-    "sport": ("体育", r"篮球|足球|羽毛球|乒乓球"),
+    "direct": "直接互动",
+    "address": "称呼“大佬”",
+    "casual": "称呼“老哥”",
+    "mentor": "称呼“老师”",
+    "serious": "认真回答的请求",
+    "irony": "反串玩笑",
+    "banter": "互相打趣",
+    "meme": "接梗",
+    "tease": "轻松调侃",
+    "laugh": "笑声回应",
+    "brief": "简短回复的请求",
+    "detailed": "详细解释的请求",
+    "tone": "轻松语气的请求",
+    "spoiler": "避免剧透的请求",
+    "hardware": "电脑硬件",
+    "games": "游戏",
+    "code": "编程",
+    "food": "美食",
+    "music": "音乐",
+    "sport": "体育",
 }
 RULES = {
-    "restrained": ("收紧本群自动接话", r"(?:这句(?:话)?|这条(?:消息)?)?(?:没必要|不用|不该)(?:你)?(?:接话|接|回|回复)"),
-    "meme": ("轻松闲聊时可适度接梗", r"这(?:个)?梗(?:你)?接得(?:不错|好|挺好|真好)"),
-    "not_sticker": ("本群自动配图排除此图", r"这(?:张)?图(?:片)?不是表情包"),
-    "gpu": ("不再沿用本人过去的显卡信息", r"(?:你记错了[，,。]?)?我(?:已经)?换(?:了)?显卡了?"),
-    "no_name": ("回复本人时不用昵称或外号", r"(?:以后)?(?:别|不要)(?:再)?(?:这样|这么)(?:叫|称呼)我了?"),
+    "restrained": "收紧本群自动接话",
+    "meme": "轻松闲聊时可适度接梗",
+    "not_sticker": "本群自动配图排除此图",
+    "gpu": "不再沿用本人过去的显卡信息",
+    "no_name": "回复本人时不用昵称或外号",
 }
 PERSONAL = {"gpu", "no_name"}
 ACKNOWLEDGEMENTS = {
@@ -88,11 +90,13 @@ def _valid_id(uid):
     return type(uid) is int and 0 < uid < 2**63
 
 
-def _feedback_kind(text):
-    if not text or len(text) > 80:
-        return None
-    clean = "".join(text.split()).rstrip("，,。.!！~～")
-    return next((key for key, (_, pattern) in RULES.items() if re.fullmatch(pattern, clean)), None)
+@dataclass(frozen=True, repr=False)
+class Receipt:
+    delivery: str
+    message_id: str
+    recipient: int
+    sent: float
+    asset: int = 0
 
 
 def _exists(conn, table):
@@ -150,7 +154,7 @@ class InteractionStore:
         at = self._incoming(req)
         text = (req.text or "").strip()
         if (at is None or not text or text.startswith(("#", "/")) or len(text) > 2000
-                or _feedback_kind(text)):
+                or req.feedback):
             return
         gid, uid, mid = req.target_id, req.user_id, _message_id(req.message_id)
         with self.db.transaction() as conn:
@@ -163,11 +167,41 @@ class InteractionStore:
             peer = self._peer(conn, gid, uid, req.mentioned_user_ids, req.reply_message_id, at)
             if not peer or not self._learn(conn, gid, peer, at):
                 return
-            kind = next((k for k, (_, pattern) in HABITS.items() if re.search(pattern, text)), None)
-            if kind:
-                day = datetime.fromtimestamp(at, self.zone).date().isoformat()
-                conn.execute("INSERT OR IGNORE INTO interaction_evidence VALUES(?,?,?,?,?,?,?,?)",
-                             (self.bot, gid, mid, *sorted((uid, peer)), kind, at, day))
+            day = datetime.fromtimestamp(at, self.zone).date().isoformat()
+            conn.execute("INSERT OR IGNORE INTO interaction_evidence VALUES(?,?,?,?,?,?,?,?)",
+                         (self.bot, gid, mid, *sorted((uid, peer)), "direct", at, day))
+
+    def habit_candidates(self, conn, gid, rows):
+        """Expose only an opaque marker for verified edges already in the learning batch."""
+        if not self._enabled(conn, gid, "relations"):
+            return {}
+        sources = {}
+        for row in rows:
+            edge = conn.execute(
+                "SELECT first,second,at FROM interaction_evidence WHERE bot=? AND gid=? AND mid=? "
+                "AND kind='direct' AND at=?",
+                (self.bot, gid, row["message_id"], row["at"]),
+            ).fetchone()
+            if not edge or row["uid"] not in edge[:2] or not all(
+                self._learn(conn, gid, uid, edge["at"]) for uid in edge[:2]
+            ):
+                continue
+            sources[row["message_id"]] = tuple(edge)
+        return sources
+
+    def label_habits(self, conn, gid, rows, offered, labels):
+        """Update one existing edge per model label. Never create an edge from a model output."""
+        if not isinstance(labels, dict) or not labels or len(labels) > len(offered):
+            return
+        allowed = self.habit_candidates(conn, gid, rows)
+        for n, (mid, edge) in enumerate(offered.items(), 1):
+            kind = labels.get(f"D{n}")
+            if not isinstance(kind, str) or kind not in HABITS or allowed.get(mid) != edge:
+                continue
+            conn.execute(
+                "UPDATE interaction_evidence SET kind=? WHERE bot=? AND gid=? AND mid=? AND kind='direct'",
+                (kind, self.bot, gid, mid),
+            )
 
     def _habits(self, conn, gid, pair=None):
         now = self.clock()
@@ -187,75 +221,78 @@ class InteractionStore:
                     allowed[uid] = self.profiles.learning(conn, gid, uid)
             if allowed[a] and allowed[b] and kind in HABITS:
                 age = max(0, now-row["last_at"])
-                yield {"first": str(a), "second": str(b), "label": HABITS[kind][0], "n": row["n"],
+                yield {"first": str(a), "second": str(b), "label": HABITS[kind], "n": row["n"],
                        "days": row["days"], "last_at": row["last_at"], "weight": .5**int(age//(30*DAY))}
 
-    def _receipt(self, conn, gid, receipt, kind, at):
-        # Match whole canonical QQ message IDs. Never trust quoted content or a claimed author.
+    def receipt(self, conn, gid, receipt, at):
+        """Require one unique successful text or sticker delivery, even across receipt types."""
+        if not receipt:
+            return None
         scope = self._scope(gid)
         since = self.clock()-7*DAY
-        if kind == "not_sticker":
-            if not _exists(conn, "sticker_auto_decisions"):
-                return None
-            matches = conn.execute(
-                "SELECT s.asset_id,d.sender,s.at FROM sticker_auto_decisions s JOIN chat_deliveries d "
+        matches = conn.execute(
+            "SELECT id,sender,created_at,0 FROM chat_deliveries WHERE scope=? AND state='sent' "
+            "AND created_at BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM json_each("
+            "CASE WHEN json_valid(receipts) THEN CASE WHEN json_type(receipts)='array' THEN receipts END END) "
+            "WHERE type IN ('integer','text') AND CAST(value AS TEXT)=?) LIMIT 2",
+            (scope, since, at+1, receipt),
+        ).fetchall()
+        if _exists(conn, "sticker_auto_decisions"):
+            matches += conn.execute(
+                "SELECT d.id,d.sender,s.at,s.asset_id FROM sticker_auto_decisions s JOIN chat_deliveries d "
                 "ON d.id=s.delivery_id AND d.scope=s.scope AND d.state='sent' WHERE s.scope=? AND s.status='sent' "
-                "AND s.receipt=? AND s.at>=? AND s.at<=? AND s.asset_id>0 LIMIT 2",
+                "AND s.receipt=? AND s.at BETWEEN ? AND ? AND s.asset_id>0 LIMIT 2",
                 (scope, receipt, since, at+1),
             ).fetchall()
-        else:
-            matches = conn.execute(
-                "SELECT 0,d.sender,d.created_at FROM chat_deliveries d WHERE d.scope=? AND d.state='sent' "
-                "AND d.created_at>=? AND d.created_at<=? AND EXISTS (SELECT 1 FROM json_each("
-                "CASE WHEN json_valid(d.receipts) THEN CASE WHEN json_type(d.receipts)='array' "
-                "THEN d.receipts END END) "
-                "WHERE type IN ('integer','text') AND CAST(value AS TEXT)=?) LIMIT 2",
-                (scope, since, at+1, receipt),
-            ).fetchall()
-        return matches[0] if len(matches) == 1 else None
+        if len(matches) == 1:
+            delivery, recipient, sent, asset = matches[0]
+            if self._fresh(conn, gid, recipient, sent):
+                return Receipt(delivery, receipt, recipient, sent, asset)
+        return None
 
-    def feedback(self, req):
-        kind = _feedback_kind(req.text)
-        receipt = _message_id(req.reply_message_id)
-        if not kind or not receipt:
-            return None
+    def accepts(self, conn, req, at):
+        gid, uid = req.target_id, req.user_id
+        return (at is not None and self._enabled(conn, gid, "feedback")
+                and self._fresh(conn, gid, uid, at)
+                and self.profiles._base(conn, gid, uid)["kind"] != "bot"
+                and not (_exists(conn, "group_reply_blacklist") and conn.execute(
+                    "SELECT 1 FROM group_reply_blacklist WHERE bot_id=? AND group_id IN (0,?) AND user_id=?",
+                    (self.bot, gid, uid),
+                ).fetchone()))
+
+    def feedback(self, req, kind, *, conn=None):
+        """Apply a validated model choice. No user text or inferred identities reach storage."""
+        if conn is None:
+            with self.db.transaction() as tx:
+                return self.feedback(req, kind, conn=tx)
         at = self._incoming(req)
-        if at is None:
+        if kind not in RULES or not self.accepts(conn, req, at):
             return None
         gid, uid, mid = req.target_id, req.user_id, _message_id(req.message_id)
-        with self.db.transaction() as conn:
-            if (not self._enabled(conn, gid, "feedback") or not self._fresh(conn, gid, uid, at)
-                    or self.profiles._base(conn, gid, uid)["kind"] == "bot"):
-                return None
-            if _exists(conn, "group_reply_blacklist") and conn.execute(
-                "SELECT 1 FROM group_reply_blacklist WHERE bot_id=? AND group_id IN (0,?) AND user_id=?",
-                (self.bot, gid, uid),
-            ).fetchone():
-                return None
-            source = self._receipt(conn, gid, receipt, kind, at)
-            if not source:
-                return None
-            asset, recipient, sent = source
-            if not self._fresh(conn, gid, uid, sent) or not self._fresh(conn, gid, recipient or 0, sent):
-                return None
-            # A first-person correction can only affect the writer's own future replies.
-            if kind in PERSONAL and recipient == uid:
-                authority = "self"
-            elif uid == self.settings.owner_qq:
-                authority = "owner"
-            else:
-                authority = "member"
-            status = "pending" if authority == "member" else "active"
-            inserted = conn.execute(
-                "INSERT OR IGNORE INTO interaction_feedback "
-                "(bot,gid,mid,actor,recipient,receipt,kind,asset,at,status,authority) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (self.bot, gid, mid, uid, recipient or 0, receipt, kind, asset, at, status, authority),
-            )
-            if not inserted.rowcount:
-                return "这条反馈已经处理过了。"
-            if status == "pending":
-                return "收到建议，已交给主人审核。"
-            return "已生效。" + ACKNOWLEDGEMENTS[kind]
+        receipt = _message_id(req.reply_message_id)
+        source = self.receipt(conn, gid, receipt, at)
+        if (not source or not self._fresh(conn, gid, uid, source.sent)
+                or bool(source.asset) != (kind == "not_sticker")):
+            return None
+        recipient, asset = source.recipient, source.asset
+        # A first-person correction can only affect the writer's own future replies.
+        if kind in PERSONAL and recipient == uid:
+            authority = "self"
+        elif uid == self.settings.owner_qq:
+            authority = "owner"
+        else:
+            authority = "member"
+        status = "pending" if authority == "member" else "active"
+        inserted = conn.execute(
+            "INSERT OR IGNORE INTO interaction_feedback "
+            "(bot,gid,mid,actor,recipient,receipt,kind,asset,at,status,authority) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (self.bot, gid, mid, uid, recipient or 0, receipt, kind, asset, at, status, authority),
+        )
+        if not inserted.rowcount:
+            return "这条反馈已经处理过了。"
+        if status == "pending":
+            return "收到建议，已交给主人审核。"
+        return "已生效。" + ACKNOWLEDGEMENTS[kind]
 
     def _active(self, conn, gid, uid=None):
         if not self._enabled(conn, gid, "feedback"):
@@ -338,7 +375,7 @@ class InteractionStore:
                 "WHERE bot=? AND gid=? ORDER BY status='pending' DESC,at DESC,id DESC LIMIT ? OFFSET ?",
                 (self.bot, gid, PAGE, offset),
             ):
-                feedback.append({"id": row["id"], "actor": str(row["actor"]), "label": RULES[row["kind"]][0],
+                feedback.append({"id": row["id"], "actor": str(row["actor"]), "label": RULES[row["kind"]],
                                  "scope": "本人" if row["kind"] in PERSONAL else "本群",
                                  "authority": row["authority"], "status": row["status"], "at": row["at"],
                                  "asset": str(row["asset"]) if row["asset"] else ""})

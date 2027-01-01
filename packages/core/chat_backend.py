@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 
 from packages.core.personal_delivery import put, state
 
@@ -24,28 +24,32 @@ class ChatBackendStore:
         self.settings = settings
         self.db = db
 
-    def default(self) -> str:
+    def default(self, *, conn=None) -> str:
         fallback = getattr(self.settings, "chat_backend", "deepseek")
         if fallback not in VALID_BACKENDS:
             fallback = "deepseek"
-        stored = self.db.get_state(_NAMESPACE, "default")
+        stored = self.db.get_state(_NAMESPACE, "default") if conn is None else state(conn, _NAMESPACE, "default")
         return _valid(stored) or fallback
 
-    def private_override(self) -> str | None:
-        return _valid(self.db.get_state(_NAMESPACE, "private"))
+    def private_override(self, *, conn=None) -> str | None:
+        return _valid(self.db.get_state(_NAMESPACE, "private") if conn is None else state(conn, _NAMESPACE, "private"))
 
     def group_override(self, group_id: int, *, conn=None) -> str | None:
         key = f"group:{int(group_id)}"
         return _valid(self.db.get_state(_NAMESPACE, key) if conn is None else state(conn, _NAMESPACE, key))
 
     def resolve(self, scope) -> str:
-        if scope.kind == "private":
-            override = self.private_override()
-        elif scope.kind == "group":
-            override = self.group_override(scope.target_id)
-        else:
-            override = None
-        return override or self.default()
+        # Read the override and its fallback from the same snapshot. Each
+        # permission check still observes changes since the previous call.
+        with closing(self.db.connect()) as conn:
+            conn.execute("BEGIN")
+            if scope.kind == "private":
+                override = self.private_override(conn=conn)
+            elif scope.kind == "group":
+                override = self.group_override(scope.target_id, conn=conn)
+            else:
+                override = None
+            return override or self.default(conn=conn)
 
     def set_default(self, backend: str):
         if backend not in VALID_BACKENDS:

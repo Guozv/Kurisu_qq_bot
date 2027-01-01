@@ -138,7 +138,7 @@ async def test_owner_only_explicit_target_private_management_and_preview_lifecyc
 
 
 async def test_structured_owner_natural_language_drafts_rules_and_background_close(router, ask):
-    raw = "帮我在群 10 建个竞猜：今晚谁赢？NAVI 还是 Vitality，明晚 21:00 截止"
+    raw = "#竞猜 群 10 出题 选择 今晚谁赢 | NAVI | Vitality | 截止 明晚 21:00"
     assert "草稿" in await ask(raw, group=None)
     assert "草稿" in await ask("#竞猜 编辑 1 题目 明晚谁赢 | 截止 明天 20:00")
     question = router.quiz.view(10, admin=True, qid=1)["detail"]
@@ -184,7 +184,7 @@ async def test_delivery_replay_and_qq_history_filter(router, ask):
     record_opening(router)
     send = AsyncMock(return_value={"message_id": 808})
     req = Request(8, 7, "group", 10, "1250", addressed=False, message_id=707, reply_message_id=-321)
-    router.observe_group(req)
+    await router.observe_group(req)
     report = await router.handle(req, send=send)
     assert report.state == "sent" and report.text.startswith("【竞猜】")
     assert await router.handle(req, send=send) is None
@@ -199,7 +199,8 @@ async def test_delivery_replay_and_qq_history_filter(router, ask):
     history = [item(400, 9, "帮我建竞猜 数字 人数"), item(401, 9, "#竞猜 余额"),
                item(-321, 8, "【竞猜】第 1 期已开盘"), normal,
                item(707, 7, "1250", "-321"), item(808, 8, report.text, "707")]
-    assert router.group_history._after_member_resets(scope, history) == [normal]
+    # A phrase in chat does not prove a draft was actually saved.
+    assert router.group_history._after_member_resets(scope, history) == [history[0], normal]
 
 
 async def test_large_preview_prioritizes_winners_and_omits_wallets(ask):
@@ -241,8 +242,9 @@ async def test_owner_spoken_drafts_respect_management_switch_and_group_at(router
     router.chat.interactions.observe = Mock()
     raw = "帮我建个竞猜 数字 今天来了多少人"
     assert await ask(raw) is None
-    assert "已保存草稿" in await ask(raw, explicit_at=True)
+    # An unaddressed event cannot grant owner tools or become a quiz command.
+    assert await ask(raw, explicit_at=True) is None
     router.db.set_state("features", "bot_management", False)
-    assert "管理已关闭" in await ask(raw, explicit_at=True)
-    assert len(router.quiz.view(10, admin=True)["rounds"]) == 1
+    assert await ask(raw, explicit_at=True) is None
+    assert len(router.quiz.view(10, admin=True)["rounds"]) == 0
     assert "已保存草稿" in await ask("#竞猜 出题 时长 用时")

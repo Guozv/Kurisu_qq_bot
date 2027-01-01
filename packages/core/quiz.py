@@ -184,6 +184,13 @@ class QuizStore:
                 (self.bot, gid, uid)).fetchone()):
             raise QuizError("当前不能参与本群竞猜。", 403)
 
+    def saved_draft(self, gid, uid, message_id):
+        with closing(self.db.connect()) as c:
+            return c.execute(
+                "SELECT 1 FROM quiz_operations WHERE bot=? AND gid=? AND uid=? AND op=? AND action='save'",
+                (self.bot, gid, uid, f"qq:group:{gid}:{uid}:{message_id}"),
+            ).fetchone() is not None
+
     def quoted(self, gid, message_id):
         with closing(self.db.connect()) as c:
             if not _allowed(c, self.settings, gid):

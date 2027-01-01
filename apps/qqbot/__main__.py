@@ -280,10 +280,18 @@ def main():
                 from packages.core.shared_posts import prepare_incoming
                 prepare_incoming(req, event.original_message)
                 try:
-                    router.observe_group(req)
+                    await router.observe_group(req)
                 except Exception as exc:
                     logger.warning("Interaction observation failed: {}", type(exc).__name__)
-            if group and not quiz_event and not req.feedback:
+
+            def collect_observations():
+                if req.feedback_unverified:
+                    return
+                if req.feedback_targets:
+                    try:
+                        router.chat.interactions.observe(req)
+                    except Exception as exc:
+                        logger.warning("Interaction observation failed: {}", type(exc).__name__)
                 try:
                     router.group_context_archive.offer(req)
                 except Exception as exc:
@@ -296,13 +304,22 @@ def main():
                     router.stickers.offer(req, event.original_message)
                 except Exception as exc:
                     logger.warning("Sticker observation failed: {}", type(exc).__name__)
-                # Observation is independent of reply authorization. Do not
-                # even enter routing for a learn-only group/event.
+
+            if group and not quiz_event and not req.feedback:
+                if not req.feedback_targets:
+                    collect_observations()
+                # Observation is independent of reply authorization.
                 if not router._can_handle(req):
                     owner_phase(db, settings, event, "no_reply")
                     return
-            result = (await router.personal.route(req,send) if router.personal and not quiz_event
-                      else await router.handle(req,send=send))
+            try:
+                result = (await router.personal.route(req,send) if router.personal and not quiz_event
+                          else await router.handle(req,send=send))
+            finally:
+                if req.feedback_targets and not req.feedback and router.turns.valid(req) and router._permitted(req):
+                    # Keep actual corrections out of the learning queues. An ordinary
+                    # reply takes its original QQ timestamp, even after a slow turn.
+                    collect_observations()
             if result is None:
                 owner_phase(db, settings, event, "no_reply")
                 return

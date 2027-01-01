@@ -145,7 +145,9 @@ def _format_tool_result(result) -> str:
 
 async def _generate(chat, scope, request_messages, *, auto_reply, tier, authorize_tools, allow_web_search,
                     hltv_tools, allowed_tool_names, webpage, group_memory_tool, ddl_tool,
-                    personal, personal_specs, image_tool, private_ddl_titles, post_tool=None, details=None):
+                    personal, personal_specs, image_tool, private_ddl_titles, post_tool=None, details=None, protected=False):
+    from packages.chat import governance
+
     loop_messages = list(request_messages)
     answer = ""
     used_hltv = []
@@ -197,6 +199,8 @@ async def _generate(chat, scope, request_messages, *, auto_reply, tier, authoriz
                 turn_tools.extend(image_tool.tools)
             if image_tool and (image_tool.current or image_tool.images):
                 image_tool.check()
+            if not auto_reply and not final_only and not ddl_tainted and not private_used:
+                turn_tools.extend(governance.tools(scope, protected=protected, private_titles=turn_private_titles))
             if final_only:
                 turn_tools = []
             offered_names = {t["function"]["name"] for t in turn_tools}
@@ -213,6 +217,7 @@ async def _generate(chat, scope, request_messages, *, auto_reply, tier, authoriz
             if not tool_calls:
                 answer = (reply_msg.get("content") or "").strip()
                 break
+            governance.select(scope, tool_calls, turn_tools, seen_call_ids)
             # Tool-call prose can be an incomplete draft. Never surface or replay it.
             loop_messages.append({**reply_msg, "content": ""})
             # Harvest candidate titles from EVERY manage_ddl proposal (even rejected/duplicate ones)
@@ -703,6 +708,7 @@ async def run_gpt_chat(
         allow_web_search=allow_web_search, hltv_tools=hltv_tools, allowed_tool_names=allowed_tool_names,
         webpage=webpage, group_memory_tool=group_memory_tool, ddl_tool=ddl_tool, personal=personal,
         personal_specs=personal_specs, image_tool=image_tool, private_ddl_titles=reminders.titles, details=details, post_tool=post_tool,
+        protected=private_only or pure_ddl or ddl_clarification_turn,
     )
     if answer is None and auto_reply and scope.kind == "group":
         tier.completed = True

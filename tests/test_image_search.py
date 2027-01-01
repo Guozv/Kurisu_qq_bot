@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 import socket
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -21,7 +22,6 @@ from packages.core.image_search import (
     ERRORS,
     THUMBNAIL_HOST,
     ImageSearchClient,
-    extract_image_query,
 )
 from packages.core.outbound_media import MediaReply
 
@@ -31,13 +31,32 @@ SOURCE = "https://sample.example/red-panda"
 KEY = "synthetic-brave-token"
 
 
-async def test_routing_obeys_group_membership_blacklist_and_switch(tmp_path):
+def image_call(query):
+    return {"tool_calls": [dict(id="image1", type="function", function=dict(
+        name="search_public_image", arguments=json.dumps({"query": query}, ensure_ascii=False)
+    ))]}
+
+
+def configured_router(tmp_path, *responses):
     settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900,
-                        allowed_groups="101,102", imagesearch_enabled=False)
-    db = Database(settings.database_path)
-    router = Router(settings, db)
+                        allowed_groups="101,102", imagesearch_enabled=False, chatgpt_chat_enabled=True,
+                        chat_backend="gpt", chatgpt_search_dir=tmp_path / "qa",
+                        brave_image_api_key=SecretStr(KEY), refine_enabled=False)
+    router = Router(settings, Database(settings.database_path))
+    router.chat.gpt_llm = SimpleNamespace(configured=True, complete_message=AsyncMock(side_effect=responses))
     router.image_search.reply = AsyncMock(return_value=MediaReply(image=b"validated-by-client"))
-    db.set_state("features", "imagesearch", True)
+    router.db.set_state("features", "imagesearch", True)
+    return router
+
+
+def offered(router):
+    req = router.chat.gpt_llm.complete_message.await_args
+    return {tool["function"]["name"] for tool in req.kwargs.get("tools", [])}
+
+
+async def test_routing_obeys_group_membership_blacklist_and_switch(tmp_path):
+    router = configured_router(tmp_path, image_call("小熊猫"), {"content": ERRORS["disabled"]})
+    db = router.db
     router.blacklist.add(902, group_id=102)
 
     def request(text, *, user=901, group=101, addressed=False):
@@ -53,6 +72,8 @@ async def test_routing_obeys_group_membership_blacklist_and_switch(tmp_path):
     assert await router.handle(request("#搜图 小熊猫")) == "该功能已关闭。"
     assert await router.handle(request("帮我找一张小熊猫的照片发来", addressed=True)) == ERRORS["disabled"]
     assert router.image_search.reply.await_count == 2
+    assert router.chat.gpt_llm.complete_message.await_count == 2
+    assert "search_public_image" not in offered(router)
 
 
 @pytest.fixture(autouse=True)
@@ -96,8 +117,53 @@ def brave_response(results, **metadata):
      ("帮我找一张截图里的商品图片", None), ("发一张刚才那张图", None),
      ("帮我看看这张图写了什么", None), ("用 LLM 写一个搜图方案", None), ("不要搜图 小熊猫", None)],
 )
-def test_explicit_natural_language_image_intent(text, query):
-    assert extract_image_query(text) == query
+async def test_model_selects_public_picture_or_text_from_same_catalogue(tmp_path, text, query):
+    router = configured_router(tmp_path, image_call(query) if query else {"content": "只回答。"})
+    result = await router.handle(Request(800, 901, "group", 101, text, message_id=554))
+    provider = router.chat.gpt_llm.complete_message
+    provider.assert_awaited_once()
+    assert "manage_group" not in offered(router) and "draft_quiz" not in offered(router)
+    assert text in str(provider.await_args.args[0])
+    if query:
+        assert "search_public_image" in offered(router) and isinstance(result, MediaReply)
+        router.image_search.reply.assert_awaited_once_with(ConversationScope(800, "group", 101), query)
+    else:
+        assert "只回答" in result
+        router.image_search.reply.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fault", ["history", "banned", "mixed", "revoked", "secret", "changed"])
+async def test_model_cannot_export_unrequested_or_protected_material(tmp_path, fault):
+    req = Request(800, 901, "group", 101, "小熊猫长什么样", message_id=551)
+    if fault == "banned":
+        req.text += "？不要联网"
+    if fault == "secret":
+        req.text += " token=synthetic-secret"
+    router = configured_router(tmp_path)
+    async def choose(*a, **kw):
+        if fault == "revoked":
+            router.set_feature("imagesearch", False)
+        if fault == "changed":
+            req.text = "换问题"
+        batch = image_call("别人的昵称" if fault == "history" else "小熊猫")
+        if fault == "mixed":
+            batch["tool_calls"].append(image_call("小熊猫")["tool_calls"][0])
+        return batch
+    router.chat.gpt_llm.complete_message.side_effect = choose
+    result = await router.handle(req)
+    assert not isinstance(result, MediaReply)
+    router.image_search.reply.assert_not_awaited()
+
+
+async def test_same_words_can_produce_different_model_decisions(tmp_path):
+    router = configured_router(tmp_path, {"content": "这是一句祈使句。"}, image_call("小熊猫"))
+    text = "帮我找一张小熊猫的照片发来"
+    first = await router.handle(Request(800, 901, "group", 101, text, message_id=41))
+    assert "祈使句" in first and "search_public_image" in offered(router)
+    router.image_search.reply.assert_not_awaited()
+    second = await router.handle(Request(800, 901, "group", 101, text, message_id=42))
+    assert isinstance(second, MediaReply)
+    router.image_search.reply.assert_awaited_once()
 
 
 async def test_strict_search_downloads_only_proxy_reencodes_and_attributes(png):

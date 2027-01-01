@@ -74,6 +74,7 @@ async def _execute(app, req, steps, key, stamp, *, origin=0, undo=False):
             after,
             {"original": steps, "reverse": reverse} if reverse else None,
         )
+        req._admin_committed = True
         if undo:
             return "已撤销最近一次修改。"
         return "\n".join(completed) + ("\n十分钟内可说「撤销刚才的修改」。" if reverse else "")
@@ -121,6 +122,11 @@ async def _route(app, req, confirm, undo):
         key = ledger.new(app, req, inverse_actions, stamp)
         return await _execute(app, req, inverse_actions, key, stamp, origin=ledger.scope(req), undo=True)
     plan = await plan_admin_changes(app, req)
+    return await apply_plan(app, req, plan)
+
+
+async def apply_plan(app, req, plan):
+    """Call only while holding bot_admin_lock, after validating the current owner turn."""
     if plan is None or not ledger.allowed(app, req):
         return None
     if plan.remember:
@@ -166,7 +172,7 @@ async def handle(app, req):
     if confirm and not ("管理" in confirm[1] or confirm[2] or req.reply_message_id):
         return
     undo = UNDO.fullmatch(text)
-    if not confirm and not undo and not eligible(text):
+    if not confirm and not undo and (req.kind == "group" or not eligible(text)):
         return
     if not ledger.allowed(app, req):
         return

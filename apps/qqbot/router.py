@@ -18,7 +18,7 @@ from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.qq_probe import supervisor_status
 from packages.core.media import MediaRef, MediaUnavailable
 from packages.core.message_images import MessageImageResolver
-from packages.core.image_search import ImageSearchClient, extract_image_query
+from packages.core.image_search import ImageSearchClient
 from packages.core.link_intent import LinkIntentError, extract_link_request
 from packages.core.share_cards import ShareCard
 from packages.core.tibo import TiboService
@@ -84,6 +84,8 @@ class Request:
     turn: object = field(default=None, repr=False)
     observed: bool = False
     feedback: str | None = field(default=None, repr=False)
+    feedback_targets: tuple = field(default=(), init=False, repr=False)
+    feedback_unverified: bool = field(default=False, init=False, repr=False)
     personal: object = field(default=None, repr=False)
     document_files: tuple[dict,...] = field(default=(),repr=False)
     retry_notice: bool = field(default=False, init=False, repr=False)
@@ -183,6 +185,7 @@ class Router:
         self.group_history = GroupHistoryClient(settings, db, archive=self.group_context_archive,
                                                 hidden=partial(quiz.hidden_from_history, self), blacklist=self.blacklist)
         self.profile_learner = ProfileLearner(self.chat.profiles.memory,self.llm)
+        self.profile_learner.interactions = self.chat.interactions
         self.resets = GroupResets(self)
         self.hybrid = AuxiliaryModelRouter(settings, db)
         self.group_context_archive.hybrid = self.hybrid
@@ -354,8 +357,8 @@ class Router:
             self, req, scope, send=send, summarize=summarize_url_with_deepseek, deliver=send_reply,
         )
 
-    def observe_group(self, req):
-        return group_replies.observe_group(self, req)
+    async def observe_group(self, req):
+        return await group_replies.observe_group(self, req)
 
     def _personal_current(self, req):
         if req.post_valid is not None and not req.post_valid():
@@ -398,7 +401,7 @@ class Router:
         req.turn = None
         if (argument := quiz.argument(self, req)) is not None:
             return await self._handle_quiz(req, argument, send)
-        self.observe_group(req)
+        await self.observe_group(req)
         direct = self._permitted(req)
         if req.feedback:
             if not direct:
@@ -676,10 +679,6 @@ class Router:
     async def _chat_shortcut(self, req, scope, text, gpt_turn, defer_commit):
         forbidden = network_forbidden(text)
         literal_chat = text.startswith(("/", "#"))
-        from packages.core.profile_dialogue import handle_profile_request
-        profile_reply = await handle_profile_request(self,req)
-        if profile_reply is not None:
-            return True, profile_reply
         if req.kind == "group":
             from packages.core import shared_posts
             if notice := shared_posts.private_notice(req, text):
@@ -692,11 +691,6 @@ class Router:
                 except LinkIntentError as exc:
                     return True, str(exc)
                 return True, await read_webpage(Context(self, req, defer_commit=defer_commit), webpage)
-        image_query = None if literal_chat else extract_image_query(text)
-        if image_query is not None and not forbidden:
-            if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
-                return True, "搜图功能已关闭。"
-            return True, await self.image_search.reply(scope, image_query)
         if req.kind == "private" and not gpt_turn and not literal_chat and not forbidden and not req.attachments:
             try:
                 webpage = extract_link_request(text)
@@ -790,16 +784,29 @@ class Router:
                 kwargs["share_cards"] = req.share_cards
             measured = time.monotonic()
             outcome = "failed"
+            from packages.chat import governance
+            from apps.qqbot.governance import Session
+
+            interactive = not auto_reply and not forced_backend and getattr(req, "_autonomous_revision", None) is None
+            session = Session(self, req, scope) if interactive else None
+            session_token = governance.CURRENT.set(session)
             trace_token = memory_trace.bind(req.turn)
             try:
                 answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
                                                authorize_tools=lambda: check_perm() and self.turns.valid(req) and self._personal_current(req),
                                                **kwargs)
                 outcome = "success" if answer else ("skipped" if auto_reply else "failed")
+            except governance.Selected as action:
+                if not session or session is not action.session or not self.turns.valid(req) or not check_perm():
+                    return None
+                req.sticker_context = {}
+                answer = await session.run(action.call)
+                outcome = "success"
             except (TimeoutError, asyncio.CancelledError):
                 outcome = "timeout"
                 raise
             finally:
+                governance.CURRENT.reset(session_token)
                 memory_trace.reset(trace_token)
                 if req.kind == "group":
                     chat_runtime.event(self.db, req.bot_id, req.target_id, "chat", outcome,

@@ -1,6 +1,7 @@
 """Coordinate speculative group replies, through the handoff to serialized delivery."""
 
 import asyncio
+import logging
 import time
 from functools import partial
 
@@ -15,7 +16,7 @@ from packages.core.search_evidence import observe, turn_deadline
 from packages.core.url_auto_summary import has_private_link, is_pure_link_message
 
 
-def observe_group(app, req):
+async def observe_group(app, req):
     if req.observed or req.kind != "group" or quiz.argument(app, req) is not None:
         return
     req.observed = True
@@ -27,19 +28,39 @@ def observe_group(app, req):
         or has_private_link(req)
     ):
         return
-    if (req.reply_message_id is not None or req.addressed) and app.db.get_state("features", "chat", app.settings.chat_enabled):
+    if ((req.reply_message_id is not None or req.addressed and req.explicit_at)
+            and not req.text.lstrip().startswith(("#", "/"))
+            and select(req).help_topic is None
+            and app.db.get_state("features", "chat", app.settings.chat_enabled)):
         from packages.core import memory_feedback
-        req.feedback = memory_feedback.receive(app.chat,req) or (
-            app.chat.interactions.feedback(req) if req.reply_message_id is not None else None)
+
+        if req.addressed:
+            app._supersede_check(f"{req.bot_id}:group:{req.target_id}")
+        try:
+            if req.addressed:
+                # A normal reply already has a model turn. Only verify a requested
+                # correction after that model explicitly selects the tool.
+                prepared = memory_feedback.prepare(app.chat, req)
+                if isinstance(prepared, str):
+                    req.feedback = prepared
+                elif prepared:
+                    req.feedback_targets = prepared
+                    return
+            else:
+                # Unaddressed replies have no guaranteed writer. Only an exact,
+                # delivered bot receipt can start this feedback-only check.
+                req.feedback = await memory_feedback.receive(app.chat, req)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Feedback skipped: %s", type(exc).__name__)
         if req.feedback:
-            # feedback() verified the quoted receipt belongs to this bot and this group.
             req.addressed = True
             return
     # A queued direct question has its own turn. It must not cancel an
     # automatic answer already being written via the topic freshness check.
     if not req.addressed:
         app.turns.observe(req)
-    app.chat.interactions.observe(req)
+    if not req.feedback_unverified:
+        app.chat.interactions.observe(req)
 
 
 def eligible(app, req) -> bool:

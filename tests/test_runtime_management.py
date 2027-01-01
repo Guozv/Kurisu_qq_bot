@@ -226,6 +226,9 @@ async def test_admin_site_csrf_scope_and_live_controls(tmp_path):
         )
     req = Request(800, 201, "group", 101, "这句话没必要接", message_id=19, reply_message_id=5555,
                   addressed=False)
+    router.chat.llm = SimpleNamespace(configured=True, complete=AsyncMock(return_value=json.dumps(
+        {"action": "restrained", "target": "F1", "evidence": req.text}
+    )))
     assert "审核" in await router.handle(req)
     discussion = "/api/workspace/groups/101/interaction"
     change = {"changes": {"feedback": False}}

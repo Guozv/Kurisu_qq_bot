@@ -29,7 +29,7 @@ def test_runtime_and_feedback_in_admin(env, width):
             "INSERT INTO group_memory_candidates VALUES(800,101,?,0,'不可展示的主题','unmatched_quote',"
             "0,?,?,'[]','[]',0,1,?)", ("a" * 64, now+120, now+7200, now))
     req = request(8, "这句话没必要接", reply=5555)
-    env.router.observe_group(req)
+    req.feedback = env.router.chat.interactions.feedback(req, "restrained")
     assert "审核" in req.feedback
     chat_runtime.event(env.db, 800, 101, "qwen_judge", "timeout", ms=4400, first_ms=210, usage=(72, 9))
     chat_runtime.event(env.db, 800, 102, "qwen_judge", "success", ms=1050, first_ms=10, usage=(55, 15))

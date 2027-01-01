@@ -15,6 +15,24 @@ class QuizError(ValueError):
         self.status = status
 
 
+def draft_day(value, now):
+    offsets = {"": 0, "今天": 0, "今晚": 0, "明天": 1, "明晚": 1, "后天": 2}
+    if value in offsets:
+        return (now + timedelta(days=offsets[value])).date()
+    return datetime.strptime(value, "%Y-%m-%d").date()
+
+
+def draft_deadline(value, now):
+    if value in {"无", "取消", "手动", "关闭"}:
+        return 0
+    match = re.fullmatch(r"(.*?)([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)", value.replace("：", ":"))
+    if not match:
+        raise QuizError("截止时间请写 明天 20:00 或 YYYY-MM-DD HH:MM（北京时间）。")
+    day = draft_day(match[1].strip(), now)
+    clock = datetime.strptime(match[2], "%H:%M:%S" if match[2].count(":") == 2 else "%H:%M")
+    return int(datetime.combine(day, clock.time(), BJ).timestamp())
+
+
 def integer(value, label="编号", *, low=1, high=2**63 - 1):
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value):
         value = int(value)

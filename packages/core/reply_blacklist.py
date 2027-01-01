@@ -2,6 +2,7 @@
 import time
 
 from packages.core.group_context import revoke_group_summaries
+from packages.core.personal_delivery import state
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS group_reply_blacklist (
@@ -23,10 +24,11 @@ class GroupReplyBlacklist:
         db.execute_script(SCHEMA)
 
     def blocked(self, group_id, user_id, *, respect_feature=True):
-        if respect_feature and not self.db.get_state("features", "blacklist", True):
-            return False
         conn = self.db.connect()
         try:
+            conn.execute("BEGIN")
+            if respect_feature and not state(conn, "features", "blacklist", True):
+                return False
             return conn.execute("SELECT 1 FROM group_reply_blacklist WHERE bot_id=? AND user_id=? AND group_id IN (0,?) LIMIT 1",
                                 (self.bot_id, user_id, group_id)).fetchone() is not None
         finally:

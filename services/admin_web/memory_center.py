@@ -206,7 +206,7 @@ def _conflicts(conn, memory, gid, now):
                 "type": "suggestion",
                 "record": review["id"],
                 "at": review["at"],
-                "reason": memory_feedback.KINDS.get(review["kind"], ("待核实",))[0],
+                "reason": memory_feedback.KINDS.get(review["kind"], "待核实"),
                 "item": pub,
                 "stale": pub["status"] != "active" or pub["version"] != review["version"],
             }

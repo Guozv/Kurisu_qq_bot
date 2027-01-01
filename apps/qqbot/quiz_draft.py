@@ -1,55 +1,15 @@
-"""Parse explicit owner requests into editable drafts. No model or accounting calls."""
+"""Parse #竞猜 command fields and validate owner-selected draft data."""
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from packages.core.quiz_rules import BJ, QuizError
+from packages.core.quiz_rules import BJ, QuizError, draft_day, draft_deadline
 
 
 KINDS = {"选择": "choice", "数字": "number", "时刻": "time", "时长": "duration"}
 FIELDS = {"题目": "title", "入场": "fee", "入场费": "fee", "单位": "unit", "精度": "precision",
           "最小": "minimum", "最大": "maximum", "日期": "date", "截止": "deadline"}
-CREATE = re.compile(
-    r"^(?:请)?(?:帮我|给我)?(?:在|为|给)?(?:群\s*([0-9]{1,19})|([0-9]{1,19})\s*群)?\s*"
-    r"(?:创建|新建|建|发起|开)(?:一?个|一?道|一?场)?(选择|数字|时刻|时长)?(?:题)?竞猜"
-    r"(?:草稿)?(?=$|[\s，,:：]|选择|数字|时刻|时长)"
-)
 CLOCK = r"(?:今[天晚]|明[天晚]|后天|[0-9]{4}-[0-9]{2}-[0-9]{2})?\s*[0-9]{1,2}[:：][0-9]{2}(?:[:：][0-9]{2})?"
 FIELD = re.compile(r"(" + "|".join((*FIELDS, "范围")) + r")(?:\s*[:：=]\s*|\s+)(.+)")
-
-
-def natural_request(text):
-    """Only an imperative at the beginning of the owner's own message can create a draft."""
-    match = CREATE.match(text)
-    if not match:
-        return None
-    group = match[1] or match[2]
-    body = text[match.end():].lstrip(" ，,：:")
-    target = re.match(r"(?:群\s*([0-9]{1,19})|([0-9]{1,19})\s*群)[\s，,:：]+", body)
-    if target:
-        if group:
-            return "出题"
-        group = target[1] or target[2]
-        body = body[target.end():]
-    prefix = f"群 {group} " if group else ""
-    return prefix + "出题 " + ((match[3] + " ") if match[3] else "") + body
-
-
-def _day(value, now):
-    offsets = {"": 0, "今天": 0, "今晚": 0, "明天": 1, "明晚": 1, "后天": 2}
-    if value in offsets:
-        return (now + timedelta(days=offsets[value])).date()
-    return datetime.strptime(value, "%Y-%m-%d").date()
-
-
-def _deadline(value, now):
-    if value in {"无", "取消", "手动", "关闭"}:
-        return 0
-    match = re.fullmatch(r"(.*?)([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)", value.replace("：", ":"))
-    if not match:
-        raise QuizError("截止时间请写 明天 20:00 或 YYYY-MM-DD HH:MM（北京时间）。")
-    day = _day(match[1].strip(), now)
-    clock = datetime.strptime(match[2], "%H:%M:%S" if match[2].count(":") == 2 else "%H:%M")
-    return int(datetime.combine(day, clock.time(), BJ).timestamp())
 
 
 def _rule(payload, part, now):
@@ -65,9 +25,9 @@ def _rule(payload, part, now):
         payload["minimum"], payload["maximum"] = re.split(r"\s*[~～至]\s*|\s+", value)
         return
     if key == "截止":
-        value = _deadline(value, now)
+        value = draft_deadline(value, now)
     if key == "日期":
-        value = _day(value, now).isoformat()
+        value = draft_day(value, now).isoformat()
     if key in {"入场", "入场费", "精度"}:
         if not re.fullmatch("[0-9]{1,10}", value):
             raise QuizError("入场费和精度请填写整数。")

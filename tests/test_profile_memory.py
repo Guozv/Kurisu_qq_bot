@@ -667,8 +667,13 @@ async def test_history_output_redaction_when_uncompacted_legacy_or_llm_unavailab
     assert "987654321" not in shown
 
     # Now check actual prompt sent to chat model in router.handle()
+    async def capture_tool_turn(messages, **kwargs):
+        return {"role": "assistant", "content": await capture_chat(messages, **kwargs)}
+
     chat_llm.complete.side_effect=capture_chat
+    chat_llm.complete_message.side_effect=capture_tool_turn
     await router.handle(Request(800,uid,"group",101,"今天心情不错",addressed=True,nickname="阿明",message_id=71))
+    assert captured_chat and any("今天心情不错" in str(messages) for messages in captured_chat)
     all_prompt="\n".join(m["content"] for call in captured_chat for m in call if isinstance(m.get("content"),str))
     assert "987654321" not in all_prompt
     chat_prompt="\n".join(m["content"] for m in captured_chat[-1] if isinstance(m.get("content"),str))
@@ -709,3 +714,83 @@ async def test_profile_history_compaction_rejects_malformed_llm_responses(env,ba
         conn.close()
     assert job is not None and int(job[0])>=1 and float(job[1])>now
 
+
+
+@pytest.mark.parametrize("mode", ["read", "decline", "disabled", "scope_change", "unauthorized_write"])
+async def test_group_profile_verifier_runs_only_on_deliberate_current_tool_call(env, mode):
+    env.s.chatgpt_chat_enabled = True
+    env.s.refine_enabled = False
+    router = Router(env.s, env.db, llm=env.llm)
+    router.chat.backends.set_group(101, "gpt")
+    req = Request(800, 201, "group", 101, "可以看看我在群里的画像吗", message_id=336)
+    before = env.m.detail(101, 201)["document"]
+    if mode == "disabled":
+        env.db.set_state("features", "group_profiles", False)
+
+    async def answer(messages, **kwargs):
+        tools = {t["function"]["name"] for t in kwargs.get("tools", ())}
+        assert ("member_profile" in tools) == (mode != "disabled")
+        assert "manage_group" not in tools and "draft_quiz" not in tools
+        env.llm.complete.assert_not_awaited()
+        if mode in ("decline", "disabled"):
+            return {"content": "先聊聊吧。"}
+        return {"tool_calls": [{"type": "function", "id": "profile1", "function": {
+            "name": "member_profile", "arguments": "{}"}}]}
+
+    async def verify(*a, **kw):
+        if mode == "scope_change":
+            router.set_group_access(101, False)
+        action = "clear_dynamic" if mode == "unauthorized_write" else "show"
+        return json.dumps(dict(action=action, user_id="P1", evidence=req.text, payload={}))
+
+    env.llm.complete.side_effect = verify
+    router.chat.gpt_llm = SimpleNamespace(configured=True, complete_message=AsyncMock(side_effect=answer))
+    result = await router.handle(req)
+    assert env.llm.complete.await_count == int(mode not in ("decline", "disabled"))
+    assert ("当前本群画像" in str(result)) == (mode == "read")
+    if mode == "unauthorized_write":
+        assert "没有改动画像的权限" in result
+        assert before == env.m.detail(101, 201)["document"]
+    if mode == "scope_change":
+        assert "使用 Python" not in str(result)
+
+
+@pytest.mark.parametrize("mode", ["mismatch", "revoked", "clarify", "multiple", "valid"])
+async def test_verified_profile_request_bound_to_real_mention_and_visible_profile(env, mode):
+    mutate(env, "upsert_fact", {"topic": "old", "text": "不再展示的记录"}, uid=201)
+    old = env.m.detail(101, 201)["document"]["facts"][-1]["id"]
+    mutate(env, "delete_fact", {"id": old}, uid=201)
+    mutate(env, "upsert_fact", {"topic": "new", "text": "仍然存在的记录"}, uid=201)
+    mutate(env, "upsert_fact", {"topic": "other", "text": "这是另一个成员的资料"}, uid=202)
+    env.s.chatgpt_chat_enabled = True
+    router = Router(env.s, env.db, llm=env.llm)
+    router.chat.backends.set_group(101, "gpt")
+    req = Request(800, 900, "group", 101, "请清空他的动态画像", message_id=935, explicit_at=True,
+                  mentioned_user_ids=(201, 202) if mode == "multiple" else (201,))
+    call = {"tool_calls": [{"id": "profile", "type": "function", "function": {
+        "name": "member_profile", "arguments": "{}"}}]}
+    router.chat.gpt_llm = SimpleNamespace(configured=True, complete_message=AsyncMock(return_value=call))
+
+    async def check_target(messages, **kwargs):
+        if mode == "revoked":
+            req.post_valid = lambda: False
+        if mode == "clarify":
+            return json.dumps(dict(action="clarify", message="已保存。不再展示的记录"))
+        actor = json.loads(messages[-1]["content"])["mentioned"]
+        return json.dumps(dict(action="clear_dynamic", user_id="202" if mode == "mismatch" else actor,
+                               evidence=req.text, payload={}))
+
+    env.llm.complete.side_effect = check_target
+    answer = await router.handle(req)
+    if mode == "multiple":
+        env.llm.complete.assert_not_awaited()
+    else:
+        args = env.llm.complete.await_args.args[0]
+        assert "不再展示的记录" not in str(args) and "这是另一个成员的资料" not in str(args)
+        assert "仍然存在的记录" in str(args)
+        info = json.loads(args[-1]["content"])
+        assert list(info["members"]) == [info["mentioned"]]
+    assert "这是另一个成员的资料" in env.m.detail(101, 202)["effective"]["bio"]
+    assert ("仍然存在的记录" in env.m.detail(101, 201)["effective"]["bio"]) == (mode != "valid")
+    assert ("已清空" in str(answer)) == (mode == "valid")
+    assert "已保存" not in str(answer) and "不再展示的记录" not in str(answer)

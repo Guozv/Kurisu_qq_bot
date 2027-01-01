@@ -1788,6 +1788,8 @@ class KnowledgeTurn:
         return [item for item in results if item is not None]
 
     async def _run(self, messages, gen, role_reminder, decoration_policy, planning_policy):
+        from packages.chat import governance
+
         # Keep the original context clean for evidence synthesis and optional editing.
         tail = [{"role": "system", "content": text} for text in (decoration_policy, role_reminder) if text]
         if planning_policy:
@@ -1795,7 +1797,11 @@ class KnowledgeTurn:
         if self.duel == "prediction" and not (self.observation or self.recall):
             tail.insert(0, await self.recent_form())
         initial = [*messages[:-1], *tail, messages[-1]]
-        tools = await self.schemas()
+        tools = [*await self.schemas(), *governance.tools(
+            self.scope,
+            protected=self.pure_ddl_turn or self.ddl_clarification_turn or self.ddl_tainted(),
+            private_titles=self.ddl_private_titles,
+        )]
         if self.image_tool and self.image_tool.available and hasattr(self.llm, "complete_message"):
             initial[-1:-1] = self.image_tool.prompt()
             tools = [*tools, *self.image_tool.tools]
@@ -1904,6 +1910,7 @@ class KnowledgeTurn:
                 if not isinstance(message, dict):
                     return self.finish(None)
                 calls = message.get("tool_calls") or []
+                governance.select(self.scope, calls, offered, seen)
                 if not calls:
                     if self.alias:
                         # Some providers ignore forced tool_choice. Still use the same guarded executor.

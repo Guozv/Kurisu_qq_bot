@@ -64,11 +64,12 @@ class Tool:
 
 def tools():
     from packages.agent import acceptance, graph, work
-    from . import agent_actions, agent_sources, agent_web, private_images
+    from . import agent_actions, agent_quiz, agent_sources, agent_web, private_images
 
     return [
         *agent_sources.TOOLS,
         *agent_actions.TOOLS,
+        agent_quiz.PRIVATE_DRAFT,
         *agent_web.TOOLS,
         *private_images.TOOLS,
         *work.TOOLS,
@@ -210,6 +211,12 @@ class Turn:
         )
 
     def enabled(self, t):
+        if t.name == "draft_quiz" and not (
+            getattr(self.req, "_autonomous_revision", None) is not None
+            and self.app.db.get_state("features", "quiz", True)
+            and self.app.db.get_state("features", "bot_management", True)
+        ):
+            return False
         if t.name in {"verify_work", "revise_work"} and not self.work:
             return False
         if self.work and t.name in {"plan_work", "resume_work"}:

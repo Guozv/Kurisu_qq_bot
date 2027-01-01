@@ -2,7 +2,7 @@
 window.KurisuRuntime = (() => {
   const U = window.KurisuUI;
   const labels = {
-    progress:'长时间处理时发送进度提醒', topics:'识别群内讨论话题', freshness:'发送前检查讨论进展',
+    progress:'长时间处理时发送进度提醒', topics:'用直接引用补充记忆检索', freshness:'发送前检查讨论进展',
     recall:'按需回忆相关内容', relations:'学习群友互动习惯', feedback:'接受并使用反馈',
     quiet_memory:'提取低频群的长期记忆',
   };

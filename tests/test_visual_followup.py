@@ -1,4 +1,4 @@
-from test_group_images import GROUP, ask, context, images, photo, setup, url
+from test_group_images import GROUP, ask, context, get, images, photo, setup, url
 from test_gpt_chat_backend import _completed_sse
 from packages.core.media import MediaRef
 from test_image_context_chat import RecordingResolver, read_history
@@ -7,7 +7,7 @@ import time
 
 async def test_quoted_bot_answer_reuses_its_image_without_picture_keywords(tmp_path):
     caption = "图中有个卡通人物。"
-    e = setup(tmp_path, replies=[_completed_sse(caption), _completed_sse("第二轮")])
+    e = setup(tmp_path, replies=[_completed_sse(caption), get("P1"), _completed_sse("第二轮")])
     await e.router.handle(ask("", mid=7, attachments=(MediaRef("image", "7"),)))
     assert images(e.gpt_requests[-1]) == [url(7)]
     assert read_history(e.db, GROUP)[0]["image_ids"]
@@ -33,12 +33,16 @@ async def test_quoted_bot_answer_reuses_its_image_without_picture_keywords(tmp_p
     resolved.context = json.dumps(quote, ensure_ascii=False)
     resolved.plain_quote = caption
     await e.router.handle(ask("认得出来这是谁吗", mid=10, reply_message_id=8))
-    assert len(e.gpt_requests) == 2
-    assert images(e.gpt_requests[-1]) == [url(7)]
+    assert [images(p) for p in e.gpt_requests] == [[url(7)], [], [url(7)]]
+    assert "当前引用关联 P1" in str(e.gpt_requests[1]["input"])
 
 
 async def test_exact_previous_choice_survives_followup_with_two_images_in_same_message(tmp_path):
-    e = setup(tmp_path, photo(1, count=2), replies=[_completed_sse("回答了第一张"), _completed_sse("第二轮")])
+    e = setup(
+        tmp_path,
+        photo(1, count=2),
+        replies=[get("P1"), _completed_sse("回答了第一张"), get("P1"), _completed_sse("第二轮")],
+    )
     await e.router.handle(ask("看第一张", mid=3))
     original = e.router.group_history.fetch.return_value.recent_images[0]
     e.router.group_history.fetch.return_value = context(
@@ -47,20 +51,26 @@ async def test_exact_previous_choice_survives_followup_with_two_images_in_same_m
         dict(message_id="4", role="assistant", speaker_id=800, text="回答了第一张", time=time.time() - 0.1),
     )
     await e.router.handle(ask("还是刚才那张图，右上角是什么", mid=5))
-    assert len(e.gpt_requests) == 2
-    assert [images(p) for p in e.gpt_requests] == [[url(1)], [url(1)]]
+    assert [images(p) for p in e.gpt_requests] == [[], [url(1)], [], [url(1)]]
+    assert "当前提问者上次查看 P1" in str(e.gpt_requests[2]["input"])
 
 
 async def test_no_substitution_when_previous_original_is_missing(tmp_path):
-    e = setup(tmp_path, photo(1, count=2), replies=[_completed_sse("看过第二张了")])
+    e = setup(
+        tmp_path,
+        photo(1, count=2),
+        replies=[get("P2"), _completed_sse("看过第二张了"), _completed_sse("先前那张不在目录里")],
+    )
     await e.router.handle(ask("看第二张", mid=3))
-    assert images(e.gpt_requests[0]) == [url(2)]
+    assert not images(e.gpt_requests[0]) and images(e.gpt_requests[1]) == [url(2)]
     e.router.group_history.fetch.return_value = context(
         photo(1),
         dict(message_id="3", role="user", speaker_id=201, text="看第二张", time=time.time() - 0.2),
     )
     answer = await e.router.handle(ask("还是刚才那张图", mid=5))
-    assert "引用" in answer and len(e.gpt_requests) == 1
+    assert "不在目录" in answer and len(e.gpt_requests) == 3
+    assert not images(e.gpt_requests[-1]) and len(e.router.chat.media.calls) == 1
+    assert "当前提问者上次查看 P1" not in str(e.gpt_requests[-1]["input"])
 
 
 def test_quoted_answer_does_not_force_its_photo_into_an_unrelated_turn():

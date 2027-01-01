@@ -78,9 +78,10 @@ def test_expired_only_does_not_pollute_current_but_explicit_history_works(env):
     env.store.upsert_memories(101, [decision(expires_at=env.now[0] + 1)])
     env.now[0] += 2
     regular = tools(env, "明天有活动吗")
-    assert not names(regular).intersection({"get_event_history", "search_group_timeline", "get_group_event"})
-    assert not regular.call({"id": 1}, name="get_event_history")["ok"]
+    assert not names(regular).intersection({"get_group_event", "search_group_memory"})
+    assert not regular.call({"id": 1}, name="get_group_event")["ok"]
     past = tools(env, "上次春游是什么时候")
+    assert names(past) == names(regular) and {"get_event_history", "search_group_timeline"} <= names(past)
     result = past.call({"query": "春游"}, name="search_group_timeline")
     assert result["total"] == 1 and "expired" in str(result)
     assert "周六" in str(past.call({"id": 1}, name="get_event_history"))
@@ -199,10 +200,17 @@ async def test_profile_dialogue_resolves_local_labels_without_disclosing_account
 
 def test_questions_about_event_day_and_announcement_day_are_distinct(env):
     env.store.upsert_memories(101, [decision("明天春游出发")])
-    assert tools(env, "今天有什么活动").call({"query": "春游"}, name="get_group_event")["total"] == 0
-    assert tools(env, "明天有什么活动").call({"query": "春游"}, name="get_group_event")["total"] == 1
-    question = tools(env, "今天讨论的春游原来怎么安排的")
-    assert question.call({"query": "春游"}, name="search_group_timeline")["total"] == 1
+    from datetime import datetime, timedelta
+    from packages.core.memory_events import ZONE
+    today = datetime.fromtimestamp(env.now[0], ZONE).date()
+    tomorrow = today + timedelta(days=1)
+    t = tools(env, "今天明天都有些什么安排呢")
+    for value in ("明天", None, "2025-02-30"):
+        assert not t.call({"query": "春游", "event_date": value}, name="get_group_event")["ok"]
+    assert t.call({"query": "春游", "event_date": str(today)}, name="get_group_event")["total"] == 0
+    assert t.call({"query": "春游", "event_date": str(tomorrow)}, name="get_group_event")["total"] == 1
+    assert t.call({"query": "春游", "discussion_date": str(today)}, name="search_group_timeline")["total"] == 1
+    assert tools(env, "今天有什么活动").call({"query": "春游"}, name="get_group_event")["total"] == 1
 
 
 def test_trace_keeps_read_revision_and_is_not_inherited_by_next_message(env):

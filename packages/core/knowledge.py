@@ -26,7 +26,6 @@ from packages.core.competition import (
     sports_question,
     team_aliases,
 )
-from packages.core.group_view import NAME_QUESTION, SINGLE_AUTHOR
 from packages.core.group_decision import ContextDecision
 from packages.core.hltv_mcp_client import has_tool_records, tool_supports_outlook
 from packages.core.ddl_tool import (
@@ -37,7 +36,9 @@ from packages.core.ddl_tool import (
     format_ddl_receipt,
 )
 from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, MEMORY_NAMES, GroupMemoryTool
+from packages.chat import group_details
 from packages.core.group_images import IMAGE_TOOL_NAMES
+from packages.core.shared_posts import TOOL_NAME as POST_TOOL
 from packages.core.vision_window import add_images
 from packages.core.link_intent import LinkIntentError, normalize_link_url
 from packages.core.link_reader import LinkReadUnavailable
@@ -135,7 +136,7 @@ class TurnReply:
 class KnowledgeTurn:
     def __init__(
         self, chat, scope, question, coverage, *, names=(), context=(), recall=False, observation=False,
-        has_images=False, discussion=False, bot_reply=(), sender=None,
+        has_images=False, bot_reply=(), sender=None,
         llm=None, aux_llm=None, chat_backend="deepseek",
         auto_reply=False, owner_text=None, history=(),
         message_id=None, private_ddl_titles=(),
@@ -177,7 +178,10 @@ class KnowledgeTurn:
                             if isinstance(n, str) and 1 < len(n) <= 100)
         self.evidence_question = f"{coverage.project_hint} {question}" if coverage.project_hint else question
         self.authorize = None
+        self.details = None
+        self.scope_details = False
         self.image_tool = None
+        self.post_tool = None
         self.group_memory_tool = (
             GroupMemoryTool(chat, scope, authorize=self._group_memory_authorized,question=question,sender=sender)
             if scope.kind == "group" and not observation
@@ -254,9 +258,8 @@ class KnowledgeTurn:
         self.social = not self.integrated_group and simple_chat(question)
         self.recall, self.observation = recall, observation
         self.has_images = has_images
-        self.discussion = discussion
         self.local_followup = bool(
-            not self.integrated_group and context and not self.alias
+            scope.kind == "private" and context and not self.alias
             and re.search(r"那个|这个|这波|残局|剩一", question)
             and any(re.search(r"残局|画面|录像|回合操作", str(t)) for t in context)
             and not re.search(r"赛事|官网|公开|发布|版本|最新|赛程|战绩|Major|HLTV", question, re.I)
@@ -264,11 +267,13 @@ class KnowledgeTurn:
         self.series_result = bool(re.search(r"(?:整场|全场|系列赛).{0,12}(?:谁赢|谁拿下|胜者|赢家)|总比分.{0,10}(?:多少|出来|是几)", question))
         # Match the subject of the question, not a personal lead-in before a public request.
         subject = re.split(r"[，,。！？!?；;\n]", self.body.rstrip("。！？!? "))[-1]
-        self.personal = bool(
-            NAME_QUESTION.fullmatch(self.body) or (scope.kind == "group" and SINGLE_AUTHOR.fullmatch(self.body))
-            or PERSONAL_QUESTION.search(subject)
-        )
-        local = recall or observation or self.social or self.personal or editing
+        # Private material must stay local even when a model asks for a public lookup.
+        # This gate does not choose a speaker, select a memory, or reveal a name.
+        private_material = bool(PERSONAL_QUESTION.search(subject))
+        self.personal = scope.kind == "private" and private_material
+        if scope.kind == "group" and private_material:
+            self.allowed = False
+        local = recall or observation or self.social or private_material or editing
         self.requested_check = (not self.integrated_group and not local and self.allowed
                                 and bool(LOOKUP.search(question) or show_sources(question)))
         self.risk = not self.integrated_group and not local and bool(
@@ -329,8 +334,7 @@ class KnowledgeTurn:
         if (not self.integrated_group or not self.explicit or not self.allowed
                 or not original or not response or response not in self.context
                 or private_reference(original) or PRIVATE_SUBJECT.search(original)
-                or network_forbidden(original) or NAME_QUESTION.fullmatch(original)
-                or SINGLE_AUTHOR.fullmatch(original) or PERSONAL_QUESTION.search(original)):
+                or network_forbidden(original) or PERSONAL_QUESTION.search(original)):
             return
         self.verified_request = original
         if PRIVATE_CONTEXT.search(unicodedata.normalize("NFKC", response)):
@@ -426,7 +430,6 @@ class KnowledgeTurn:
         if (
             not self.allowed
             or self.decision.evidence == "given"
-            or (self.discussion and not self.integrated_group)
             or self.local_only
             or self.social
             or self.company
@@ -584,9 +587,6 @@ class KnowledgeTurn:
             if self.supplied or self.local_only:
                 policy += "这轮只按对方限定的资料聊，假设保留为假设。"
             return policy + mem_cue
-        if self.discussion:
-            return ("接摘录末尾的话题，同一人的连续发言连起来读。成员1在提问，摘录里的“我”指各条发言者。"
-                    "只认明说的细节，不猜平时的情况、原因、动机或旁人的反应。指向不清才问。")
         if self.supplied:
             return ("本轮不联网。只把当前群友贴的资料当作未核实的假设，沿用原条件和比较范围，"
                     "顺着这个假设聊。别补充资料以外的事实、数字或来源，别声称已核实、查过或亲测。"
@@ -1506,6 +1506,8 @@ class KnowledgeTurn:
             result = await reply(self, messages, gen, role_reminder, decoration_policy)
         else:
             result = await self._run(messages, gen, role_reminder, decoration_policy, planning_policy)
+        if self.post_tool and self.post_tool.used and not self.post_tool.valid():
+            raise LLMUnavailable("分享权限已失效。")
         if result.text:
             if self.ddl_tool is not None and self.ddl_tool.should_guard_receipt:
                 return replace(result, text=ensure_ddl_receipt(result.text, self.ddl_tool.history))
@@ -1682,6 +1684,32 @@ class KnowledgeTurn:
                     "content": json.dumps(result, ensure_ascii=False),
                 }
                 continue
+            if name == group_details.NAME and name in schemas and self.details:
+                raw = f.get("arguments")
+                try:
+                    args = json.loads(raw) if isinstance(raw, str) and len(raw) <= 2048 else None
+                except ValueError:
+                    args = None
+                result = self.details.call(args if call.get("type") == "function" else None)
+                results[idx] = {"role": "tool", "tool_call_id": call["id"],
+                                "content": json.dumps(result, ensure_ascii=False)}
+                continue
+            if name == POST_TOOL and name in schemas and self.post_tool:
+                try:
+                    raw = f.get("arguments")
+                    args = json.loads(raw) if isinstance(raw, str) and len(raw) <= 2048 else None
+                    if (call.get("type") == "function" and isinstance(args, dict)
+                            and not self.ddl_tainted() and not contains_private_ddl_title(args, self.ddl_private_titles)
+                            and self.post_tool.available and self.tool_remaining()):
+                        async with asyncio.timeout(self.tool_remaining()):
+                            result = await self.post_tool.call(args)
+                except (ValueError, TimeoutError):
+                    result = {"ok": False, "error": "未取得分享正文。"}
+                if result.get("gap") == "invalid_call":
+                    self.count += 1
+                results[idx] = {"role": "tool", "tool_call_id": call["id"],
+                                "content": json.dumps(result, ensure_ascii=False)}
+                continue
             if name in IMAGE_TOOL_NAMES:
                 if self.image_tool and name in schemas and call.get("type") == "function":
                     result = await self.image_tool.from_call(call)
@@ -1771,6 +1799,11 @@ class KnowledgeTurn:
         if self.image_tool and self.image_tool.available and hasattr(self.llm, "complete_message"):
             initial[-1:-1] = self.image_tool.prompt()
             tools = [*tools, *self.image_tool.tools]
+        if self.details and self.details.available and hasattr(self.llm, "complete_message"):
+            tools = [*tools, group_details.SCHEMA]
+        if self.post_tool and self.post_tool.available and hasattr(self.llm, "complete_message"):
+            initial[-1:-1] = self.post_tool.prompt()
+            tools = [*tools, self.post_tool.schema]
         if self.alias and WEB not in tools and RESEARCH_WEB not in tools:
             return self.finish(None)
         if not tools or not hasattr(self.llm, "complete_message"):
@@ -1824,11 +1857,18 @@ class KnowledgeTurn:
         try:
             while self.count < self.limit and self.tool_remaining() > 0:
                 offered = self.offer(tools)
+                if self.details and not self.details.available:
+                    offered = [t for t in offered if t["function"]["name"] != group_details.NAME]
+                if self.post_tool:
+                    if self.post_tool.used and not self.post_tool.valid():
+                        raise LLMUnavailable("分享权限已失效。")
+                    if not self.post_tool.available:
+                        offered = [t for t in offered if t["function"]["name"] != POST_TOOL]
                 if self.image_tool:
                     current_image_tools = {t["function"]["name"] for t in self.image_tool.tools} if self.image_tool.available else set()
                     offered = [t for t in offered if t["function"]["name"] not in IMAGE_TOOL_NAMES
                                or t["function"]["name"] in current_image_tools]
-                if self.image_tool and self.image_tool.images:
+                if self.image_tool and (self.image_tool.current or self.image_tool.images):
                     self.image_tool.check()
                 available = {t["function"]["name"] for t in offered}
                 kw = {"tools": offered, "max_tokens": self.chat.settings.llm_max_tokens, **gen}

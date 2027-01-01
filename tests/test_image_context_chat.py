@@ -112,7 +112,7 @@ def cache_rows(db, scope):
 
 
 def all_images(messages):
-    return [part for message in messages if isinstance(message["content"], list)
+    return [part for message in messages if isinstance(message.get("content"), list)
             for part in message["content"] if part.get("type") == "image_url"]
 
 
@@ -123,6 +123,29 @@ def text_content(message):
 
 def last_generation(llm):
     return next(messages for messages, kwargs in reversed(llm.calls) if kwargs.get("max_tokens") == 2048)
+
+
+def select_next(llm, *keys):
+    """Select originals on the next model request, validating the actual pre-read payload."""
+    original = llm.complete_message
+    selected = []
+
+    async def choose(messages, **kwargs):
+        assert not all_images(messages)
+        names = [tool["function"]["name"] for tool in kwargs.get("tools", ())]
+        assert "view_images" in names and "get_group_images" not in names
+        prompt = json.dumps(messages, ensure_ascii=False)
+        assert all(key in prompt for key in keys)
+        selected.append(prompt)
+        llm.calls.append((copy.deepcopy(messages), copy.deepcopy(kwargs)))
+        llm.complete_message = original
+        return {"role": "assistant", "tool_calls": [{
+            "id": "select", "type": "function",
+            "function": {"name": "view_images", "arguments": json.dumps({"image_ids": keys})},
+        }]}
+
+    llm.complete_message = choose
+    return selected
 
 
 def incoming(text="", **overrides):
@@ -139,15 +162,19 @@ async def test_followup_reloads_original_image_at_its_historical_user_turn(tmp_p
     saved = read_history(db, scope)
     assert saved[0]["image_ids"] and all(re.fullmatch(r"[a-f0-9]{64}", item) for item in saved[0]["image_ids"])
     assert image_for(1)["image_url"]["url"] not in json.dumps(saved)
+    if kind == "group":
+        selected = select_next(llm, "P1")
     await chat.reply(scope, user, "甲", "继续解释上面图片里的内容", message_id=124)
     messages = last_generation(llm)
     assert all_images(messages) == [image_for(1)]
-    historical = next(message for message in messages if message["role"] == "user" and "请看这张图" in text_content(message))
-    assert historical["content"][1] == image_for(1)
-    assert all(set(message) == {"role", "content"} for message in messages)
     assert len(media.calls) == 1
     if kind == "group":
-        assert text_content(historical).startswith('成员1 说：')
+        assert "请看这张图" in selected[0] and "成员1" in selected[0]
+        assert "P1 M1 第1张" in str(messages)
+    else:
+        historical = next(message for message in messages if message["role"] == "user" and "请看这张图" in text_content(message))
+        assert historical["content"][1] == image_for(1)
+        assert all(set(message) == {"role", "content"} for message in messages)
 
 
 async def test_history_originals_survive_recreating_chat_service(tmp_path):
@@ -204,13 +231,13 @@ async def test_private_history_image_never_appears_in_other_conversation(tmp_pat
 async def test_group_image_retains_original_speaker_when_another_member_follows_up(tmp_path):
     _, _, llm, _, _, chat = make_chat(tmp_path)
     scope = ConversationScope(800, "group", 100)
-    await chat.reply(scope, 901, "甲", "这是我的图片", attachments=(MediaRef("image", "4"),))
+    await chat.reply(scope, 901, "甲", "这是我的图片", attachments=(MediaRef("image", "4"),), message_id=4)
+    selected = select_next(llm, "P1")
     await chat.reply(scope, 902, "乙", "解释甲刚才的图片")
     messages = last_generation(llm)
-    image_message = next(message for message in messages if isinstance(message["content"], list))
-    assert text_content(image_message).startswith('成员2 说：')
-    assert text_content(messages[-1]).startswith('成员1 说：')
-    assert all(set(message) == {"role", "content"} for message in messages)
+    assert "成员2" in selected[0] and "这是我的图片" in selected[0]
+    assert all_images(messages) == [image_for(4)]
+    assert "成员2" in str(messages) and '成员1 说：' in str(messages)
 
 
 async def test_clear_removes_history_images_and_keeps_other_groups_images(tmp_path):
@@ -218,12 +245,14 @@ async def test_clear_removes_history_images_and_keeps_other_groups_images(tmp_pa
     private = ConversationScope(800, "private", 900)
     group = ConversationScope(800, "group", 100)
     await chat.reply(private, 900, "主人", "私人图片", attachments=(MediaRef("image", "5"),))
-    await chat.reply(group, 901, "甲", "群聊图片", attachments=(MediaRef("image", "6"),))
+    await chat.reply(group, 901, "甲", "群聊图片", attachments=(MediaRef("image", "6"),), message_id=6)
     await chat.clear(private)
     assert read_history(db, private) == [] and cache_rows(db, private) == []
     await chat.reply(private, 900, "主人", "上面的图是什么")
     assert all_images(last_generation(llm)) == []
+    selected = select_next(llm, "P1")
     await chat.reply(group, 901, "甲", "上面的图是什么")
+    assert "群聊图片" in selected[0] and "私人图片" not in selected[0]
     assert all_images(last_generation(llm)) == [image_for(6)]
 
 
@@ -362,12 +391,13 @@ async def test_failed_quote_cannot_silently_substitute_a_previous_image(tmp_path
     assert "无法确认" in answer and len(llm.calls) == before
 
 
-async def test_plain_text_quote_still_chats_when_images_are_disabled(tmp_path):
+@pytest.mark.parametrize("text", ["接着聊吧", "图三的战绩", "这张图"])
+async def test_plain_text_quote_still_chats_when_images_are_disabled(tmp_path, text):
     db, llm, media, _, router = make_router(tmp_path)
     db.set_state("features", "multimodal", False)
     resolver = RecordingResolver()
     router.message_images = resolver
-    answer = await router.handle(incoming("接着聊吧", reply_message_id=777))
+    answer = await router.handle(incoming(text, reply_message_id=777))
     assert answer and llm.calls and resolver.calls == media.calls == []
 
 

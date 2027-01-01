@@ -66,11 +66,20 @@ def test_shortcuts(text, previous, images, expected):
 
 @pytest.mark.parametrize("group", [True, False])
 async def test_direct_depth_followup_and_no_sticky_max(tmp_path, group):
-    e = setup(tmp_path, *[_completed_sse("好。") for i in range(4)])
+    responses = []
+    for i in range(4):
+        if group and i < 2:
+            responses.append(_completed_sse(tool_calls=[(f"upgrade{i}", DEEP_NAME, {})]))
+        responses.append(_completed_sse("好。"))
+    e = setup(tmp_path, *responses)
     for i, query in enumerate(["帮我分析显卡性能", "那换成4090呢", "那你还挺厉害的", "那换成4090呢"], 1):
         assert await e.router.handle(message(query, i, group)) == "好。"
-    assert [q["reasoning"]["effort"] for q in e.gpt_requests] == ["max", "max", "medium", "medium"]
-    assert [r["route"] for r in attempts(e)] == ["explicit", "followup", "ordinary", "ordinary"]
+    if group:
+        assert [q["reasoning"]["effort"] for q in e.gpt_requests] == ["medium", "max", "medium", "max", "medium", "medium"]
+        assert [r["route"] for r in attempts(e)] == ["tool", "tool", "ordinary", "ordinary"]
+    else:
+        assert [q["reasoning"]["effort"] for q in e.gpt_requests] == ["max", "max", "medium", "medium"]
+        assert [r["route"] for r in attempts(e)] == ["explicit", "followup", "ordinary", "ordinary"]
 
 
 async def test_tool_upgrade_is_atomic_and_single(tmp_path):
@@ -161,6 +170,7 @@ async def test_unsupported_max_cached_but_generic_bad_request_not_retried(tmp_pa
         _completed_sse("已缓存。"),
         httpx.Response(400, json={"error": {"code": "other"}}),
     )
+    e.db.set_state(NS, "800:group:101", {"mode": "fixed", "fixed":"max"})
     for i in range(3):
         await e.router.handle(message("详细分析这段代码", i + 1))
     assert [x["reasoning"]["effort"] for x in e.gpt_requests] == ["max", "xhigh", "xhigh", "xhigh"]
@@ -516,6 +526,7 @@ async def test_upgrade_reuses_tool_result_with_new_call_id_and_argument_order(tm
     name = "hltv_veto"
     e = setup(
         tmp_path,
+        _completed_sse(tool_calls=[("list", "load_hltv_tools", {})]),
         _completed_sse(tool_calls=[("1", name, {"a": 1, "b": 2})]),
         _completed_sse(tool_calls=[("2", DEEP_NAME, {})]),
         _completed_sse(tool_calls=[("3", name, {"b": 2, "a": 1})]),

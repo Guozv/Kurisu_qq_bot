@@ -7,8 +7,8 @@ from datetime import datetime, time
 
 from packages.core.memory_privacy import redact_privacy
 
-TOOL_NAME = "get_group_images"
-IMAGE_TOOL_NAMES = frozenset({TOOL_NAME, "view_images", "list_images", "get_reply_context"})
+TOOL_NAME = "view_images"
+IMAGE_TOOL_NAMES = frozenset({TOOL_NAME, "get_group_images", "list_images", "get_reply_context"})
 MAX_DEPTH = 5
 
 
@@ -29,17 +29,12 @@ def _schema(name, description, properties, required=()):
     }
 
 
-def _view(name):
-    return _schema(
-        name,
-        "按本轮 P 编号查看群内原图，按发送顺序返回。一次最多四张，每轮最多三次取图、共八张。",
-        {"image_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4}},
-        ["image_ids"],
-    )
-
-
-IMAGE_TOOL = _view(TOOL_NAME)
-VIEW_TOOL = _view("view_images")
+VIEW_TOOL = _schema(
+    TOOL_NAME,
+    "按本轮 P 编号查看群内原图，按发送顺序返回。一次最多四张，每轮最多三次取图、共八张。",
+    {"image_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4}},
+    ["image_ids"],
+)
 LIST_TOOL = _schema(
     "list_images",
     "筛选本群近期图片，仅返回目录。时间可用本地 HH:MM[:SS] 或 ISO 日期时间。关键词匹配配文和旧回答。",

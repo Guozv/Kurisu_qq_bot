@@ -6,19 +6,20 @@ import httpx
 import pytest
 
 from packages.core.media import MediaRef
-from test_group_images import GROUP, ask, images, setup, url
+from test_group_images import GROUP, ask, context, get, images, setup, url
 from test_gpt_chat_backend import _completed_sse
 from test_message_images import FakeNapCat, quoted, resolver
 
 
 @pytest.mark.parametrize("case", ["outage", "other_group", "wrong_id", "private_result"])
 async def test_receipt_fallback_only_for_unavailable_message(tmp_path, case):
-    e = setup(tmp_path, replies=[_completed_sse("回答"), _completed_sse("继续回答")])
+    e = setup(tmp_path, replies=[_completed_sse("回答"), get("P1"), _completed_sse("继续回答")])
     draft = await e.router._chat_turn(
         ask("", 7, attachments=(MediaRef("image", "7"),)), text="", defer_commit=True
     )
     draft.assistant.update(message_ids=[8, 9], message_id=8)
     await e.router.chat._save(draft)
+    e.router.group_history.fetch.return_value = context()
     item = quoted(
         message_id=9,
         group_id=101,
@@ -35,7 +36,7 @@ async def test_receipt_fallback_only_for_unavailable_message(tmp_path, case):
     e.router.message_images = resolver(FakeNapCat({"get_msg": item}))
     await e.router.handle(ask("这是谁？", 10, reply_message_id=9))
     if case == "outage":
-        assert len(e.gpt_requests) == 2 and images(e.gpt_requests[-1]) == [url(7)]
+        assert [images(p) for p in e.gpt_requests] == [[url(7)], [], [url(7)]]
     else:
         assert len(e.gpt_requests) == 1
 

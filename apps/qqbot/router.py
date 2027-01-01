@@ -181,7 +181,7 @@ class Router:
         self.chat.link_reader = self.link_reader
         self.group_context_archive = self.chat.group_archive
         self.group_history = GroupHistoryClient(settings, db, archive=self.group_context_archive,
-                                                hidden=partial(quiz.hidden_from_history, self))
+                                                hidden=partial(quiz.hidden_from_history, self), blacklist=self.blacklist)
         self.profile_learner = ProfileLearner(self.chat.profiles.memory,self.llm)
         self.resets = GroupResets(self)
         self.hybrid = AuxiliaryModelRouter(settings, db)
@@ -337,12 +337,6 @@ class Router:
     def _turn_timeout(self, req, *, automatic=False):
         if not automatic and self._direct_gpt(req):
             return tiering(self.settings, self.db, req.kind, req.target_id)["seconds"]
-        # Public research can follow an independent speaker check. Reserve time
-        # for evidence verification and writing even when a second lookup is slow.
-        if not automatic and req.kind == "group":
-            from packages.core.shared_posts import wants
-            if wants(req, req.text.strip()):
-                return tiering(self.settings, self.db, req.kind, req.target_id)["seconds"]
         return timeout_seconds(req, self.settings, self._research_budget(req),
                                complex_question=COMPLEX.search(req.text))
 
@@ -688,12 +682,9 @@ class Router:
             return True, profile_reply
         if req.kind == "group":
             from packages.core import shared_posts
-            handled, result = await shared_posts.handle(
-                self, req, scope, text, "gpt" if gpt_turn else "deepseek",
-                defer_commit=defer_commit, forbidden=forbidden)
-            if handled:
-                return True, result
-        if req.share_cards and not gpt_turn and not literal_chat and not forbidden:
+            if notice := shared_posts.private_notice(req, text):
+                return True, notice
+        if req.kind == "private" and req.share_cards and not gpt_turn and not literal_chat and not forbidden:
             urls = tuple(dict.fromkeys(card.url for card in req.share_cards if card.url))
             if len(urls) == 1:
                 try:
@@ -706,7 +697,7 @@ class Router:
             if not self.db.get_state("features", "imagesearch", self.settings.imagesearch_enabled):
                 return True, "搜图功能已关闭。"
             return True, await self.image_search.reply(scope, image_query)
-        if not gpt_turn and not literal_chat and not forbidden and not req.attachments:
+        if req.kind == "private" and not gpt_turn and not literal_chat and not forbidden and not req.attachments:
             try:
                 webpage = extract_link_request(text)
             except LinkIntentError as exc:
@@ -730,7 +721,7 @@ class Router:
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         private_owner = owner and req.kind == "private"
         gpt_turn = (forced_backend or self.chat.backends.resolve(scope)) == "gpt"
-        if req.share_cards and not text.strip():
+        if req.kind == "private" and req.share_cards and not text.strip():
             text = "看看这条分享卡片。"
         check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
         if not auto_reply and getattr(req, "_autonomous_revision", None) is None:
@@ -757,7 +748,7 @@ class Router:
                     kwargs["group_context"] = prefetched_group_context
                 elif self.group_history.configured:
                     kwargs["group_context"] = await self.group_history.fetch(
-                        scope, message_id=req.message_id, message_time=req.message_time,
+                        scope, message_id=req.message_id, message_time=req.message_time, include_posts=not auto_reply,
                     )
                     if not check_perm():
                         return None
@@ -767,6 +758,12 @@ class Router:
                 if context is not None:
                     kwargs["group_context"] = context
             context = kwargs.get("group_context")
+            if req.kind == "group" and not auto_reply:
+                from packages.core import shared_posts
+                tool = await shared_posts.build(self, req, scope, context, text, "gpt" if gpt_turn else "deepseek",
+                                                forbidden=network_forbidden(text))
+                if tool:
+                    kwargs["post_tool"] = tool
             if context is not None:
                 req.sticker_context["members"] = [(r.get("speaker_id"), r.get("speaker_name"))
                                                    for r in context.messages[-40:]]
@@ -798,7 +795,7 @@ class Router:
                 answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
                                                authorize_tools=lambda: check_perm() and self.turns.valid(req) and self._personal_current(req),
                                                **kwargs)
-                outcome = "success" if answer else "failed"
+                outcome = "success" if answer else ("skipped" if auto_reply else "failed")
             except (TimeoutError, asyncio.CancelledError):
                 outcome = "timeout"
                 raise

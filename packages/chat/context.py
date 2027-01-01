@@ -58,6 +58,7 @@ class ModelContext:
     image_tool: object
     original_attachment: object
     reminder_context: ReminderContext
+    post_tool: object = None
 
 
 def load_history(
@@ -72,9 +73,9 @@ def load_history(
         history = [m for m in history if not m.get("agent_private")]
         if chat._owner_agent(scope, user_id):
             history = recent_messages(history, message_id)
-    recall = bool(re.search(r"(?:复述|回忆|当时|上次).{0,15}(?:说|回答|提到)|只问当时", effective))
+    recall = scope.kind == "private" and bool(re.search(r"(?:复述|回忆|当时|上次).{0,15}(?:说|回答|提到)|只问当时", effective))
     recall = recall and not CURRENT_TIME.search(effective)
-    fresh = bool(VOLATILE.search(effective) and not recall)
+    fresh = scope.kind == "private" and bool(VOLATILE.search(effective) and not recall)
     view = history_projection(history, recall=recall, fresh=fresh)
     if scope.kind == "private" and not fresh:
         view = [
@@ -86,15 +87,10 @@ def load_history(
     active = history
     if scope.kind == "group":
         archive = recent
-        if not recall:
-            active, recent = live_window(
-                history,
-                recent,
-                effective,
-                time.time(),
-                row["updated_at"] if row else 0,
-                as_of=group_context.as_of if group_context else None,
-            )
+        active, recent = live_window(
+            history, recent, time.time(), row["updated_at"] if row else 0,
+            as_of=group_context.as_of if group_context else None,
+        )
         lookup = archive if reply_message_id is not None or attachment_context else recent
         focus = group_focus(
             history,

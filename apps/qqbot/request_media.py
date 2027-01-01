@@ -1,16 +1,18 @@
 """Prepare QQ attachments and validate the source of each quoted image before use."""
 
 import json
-import re
 import time
 from contextlib import closing
 from dataclasses import dataclass, replace
 
-from packages.core import vision_diagnostics
-from packages.core.competition import match_map_question
+from packages.core import group_image_recall, vision_diagnostics
 from packages.core.group_focus import receipt_parent, shared_records
 from packages.core.media import MediaUnavailable, PreparedMedia
 from packages.core.outbound_media import sticker_quote_ok
+
+
+def _recalled(app, req, scope):
+    return group_image_recall.blocked(app.db, scope, req.message_id, req.reply_message_id)
 
 
 def _merge(base: PreparedMedia | None, extra: PreparedMedia | None) -> PreparedMedia | None:
@@ -49,9 +51,10 @@ def _automatic_quote(resolved, refs):
 
 
 async def prepare_automatic(app, req, scope, *, prefetched=None, include_shared=True):
-    """Only current and quoted media. ChatService selects recent images after the judge."""
+    """Only current and quoted media. The model may request history after the judge."""
     if not (
         app.settings.vision_enabled
+        and not _recalled(app, req, scope)
         and app.db.get_state("features", "multimodal", app.settings.multimodal_enabled)
     ):
         return None, "", ()
@@ -83,7 +86,7 @@ async def prepare_automatic(app, req, scope, *, prefetched=None, include_shared=
         except (MediaUnavailable, TimeoutError):
             resolved = None
         if resolved is not None:
-            if not app._quote_allowed(scope, resolved.context):
+            if _recalled(app, req, scope) or not app._quote_allowed(scope, resolved.context):
                 return None, "", ()
             resolved_images = tuple(ref for ref in resolved.refs if ref.kind == "image")
             existing_count = len(prepared.images) if prepared else 0
@@ -96,7 +99,7 @@ async def prepare_automatic(app, req, scope, *, prefetched=None, include_shared=
                 except MediaUnavailable:
                     extra_prepared = None
             if extra_prepared:
-                if not app._quote_allowed(scope, resolved.context):
+                if _recalled(app, req, scope) or not app._quote_allowed(scope, resolved.context):
                     return None, "", ()
                 seen_refs.extend(chosen)
             prepared = _merge(prepared, extra_prepared)
@@ -104,11 +107,13 @@ async def prepare_automatic(app, req, scope, *, prefetched=None, include_shared=
                 count = len(prepared.images) if prepared else 0
                 context = _automatic_quote(resolved, seen_refs[:count])
 
+    if _recalled(app, req, scope):
+        return None, "", ()
     return prepared, context, tuple(seen_refs)
 
 
 def has_image_receipt(app, req, scope):
-    if not req.reply_message_id or req.forward_ids:
+    if not req.reply_message_id or req.forward_ids or _recalled(app, req, scope):
         return False
     if scope.kind == "private":
         return (
@@ -129,7 +134,7 @@ def quote_allowed(app, scope, context):
     if scope.kind != "group" or not context:
         return True
     for row in shared_records(context):
-        if row.get("source") != "quote" or not row.get("image_numbers"):
+        if row.get("source") != "quote":
             continue
         uid = row.get("speaker_id")
         if type(uid) is not int or uid <= 0 or app.blacklist.blocked(scope.target_id, uid):
@@ -144,11 +149,12 @@ def quote_allowed(app, scope, context):
 
 
 async def prepare_request(app, req, scope):
+    if _recalled(app, req, scope):
+        raise MediaUnavailable("消息已撤回，无法读取。", reason="blocked")
     enabled = app.db.get_state("features", "multimodal", app.settings.multimodal_enabled)
     text_quote = req.reply_message_id is not None and not (
         req.attachments or req.forward_ids or req.has_nonchat_segments
     )
-    map_reply = req.kind == "group" and match_map_question(req.text, (req.quoted_text,))
     if (
         not req.attachments
         and not (enabled and app.settings.vision_enabled)
@@ -160,6 +166,8 @@ async def prepare_request(app, req, scope):
             reply_message_id=req.reply_message_id,
             forward_ids=req.forward_ids,
         )
+        if not app._quote_allowed(scope, resolved.context):
+            raise MediaUnavailable("引用资料不可用。")
         data = json.loads(resolved.context) if resolved.context else {}
         records = data.get("shared_message_context", [])
         if resolved.notes and not resolved.refs:
@@ -170,9 +178,8 @@ async def prepare_request(app, req, scope):
             return PreparedMedia(text_quote_only=True, notes=resolved.notes), json.dumps(
                 data, ensure_ascii=False
             )
-    if text_quote and (map_reply or not re.search(r"图|照片|截图|那张|这张", req.text)):
-        if not (enabled and app.settings.vision_enabled):
-            return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""
+    if text_quote and not (enabled and app.settings.vision_enabled):
+        return PreparedMedia(text_quote_only=sticker_quote_ok(req.quoted_text)), ""
     if not enabled:
         raise MediaUnavailable("图片和语音聊天功能已关闭。", reason="disabled")
     refs, context, notes = req.attachments, "", ()
@@ -193,7 +200,7 @@ async def prepare_request(app, req, scope):
         plain = text_quote and bool(quote) and not (resolved.refs or resolved.notes)
         text_quote_only = plain and sticker_quote_ok(quote)
         context, notes = resolved.context, resolved.notes
-        if not app._quote_allowed(scope, context):
+        if _recalled(app, req, scope) or not app._quote_allowed(scope, context):
             raise MediaUnavailable("引用图片已不可用，请重新发图。", reason="blocked")
         extra = tuple(ref for ref in resolved.refs if ref not in refs)
         room = max(0, app.settings.media_max_images - sum(ref.kind == "image" for ref in refs))
@@ -214,7 +221,7 @@ async def prepare_request(app, req, scope):
         if len(extra) > room:
             notes += ("本轮图片较多，先读取其中四张；其余图片可分次引用询问。",)
     prepared = await app.chat.media.prepare(scope, refs) if refs else PreparedMedia()
-    if not app._quote_allowed(scope, context):
+    if _recalled(app, req, scope) or not app._quote_allowed(scope, context):
         raise MediaUnavailable("引用图片已不可用，请重新发图。", reason="blocked")
     return replace(prepared, notes=prepared.notes + notes, text_quote_only=text_quote_only), context
 
@@ -236,12 +243,13 @@ async def for_turn(
             return None
         prepared, attachment_context, _ = prefetched_media or (None, "", ())
         if (prepared or attachment_context) and (
-            not app.settings.vision_enabled
+            _recalled(app, req, scope)
+            or not app.settings.vision_enabled
             or not app.db.get_state("features", "multimodal", app.settings.multimodal_enabled)
             or not app._quote_allowed(scope, attachment_context)
         ):
             return None
-        if (not text or any(ref.kind == "image" for ref in req.attachments)) and not (
+        if ((not text and not req.share_cards) or any(ref.kind == "image" for ref in req.attachments)) and not (
             prepared and prepared.images
         ):
             return None
@@ -259,8 +267,4 @@ async def for_turn(
                     elapsed_ms=round(1000 * (time.monotonic() - media_started)),
                 )
             return str(exc)
-        if not text.strip() and attachment_context:
-            records = json.loads(attachment_context).get("shared_message_context", [])
-            if any(record.get("share_cards") is True for record in records):
-                text = "看看引用或转发的分享卡片。"
     return TurnMedia(prepared, attachment_context, text)

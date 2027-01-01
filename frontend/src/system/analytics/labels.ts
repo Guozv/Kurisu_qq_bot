@@ -1,7 +1,7 @@
 // Keep existing server metric keys and the owner console terminology.
 export const flags: Record<string, string> = {
   progress: '长时间处理时发送进度提醒',
-  topics: '识别群内讨论话题',
+  topics: '用直接引用补充记忆检索',
   freshness: '发送前检查讨论进展',
   recall: '按需回忆相关内容',
   relations: '学习群友互动习惯',

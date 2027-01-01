@@ -226,7 +226,9 @@ async def _respond(app, req, scope, group_context, prefetched_media, *, send, de
                     )
                     if not answer or not app.turns.valid(req):
                         return None
-                    outcome = app.turns.review(req, retried=bool(attempt))
+                    outcome = await app.turns.review(
+                        req, group_context, answer, lambda: app._auto_reply_eligible(req), retried=bool(attempt)
+                    )
                     if outcome == "keep":
                         break
                     chat_runtime.event(app.db, req.bot_id, req.target_id, "auto", outcome)

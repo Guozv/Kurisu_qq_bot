@@ -12,7 +12,9 @@ from packages.core.group_edit import (
 from packages.core.group_evidence import check_points, index_passages
 from packages.core.ddl_tool import DDL_TOOL_POLICY, MANAGE_DDL, ensure_ddl_receipt, format_ddl_receipt
 from packages.core.group_memory_tool import GROUP_MEMORY_TOOL_POLICY, MEMORY_NAMES
+from packages.chat import group_details
 from packages.core.group_images import IMAGE_TOOL_NAMES
+from packages.core.shared_posts import TOOL_NAME as POST_TOOL
 from packages.core.vision_window import add_images
 from packages.core.group_topics import LOCAL_POLICY, bind_topics, confirmed_text, read_topics
 from packages.core.group_view import AUTHOR_FORMAT, DIALOGUE, LABEL, REFERENCE, RULES, without_bot_claims
@@ -1165,6 +1167,8 @@ async def _prepare(turn, messages, options, tools, seen):
 
 async def _writer_context(turn, messages, focus, fact, offered, reminder, decoration):
     context = list(messages[:-1])
+    if turn.speaker_card and turn.decision.origin == "direct" and not turn.personal:
+        context.append({"role": "user", "content": turn.speaker_card})
     if not turn.explicit and (fact or not focus.needs_bot):
         context = without_bot_claims(context)
     policy = WRITE + PRIVACY + TOOL_CHOICE if offered else GIVEN if turn.decision.evidence == "given" else LIMIT
@@ -1306,10 +1310,19 @@ async def reply(turn, messages, gen, reminder, decoration):
     tools = await turn.schemas() if hasattr(llm, "complete_message") else []
     voice = {**options, "thinking": "disabled", "temperature": .6} if reminder else options
     seen = set()
+    details = getattr(turn, "details", None)
     image_tool = getattr(turn, "image_tool", None)
+    post_tool = getattr(turn, "post_tool", None)
     # Let the writer inspect the catalogue before asking for missing context.
-    focus = (_Focus() if image_tool and image_tool.available and not turn.decision.needs
+    catalog = bool(turn.has_images or image_tool and image_tool.available or post_tool and post_tool.available)
+    focus = (_Focus() if catalog and not turn.decision.needs
              else await _prepare(turn, messages, options, tools, seen))
+    if getattr(turn, "scope_details", False):
+        # Do not make omitted speaker turns available by guessing a timeline number.
+        visible = {line.partition(" ")[0] for m in messages[:-1] if m["role"] == "user"
+                   and isinstance(m["content"], str) and m["content"].startswith((LABEL, DIALOGUE, REFERENCE))
+                   for line in m["content"].splitlines()[1:]}
+        turn.details.lines = {key: value for key, value in turn.details.lines.items() if key in visible}
     if len(turn.decision.needs) > 1:
         turn.limit = 3
     if focus.ask:
@@ -1317,6 +1330,8 @@ async def reply(turn, messages, gen, reminder, decoration):
     if turn.decision.origin in ("selection", "plan", "explicit"):
         messages.insert(-1, _decision_note(turn))
     for _ in range(max(turn.limit, 3) + 4):
+        if post_tool and post_tool.used and not post_tool.valid():
+            raise LLMUnavailable("分享权限已失效。")
         if turn.count and not turn.evidence_allowed():
             return turn.finish(None)
         fact, used = "", ()
@@ -1398,12 +1413,18 @@ async def reply(turn, messages, gen, reminder, decoration):
             material = [m for m in prompt if m["role"] == "user"]
             writing = _analysis_messages([*trusted, *material], PRIVACY + TOOL_CHOICE + task)
             generation = {**options, "temperature": .2, "reasoning_effort": "low"}
-        if image_tool and image_tool.images:
+        if image_tool and (image_tool.current or image_tool.images):
             image_tool.check()
         if (image_tool and image_tool.available and ddl_allowed_stage and not needs_fact
                 and hasattr(llm, "complete_message")):
             stage_offered = [*stage_offered, *image_tool.tools]
             writing = _writing_messages([*prompt[:-1], *image_tool.prompt(), prompt[-1]])
+        if (post_tool and post_tool.available and not turn.ddl_tainted() and turn.tool_remaining()
+                and hasattr(llm, "complete_message")):
+            stage_offered = [*stage_offered, post_tool.schema]
+            writing = _writing_messages([*writing[:-1], *post_tool.prompt(), writing[-1]])
+        if details and details.available and ddl_allowed_stage and hasattr(llm, "complete_message"):
+            stage_offered = [*stage_offered, group_details.SCHEMA]
         active_offered = stage_offered
         try:
             async with asyncio.timeout(remaining(turn.chat.settings.llm_timeout_seconds, 4)):
@@ -1419,7 +1440,7 @@ async def reply(turn, messages, gen, reminder, decoration):
                     stage = "review"
                     ddl_allowed_stage = False
                     active_offered = [t for t in stage_offered
-                                      if t["function"]["name"] not in {"manage_ddl", *IMAGE_TOOL_NAMES}]
+                                      if t["function"]["name"] not in {"manage_ddl", POST_TOOL, group_details.NAME, *IMAGE_TOOL_NAMES}]
                     text, calls = await _review(turn, prompt, text, voice, active_offered, fact, used, original=messages)
             if not calls:
                 if getattr(turn, "ddl_tool", None) is not None and turn.ddl_tool.should_guard_receipt:
@@ -1452,6 +1473,8 @@ async def reply(turn, messages, gen, reminder, decoration):
             ddl_calls: list[dict] = []
             mem_calls: list[dict] = []
             image_calls: list[dict] = []
+            post_calls: list[dict] = []
+            details_calls: list[dict] = []
             other_calls: list[dict] = []
             invalid_ddl_results: list[dict] = []
             for call in calls:
@@ -1479,7 +1502,7 @@ async def reply(turn, messages, gen, reminder, decoration):
                         continue
                     batch_seen.add(call_id)
                     ddl_calls.append(call)
-                elif fn_name in {*MEMORY_NAMES, *IMAGE_TOOL_NAMES}:
+                elif fn_name in {*MEMORY_NAMES, *IMAGE_TOOL_NAMES, POST_TOOL, group_details.NAME}:
                     if (
                         not isinstance(call_id, str)
                         or not call_id
@@ -1489,10 +1512,15 @@ async def reply(turn, messages, gen, reminder, decoration):
                         or call.get("type") != "function"
                         or fn_name not in offered_names
                     ):
-                        other_calls.append(call)
+                        if fn_name not in {POST_TOOL, group_details.NAME}:
+                            other_calls.append(call)
                         continue
                     batch_seen.add(call_id)
-                    if fn_name in IMAGE_TOOL_NAMES:
+                    if fn_name == group_details.NAME:
+                        details_calls.append(call)
+                    elif fn_name == POST_TOOL:
+                        post_calls.append(call)
+                    elif fn_name in IMAGE_TOOL_NAMES:
                         image_calls.append(call)
                     else:
                         mem_calls.append(call)
@@ -1529,6 +1557,16 @@ async def reply(turn, messages, gen, reminder, decoration):
             for cid in dup_ids_in_batch:
                 seen.add(cid)
             local_handled = False
+            if details_calls and details:
+                results = await turn.execute_calls(details_calls, active_offered, seen)
+                messages.insert(-1, _note("本轮群聊补读结果", [json.loads(r["content"]) for r in results]))
+                local_handled = True
+            if post_calls and post_tool:
+                results = await turn.execute_calls(post_calls, active_offered, seen)
+                if not post_tool.valid():
+                    raise LLMUnavailable("分享权限已失效。")
+                messages.insert(-1, _note("本轮分享原文读取结果", [json.loads(r["content"]) for r in results]))
+                local_handled = True
             if (ddl_calls or invalid_ddl_results) and getattr(turn, "ddl_tool", None) is not None:
                 ddl_results = list(invalid_ddl_results)
                 for dc in ddl_calls:

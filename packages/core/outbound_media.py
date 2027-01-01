@@ -51,17 +51,11 @@ _CONTROL = re.compile(
 )
 _FACE_TAG = re.compile(r"\[\[qq[:：]([^\[\]\r\n]{1,12})\]\]", re.I)
 _ASSET_TAG = re.compile(r"\[\[表情(?:包)?[:：](?:(前|后)[:：])?([^\[\]\r\n:：]{1,24})\]\]")
+# Keep literal machine syntax and explicit opt-outs free of decoration. Topic and
+# emotional tone are decisions for the model reading the original conversation.
 _NO_STICKER = re.compile(
-    r"https?://|www\.|[\x60]|(?:^|\n)[^\S\r\n]*(?:[#＃](?:[A-Za-z_]+|帮助|状态|清空记忆|表情|黑名单|搜图|读链接|校园跑)(?=\s|$)|\$|/[^ /\n]+/|sudo[ \t]|(?:curl|wget|chmod|systemctl)[ \t])|"
-    r"原理|教程|步骤|代码|编程|编译|接口|命令|配置|部署|服务器|故障|"
-    r"排查|报错|日志|异常|漏洞|蓝屏|宕机|修复|算法|数据库|论文|数学|公式|翻译|总结|输出|返回|原样|"
-    r"讲解|解释|用法|运行结果|代码块|伪代码|"
-    r"查一下|搜索|联网|新闻|比分|赛程|赔率|起飞时间|天气预报|首都|实时价格|"
-    r"(?:别|不要|不准|不许|不用|不加|不发|无需)(?:给我)?(?:发|加|用|带)?(?:任何|小|QQ)?表情|严肃|紧急|危机|病历|病情|诊断|抑郁|生病|病了|发烧|处方|自杀|自残|轻生|想死|不想活|伤害自己|结束生命|跳楼|割腕|"
-    r"去世|死亡|葬礼|受伤|事故|车祸|灾难|求救|救命|急救|住院|用药|药量|手术|胸痛|呼吸困难|"
-    r"法律|律师|诉讼|起诉|报警|失业|债务|财务|投资|理财|贷款|股票|合规|"
-    r"(?<![a-z0-9_])(?:api|sql|json|xml|yaml|python|javascript|docker|k8s|"
-    r"http|ssh|git|sdk|npm|linux|ddl|bug|traceback|exception)(?![a-z0-9_])", re.I,
+    r"https?://|www\.|[\x60]|(?:^|\n)[^\S\r\n]*(?:[#＃]\S+|\$|/[^ /\n]+/|sudo[ \t]|(?:curl|wget|chmod|systemctl)[ \t])|"
+    r"(?:别|不要|不准|不许|不用|不加|不发|无需)(?:给我)?(?:发|加|用|带)?(?:任何|小|QQ)?表情", re.I,
 )
 _STRUCTURED = re.compile(r"(?:^|\n)\s*(?:[\[{>]|#{1,6}(?=\s|$)|[-*+]\s|\d+[、)](?:\s*)|\d+\.(?!\d))")
 # A bare machine-like identifier is not a chat sentence. Keep such inputs
@@ -83,7 +77,7 @@ def _sticker_text_ok(text: str, limit: int) -> bool:
 
 
 def sticker_chat_ok(text: str) -> bool:
-    """Ordinary chat is eligible unless it looks formal, technical or unsafe."""
+    """Validate the transport envelope, independent of the topic."""
     return _sticker_text_ok(text, 200)
 
 
@@ -98,41 +92,16 @@ def sticker_answer_ok(text: str) -> bool:
 
 
 def sticker_prompt(labels: tuple[str, ...], *, inline=False, text="", compact=False) -> str:
-    goodnight = bool(re.search(r"(?:^|[，,。！!\s])晚安(?:[呀啦啊~～，,。！!\s]|$)|我先(?:去)?睡.{0,8}明天", text))
-    milestone = bool(re.search(r"终于|总算|盼了.{0,5}(?:好久|很久)|(?:织完|拼完|做完|跑完).{0,5}第一|拼上啦|成功啦|得奖", text))
-    loud = bool(re.search(r"哈{3,}|[！!]{2,}|笑翻|笑出声", text))
-    teased = bool(re.search(r"嘴硬|可爱|纠正名字|夸我|猜中|秒懂|看穿|偷偷|穿反|闹笑话|手滑|弄反|你笑我|把.{1,12}当(?:成|作)", text))
-    loud = loud or (len(text.strip()) >= 16 and text.rstrip().endswith(("！", "!")) and not (goodnight or teased))
-    if compact and (inline or labels) and not (loud or teased or goodnight or milestone):
-        forms = ["内联 [[qq:名称]]"] if inline else []
-        if labels:
-            forms.append("独立一行 [[表情包:前:标签]] 或 [[表情包:后:标签]]，标签可选" + "、".join(labels))
-        return "默认纯文字。情绪贴切时最多选一种，" + " 或 ".join(forms) + "。"
-    lines = ["普通 QQ 对话默认发纯文字。普通打招呼、提问、关心、推荐和随口说件事，直接回话就够了。只有下述情绪贴切才加一种。"]
+    """Describe available controls without interpreting the user's wording."""
+    forms = []
     if inline:
-        if loud:
-            lines.append("内联 [[qq:名称]] 是给小尴尬、轻反问的。这一次对方在讲整拍的热闹事，别拿内联脸替代图片，轻轻笑就直接用文字。名称表：" + "、".join(QQ_FACES) + "。")
-        elif not (teased or goodnight or milestone):
-            lines.append("这句用文字就很自然，平常接话不用配脸。内联格式 [[qq:名称]] 留给明显被戳穿的小尴尬。")
-        else:
-            lines.append("被打趣、嘴硬找补、被看穿的小尴尬，或想递个白眼的轻微吐槽，用一个内联脸补语气，"
-                         "如 [[qq:白眼]] 或 [[qq:疑问]]。自然放在那句里，可选：" + "、".join(QQ_FACES) + "。")
+        forms.append("内联 [[qq:名称]]，名称可选" + "、".join(QQ_FACES))
     if labels:
-        before_moods = ("吐槽", "惊讶", "无奈") if loud and not milestone else ("惊讶", "吐槽", "困惑")
-        before = next((m for m in before_moods if m in labels), labels[0])
-        after_moods = ("开心", "得意", "赞同") if (milestone or loud) and not goodnight else ("晚安", "开心", "赞同")
-        after = next((m for m in after_moods if m in labels), labels[-1])
-        lines.append(f"很离谱让人笑出声、真正想庆祝、专门道晚安，才配一张独立的反应图。先甩图时首行 [[表情包:前:标签]]，"
-                     f"例如 [[表情包:前:{before}]]；说完补图时末行 [[表情包:后:{after}]]。图签：" + "、".join(labels) + "。")
-        if goodnight and "晚安" in labels:
-            lines.append("这是专程道晚安，恰好有专用图，想认真回应就把 [[表情包:后:晚安]] 单独放在道别之后。")
-        elif milestone and "开心" in labels:
-            lines.append("对方特意来报喜，真替他高兴时，正文后面补一张 [[表情包:后:开心]] 很合适；轻轻说句话也可以。")
-        elif loud:
-            lines.append(f"这句可以先甩个反应图接梗，选图时首行写 [[表情包:前:{before}]]，再说你的吐槽。要是文字就能接住，这一轮就纯文字。")
-    if inline and teased and not (loud or milestone or goodnight):
-        lines.append("这句带着打趣。被当面说中而嘴硬时，可以用一个小脸补那点尴尬；话里已经带笑就用文字。不上大图。")
-    return "\n".join(lines) + "\n两个标记不叠，正文照常写。严肃、技术、事实或指定格式全用纯文字。"
+        forms.append("独立一行 [[表情包:前:标签]] 或 [[表情包:后:标签]]，标签可选" + "、".join(labels))
+    if not forms:
+        return ""
+    return ("默认纯文字。按本轮语气判断，合适才用，最多一种。认真求助、严肃场合、指定格式或拒绝配图时不用。"
+            + " 或 ".join(forms) + "。")
 
 
 def strip_reply_controls(text: str) -> str:

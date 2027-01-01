@@ -88,9 +88,10 @@ async def test_two_group_contexts_never_receive_private_role_reminder(tmp_path):
     await chat.reply(ConversationScope(800, "group", 100), 901, "甲", "甲群内容")
     await chat.reply(ConversationScope(800, "group", 200), 902, "乙", "乙群内容")
     for messages, _ in llm.calls:
-        assert [message["role"] for message in messages] == ["system", "system", "system", "user"]
+        assert [message["role"] for message in messages] == ["system", "system", "system", "user", "user"]
         assert messages[1]["content"].endswith(NO_LIVE_POLICY)
-        assert "成员编号" in messages[-2]["content"]
+        assert "成员编号" in messages[-3]["content"]
+        assert "成员1 的显示名" in messages[-2]["content"]
         assert messages[0] == {"role": "system", "content": settings.chat_system_prompt}
         assert reminder not in json.dumps(messages, ensure_ascii=False)
         assert "牧濑红莉栖" not in json.dumps(messages, ensure_ascii=False)
@@ -126,17 +127,13 @@ async def test_compaction_uses_only_real_dialogue_and_does_not_accumulate_role_r
     assert reminder not in row["messages"] and reminder not in row["summary"]
 
 
-def test_kurisu_few_shot_replies_model_compact_plain_chat():
-    replies = re.findall(r"^红莉栖：(.+)$", KURISU_SYSTEM_PROMPT, re.MULTILINE)
-    assert 3 <= len(replies) <= 6
-    assert sum(reply.endswith("？") for reply in replies) <= 1
-    banned = r"\*\*|^#|^\d+[.、]|首先|其次|综上所述|不是.*而是|希望有帮助|^[（(]"
-    for reply in replies:
-        assert sum(not char.isspace() for char in reply) <= 60
-        assert len(re.findall(r"[。！？!?]+", reply)) <= 3
-        assert not re.search(banned, reply)
-
-    assert not re.search(r"\d+\s*[:：–-]\s*\d+|\bv?\d+\.\d+|单图|总比分|冰箱里还有", "\n".join(replies))
+def test_kurisu_instructions_leave_dialogue_to_the_live_events():
+    from packages.core.personas import KURISU_GROUP_VISUAL, KURISU_GROUP_ROLE_REMINDER
+    assert "牧濑红莉栖" in KURISU_SYSTEM_PROMPT and "讲透" in KURISU_SYSTEM_PROMPT
+    for prompt in (KURISU_SYSTEM_PROMPT, KURISU_GROUP_VISUAL, KURISU_GROUP_ROLE_REMINDER):
+        assert 0 < len(prompt) < 350
+        assert not re.search(r"对方：|红莉栖：|你会回|首先|其次|综上所述|希望有帮助|^[（(]", prompt, re.M)
+        assert not re.search(r"\d+\s*[:：–-]\s*\d+|\bv?\d+\.\d+|单图|总比分|冰箱里还有", prompt)
 
 
 @pytest.mark.parametrize("question", ["克里斯蒂娜，帮个忙？", "助手，我键盘有点问题", "僵尸，今天也在吗？",

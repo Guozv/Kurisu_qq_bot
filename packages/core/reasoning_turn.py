@@ -160,7 +160,7 @@ class ReasoningTurn:
         self.completed = False
         if self.route:
             return
-        match = None if autonomous else shortcut(
+        match = None if autonomous or self.scope.kind == "group" else shortcut(
             text, images=images, previous=previous, automatic=self.automatic, replying_to_bot=replying_to_bot
         )
         if reminder:

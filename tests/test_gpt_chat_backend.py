@@ -232,7 +232,8 @@ async def test_gpt_reply_reasoning_setting_reaches_every_tool_round_and_final_fa
     env = _setup_router(
         tmp_path,
         gpt_sse=[
-            *[_completed_sse(tool_calls=[(f"lookup_{i}", "hltv_veto", {})]) for i in range(6)],
+            _completed_sse(tool_calls=[("lookup", "load_hltv_tools", {})]),
+            *[_completed_sse(tool_calls=[(f"lookup_{i}", "hltv_veto", {})]) for i in range(5)],
             _completed_sse("目前只能确认这些信息。"),
         ],
     )
@@ -257,7 +258,9 @@ async def test_gpt_reply_reasoning_setting_reaches_every_tool_round_and_final_fa
         else:
             assert request["reasoning"] == {"effort": effort}
     assert "tools" not in env.gpt_requests[-1]
-    assert env.router.chat.hltv_mcp.call.await_count == 6
+    env.router.chat.hltv_mcp.tools.assert_awaited_once_with()
+    assert env.router.chat.hltv_mcp.call.await_count == 5
+    assert all(c.kwargs == {"group_id": 101} for c in env.router.chat.hltv_mcp.call.await_args_list)
 
 
 @pytest.mark.parametrize("problem", ["http_401", "http_429", "incomplete", "revoked", "disconnected"])
@@ -379,7 +382,7 @@ async def test_gpt_can_read_links_without_legacy_reader_or_search_backend(tmp_pa
     env.router.link_reader.read.assert_awaited_once_with(url, query="主要结论")
     assert not env.ds_requests
     first, second = env.gpt_requests[-2:]
-    assert {tool.get("name") for tool in first["tools"]} == {"read_webpage"}
+    assert {tool.get("name") for tool in first["tools"]} == ({"read_webpage", "skip_group_reply"} if route == "auto" else {"read_webpage"})
     assert first["reasoning"] == second["reasoning"] == {"effort": "high"}
     results = [item for item in second["input"] if item.get("type") == "function_call_output"]
     assert len(results) == 1 and results[0]["call_id"] == "read_1"
@@ -810,6 +813,7 @@ async def test_gpt_isolated_pipeline_hltv_mcp_tools_group_vs_private(tmp_path):
     env = _setup_router(
         tmp_path,
         gpt_sse=[
+            _completed_sse(tool_calls=[("c_catalogue", "load_hltv_tools", {})]),
             _completed_sse(tool_calls=[("c_veto", "hltv_veto", {"team": "Vitality"})]),
             _completed_sse("Vitality 这场图一打了 13-9，BP 占优。"),
             _completed_sse("私聊只能用非群聊 CS 工具。"),
@@ -829,21 +833,23 @@ async def test_gpt_isolated_pipeline_hltv_mcp_tools_group_vs_private(tmp_path):
     assert "13-9" in group_ans
     assert mcp_calls == [("hltv_veto", {"team": "Vitality"}, 101)]
     group_tool_names = {t.get("name") for t in env.gpt_requests[0]["tools"] if t.get("type") == "function"}
-    assert group_tool_names == set(TOOLS) | {"read_webpage"}
+    assert group_tool_names == {"load_hltv_tools", "read_webpage"}
+    loaded = {t.get("name") for t in env.gpt_requests[1]["tools"] if t.get("type") == "function"}
+    assert loaded == set(TOOLS) | {"read_webpage"}
     assert {"type": "web_search", "external_web_access": True} in env.gpt_requests[0]["tools"]
 
     priv_ans = await env.router.chat.reply(
         ConversationScope(800, "private", 201), 201, "主人", "查下最新排名", backend="gpt"
     )
     assert "CS 工具" in priv_ans
-    priv_tool_names = {t.get("name") for t in env.gpt_requests[2]["tools"] if t.get("type") == "function"}
+    priv_tool_names = {t.get("name") for t in env.gpt_requests[3]["tools"] if t.get("type") == "function"}
     assert priv_tool_names == (set(TOOLS) - GROUP_TOOLS) | {"read_webpage"}
 
     no_net_ans = await env.router.chat.reply(
         ConversationScope(800, "group", 101), 202, "乙", "别联网也别查，只聊两句", backend="gpt"
     )
     assert "不调用工具" in no_net_ans
-    assert "tools" not in env.gpt_requests[3]
+    assert "tools" not in env.gpt_requests[4]
 
 
 async def test_gpt_group_preserves_full_timeline_across_quotes_old_messages_and_summary(tmp_path):

@@ -26,7 +26,6 @@ def call(name, arguments="{}"):
         (turn("请认真分析这个报错"), "explicit"),
         (turn("记住我更喜欢简短回复"), "operation"),
         (turn("记一下我在用台式机"), "operation"),
-        (turn("然后呢", "group", "follow"), "followup"),
         (turn("今天吃啥", "auto", "image"), "skipped"),
     ],
 )
@@ -41,6 +40,8 @@ async def test_shortcuts_do_not_generate(row, route):
     "scope,context,tool,expected",
     [
         ("auto", "quote", call("request_deep_reasoning"), "question"),
+        ("auto", "plain", call("skip_group_reply"), "casual"),
+        ("group", "plain", call("skip_group_reply"), "failed"),
         ("group", "plain", call("request_deep_reasoning", '{"malformed":42}'), "failed"),
         ("private", "plain", call("manage_ddl", '{"action":"list"}'), "operation"),
         ("private", "plain", None, "casual"),
@@ -62,6 +63,15 @@ async def test_single_real_decision_only(scope, context, tool, expected, monkeyp
     assert result["predicted"] == expected and result["ms"] is not None
     assert "sentinel" not in str(result) and not list(tmp_path.iterdir())
     assert llm.complete_message.await_count == 1
+
+
+@pytest.mark.parametrize("decision,expected", [(None,"ordinary"),(call("request_deep_reasoning"),"tool")])
+async def test_replay_followup_is_the_models_decision(decision,expected):
+    result = {"role":"assistant","content":"回答","tool_calls":[decision] if decision else []}
+    llm = SimpleNamespace(complete_message=AsyncMock(return_value=result))
+    sample = await replay.replay_one(turn("然后呢", "group", "follow"), llm)
+    assert sample["route"] == expected and sample["ms"] is not None
+    llm.complete_message.assert_awaited_once()
 
 
 async def test_model_error_is_not_a_casual_answer(caplog):

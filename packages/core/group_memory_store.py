@@ -288,13 +288,19 @@ class GroupMemoryStore:
             (self.bot, int(gid)),
         )
 
-    def has_memories(self, gid: int) -> bool:
+    def availability(self, gid: int) -> tuple[bool, bool]:
+        """Return active and historical availability from a single read snapshot."""
+        now = self.clock()
         with closing(self.db.connect()) as conn:
-            row = conn.execute(
-                f"SELECT 1 FROM group_long_term_memories WHERE bot=? AND gid=? AND {_ACTIVE} LIMIT 1",
-                (self.bot, int(gid), self.clock(), self.clock()),
+            active, history = conn.execute(
+                f"SELECT EXISTS(SELECT 1 FROM group_long_term_memories WHERE bot=? AND gid=? AND {_ACTIVE}),"
+                " EXISTS(SELECT 1 FROM group_long_term_memories WHERE bot=? AND gid=?)",
+                (self.bot, int(gid), now, now, self.bot, int(gid)),
             ).fetchone()
-            return row is not None
+            return bool(active), bool(history)
+
+    def has_memories(self, gid: int) -> bool:
+        return self.availability(gid)[0]
 
     @staticmethod
     def is_related(row, uid: int) -> bool:

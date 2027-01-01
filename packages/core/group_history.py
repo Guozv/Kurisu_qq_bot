@@ -13,10 +13,12 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from packages.core import group_refs
 from packages.core.search_evidence import observe
 from packages.core.chat_delivery import DeliveryLog
 from packages.core.group_context import GroupLine
 from packages.core.group_focus import has_image
+from packages.core.group_image_recall import withdrawn
 from packages.core.media import extract_media
 from packages.core.message_images import _integer, _message_id, _same_scope, _segment, _segments
 from packages.core.group_view import GroupView
@@ -39,6 +41,8 @@ class GroupContext:
     recent_posts: tuple = field(default=(), repr=False, compare=False)
     background: str = field(default="", repr=False, compare=False)
     image_messages: tuple[dict, ...] = field(default=(), repr=False, compare=False)
+    after_trigger: str = field(default="", repr=False, compare=False)
+    expanded: dict = field(default_factory=dict, repr=False, compare=False)
 
     def validate(self, scope):
         if scope.kind != "group" or self.scope_key != scope.key:
@@ -60,11 +64,16 @@ def _text(message):
     card_count = 0
     labels = {"image": "图片", "record": "语音", "video": "视频", "forward": "合并转发", "file": "文件"}
     reply_id = None
+    pending = []
     for segment in _segments(message):
         kind, data = _segment(segment)
         if kind == "text" and isinstance(data.get("text"), str):
-            parts.append(data["text"][:1000])
-        elif kind == "at":
+            pending.append(data["text"][:64_000])
+            continue
+        if pending:
+            parts.append(redact_private_links("".join(pending))[:1000])
+            pending.clear()
+        if kind == "at":
             target = _integer(data.get("qq"))
             if target and target > 0 and target not in mentioned:
                 mentioned.append(target)
@@ -77,15 +86,18 @@ def _text(message):
             if remaining >= 150:
                 parts.append(render_share_cards((card,), max_chars=min(450, remaining)))
                 card_count += 1
+    if pending:
+        parts.append(redact_private_links("".join(pending))[:1000])
     return redact_private_links(" ".join(parts).strip())[:1000], mentioned[:20], reply_id
 
 
 class GroupHistoryClient:
-    def __init__(self, settings, db, *, napcat=None, clock=time.time, archive=None, hidden=None):
+    def __init__(self, settings, db, *, napcat=None, clock=time.time, archive=None, hidden=None, blacklist=None):
         self.settings, self.db, self.clock = settings, db, clock
         self.napcat = napcat or NapCatClient(settings)
         self.archive = archive
         self.hidden = hidden
+        self.blacklist = blacklist
 
     @property
     def configured(self):
@@ -96,6 +108,7 @@ class GroupHistoryClient:
         """Do not re-import forgotten turns from QQ, including the bot's direct replies."""
         conn = self.db.connect()
         try:
+            hidden = withdrawn(conn, scope.key, (r["message_id"] for r in messages))
             markers = {int(key.rsplit(":", 1)[1]): json.loads(value) for key, value in conn.execute(
                 "SELECT key,value FROM state WHERE namespace='group_member_reset' AND key LIKE ?",
                 (scope.key + ":%",))}
@@ -110,10 +123,12 @@ class GroupHistoryClient:
             pos = positions.get(marker["message_id"])
             return i <= pos if pos is not None else stamp <= marker["at"]
 
-        hidden = set()
+        blocked = set()
+        if self.blacklist and self.db.get_state("features", "blacklist", True):
+            blocked = {r["user_id"] for r in self.blacklist.entries(scope.target_id)}
         for i, message in enumerate(messages):
             command = split_command(message["text"])[0]
-            if (command in {"reset", "清空记忆", "memory"}
+            if (message["speaker_id"] in blocked or command in {"reset", "清空记忆", "memory"}
                     or (self.hidden and self.hidden(scope.target_id, message))
                     or forgotten(message["speaker_id"], i, message["time"])):
                 hidden.add(message["message_id"])
@@ -153,8 +168,9 @@ class GroupHistoryClient:
             cutoff = _timestamp(message_time) or self.clock()
             posts = [] if include_posts else None
             image_messages = []
+            expanded = {}
             messages, recent_images = self._parse_with_images(
-                scope, raw, current_id, cutoff, posts=posts, image_messages=image_messages,
+                scope, raw, current_id, cutoff, posts=posts, image_messages=image_messages, expanded=expanded,
                 unanchored_neronet=neronet and anchor not in parameters,
             )
             oldest_live = min((m["time"] for m in messages if m.get("time")), default=cutoff)
@@ -162,7 +178,7 @@ class GroupHistoryClient:
             return GroupContext(scope.key, tuple(messages), as_of=cutoff,
                                 verify_earlier=self.verify_earlier if neronet else None,
                                 recent_images=recent_images, image_messages=tuple(image_messages),
-                                earlier_summary=earlier_summary, recent_posts=tuple(posts or ()))
+                                earlier_summary=earlier_summary, recent_posts=tuple(posts or ()), expanded=expanded)
         except (TimeoutError, httpx.HTTPError, SendRejected, ValueError, TypeError, KeyError):
             cutoff = _timestamp(message_time) or self.clock()
             earlier_summary = self.archive.get_summary(scope.target_id, before_at=cutoff) if self.archive is not None else ""
@@ -225,7 +241,7 @@ class GroupHistoryClient:
             scope, raw, current_id, cutoff_time, unanchored_neronet=unanchored_neronet
         )[0]
 
-    def _parse_with_images(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False, posts=None, image_messages=None):
+    def _parse_with_images(self, scope, raw, current_id, cutoff_time, *, unanchored_neronet=False, posts=None, image_messages=None, expanded=None):
         post_segments = {}
         candidates = []
         seen = set()
@@ -307,20 +323,15 @@ class GroupHistoryClient:
                 {**row, "text": row["text"][:160], "offset": i - len(window)}
                 for i, row in enumerate(window) if i >= len(window) - 40
             )
-        remaining = self.settings.group_context_max_chars
-        retained = []
-        for message in reversed(window):
-            if remaining <= 0:
-                break
-            if not message["text"]:
-                continue
-            message["text"] = message["text"][:remaining]
-            remaining -= len(message["text"])
+        retained = [row for row in window if row["text"] or row["mentioned_speaker_ids"] or row["reply_to_message_id"]]
+        limits = group_refs.text_limits([len(m["text"]) for m in retained], self.settings.group_context_max_chars)
+        for message, limit in zip(retained, limits, strict=True):
+            if expanded is not None and limit < len(message["text"]):
+                expanded[message["message_id"]] = message["text"]
+            message["text"] = group_refs.clip(message["text"], limit)
             message.pop("sequence")
             message["reply_to_speaker_id"] = authors.get(message["reply_to_message_id"])
-            retained.append(message)
-        ordered = list(reversed(retained))
-        return ordered, recent_images
+        return retained, recent_images
 
 
 def _verified_answers(scope, sender, rows, pending, start, at):

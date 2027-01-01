@@ -33,7 +33,7 @@ async def test_image_diagnostics_match_group_payload_and_do_not_enter_daily_back
 
 
 async def test_not_requested_and_unavailable_are_distinct(tmp_path):
-    e = setup(tmp_path, photo(1))
+    e = setup(tmp_path, photo(1), replies=[_completed_sse("随你"), get(1, 1), _completed_sse("暂时看不到")])
     await e.router.handle(ask("吃点什么"))
 
     async def offline(*a):
@@ -43,7 +43,7 @@ async def test_not_requested_and_unavailable_are_distinct(tmp_path):
     await e.router.handle(ask("看这张图片", mid=91))
     rows = dashboard(e.settings, e.db, 1, "group", 101)["recent"]
     assert [row["reason"] for row in rows] == ["unavailable", "not_requested"]
-    assert rows[0]["model_calls"] == 0 and rows[1]["model_calls"] == 1
+    assert rows[0]["model_calls"] == 2 and rows[1]["model_calls"] == 1
     assert not any(row["sent"] for row in rows)
 
 

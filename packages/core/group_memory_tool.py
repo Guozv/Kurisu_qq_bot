@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import re
 from contextlib import closing
+from datetime import date, datetime
 
-from . import memory_ranking, memory_trace
+from .memory_events import ZONE
+
+from . import memory_trace
 from .group_context import suspect_summary
 from .hybrid import _CONTACT, _CREDENTIAL
 from .group_memory_store import CATEGORIES
@@ -80,10 +83,11 @@ def _spec(name, description, props, required):
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 120}
 _ID = {"type": "integer", "minimum": 1, "maximum": 2**53 - 1}
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 5}
+_DAY = {"type": "string", "maxLength": 10, "description": "北京时间自然日 YYYY-MM-DD"}
 GET_EVENT = _spec(
     "get_group_event",
     "本群当前活动、时间、地点与状态。给出主题 query 或已知事件编号 id。",
-    {"query": _TEXT, "id": _ID, "limit": _LIMIT},
+    {"query": _TEXT, "id": _ID, "limit": _LIMIT, "event_date": _DAY},
     [],
 )
 EVENT_HISTORY = _spec(
@@ -92,7 +96,7 @@ EVENT_HISTORY = _spec(
 TIMELINE = _spec(
     "search_group_timeline",
     "查本群往事，按时间倒序列出，可能包含已过期或失效的记录。query 填主题。",
-    {"query": _TEXT, "days": {"type": "integer", "minimum": 1, "maximum": 365}, "limit": _LIMIT},
+    {"query": _TEXT, "days": {"type": "integer", "minimum": 1, "maximum": 365}, "limit": _LIMIT, "discussion_date": _DAY},
     ["query"],
 )
 PROFILE = _spec(
@@ -105,9 +109,6 @@ SCHEMAS = {
     s["function"]["name"]: s for s in (SEARCH_GROUP_MEMORY, GET_EVENT, EVENT_HISTORY, TIMELINE, PROFILE)
 }
 MEMORY_NAMES = frozenset(SCHEMAS)
-_PROFILE_QUESTION = re.compile(
-    r"画像|偏好|习惯|自我介绍|群友资料|人物资料|称呼|昵称|外号|是谁|喜欢|爱好|了解|是做什么|常玩|对我.+印象"
-)
 
 
 def _valid(args, name):
@@ -124,6 +125,12 @@ def _valid(args, name):
                 return False
         elif not isinstance(value, str) or not value.strip() or len(value) > rule.get("maxLength", 120):
             return False
+        elif key in ("event_date", "discussion_date"):
+            try:
+                if date.fromisoformat(value).isoformat() != value:
+                    return False
+            except ValueError:
+                return False
         elif "enum" in rule and value not in rule["enum"]:
             return False
         elif key == "name" and (value.isdecimal() or re.search(r"\d{5,}", value)):
@@ -183,11 +190,10 @@ def _profile(chat, gid, name, sender):
         ]
 
 
-def _event_rows(store, gid, args, name, question):
+def _event_rows(store, gid, args, name):
     timeline = name == "search_group_timeline"
     query = args.get("query", "").casefold().strip()
     now = store.clock()
-    period = memory_ranking.window(question, now)
     sql = "SELECT * FROM group_long_term_memories WHERE bot=? AND gid=? AND start_at<=?"
     params = [store.bot, gid, now]
     if "id" in args:
@@ -209,7 +215,9 @@ def _event_rows(store, gid, args, name, question):
             haystack = " ".join([pub["topic"], pub["summary"], *pub["keywords"], *pub["participants"]])
             if query and query not in haystack.casefold():
                 continue
-            if not memory_ranking.in_window(pub, period, question):
+            if "event_date" in args and (pub.get("event") or {}).get("date") != args["event_date"]:
+                continue
+            if "discussion_date" in args and datetime.fromtimestamp(pub["end_at"], ZONE).date().isoformat() != args["discussion_date"]:
                 continue
             items.append({**store._search_result(pub), "status": pub["status"], "version": pub["version"]})
             if len(items) >= args.get("limit", 3):
@@ -242,7 +250,6 @@ class GroupMemoryTool:
         self.scope = scope
         self.authorize = authorize
         self.sender = sender
-        self.question = str(question or "")[:1000]
         self.searches = 0
         self.hits = 0
         self._seen = set()
@@ -266,22 +273,13 @@ class GroupMemoryTool:
         if not self._allowed():
             return set()
         store, gid = self.chat.group_memory, self.scope.target_id
-        active = store.has_memories(gid)
+        active, any_rows = store.availability(gid)
         names = {"search_group_memory", "get_group_event"} if active else set()
-        if memory_ranking.HISTORY.search(self.question):
-            with closing(store.db.connect()) as c:
-                if c.execute(
-                    "SELECT 1 FROM group_long_term_memories WHERE bot=? AND gid=? LIMIT 1", (store.bot, gid)
-                ).fetchone():
-                    names.update(("get_event_history", "search_group_timeline"))
+        if any_rows:
+            names.update(("get_event_history", "search_group_timeline"))
         profiles = getattr(self.chat, "profiles", None)
-        # A profile-only group must keep the lightweight chat route for ordinary messages.
-        if (
-            (active or _PROFILE_QUESTION.search(self.question))
-            and profiles
-            and profiles.feature_enabled()
-            and profiles.enabled(gid)
-        ):
+        if (profiles and profiles.feature_enabled() and profiles.enabled(gid)
+                and (active or profiles.get_group(gid).get("members"))):
             names.add("get_member_profile")
         return names
 
@@ -325,7 +323,7 @@ class GroupMemoryTool:
         elif name == "get_event_history":
             items = _history(store, gid, args["id"])
         else:
-            items = _event_rows(store, gid, args, name, self.question)
+            items = _event_rows(store, gid, args, name)
         if name not in self._names() or store.get_revision(gid) != revision:
             return {"ok": False, "error": "本群资料或权限已变更，请重新核对。"}
         if name == "get_member_profile" and not items:

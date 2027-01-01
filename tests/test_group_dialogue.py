@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
+from test_image_context_chat import select_next
 
 from apps.qqbot.router import Request, Router
 from packages.core.chat import ChatService, ConversationScope
@@ -144,6 +145,7 @@ async def old_picture(chat):
         message_id=101,
         prepared_media=PreparedMedia(images=(picture("red"),)),
         attachment_context=quote("摊位的价目表", speaker=32, numbers=[1]),
+        reply_message_id=99,
     )
 
 
@@ -192,7 +194,7 @@ async def test_router_quoted_derogatory_followup_uses_only_public_parent(chat, v
     assert get_msg.await_count == int(vision)
     assert chat.search.calls == ["NorthWind 外号 贬义 黑称"]
     assert "空炮" in answer and "白鲸" not in answer and "北风" not in answer
-    assert chat.llm.calls[0][0][-1]["content"] == '成员1 说："我就是要带贬义的"'
+    assert chat.llm.calls[0][0][-1]["content"] == '回复M2 成员1 →机器人 说："我就是要带贬义的"'
 
 
 async def test_alias_followup_can_resolve_a_unique_saved_bot_answer_without_recent_group_history(chat):
@@ -310,7 +312,8 @@ async def test_alias_search_never_exports_private_or_ambient_subjects(chat, ques
     chat.llm.query = "NorthWind 外号"
     recent = GroupContext(GROUP.key, ({"speaker_id": 23, "role": "user", "text": "列举一下NorthWind的外号"},))
     await send(chat, question, attachment_context=context, group_context=recent)
-    assert not chat.search.calls and all("tools" not in kw for _, kw in chat.llm.calls)
+    assert not chat.search.calls
+    assert {t["function"]["name"] for _, kw in chat.llm.calls for t in kw.get("tools", ())} <= {"read_group_context"}
 
 
 async def test_account_display_name_is_not_a_public_player_id(chat):
@@ -320,7 +323,8 @@ async def test_account_display_name_is_not_a_public_player_id(chat):
         {"speaker_id": 23, "speaker_name": "NorthWind", "role": "user", "text": "刚进来。"},
     ))
     await send(chat, "列举一下northwind的外号", group_context=recent)
-    assert not chat.search.calls and all("tools" not in kw for _, kw in chat.llm.calls)
+    assert not chat.search.calls
+    assert {t["function"]["name"] for _, kw in chat.llm.calls for t in kw.get("tools", ())} <= {"read_group_context"}
 
 
 @pytest.mark.parametrize("switch", ["feature", "authorization", "auto", "unconfigured"])
@@ -361,23 +365,20 @@ def mixed_discussion():
     "评价一下", "红莉栖，点评下吧", "你怎么看？", "这件事你怎么看", "然后呢？", "这个呢",
     "说说看法", "说说你的看法",
 ])
-async def test_bare_followup_uses_contiguous_speakers_not_old_matches(chat, question, monkeypatch):
-    await send(chat, "请评价一下历史的 Other8", user=32)
-    chat.llm.calls.clear()
+async def test_followup_preserves_all_interleaved_speakers_regardless_of_wording(chat, question):
     chat.search.configured = True
-    chat.llm.query = "Nova7 评测"
-    monkeypatch.setattr("packages.core.chat.load_cs_coverage", lambda *a, **k: pytest.fail("ambient sports lookup"))
     recent = mixed_discussion()
-    assert len(recent.messages) == 38
     await send(chat, question, group_context=recent)
     (messages, options), = chat.llm.calls
-    assert "tools" not in options and not chat.search.calls and not chat.llm.images
-    assert all(t not in chat.llm.prompt for t in ("预测", "充电线", "Nova7", "Other8", "上个话题", "赛程", "匿名22"))
-    excerpt, = [m["content"] for m in messages if m["content"].startswith("群聊摘录")]
+    assert not chat.search.calls and not chat.llm.images
+    assert "read_group_context" in {t["function"]["name"] for t in options["tools"]}
+    assert "匿名22" not in chat.llm.prompt
+    excerpt, = [m["content"] for m in messages if m["content"].startswith("近期群聊记录")]
     lines = excerpt.splitlines()[1:]
-    assert [json.loads(s.split("说：", 1)[1]) for s in lines] == [r["text"] for r in recent.messages[-6:-1]]
-    speakers = [s.split()[0] for s in lines]
-    assert speakers[1] == speakers[3] == speakers[4] and len(set(speakers)) == 3
+    assert [json.loads(s.split("说：", 1)[1]) for s in lines] == [r["text"] for r in recent.messages]
+    assert [s.split()[0] for s in lines] == [f"M{i}" for i in range(1,39)]
+    speakers = [s.split()[2] for s in lines]
+    assert speakers[3] == speakers[33] == speakers[35] == speakers[36]
     assert "成员1" not in speakers and messages[-1]["content"] == f'成员1 说："{question}"'
     assert "各条发言者" in chat.llm.prompt
 
@@ -385,19 +386,20 @@ async def test_bare_followup_uses_contiguous_speakers_not_old_matches(chat, ques
 @pytest.mark.parametrize("question", ["评价一下", "你怎么看", "说说看法"])
 async def test_group_reaction_keeps_the_conversation_next_to_the_voice_cue(chat, question):
     chat.search.configured = True
-    chat.llm.final = "啊，偏挑这个时候。"
+    chat.llm.draft = chat.llm.final = "啊，偏挑这个时候。"
     answer = await send(chat, question, group_context=mixed_discussion(),
                         sticker_labels=("开心", "惊讶"), inline_faces=True)
     assert answer == chat.llm.final
     (messages, options), = chat.llm.calls
-    excerpt, voice, current = messages[-3:]
+    voice, current = messages[-2:]
+    excerpt, = [m for m in messages if m["content"].startswith("近期群聊记录")]
     assert excerpt["role"] == "user" and "通知要停办" in excerpt["content"]
     assert voice == {"role":"system", "content":group_role_reminder(chat.settings)}
     assert current["content"] == f'成员1 说："{question}"'
     systems = "".join(m["content"] for m in messages if m["role"] == "system")
     assert systems.count(voice["content"]) == 1 and "各条发言者" in systems
-    assert not any(t in systems for t in ("先说结论", "15–60字", "数字带上", "表情包:", "[[qq:", "读书社"))
-    assert not options.get("tools") and not chat.search.calls
+    assert not any(t in systems for t in ("先说结论", "15–60字", "数字带上", "读书社"))
+    assert not chat.search.calls and "[[qq:" not in answer
 
 
 async def test_group_chatter_does_not_receive_explanation_instructions_or_lose_tools(chat):
@@ -411,15 +413,16 @@ async def test_group_chatter_does_not_receive_explanation_instructions_or_lose_t
     assert science[-2] == casual[-2] and "讲透" in science[-2]["content"] and "常识" in str(science)
 
 
-def test_explicit_subject_or_named_speaker_can_still_reach_an_older_turn():
-    rows = mixed_discussion().messages
-    selected = GroupView(8, 21).recent([], rows, "帮我评价一下充电线")
-    assert "找一下我的充电线" in selected and "读书社" not in selected and "预测" not in selected
-    selected = GroupView(8, 21).recent([], rows, "评价一下 Nova-7")
-    assert "Nova7" in selected and "预测" not in selected
-    view = GroupView(8, 21)
-    assert "预测一下周末" in view.recent([], rows, "匿名31之前说的是什么？")
-    assert "匿名31" in view.nickname_table("匿名31之前说的是什么？", "群友甲")
+def test_selection_candidates_do_not_change_on_term_or_display_name_overlap():
+    context = mixed_discussion()
+    outputs = []
+    for question in ("帮我评价一下充电线", "评价一下 Nova-7", "匿名31之前说的是什么？"):
+        view = GroupView(8, 21)
+        view.bind(context)
+        outputs.append(view.recent([], context.messages, question, for_selection=True))
+    assert len(set(outputs)) == 1
+    assert all(t in outputs[0] for t in ("充电线", "Nova7", "预测一下周末", "通知要停办"))
+    assert "匿名31" not in outputs[0]
 
 
 @pytest.mark.parametrize("source", ["id", "attachment"])
@@ -429,7 +432,13 @@ async def test_bare_evaluation_respects_a_real_older_quote_over_the_live_tail(ch
               else {"attachment_context": quote(recent.messages[3]["text"], speaker=22)})
     await send(chat, "评价一下", group_context=recent, **kwargs)
     assert '成员2 说：' in chat.llm.prompt and "充电线" in chat.llm.prompt
-    assert "读书社" not in chat.llm.prompt and "预测" not in chat.llm.prompt and not chat.search.calls
+    assert "读书社" in chat.llm.prompt and "预测" in chat.llm.prompt and not chat.search.calls
+    messages = chat.llm.calls[-1][0]
+    if source == "id":
+        assert messages[-1]["content"] == '回复M4 成员1 →成员5 说："评价一下"'
+        assert "充电线" in next(line for m in messages for line in m["content"].splitlines() if "本轮直接引用" in line)
+    else:
+        assert any("引用资料（保留原发言者）" in m["content"] and "充电线" in m["content"] for m in messages)
     assert "15–60字" not in chat.llm.prompt
     assert chat.llm.calls[-1][0][-2]["content"] == group_role_reminder(chat.settings)
 
@@ -458,7 +467,7 @@ async def test_map_clarification_does_not_restore_unrelated_media(chat, origin):
     await old_picture(chat)
     question = "评价一下donk回家局rating0.55"
     await send(chat, question, message_id=102)
-    assert not chat.llm.images and "夜市" not in chat.llm.prompt and "价目表" not in chat.llm.prompt
+    assert not chat.llm.images and "价目表" in chat.llm.prompt and "P1 M1" in chat.llm.prompt
     old_answer = "我找到的 donk 这次赛事八张图汇总 Rating 是 1.11。"
     context = GroupContext(
         GROUP.key,
@@ -487,10 +496,17 @@ async def test_map_clarification_does_not_restore_unrelated_media(chat, origin):
     )
     prompt = chat.llm.prompt
     assert not chat.llm.images and "model" not in chat.llm.calls[-1][1]
-    assert all(s not in prompt for s in ("夜市", "价目表", "新到的商品", "历史引用条目", "image_url"))
-    assert all(s in prompt for s in ("单图", "赛事", "0.55", "donk"))
+    assert "夜市" in prompt and "历史引用条目" not in prompt
+    assert "image_url" not in prompt and "base64" not in prompt
+    assert ("新到的商品" in prompt) == (origin != "implicit")
+    assert "donk" in prompt
+    if origin != "unlinked":
+        assert "0.55" in prompt
+    if origin != "implicit":
+        assert "赛事" in prompt
     assert "缓存" not in result and "重新发送" not in result
-    assert chat.llm.calls[-1][0][-1]["content"] == '成员1 说："图三"'
+    expected = '成员1 说："图三"' if origin == "implicit" else '回复M3 成员1 →机器人 说："图三"'
+    assert chat.llm.calls[-1][0][-1]["content"] == expected
 
 
 async def test_real_images_and_their_own_quotes_survive_topic_changes(chat):
@@ -503,13 +519,16 @@ async def test_real_images_and_their_own_quotes_survive_topic_changes(chat):
         prepared_media=PreparedMedia(images=tuple(map(picture, ["blue", "green", "yellow"]))),
     )
     assert picture("red") not in chat.llm.images
+    select_next(chat.llm, "P4")
     await send(chat, "图三的字是什么颜色？")
     assert picture("yellow") in chat.llm.images and picture("red") not in chat.llm.images
+    selected = select_next(chat.llm, "P1")
     await send(chat, "那张照片上写的什么", reply_message_id="101", user=23)
     assert chat.llm.images == [picture("red")]
-    assert "价目表" in chat.llm.prompt and "海报" not in chat.llm.prompt
+    assert "价目表" in selected[0] and "海报" in selected[0]
     assert chat.llm.calls[-1][1]["model"] == "fixture-vision"
-    assert chat.llm.calls[-1][0][-1]["content"].startswith("成员1")
+    assert "成员1" in selected[0]
+    select_next(chat.llm, "P1", "P2", "P3", "P4")
     await send(chat, "比较一下前面的图片")
     assert len(chat.llm.images) == 4
 
@@ -524,13 +543,14 @@ async def test_subject_and_source_select_the_right_prior_attachment(chat):
         prepared_media=PreparedMedia(images=(picture("blue"),)),
     )
     await send(chat, "如何评价Astra-63")
-    assert not chat.llm.images and "海报" not in chat.llm.prompt
+    assert not chat.llm.images
+    selected = select_next(chat.llm, "P1")
     await send(chat, "夜市照片上写的是什么？", user=26)
-    assert chat.llm.images == [picture("red")] and "价目表" in chat.llm.prompt
-    await send(chat, "看看这个", attachment_context=quote("球场安排", source="forward"))
+    assert chat.llm.images == [picture("red")] and "价目表" in selected[0]
+    await send(chat, "看看这个", message_id=204, attachment_context=quote("球场安排", source="forward"))
     await send(chat, "看看那个", attachment_context=quote("舞台安排", source="forward"))
     await send(chat, "再看这条", attachment_context=quote("课程安排"))
-    await send(chat, "之前那条球场转发的内容呢")
+    await send(chat, "之前那条球场转发的内容呢", reply_message_id=204)
     assert "球场安排" in chat.llm.prompt and "舞台安排" not in chat.llm.prompt
     assert "课程安排" not in chat.llm.prompt and not chat.llm.images
 
@@ -555,8 +575,9 @@ async def test_missing_image_notice_only_for_a_real_image_followup(chat):
     chat.image_history.clear(GROUP)
     answer = await send(chat, "第三图呢？", attachment_context=quote("蓝队这场 BO3 的选手 Rating"))
     assert "缓存" not in answer and "夜市" not in chat.llm.prompt
+    select_next(chat.llm, "P1")
     answer = await send(chat, "之前夜市照片里的字呢？")
-    assert "缓存" in answer
+    assert "未能读取" in answer and not chat.llm.images
 
 
 def test_rating_evidence_must_match_player_and_map():
@@ -872,7 +893,7 @@ async def test_quoted_short_requests_preserve_model_prose_in_history(chat, quest
     (messages, options), = chat.llm.calls
     assert bool(options.get("tools")) is not network_forbidden(question)
     assert not chat.search.calls and "Nova-7.5" in str(messages[:-1])
-    assert "[[qq:" not in str(messages)
+    assert "[[qq:" not in answer and "[[qq:" not in messages[-1]["content"]
     with chat.db.transaction() as conn:
         row = conn.execute("SELECT messages FROM conversations WHERE scope=?", (GROUP.key,)).fetchone()
     assert json.loads(row[0])[-1]["content"] == draft
@@ -928,7 +949,7 @@ async def test_detailed_analysis_preserves_both_points_when_recovering_sources(c
     assert body.split() == (first + "\n" + second).split()
     assert sources == "[1] 阶跃星辰 Step 5 初测\nhttps://a.org/first\n[2] 阶跃星辰 Step 5 复测\nhttps://b.org/second"
     initial, final = chat.llm.calls
-    assert final[0][-2:] == initial[0][-2:] and "深度" in final[0][-2]["content"]
+    assert final[0][-2:] == initial[0][-2:] and group_role_reminder(chat.settings) == final[0][-2]["content"]
     assert "supports_question" in final[0][-4]["content"] and "tools" not in final[1]
 
 
@@ -1051,12 +1072,15 @@ async def test_a_quoted_bot_answer_can_identify_its_picture_without_recent_group
                 "role": "assistant",
                 "speaker_id": 8,
                 "message_id": "44",
+                "time": time.time(),
                 "reply_to_message_id": "101",
                 "text": chat.llm.final,
             },
         ),
     )
+    selected = select_next(chat.llm, "P1")
     await send(chat, "再仔细看", reply_message_id=44, group_context=recent)
+    assert "当前引用关联 P1" in selected[0]
     assert chat.llm.images == [picture("red")]
     chat.llm.final = "那一页右上角的数字被折痕挡住了。"
     await send(chat, "这是报表", message_id=103, prepared_media=PreparedMedia(images=(picture("green"),)))
@@ -1065,14 +1089,15 @@ async def test_a_quoted_bot_answer_can_identify_its_picture_without_recent_group
     assert not chat.llm.images  # ambiguous answer, do not guess which original
 
 
-async def test_unique_bot_reply_restores_only_the_corresponding_image(chat):
+async def test_unique_bot_caption_is_not_a_reply_edge(chat):
     chat.llm.final = "最左边那块招牌有点模糊。"
     await old_picture(chat)
     chat.llm.final = "这个杯子没写字。"
     await send(chat, "看看杯子", message_id=102, prepared_media=PreparedMedia(images=(picture("blue"),)))
+    selected = select_next(chat.llm, "P1")
     await send(chat, "放大看看呢", reply_message_id=300, attachment_context=quote("最左边那块招牌有点模糊。"))
     assert chat.llm.images == [picture("red")]
-    assert "杯子" not in chat.llm.prompt
+    assert "当前引用关联" not in selected[0] and "P2" in selected[0]
 
 
 async def test_map_quotation_overrides_even_a_recent_picture_and_an_old_forward(chat):
@@ -1152,10 +1177,10 @@ async def test_no_tools_keeps_conditional_opinion_but_not_cross_scope_denial(cha
 async def test_missing_picture_is_not_replaced_with_another_members_upload(chat):
     await old_picture(chat)
     chat.image_history.clear(GROUP)
-    await send(chat, "我的截图", user=22, prepared_media=PreparedMedia(images=(picture("green"),)))
-    before = len(chat.llm.calls)
-    assert "缓存" in await send(chat, "我刚才发的图上写了什么？", user=21)
-    assert len(chat.llm.calls) == before
+    await send(chat, "我的截图", user=22, message_id=104, prepared_media=PreparedMedia(images=(picture("green"),)))
+    selected = select_next(chat.llm, "P1")
+    assert "未能读取" in await send(chat, "我刚才发的图上写了什么？", user=21)
+    assert "P2" in selected[0] and not chat.llm.images
 
 
 async def test_unresolved_qq_picture_marker_does_not_reuse_an_older_original(chat):
@@ -1171,16 +1196,16 @@ async def test_forwarded_picture_numbers_stay_with_their_original_captions(chat)
     await send(
         chat,
         "看一下这些图片",
+        message_id=23,
         prepared_media=PreparedMedia(images=tuple(map(picture, ["green", "blue", "red"]))),
         attachment_context=quote("第三张海报的题目", source="forward", numbers=[3]),
     )
+    selected = select_next(chat.llm, "P1", "P2", "P3")
     await send(chat, "图三")
     assert chat.llm.images == list(map(picture, ["green", "blue", "red"]))
-    assert any(
-        '正文："第三张海报的题目" [图3]' in m["content"]
-        for m in chat.llm.calls[-1][0]
-        if isinstance(m["content"], str)
-    )
+    before, third = selected[0].split("P3 M1 第3张", 1)
+    assert "第三张海报的题目" in third
+    assert "第三张海报的题目" not in before.split("P1 M1 第1张", 1)[1]
 
 
 async def test_photo_ordinal_is_not_a_search_or_map_request(chat):
@@ -1191,7 +1216,7 @@ async def test_photo_ordinal_is_not_a_search_or_map_request(chat):
         message_id=85,
     )
     chat.search.configured = True
-    chat.llm.query = "不该搜索"
+    select_next(chat.llm, "P3")
     await send(chat, "图三")
     assert picture("red") in chat.llm.images and not chat.search.calls
     assert "比赛地图" not in chat.llm.prompt
@@ -1288,7 +1313,7 @@ async def test_kurisu_introduces_herself_and_leaves_short_jokes_short(chat):
     chat.llm.final = "我现在扮演的是牧濑红莉栖，研究脑科学。"
     answer = await send(chat, "你是谁？")
     assert answer == chat.llm.final
-    assert "第一人称" in chat.llm.calls[-1][0][0]["content"]
+    assert "你是牧濑红莉栖" in chat.llm.calls[-1][0][0]["content"]
     chat.llm.final = "才没有！不过你要明白，人与人交流要真诚。首先要学会尊重别人。"
     answer = await send(chat, "你又嘴硬啦？")
     assert answer == chat.llm.final
@@ -1440,3 +1465,24 @@ def test_dialogue_bounds_old_records_and_omits_identity_and_images():
     assert all(f"正文{i}" not in text for i in (0, 1, 5, 6)) and "旧昵称" not in text
     assert "正文0" in view.dialogue(history[:2], (), 2000, 1999)[0]
     assert not view.dialogue(history[:2], (), 2000, 500)[0]
+
+
+@pytest.mark.parametrize("text", ["这个", "刚才他说的呢", "看看那张图", "你评价一下", "说一句", "谁来接应"])
+async def test_ds_timeline_mentions_reply_and_message_order_do_not_depend_on_words(chat, text):
+    rows = (
+        {"role": "user", "message_id": "71", "speaker_id": 24, "text": "先去会场"},
+        {"role": "user", "message_id": "72", "speaker_id": 22, "text": "我去取包裹"},
+        {"role": "user", "message_id": "73", "speaker_id": 24, "text": "从东门出来",
+         "mentioned_speaker_ids": [22], "reply_to_message_id": "72", "reply_to_speaker_id": 22},
+    )
+    for uid, label in ((24, "成员2"), (22, "成员3")):
+        await send(chat, text, group_context=GroupContext(GROUP.key, rows), reply_message_id=71,
+                   mentioned_user_ids=(uid,), defer_commit=True)
+        request, _ = chat.llm.calls[-1]
+        timeline, = [m["content"] for m in request if m["content"].startswith("近期群聊记录")]
+        assert timeline.splitlines()[1:] == [
+            'M1 成员2 说："先去会场" (本轮直接引用)', 'M2 成员3 说："我去取包裹"',
+            'M3 回复M2 成员2 @成员3 →成员3 说："从东门出来"',
+        ]
+        assert request[-1]["content"] == f'回复M1 成员1 @{label} →成员2 说："{text}"'
+        assert not chat.llm.images and not chat.search.calls

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 
 
@@ -73,7 +72,7 @@ def fit(call, task, config, *, slow=False):
         reduce_details(data)
         reduce_details(data)
     priority = list(call.recent_scores)
-    for _ in range(40):
+    for _ in range(41):  # Check once more after dropping a full 40-row page.
         raw = call.system + json.dumps(data, ensure_ascii=False)
         if len(raw.encode()) <= headroom and size(raw) <= limit:
             call.recent_scores = tuple(priority)
@@ -170,18 +169,16 @@ async def stream_result(response, trace):
     return {"choices": [{"message": {"content": "".join(parts)}, "finish_reason": reason}], "usage": usage}
 
 
-def relevant_rows(rows, req, limit=20, *, scores=None):
-    words = set(re.findall(r"[a-z0-9]{2,}|[\u3400-\u9fff]{2}", req.text.casefold()))
-    def score(pair):
-        pos, row = pair
-        same = row.get("speaker_id") == req.user_id
-        reply = req.reply_message_id is not None and str(row.get("message_id")) == str(req.reply_message_id)
-        matches = min(3, sum(w in str(row.get("text", "")).casefold() for w in words))
-        # Strict tiers, then term overlap and recency. Never serialize scores or identities.
-        tier = 3 if reply else 2 if matches else 1 if same else 0
-        return tier * 200 + matches * 40 + pos
-    selected = sorted(enumerate(rows), key=score, reverse=True)[:limit]
-    ordered = sorted(selected)
+def relevant_rows(rows, req, limit=40, *, scores=None):
+    """Keep source order. Under budget pressure retain the explicit quote, then the tail."""
+    parent = str(req.reply_message_id) if req.reply_message_id is not None else ""
+    order = [
+        index + len(rows) * int(bool(parent) and str(row.get("message_id")) == parent)
+        for index, row in enumerate(rows)
+    ]
+    keep = range(len(rows))
+    if len(rows) > limit:
+        keep = sorted(sorted(keep, key=order.__getitem__, reverse=True)[:limit])
     if scores is not None:
-        scores.extend(score(pair) for pair in ordered)
-    return [r for _, r in ordered]
+        scores.extend(order[i] for i in keep)
+    return [rows[i] for i in keep]

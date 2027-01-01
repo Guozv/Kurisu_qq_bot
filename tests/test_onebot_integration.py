@@ -114,7 +114,8 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             await event("", extra=(card,))
             assert "网页阅读功能已关闭" in await reply()
             await event("", group=True, at=True, extra=(card,))
-            assert "网页阅读功能已关闭" in await reply()
+            # Group cards now go to the chat model, intentionally unconfigured in this fixture.
+            assert "LLM_BASE_URL" in await reply()
             group_message = await event("#ping", group=True, at=True)
             segments = await reply(return_segments=True)
             assert "pong" in "".join(s["data"].get("text", "") for s in segments)
@@ -124,6 +125,20 @@ async def test_real_nonebot_auth_help_ddl_and_group_trigger(tmp_path):
             assert [s for s in segments if s["type"] == "at"] == [
                 {"type": "at", "data": {"qq": "200"}},
             ]
+            # A real OneBot notice must reach chat even with no relay enrollment.
+            await ws.send(json.dumps({
+                "time": int(time.time()), "self_id": 100, "post_type": "notice", "notice_type": "group_recall",
+                "group_id": 300, "user_id": 200, "operator_id": 200, "message_id": group_message,
+            }))
+            for _ in range(100):
+                with sqlite3.connect(tmp_path / "bot.sqlite3") as db:
+                    if db.execute("SELECT 1 FROM state WHERE namespace='group_image_recall' AND key=?",
+                                  (f"100:group:300:{group_message}",)).fetchone():
+                        break
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("Group recall was not recorded")
+
             # Non-allowed groups cannot execute commands or send replies. Their
             # classic face is no longer learned as a custom sticker.
             await event("#表情 收集 off", group=True, at=True, group_id=400,

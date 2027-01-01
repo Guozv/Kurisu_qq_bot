@@ -2,6 +2,9 @@
 
 from datetime import datetime
 
+from packages.core import group_refs
+from packages.core.group_view import quoted
+from packages.core.memory_privacy import redact_private_links
 from packages.core.group_context import GroupLine, normalize_group_reply
 from packages.core.group_focus import has_image
 from packages.core.search_evidence import history_projection
@@ -31,18 +34,28 @@ def build_group_timeline(
     reply_mid = str(reply_message_id) if reply_message_id is not None else ""
     seen_mids: set[str] = set()
     seen_pairs: set[tuple[object, str]] = set()
-    timeline_items: list[tuple[bool, str]] = []
+    if not group_view.handles:
+        group_view.bind(group_context, group_view.mentions, reply_message_id)
+    labels = group_view.handles
+    sources = []
+    parents = {}
     quoted_line = ""
     direct_bot_reply = ""
 
     for m in raw_recent:
         text = m.get("text")
-        if not isinstance(text, str) or not text.strip():
+        if not isinstance(text, str):
             continue
+        if not text.strip():
+            if not m.get("mentioned_speaker_ids") and not m.get("reply_to_message_id"):
+                continue
+            text = "[未附正文]"
         uid = m.get("speaker_id")
         is_bot = m.get("role") == "assistant" or uid == scope.bot_id
-        target = m.get("reply_to_speaker_id")
+        target = group_refs.target(m, group_context)
         mid = str(m.get("message_id") or "")
+        if mid and mid in seen_mids:
+            continue
         if is_bot:
             clean_text = normalize_group_reply(text, scope.bot_id, target).strip()
             if not clean_text:
@@ -63,27 +76,59 @@ def build_group_timeline(
         is_quoted = bool(reply_mid and mid == reply_mid)
         if is_quoted:
             quoted_line = group_view.line(row_obj, 1000)
-            if image_only and is_bot and target == user_id:
-                direct_bot_reply = row_obj.text[:1000]
+            if (image_only and uid == scope.bot_id and target == user_id
+                    and parents.get(str(m.get("reply_to_message_id"))) == user_id):
+                direct_bot_reply = redact_private_links(row_obj.text)[:1000]
+        if not is_bot and mid:
+            parents[mid] = uid
         if mid:
             seen_mids.add(mid)
         seen_pairs.add((row_obj.speaker, row_obj.text))
-        prefix = _format_stamp(m.get("time"), now.tzinfo)
-        rendered = prefix + group_view.line(row_obj, 500) + (" (本轮直接引用)" if is_quoted else "")
-        timeline_items.append((is_quoted, rendered))
+        key = labels.get(mid)
+        prefix = (key + " " if key else "") + _format_stamp(m.get("time"), now.tzinfo)
+        if parent := m.get("reply_to_message_id"):
+            prefix += "回复" + labels.get(str(parent), "未列消息") + " "
+        prefix += group_view.attribution(row_obj)
+        suffix = " (本轮直接引用)" if is_quoted else ""
+        source = redact_private_links(row_obj.text)
+        if is_quoted and direct_bot_reply:
+            source = "[正文见下方机器人原话]"
+        elif key and (full := getattr(group_context, "expanded", {}).get(mid)):
+            group_view.original_lines[key] = prefix + quoted(redact_private_links(full)[:1000]) + suffix
+        sources.append((key, prefix, source, suffix))
 
-    earlier_items: list[str] = []
+    # Reserve speaker/edge metadata first. A long recent message must not erase
+    # someone else's earlier turn. Shorten only the text and mark each omission.
+    available = max_chars - sum(len(prefix) + len(suffix) + 3 for _, prefix, _, suffix in sources)
+    limits = group_refs.text_limits([len(quoted(text)) - 2 for _, _, text, _ in sources], available)
+    timeline_items = []
+    for (key, prefix, source, suffix), limit in zip(sources, limits, strict=True):
+        text = group_refs.clip(source, limit)
+        length = len(quoted(text)) - 2
+        while length > limit:
+            text = group_refs.clip(source, len(text) * limit // length)
+            length = len(quoted(text)) - 2
+        if key and text != source and key not in group_view.original_lines:
+            group_view.original_lines[key] = prefix + quoted(source) + suffix
+        timeline_items.append(prefix + quoted(text) + suffix)
+
+    earlier_items = []
     previous = None
+    image_source = False
     for m in history_projection(history)[-16:]:
         role = m.get("role")
         if role == "user":
             row_obj = GroupLine.stored_user(m)
             previous = row_obj.speaker
-            if has_image(m):
+            image_source = has_image(m)
+            if image_source:
                 continue
-            group_view.remember(row_obj)
-        elif role == "assistant" and not m.get("identity"):
-            target = m.get("reply_to_speaker_id") or previous
+        elif role == "assistant" and not (m.get("identity") or m.get("incomplete")):
+            target = group_refs.target(m, group_context) or previous
+            if not previous or (image_source and (
+                previous != user_id or target != user_id or not m.get("message_id")
+            )):
+                continue
             clean_text = normalize_group_reply(str(m.get("content") or ""), scope.bot_id, target).strip()
             if not clean_text:
                 continue
@@ -100,34 +145,33 @@ def build_group_timeline(
             seen_mids.add(row_obj.mid)
         seen_pairs.add((row_obj.speaker, row_obj.text))
         prefix = _format_stamp(m.get("time"), now.tzinfo)
-        earlier_items.append(prefix + group_view.line(row_obj, 400))
+        earlier_items.append((row_obj, prefix + group_view.line(row_obj, 400)))
     earlier_items = earlier_items[-12:]
 
-    timeline_chars = sum(len(line) + 1 for _, line in timeline_items)
-    while timeline_chars > max_chars and len(timeline_items) > 1:
-        drop_idx = next((i for i, (q, _) in enumerate(timeline_items) if not q), None)
-        if drop_idx is None:
-            break
-        _, removed = timeline_items.pop(drop_idx)
-        timeline_chars -= len(removed) + 1
-
+    timeline_chars = sum(len(line) + 1 for line in timeline_items)
     remaining_chars = max(0, max_chars - timeline_chars)
-    earlier_chars = sum(len(line) + 1 for line in earlier_items)
+    earlier_chars = sum(len(line) + 1 for _, line in earlier_items)
     while earlier_items and earlier_chars > remaining_chars:
-        removed = earlier_items.pop(0)
+        _, removed = earlier_items.pop(0)
         earlier_chars -= len(removed) + 1
 
+    current_names = group_view.names.copy()
+    for row, _ in earlier_items:
+        if not row.reply:
+            group_view.remember(row)
+    group_view.names.update(current_names)
     earlier_block = (
-        "此前保存的群聊问答（仅作背景）\n" + "\n".join(earlier_items)
+        "此前保存的群聊问答（仅作背景）\n" + "\n".join(line for _, line in earlier_items)
         if earlier_items
         else ""
     )
     timeline_block = (
-        "近期群聊记录（按时间从早到晚，供联系上下文）\n" + "\n".join(line for _, line in timeline_items)
+        "近期群聊记录（按时间从早到晚，供联系上下文）\n" + "\n".join(timeline_items)
         if timeline_items
         else ""
     )
     quoted_block = (
+        f"本轮成员1直接引用的消息：{labels[reply_mid]}" if quoted_line and reply_mid in labels and not attachment_context else
         f"本轮成员1直接引用的消息：\n{quoted_line}"
         if (quoted_line and not attachment_context)
         else ""

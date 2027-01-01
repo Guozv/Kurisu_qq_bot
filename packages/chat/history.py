@@ -8,6 +8,7 @@ import time
 
 from packages.core.agent_dialogue import HISTORY_MESSAGES, bounded_history, bounded_message
 from packages.core.group_context import compact_group_summary
+from packages.core.group_image_recall import filter_cached
 from packages.core.media import MediaUnavailable
 from packages.core.search_evidence import history_projection
 
@@ -176,6 +177,7 @@ async def commit(self, draft):
             # Use one receipt time for both halves when merging with working memory.
             user_message["time"] = assistant_message["time"] = updated
         history += [user_message, assistant_message]
+        filter_cached(conn, scope, history)
         # Autonomous turns use the bounded window plus explicitly retrieved evidence.
         # Do not start an extra model request after the turn budget has closed.
         if draft.metrics.get("autonomous") and self._owner_agent(scope, user_id):
@@ -225,6 +227,7 @@ async def commit(self, draft):
             summary = await _private_summary(self, scope, user_id, older, history, summary_llm, summary)
         history = history[-keep:]
         with self.db.transaction() as conn:
+            filter_cached(conn, scope, history)
             conn.execute(
                 "UPDATE conversations SET summary=?,messages=? WHERE scope=? AND updated_at=?",
                 (summary, json.dumps(history, ensure_ascii=False), scope.key, updated),

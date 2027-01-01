@@ -10,6 +10,7 @@ import httpx
 from nonebot.adapters.onebot.v11 import Message
 
 from packages.core.media import MediaRef, MediaUnavailable, extract_media
+from packages.core.memory_privacy import redact_private_links
 from packages.core.napcat import NapCatClient, SendRejected
 from packages.core.share_cards import extract_share_cards, render_share_cards
 
@@ -70,7 +71,7 @@ def plain_quote_text(message):
         return ""
     value = "".join(data["text"] for kind, data in segments
                     if kind == "text" and isinstance(data.get("text"), str)).strip()
-    return "" if _PRIVATE_RESULT.search(value) else value
+    return "" if _PRIVATE_RESULT.search(value) else redact_private_links(value)
 
 
 def extract_message_links(message, reply=None):
@@ -183,6 +184,13 @@ class MessageImageResolver:
             state.notes.append("引用消息标识已变化，请重新引用或转发原图。")
             return None
         if _same_scope(message, scope):
+            if scope.kind == "group":
+                sender = message.get("sender")
+                uid = _integer(sender.get("user_id")) if isinstance(sender, dict) else _integer(message.get("user_id"))
+                if not uid or uid <= 0 or ("user_id" in message and _integer(message["user_id"]) != uid):
+                    state.quote_rejected = True
+                    state.notes.append("无法确认原发言者，未读取这条引用。")
+                    return None
             return message
         # NapCat get_msg omits the peer for bot-authored private messages.
         # A scoped history request can prove the peer without trusting the quote.
@@ -237,7 +245,6 @@ class MessageImageResolver:
             return
         cards = extract_share_cards(segments)
         image_numbers = []
-        texts = []
         for segment in segments:
             kind, data = _segment(segment)
             if kind == "image" or (kind == "mface" and state.include_market):
@@ -246,8 +253,6 @@ class MessageImageResolver:
                         state.refs.append(ref)
                     if ref in state.refs and state.refs.index(ref) + 1 not in image_numbers:
                         image_numbers.append(state.refs.index(ref) + 1)
-            elif kind == "text" and isinstance(data.get("text"), str):
-                texts.append(data["text"][:160])
             elif kind == "node" and depth < MAX_DEPTH:
                 await self._nodes(state, [{"type": "node", "data": data}], depth + 1)
             elif kind == "forward" and depth < MAX_DEPTH:
@@ -260,14 +265,15 @@ class MessageImageResolver:
         sender = sender if isinstance(sender, dict) else message
         speaker_id = _integer(sender.get("user_id"))
         name = sender.get("card") or sender.get("nickname") or sender.get("name") or ""
-        caption = " ".join(texts)[:240]
+        # Inspect complete URLs across adjacent text segments before any truncation.
+        caption = redact_private_links(visible)[:240]
         if cards:
             caption = (caption[:200] + "\n" + render_share_cards(cards, max_chars=2500)).strip()
         if (caption or image_numbers) and len(state.records) < 8:
             record = {"source": source, "speaker_id": speaker_id,
-                      "speaker_name": name[:60] if isinstance(name, str) else "",
+                      "speaker_name": redact_private_links(name)[:60],
                       "text": caption, "image_numbers": image_numbers}
-            if source == "quote" and image_numbers:
+            if source == "quote":
                 stamp = message.get("time")
                 if type(stamp) in (int, float) and 0 < stamp < 10**14:
                     record["quoted_at"] = stamp / 1000 if stamp >= 10**12 else stamp

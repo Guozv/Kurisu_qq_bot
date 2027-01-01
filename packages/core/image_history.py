@@ -10,7 +10,7 @@ import secrets
 import sqlite3
 import stat
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from packages.core.media import MediaUnavailable, _decode_base64, _image_type
@@ -85,6 +85,17 @@ class ImageHistory:
                 except OSError:
                     # A failed deletion becomes an orphan for the next pass.
                     pass
+
+    def unlink_detached(self, scope, image_ids):
+        """A new upload of identical bytes may have reacquired a cache entry since recall."""
+        key = self._key(scope)
+        with self._locked(), closing(self.db.connect()) as conn:
+            for image_id in image_ids:
+                if not IMAGE_ID.fullmatch(image_id) or conn.execute(
+                    "SELECT 1 FROM chat_images WHERE scope=? AND image_id=?", (key, image_id)
+                ).fetchone():
+                    continue
+                (self._directory(key) / image_id).unlink(missing_ok=True)
 
     def _clean(self, now):
         rows = self._rows()

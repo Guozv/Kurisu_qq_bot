@@ -75,7 +75,7 @@ class FirstDecision:
 
     def __init__(self, client):
         self.client, self.ms = client, None
-        self.proposed = False
+        self.proposed = self.abstained = False
 
     async def complete_message(self, messages, **kwargs):
         if self.ms is not None:
@@ -85,14 +85,17 @@ class FirstDecision:
         if (
             kwargs.get("web_search")
             or kwargs.get("reasoning_effort") != "medium"
-            or not names <= {reasoning_turn.DEEP_NAME, "manage_ddl"}
+            or not names <= {reasoning_turn.DEEP_NAME, "manage_ddl", "skip_group_reply"}
         ):
             raise ValueError("Unexpected replay capability")
         start = time.monotonic()
         try:
             async with asyncio.timeout(60):
                 result = await self.client.complete_message(messages, **kwargs)
-            self.proposed = bool(result.get("tool_calls"))
+            calls = result.get("tool_calls") or []
+            self.proposed = bool(calls)
+            self.abstained = bool(len(calls) == 1 and "skip_group_reply" in names
+                                  and calls[0].get("function", {}).get("name") == "skip_group_reply")
             if not (self.proposed or (result.get("content") or "").strip()):
                 raise ValueError("Empty model decision")
             return result
@@ -103,14 +106,14 @@ class FirstDecision:
 async def replay_one(row, client):
     context = row["context"]
     automatic = row["scope"] == "auto"
-    direct = reasoning_turn.shortcut(
+    direct = row["scope"] == "private" and reasoning_turn.shortcut(
         row["text"],
         images=context == "image",
         previous=context == "follow",
         automatic=automatic,
         replying_to_bot=context == "quote",
     )
-    if direct and (context == "image" or row["scope"] != "private"):
+    if direct and context == "image":
         return _decision(direct)
     if context == "image":
         return _decision("skipped")
@@ -173,7 +176,9 @@ async def replay_one(row, client):
                     backend="gpt",
                     defer_commit=True,
                 )
-            if probe.proposed and not turn.upgraded and turn.intent != "operation":
+            if probe.proposed and not turn.upgraded and turn.intent != "operation" and not (
+                automatic and probe.abstained and turn.completed
+            ):
                 raise ValueError("First call did not produce a valid routing decision")
             if probe.ms is None or not turn.completed:
                 raise ValueError("No completed decision")

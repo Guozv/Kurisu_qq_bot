@@ -1675,7 +1675,8 @@ async def test_unaddressed_lead_in_survives_an_interruption_even_without_matchin
         packet = json.loads(scene.requests[0]["messages"][-1]["content"])
         own, = packet["own"]
         assert "旧城" in own["utterance"]
-        assert len(packet["room"]) == 6
+        assert len(packet["room"]) == 14
+        assert [row["utterance"].split()[0] for row in packet["room"]] == [f"M{i}" for i in range(2, 16)]
         return context_pick(own["id"])
     scene.replies.extend([select, '{"focus":"两处选一个"}', "海边吧。"])
     assert await scene.send("帮我拿主意", group_context=recent) == "海边吧。"
@@ -1710,3 +1711,34 @@ async def test_current_and_historical_instructions_are_separate_even_with_review
     assert list(data)[-1] == "current"
     assert "露台夜市" in str(data["context"]) and "只回好" in str(data["context"])
     assert "我刚才选了什么" in data["current"] and "只回好" not in data["current"]
+
+
+async def test_context_expansion_rechecks_selector_scope(scene):
+    scene.s.websearch_enabled = False
+    recent = GroupContext(GROUP.key, (
+        {"role": "user", "message_id": "11", "speaker_id": 201, "text": "起点" + "一" * 155 + "可补读的原文" + "二" * 155},
+        {"role": "user", "message_id": "12", "speaker_id": 202, "text": "旁人" + "甲" * 155 + "不能恢复的原文" + "乙" * 155},
+    ))
+    scene.replies.extend([
+        context_pick(1), call("forged", "read_group_context", refs=["M2"]),
+        call("authorized", "read_group_context", refs=["M1"]), "补读完成。",
+    ])
+    assert await scene.send("继续看看那段", group_context=recent) == "补读完成。"
+    selector, first, denied, final = scene.requests
+    assert "M1 成员1" in str(selector) and "M2 成员2" in str(selector)
+    assert "read_group_context" in offered(first) and "read_group_context" in offered(denied)
+    assert "read_group_context" not in offered(final)
+    assert "不能恢复的原文" not in str(scene.requests)
+    assert "可补读的原文" not in str(scene.requests[:-1]) and "可补读的原文" in str(final["messages"])
+    assert "可补读的原文" not in str(scene.saved())
+    scene.search.assert_not_awaited()
+
+
+async def test_retracted_selection_retires_expansion_handle(scene):
+    row = {"role": "user", "message_id": "11", "speaker_id": 201, "text": "旧话" + "甲" * 600}
+    recent = GroupContext(GROUP.key, (row,))
+    scene.replies.extend([context_pick(1), '{"new_topic":true}', "去山顶看星星。"])
+    await scene.send("换个话题，今晚去哪？", group_context=recent)
+    assert "M1" in str(scene.requests[0])
+    assert "read_group_context" not in offered(scene.requests[-1])
+    assert "旧话" not in str(scene.requests[-1]["messages"][-1])

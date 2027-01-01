@@ -16,7 +16,7 @@ from packages.core.group_history import GroupContext
 from packages.core.media import MediaRef, MediaUnavailable
 
 GROUP = ConversationScope(800, "group", 101)
-TOOL = "get_group_images"
+TOOL = "view_images"
 
 
 def photo(number, author=201, *, age=1, name=None, count=1, sticker=False):
@@ -79,6 +79,10 @@ def get(*ids):
     "text,expected",
     [
         ("刚才那张截图是什么意思", [5]),
+        ("上一张", [1]),
+        ("这个", [6]),
+        ("帮我看看", [1, 4]),
+        ("第几张有字", [1, 3]),
         ("帮我看看这几张图片", [2, 3, 4, 5]),
         ("看看第二张", [2]),
         ("这张是什么", [5]),
@@ -87,12 +91,30 @@ def get(*ids):
         ("看下我刚才发的图", [2, 3, 4, 5]),
     ],
 )
-async def test_explicit_recent_direct_and_authorship(tmp_path, text, expected):
-    e = setup(tmp_path, photo(1, count=2, age=9999), photo(3, count=3, age=9998), photo(6, 202, age=9997))
+async def test_only_model_selects_recent_originals(tmp_path, text, expected):
+    e = setup(
+        tmp_path,
+        photo(1, count=2, age=9999),
+        photo(3, count=3, age=9998),
+        photo(6, 202, age=9997),
+        replies=[get(*(f"P{i}" for i in expected)), _completed_sse("已回答")],
+    )
+    prepare = e.router.chat.media.prepare
+
+    async def checked(scope, refs):
+        assert len(e.gpt_requests) == 1 and not images(e.gpt_requests[0])
+        return await prepare(scope, refs)
+
+    e.router.chat.media.prepare = checked
     await e.router.handle(ask(text))
-    assert len(e.gpt_requests) == 1 and TOOL not in offered(e.gpt_requests[0])
-    assert images(e.gpt_requests[0]) == [url(i) for i in expected]
-    assert "gchat.qpic.cn" not in json.dumps(e.gpt_requests[0])
+    before, after = e.gpt_requests
+    assert not images(before)
+    assert {TOOL, "list_images", "get_reply_context"} <= set(offered(before))
+    assert "get_group_images" not in offered(before)
+    assert all(f"P{i}" in str(before["input"]) for i in range(1, 7))
+    assert images(after) == [url(i) for i in expected]
+    assert len(e.router.chat.media.calls) == len(expected)
+    assert "gchat.qpic.cn" not in json.dumps(e.gpt_requests)
 
 
 async def test_unclear_followup_loads_only_on_tool_call(tmp_path):
@@ -102,7 +124,7 @@ async def test_unclear_followup_loads_only_on_tool_call(tmp_path):
     first, second = e.gpt_requests
     assert TOOL in offered(first) and not images(first)
     assert "P1" in str(first["input"]) and "P2" in str(first["input"])
-    assert TOOL not in offered(second) and images(second) == [url(2)]
+    assert TOOL in offered(second) and images(second) == [url(2)]
     assert "gchat.qpic.cn" not in str(second)
     results = [m for m in second["input"] if m["type"] == "function_call_output"]
     assert len(results) == 1 and results[0]["call_id"] == "visual" and "base64" not in str(results)
@@ -110,21 +132,31 @@ async def test_unclear_followup_loads_only_on_tool_call(tmp_path):
     assert "base64" not in str(read_history(e.db, GROUP))
 
 
-async def test_no_tool_no_download(tmp_path):
+@pytest.mark.parametrize("text", ["怎么看", "看看上一张图片", "刚才那张", "这张图", "看看第二张", "帮我看看"])
+async def test_no_tool_no_download(tmp_path, text):
     e = setup(tmp_path, photo(1))
-    await e.router.handle(ask("怎么看"))
+    await e.router.handle(ask(text))
     assert len(e.gpt_requests) == 1 and TOOL in offered(e.gpt_requests[0])
     assert not images(e.gpt_requests[0]) and not e.router.chat.media.calls
 
 
 async def test_new_picture_beats_old_cached_answer(tmp_path):
-    e = setup(tmp_path, replies=[_completed_sse("旧图"), _completed_sse("新图"), _completed_sse("缓存命中")])
+    e = setup(
+        tmp_path,
+        replies=[
+            _completed_sse("旧图"),
+            get("P1"),
+            _completed_sse("新图"),
+            get("P1"),
+            _completed_sse("缓存命中"),
+        ],
+    )
     await e.router.handle(ask("旧图", 7, attachments=(MediaRef("image", "7"),)))
     e.router.group_history.fetch.return_value = context(photo(8))
     await e.router.handle(ask("刚才那张截图是什么意思"))
-    assert images(e.gpt_requests[-1]) == [url(8)]
+    assert not images(e.gpt_requests[-2]) and images(e.gpt_requests[-1]) == [url(8)]
     await e.router.handle(ask("看这张图", 91))
-    assert images(e.gpt_requests[-1]) == [url(8)]
+    assert not images(e.gpt_requests[-2]) and images(e.gpt_requests[-1]) == [url(8)]
     assert len(e.router.chat.media.calls) == 2
 
 
@@ -133,7 +165,10 @@ async def test_recent_images_independent_of_text_budget_and_window(tmp_path):
     rows += [message(i, "x" * 950) for i in range(3, 42)]
     _, _, _, client = make(tmp_path, [{"messages": rows}])
     page = await client.fetch(SCOPE, message_id=50, message_time=1200)
-    assert len(page.messages) < 40
+    assert len(page.messages) == 40
+    assert sum(len(m["text"]) for m in page.messages) <= client.settings.group_context_max_chars
+    assert page.messages[0]["message_id"] == "2"
+    assert page.expanded["3"] == "x" * 950 and "1" not in page.expanded
     assert [r["message_id"] for r in page.recent_images] == ["2"]
 
 
@@ -169,7 +204,7 @@ async def test_deepseek_switches_to_vision_after_selection(tmp_path):
 
 
 async def test_partial_failure_only_includes_the_successful_image(tmp_path):
-    e = setup(tmp_path, photo(1), photo(2))
+    e = setup(tmp_path, photo(1), photo(2), replies=[get("P1", "P2"), _completed_sse("看到了")])
     original = e.router.chat.media.prepare
 
     async def partial(scope, refs):
@@ -179,7 +214,7 @@ async def test_partial_failure_only_includes_the_successful_image(tmp_path):
 
     e.router.chat.media.prepare = partial
     reply = await e.router.handle(ask("看看这几张图"))
-    assert images(e.gpt_requests[0]) == [url(2)]
+    assert not images(e.gpt_requests[0]) and images(e.gpt_requests[1]) == [url(2)]
     assert "未能读取" in reply
 
 
@@ -205,7 +240,8 @@ async def test_bad_tool_arguments_never_download(tmp_path, params):
     )
     await e.router.handle(ask("帮忙分析下"))
     assert len(e.gpt_requests) == 2
-    assert not images(e.gpt_requests[-1]) and TOOL not in offered(e.gpt_requests[-1])
+    assert not images(e.gpt_requests[-1]) and TOOL in offered(e.gpt_requests[-1])
+    assert "编号无效" in str(e.gpt_requests[-1])
     assert not e.router.chat.media.calls
 
 
@@ -252,9 +288,9 @@ async def test_ambiguous_speakers_clarify_or_skip_without_downloading(tmp_path):
 
 
 async def test_other_member_explicit_at_overrides_mine_and_does_not_leave_cache_on_reset(tmp_path):
-    e = setup(tmp_path, photo(1), photo(2, 202))
+    e = setup(tmp_path, photo(1), photo(2, 202), replies=[get("P2"), _completed_sse("已查看")])
     await e.router.handle(ask("看他那张图", mentioned_user_ids=(202,)))
-    assert images(e.gpt_requests[-1]) == [url(2)]
+    assert not images(e.gpt_requests[0]) and images(e.gpt_requests[-1]) == [url(2)]
     saved = read_history(e.db, GROUP)
     assert saved[0]["image_sources"][0]["speaker_id"] == 202
     await e.router.chat.clear_member(GROUP, 202)
@@ -325,7 +361,7 @@ async def test_access_rechecked_after_loading_before_sending_pixels(tmp_path, ca
 
 @pytest.mark.parametrize("source", ["wrong_group", "wrong_sender", "wrong_mid", "valid", "neronet"])
 async def test_expired_cdn_refresh_validates_exact_original(tmp_path, source):
-    e = setup(tmp_path, photo(2, 202))
+    e = setup(tmp_path, photo(2, 202), replies=[get("P1"), _completed_sse("已处理")])
     e.settings.qq_protocol_backend = "neronet"
     data = message(
         2,
@@ -352,11 +388,11 @@ async def test_expired_cdn_refresh_validates_exact_original(tmp_path, source):
     reply = await e.router.handle(ask("看下这张图"))
     qq.call.assert_awaited_once_with("get_msg", {"message_id": "2"})
     if source in {"valid", "neronet"}:
-        assert images(e.gpt_requests[0]) == [url(2)]
+        assert not images(e.gpt_requests[0]) and images(e.gpt_requests[1]) == [url(2)]
         assert bool(e.router.chat.media.calls[0][1][0].url) == (source == "valid")
     else:
-        assert "引用原图" in reply
-        assert not e.router.chat.media.calls and not e.gpt_requests
+        assert "未能读取" in reply
+        assert not e.router.chat.media.calls and not any(map(images, e.gpt_requests))
 
 
 @pytest.mark.parametrize("guard", ["sticker", "vision", "multimodal", "reset", "bot", "blacklist", "map"])
@@ -374,7 +410,7 @@ async def test_candidates_filtered_before_first_model_call(tmp_path, guard):
         e.router.blacklist.add(202, 101)
     await e.router.handle(ask("比赛图三的比分是多少" if guard == "map" else "怎么看"))
     # Map language must not upload an unrelated image or suppress model tools.
-    assert ("view_images" in offered(e.gpt_requests[0])) is (guard == "map")
+    assert "get_group_images" not in offered(e.gpt_requests[0])
     assert (TOOL in offered(e.gpt_requests[0])) is (guard == "map")
     assert not images(e.gpt_requests[0])
     assert not e.router.chat.media.calls
@@ -396,14 +432,13 @@ async def test_ambiguous_request_on_non_builtin_provider(tmp_path):
 
 
 @pytest.mark.parametrize("own", [True, False])
-async def test_bare_at_immediately_after_own_upload_only(tmp_path, own):
-    e = setup(tmp_path, photo(1, author=201 if own else 202))
-    answer = await e.router.handle(ask(""))
-    if own:
-        assert answer == "已回答"
-        assert images(e.gpt_requests[0]) == [url(1)] and not e.gpt_requests[0].get("tools")
-    else:
-        assert not e.gpt_requests and not e.router.chat.media.calls
+async def test_bare_at_keeps_both_own_and_others_images_available(tmp_path, own):
+    e = setup(tmp_path, photo(1, author=201 if own else 202), replies=[get("P1"), _completed_sse("已回答")])
+    answer = await e.router.handle(ask("", explicit_at=True))
+    assert answer == "已回答"
+    before, after = e.gpt_requests
+    assert TOOL in offered(before) and not images(before)
+    assert images(after) == [url(1)]
 
 
 async def test_hybrid_qwen_only_judges_redacted_text(tmp_path):
@@ -431,12 +466,14 @@ async def test_hybrid_qwen_only_judges_redacted_text(tmp_path):
 async def test_group_stats_and_cleanup(tmp_path):
     from packages.core.admin_workspace import WorkspaceStore
 
-    e = setup(tmp_path, photo(2), replies=[get("P1"), _completed_sse("已看到"), _completed_sse("继续看")])
+    e = setup(
+        tmp_path, photo(2), replies=[get("P1"), _completed_sse("已看到"), get("P1"), _completed_sse("继续看")]
+    )
     workspace = WorkspaceStore(e.settings, e.db)
     await e.router.handle(ask("你看呢"))
     await e.router.handle(ask("看一下这张图", 91))
     counters = workspace.group(101)["group_image_stats"]
-    assert counters["calls"] == counters["successes"] == counters["cache_hits"] == 1
+    assert counters["calls"] == counters["successes"] == 2 and counters["cache_hits"] == 1
     assert counters["sent"] == counters["requested"] == counters["batches"] == 2
     assert all(type(n) is int for n in counters.values())
     assert not workspace.group(102)["group_image_stats"]
@@ -452,8 +489,9 @@ async def test_irrelevant_general_question_does_not_upload_a_photo(tmp_path):
 
 
 async def test_cached_image_not_confused_with_other_member_during_late_confirm(tmp_path):
-    e = setup(tmp_path, photo(1, 202))
+    e = setup(tmp_path, photo(1, 202), replies=[get("P1"), _completed_sse("看过了")])
     draft = await e.router._chat_turn(ask("看这张图"), text="看这张图", defer_commit=True)
+    assert not images(e.gpt_requests[0]) and images(e.gpt_requests[-1]) == [url(1)]
     await e.router.chat.clear_member(GROUP, 202)
     await e.router.chat._save(draft)
     saved = read_history(e.db, GROUP)
@@ -462,7 +500,9 @@ async def test_cached_image_not_confused_with_other_member_during_late_confirm(t
 
 async def test_followup_after_image_discussion_still_offers_same_picture(tmp_path):
     e = setup(
-        tmp_path, photo(1), replies=[_completed_sse("看到报错了"), get("P1"), _completed_sse("检查配置")]
+        tmp_path,
+        photo(1),
+        replies=[get("P1"), _completed_sse("看到报错了"), get("P1"), _completed_sse("检查配置")],
     )
     await e.router.handle(ask("看这张图", 3))
     original = e.router.group_history.fetch.return_value.recent_images[0]
@@ -472,14 +512,15 @@ async def test_followup_after_image_discussion_still_offers_same_picture(tmp_pat
         dict(message_id="4", role="assistant", speaker_id=800, text="看到报错了", time=time.time()),
     )
     await e.router.handle(ask("这个怎么办"))
-    assert not images(e.gpt_requests[1]) and images(e.gpt_requests[2]) == [url(1)]
+    assert [images(p) for p in e.gpt_requests] == [[], [url(1)], [], [url(1)]]
     assert len(e.router.chat.media.calls) == 1
 
 
 async def test_no_substitution_if_named_member_has_no_eligible_picture(tmp_path):
-    e = setup(tmp_path, photo(1), photo(2, 202, sticker=True))
+    e = setup(tmp_path, photo(1), photo(2, 202, sticker=True), replies=[_completed_sse("没有她的截图")])
     result = await e.router.handle(ask("帮我看看小红刚发的截图"))
-    assert "引用" in result and not e.router.chat.media.calls and not e.gpt_requests
+    assert result == "没有她的截图" and not e.router.chat.media.calls
+    assert len(e.gpt_requests) == 1 and not images(e.gpt_requests[0]) and TOOL in offered(e.gpt_requests[0])
 
 
 async def test_fresh_reply_link_and_direct_picture_win_over_ambient(tmp_path):
@@ -488,14 +529,14 @@ async def test_fresh_reply_link_and_direct_picture_win_over_ambient(tmp_path):
     e = setup(tmp_path, photo(1))
     e.router.message_images = RecordingResolver(refs=(MediaRef("image", "3"),), context="另一条图片")
     await e.router.handle(ask("对比这两张", attachments=(MediaRef("image", "2"),), reply_message_id=5))
-    assert len(e.gpt_requests) == 1 and TOOL not in offered(e.gpt_requests[0])
+    assert len(e.gpt_requests) == 1 and TOOL in offered(e.gpt_requests[0])
     assert images(e.gpt_requests[0]) == [url(2), url(3)]
 
 
 async def test_real_neronet_get_image_bytes_after_url_expiry(tmp_path):
     from packages.core.media import MediaDownloadUnavailable, MediaService
 
-    e = setup(tmp_path, photo(2, 202))
+    e = setup(tmp_path, photo(2, 202), replies=[get("P1"), _completed_sse("已处理")])
     e.settings.qq_protocol_backend = "neronet"
     raw = message(
         2, group_id=101, user_id=202, message=[{"type": "image", "data": {"file_id": "file42.png"}}]
@@ -509,15 +550,16 @@ async def test_real_neronet_get_image_bytes_after_url_expiry(tmp_path):
         ("get_msg", {"message_id": "2"}),
         ("get_image", {"file": "file42.png"}),
     ]
-    assert images(e.gpt_requests[0]) == [url(2)]
+    assert not images(e.gpt_requests[0]) and images(e.gpt_requests[1]) == [url(2)]
 
 
 async def test_missing_history_page_cannot_resurrect_an_unrelated_old_picture(tmp_path):
-    e = setup(tmp_path)
+    e = setup(tmp_path, replies=[_completed_sse("已看到"), _completed_sse("没看到近期的图")])
     await e.router.handle(ask("请看图", 1, attachments=(MediaRef("image", "1"),)))
     e.router.group_history.fetch.return_value = GroupContext(GROUP.key, note="历史不可用", as_of=time.time())
     reply = await e.router.handle(ask("刚才的图呢"))
-    assert "引用原图" in reply and len(e.gpt_requests) == 1
+    assert "没看到近期的图" in reply and len(e.gpt_requests) == 2
+    assert not images(e.gpt_requests[-1]) and len(e.router.chat.media.calls) == 1
 
 
 async def test_author_checks_are_bounded_by_selected_senders(tmp_path, monkeypatch):

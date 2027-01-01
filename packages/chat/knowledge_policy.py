@@ -97,7 +97,7 @@ KNOWLEDGE_QUESTION = re.compile(
 )
 PRIVATE_SUBJECT = re.compile(
     r"(?:本群|群友|群成员|我的|我们的|私聊).{0,20}(?:记录|电话|邮箱|邮件|住址|账号|提醒|日程|资料|身份)|"
-    r"QQ号|群号|昵称|密码|令牌|私密信息|私人背景",
+    r"(?:我|群友|群成员).{0,4}(?:姓名|名字)|QQ号|群号|昵称|密码|令牌|私密信息|私人背景",
     re.I,
 )
 MEAL_CHOICE = re.compile(
@@ -116,7 +116,7 @@ FAREWELL = re.compile(
 )
 
 PROTOCOL = re.compile(
-    r"<\|(?:tool|dsml)|</?(?:tool_call|think|analysis)\b|(?:web_search|read_webpage|search_group_memory|get_group_event|get_event_history|search_group_timeline|get_member_profile|get_group_images|list_images|view_images|get_reply_context|manage_ddl|hltv_\w+)\s*\(|"
+    r"<\|(?:tool|dsml)|</?(?:tool_call|think|analysis)\b|(?:web_search|read_webpage|read_group_post|read_group_context|load_hltv_tools|skip_group_reply|search_group_memory|get_group_event|get_event_history|search_group_timeline|get_member_profile|get_group_images|list_images|view_images|get_reply_context|manage_ddl|hltv_\w+)\s*\(|"
     r'"(?:tool_calls|arguments|revision_draft)"\s*:|\[\[sources:[^]]*$',
     re.I,
 )
@@ -239,7 +239,7 @@ def protocol_text(text):
         or "tool_call_id" in value
         or (
             isinstance(value.get("name"), str)
-            and value["name"] in {"web_search", "read_webpage", "search_group_memory", "get_group_event","get_event_history","search_group_timeline","get_member_profile", *IMAGE_TOOL_NAMES}
+            and value["name"] in {"web_search", "read_webpage", "read_group_post", "read_group_context", "load_hltv_tools", "skip_group_reply", "search_group_memory", "get_group_event","get_event_history","search_group_timeline","get_member_profile", *IMAGE_TOOL_NAMES}
         )
         or (
             isinstance(value.get("name"), str)

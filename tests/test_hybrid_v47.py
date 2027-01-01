@@ -173,7 +173,7 @@ def test_trim_keeps_source_order_and_drops_only_lowest_priority():
     call = LocalCall("a", {"recent": [str(r["message_id"])+r["text"] for r in selected]},
                      16, str, recent_scores=tuple(scores))
     llama_tasks.fit(call, "judge", {**chat_runtime.DEFAULTS, "judge_input":300})
-    assert [s[:3] for s in call.payload["recent"]] == ["100", "101", "102"]
+    assert [s[:3] for s in call.payload["recent"]] == ["100", "108", "109"]
     candidate = {"id": 1, "meaning":"yes", "visual":"long", "style":"long", "avoid":"no", "use":"yay"}
     call = LocalCall("a", {"candidates":[candidate]}, 16, str)
     llama_tasks.fit(call, "sticker", chat_runtime.DEFAULTS, slow=True)

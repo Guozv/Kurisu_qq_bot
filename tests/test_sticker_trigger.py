@@ -29,17 +29,30 @@ def test_everyday_chat_has_no_keyword_requirement(text):
 
 
 @pytest.mark.parametrize("text", [
-    "真的不要发表情", "不加表情回答我", "帮我写个Python快排", "服务器 502 报错怎么排查", "原样返回JSON",
-    "输出为 Markdown 代码块", "这段翻译一下", "教教我部署的步骤", "先总结再回复",
+    "真的不要发表情", "不加表情回答我",
     "https://example.com", "www.example.com", "#feature sticker off", "＃help",
     "跑下 \x60echo hello\x60", "$ ls /tmp", "1. 打开终端", '{"status":"ok"}', '["work", "home"]',
-    "我不想活了", "我想伤害自己", "朋友胸痛怎么办", "刚出了车祸，怎么办",
-    "我想请律师处理债务", "联网查一下比分", "为什么服务器日志有502", "SQL怎么写",
     "private-secret", "request_id.123", "client-token:abc123",
 ])
 def test_hard_exclusions_on_input_and_output(text):
     assert not sticker_chat_ok(text)
     assert not sticker_answer_ok(text)
+
+
+@pytest.mark.parametrize("text", [
+    "帮我写个Python快排", "服务器 502 报错怎么排查", "原样返回JSON", "输出为 Markdown 代码块",
+    "这段翻译一下", "教教我部署的步骤", "先总结再回复", "联网查一下比分", "为什么服务器日志有502", "SQL怎么写",
+    "服务器终于部署好了", "算法比赛拿到奖了", "论文过了", "我想请律师处理债务", "我不想活了",
+    "我想伤害自己", "朋友胸痛怎么办", "刚出了车祸，怎么办",
+])
+def test_words_do_not_select_a_sticker_or_change_the_instructions(text):
+    from packages.core.outbound_media import sticker_prompt, parse_chat_reply
+    assert sticker_chat_ok(text)
+    prompt = sticker_prompt(("开心", "无奈"), inline=True, text=text)
+    assert prompt == sticker_prompt(("开心", "无奈"), inline=True, text="晚安呀")
+    assert "严肃" in prompt and "默认纯文字" in prompt
+    reply = parse_chat_reply(text,labels=("开心", "无奈"), inline=True)
+    assert reply.text==text and not reply.mood and not reply.inline
 
 
 def test_bounded_multiline_short_chat():
@@ -174,14 +187,17 @@ async def test_image_cooldown_and_moderate_frequency_leave_plain_turns(tmp_path,
     assert fourth.optional_state=="none" and wire[-1][0].type=="text"
 
 
-def test_available_goodnight_picture_matches_a_goodbye_without_forcing_a_marker():
+def test_chat_does_not_force_assets_on_greetings_or_mentioning_their_names():
     from packages.core.outbound_media import sticker_prompt
 
     text = "先下线了，晚安啦"
-    assert "恰好有专用图" in sticker_prompt(("晚安",), inline=True, text=text)
-    assert "恰好有专用图" not in sticker_prompt(("吐槽",), inline=True, text=text)
-    assert "恰好有专用图" not in sticker_prompt(("晚安",), inline=True, text="晚安是什么意思")
-    assert "独立图" not in sticker_prompt((), inline=True, text=text)
+    available = sticker_prompt(("晚安",), inline=True, text=text)
+    assert "晚安" in available and "恰好有专用图" not in available
+    assert available == sticker_prompt(("晚安",), inline=True, text="晚安是什么意思")
+    assert "晚安" not in sticker_prompt(("吐槽",), inline=True, text=text)
+    assert "表情包:" not in sticker_prompt((), inline=True, text=text)
+    assert not sticker_prompt((), inline=False, text=text)
+
 
 def test_inline_interval_is_scoped_and_expires_without_resetting_image_time(tmp_path):
     from packages.core.outbound_media import InlineFace

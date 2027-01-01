@@ -25,7 +25,8 @@ from packages.core.group_context import (
 )
 from packages.core.group_threads import same_day_context
 from packages.core.group_evidence import metrics as group_metrics
-from packages.core.group_view import AUTHOR_FORMAT, RULES
+from packages.core.group_view import RULES
+from packages.chat.group_details import GroupDetails
 from packages.core.personas import (
     code_review_hint,
     KURISU_COMPANY_REMINDER,
@@ -45,12 +46,8 @@ async def run_deepseek(
     self,
     ctx,
     *,
-    history_images,
     anchors,
     observation,
-    ambient,
-    discussion,
-    refs,
     fragments,
     prepared_turn_cls,
 ):
@@ -61,7 +58,6 @@ async def run_deepseek(
     recent, active, view = ctx.recent, ctx.active, ctx.view
     active_llm = self.llm
     reminders = ctx.reminder_context
-    nicknames = ""
     turn = KnowledgeTurn(
         self,
         scope,
@@ -72,7 +68,6 @@ async def run_deepseek(
         recall=ctx.recall,
         observation=observation,
         has_images=bool(ctx.available_images),
-        discussion=ambient,
         bot_reply=focus.bot_reply if focus else (),
         sender=user_id,
         llm=active_llm,
@@ -84,6 +79,12 @@ async def run_deepseek(
     )
     turn.authorize = ctx.authorize_tools
     turn.image_tool = image_tool
+    if ctx.post_tool is not None:
+        from packages.core.webpage_tool import WebpageTool
+
+        reader = WebpageTool(self, authorize=ctx.authorize_tools, forbidden=ctx.image_only or not turn.allowed)
+        ctx.post_tool.bind(reader, group_view)
+        turn.post_tool = ctx.post_tool
     turn.explicit = bool(focus and focus.explicit)
     turn.private_fragments = tuple(fragments if group_view else fragments[-16:])
     system_prompt = (
@@ -110,7 +111,12 @@ async def run_deepseek(
     messages = [{"role": "system", "content": system_prompt}]
     if group_view and self.profiles.feature_enabled() and self.profiles.enabled(scope.target_id):
         messages.append({"role": "system", "content": WRITE_POLICY})
-    if ctx.summary:
+    selector = bool(
+        group_view and turn.integrated_group and self.settings.group_chat_thinking == "enabled"
+        and not (group_view.mention_only or turn.has_images or focus.archive)
+        and hasattr(active_llm, "complete_message")
+    )
+    if ctx.summary and not selector:
         memory = (
             group_view.summary(ctx.summary, effective)
             if group_view
@@ -154,61 +160,33 @@ async def run_deepseek(
         request_messages.append({"role": "system", "content": ctx.media_policy})
     archive = group_context.messages if group_context else ()
     if group_view:
-        dialogue = ""
-        if turn.integrated_group:
+        dialogue = quoted = ""
+        if selector:
             turn.member_memory = group_view.summary(ctx.summary, effective, own=True) if ctx.summary else ""
-            turn.speaker_card = group_view.nickname_table("", name, own=True)
+            turn.speaker_card = group_view.current_card(name)
             if turn.speaker_card:
                 turn.bound_name = name[:100]
             if focus.linked_id:
                 turn.quoted_inputs = self.recent_inputs.get(scope, user_id, focus.linked_id)
-        if group_view.mention_only:
-            # There is no query text for lexical selection. Use the same speaker-labelled
-            # timeline as GPT, including bot replies and interleaved speaker turns.
-            records, dialogue, _, _ = build_group_timeline(
-                scope, group_view, group_context, ctx.history, None, user_id, now,
-            )
-        else:
-            if not (focus.resolved or ctx.recall or (turn.personal and not turn.integrated_group)):
-                if not focus.explicit and not history_images:
-                    dialogue, recent, active = group_view.dialogue(
-                        active,
-                        recent,
-                        time.time(),
-                        ctx.row["updated_at"] if ctx.row else 0,
-                        as_of=group_context.as_of if group_context else None,
-                        image_turn=ctx.image_only,
-                    )
-                    if ctx.image_only and dialogue:
-                        # A bare reaction can resume our exchange even after
-                        # other people have interjected. Keep the sender's own updates.
-                        recent = [m for m in recent if m.get("speaker_id") == user_id]
-                        active = [
-                            m
-                            for m in active
-                            if m.get("role") == "user" and GroupLine.stored_user(m).speaker == user_id
-                        ]
-                    turn.room_pairs = group_view.room_pairs
-                    turn.room_times = group_view.room_times
-                    turn.previous_inputs = tuple(
-                        self.recent_inputs.get(scope, user_id, mid) for mid in group_view.dialogue_ids
-                    )
+            if not focus.explicit:
+                dialogue, recent, active = group_view.dialogue(
+                    active, recent, time.time(), ctx.row["updated_at"] if ctx.row else 0,
+                    as_of=group_context.as_of if group_context else None,
+                )
+                turn.room_pairs = group_view.room_pairs
+                turn.room_times = group_view.room_times
+                turn.previous_inputs = tuple(
+                    self.recent_inputs.get(scope, user_id, mid) for mid in group_view.dialogue_ids
+                )
                 view = history_projection(active, fresh=ctx.fresh)
             records = group_view.recent(
-                view,
-                recent,
-                effective,
-                ctx.reply_message_id,
-                ctx.recall,
-                parent_id=focus.parent_id,
-                explicit=focus.explicit,
-                resolved=focus.resolved,
-                image_turn=ctx.image_only
-                and bool(focus.bot_reply)
-                and not any(r.get("image_numbers") for r in refs),
-                for_selection=turn.integrated_group
-                and not (ctx.available_images or turn.personal)
-                and generation.get("thinking") == "enabled",
+                view, recent, reply_id=ctx.reply_message_id, parent_id=focus.parent_id,
+                explicit=focus.explicit, resolved=focus.resolved, for_selection=True,
+            )
+        else:
+            records, dialogue, quoted, group_view.image_reply = build_group_timeline(
+                scope, group_view, group_context, ctx.history, ctx.reply_message_id, user_id, now,
+                attachment_context=ctx.attachment_context, image_only=ctx.image_only,
             )
         archived = group_view.archived_attachment(focus.archive)
         attachment = group_view.attachment(ctx.attachment_context) if ctx.attachment_context else ""
@@ -218,11 +196,11 @@ async def run_deepseek(
     request_messages.append(
         {"role": "system", "content": current_time + (PERSONAL_POLICY if planning_policy else policy)}
     )
-    single_author = False
     if scope.kind == "group":
         rules_msg = RULES + ("\n" + AUTO_REPLY_HINT if ctx.auto_reply else "")
         request_messages.append({"role": "system", "content": rules_msg})
-        if not turn.supplied and not ctx.image_only and getattr(group_context, "background", ""):
+        if (getattr(group_context, "background", "")
+                and (getattr(group_context, "after_trigger", "") or not (turn.supplied or ctx.image_only))):
             request_messages.append({"role": "user", "content": group_context.background})
         if turn.supplied:
             records = group_view.line(GroupLine(user_id, name, turn.supplied))
@@ -239,7 +217,7 @@ async def run_deepseek(
                     ),
                 }
             )
-        for context in (records, dialogue, archived, attachment):
+        for context in (records, dialogue, quoted, archived, attachment):
             if context:
                 request_messages.append({"role": "user", "content": context})
         if ctx.card_context:
@@ -248,14 +226,14 @@ async def run_deepseek(
             )
         if group_view.image_reply and not turn.supplied:
             request_messages.append({"role": "assistant", "content": group_view.image_reply})
-            api_content = "成员1 给你的回复（只发图，未附文字）。如果是表情包台词，是成员1在对你说。"
         request_messages.extend(group_view.mention_context(name))
-        nicknames = group_view.nickname_table(turn.body, name)
+        if not selector and not group_view.mention_only and (card := group_view.current_card(name)):
+            request_messages.append({"role": "user", "content": card})
+        if not selector:
+            if not focus.explicit and (index := group_view.reference_index(ctx.history)):
+                request_messages.append({"role": "user", "content": index})
+            turn.details = GroupDetails(group_view, scope, ctx.authorize_tools)
         turn.author_names = dict(group_view.names)
-        if nicknames:
-            if turn.personal and nicknames == turn.speaker_card:
-                turn.identity = True
-            request_messages.append({"role": "user", "content": nicknames})
         profile_context = self.profiles.render_context(
             scope.target_id,
             group_view,
@@ -266,14 +244,7 @@ async def run_deepseek(
             request_messages.append({"role": "user", "content": profile_context})
         if ctx.cs_context:
             request_messages.append({"role": "user", "content": ctx.cs_context})
-        single_author = group_view.single_author(turn.body)
-        if single_author:
-            request_messages.append({"role": "system", "content": AUTHOR_FORMAT})
-        if (
-            turn.integrated_group
-            and generation.get("thinking") == "enabled"
-            and not (group_view.mention_only or nicknames or turn.has_images or focus.archive)
-        ):
+        if selector:
             cutoff = group_context.as_of if group_context and group_context.as_of is not None else time.time()
             candidates = ctx.history
             if group_context and group_context.verify_earlier and not (turn.supplied or turn.quoted_inputs):
@@ -290,12 +261,14 @@ async def run_deepseek(
                 reply_id=ctx.reply_message_id,
             )
             turn.author_names = {**group_view.names, **turn.author_names}
+            if group_view.original_lines:
+                turn.details = GroupDetails(group_view, scope, ctx.authorize_tools)
+                # The selection step discloses only explicitly selected author names.
+                turn.details.names = {}
+                turn.scope_details = True
     if (
-        single_author
-        or turn.knowledge
-        or discussion
+        turn.knowledge
         or turn.only_name
-        or (group_view and ctx.text_quote_only and "一句" in effective)
         or not sticker_chat_ok(effective)
         or ctx.cs_context
         or turn.duel
@@ -333,7 +306,6 @@ async def run_deepseek(
         inline_faces,
         review_example,
         casual_group,
-        nicknames or single_author,
         now,
         prepared_turn_cls,
     )
@@ -353,7 +325,6 @@ async def _generate(
     inline_faces,
     review_example,
     casual_group,
-    identity,
     now,
     prepared_turn_cls,
 ):
@@ -449,7 +420,9 @@ async def _generate(
         decoration,
         reminders=reminders,
         tool=turn.ddl_tool,
-        identity=identity or turn.identity or turn.attribution,
+        identity=turn.identity or turn.attribution or bool(
+            (turn.details and turn.details.disclosed) or (name and name in answer)
+        ),
         cs_context=turn.coverage.context or turn.active_topics,
         image_tool=image_tool,
         prepared=ctx.prepared,
@@ -475,6 +448,9 @@ async def _generate(
                 as_of=datetime.now(now.tzinfo).isoformat(timespec="seconds"),
             )
     metrics = group_metrics(turn) if turn.integrated_group or turn.private_research and turn.web_calls else {}
+    if turn.post_tool is not None:
+        reader = turn.post_tool.webpage
+        metrics.update(webpage_reads=reader.reads, webpage_successes=reader.successes)
     if ddl_used:
         metrics["ddl_calls"] = turn.ddl_tool.calls
         metrics["ddl_writes"] = turn.ddl_tool.writes

@@ -102,15 +102,13 @@ async def failed(db, scope, reason, *, mode="none", auto_reply=False, stats=None
 
 async def completed(db, draft, question, *, auto_reply=False, prepared=None, quoted=False, enabled=True):
     """Record actual image activity, including an available but unused catalogue."""
-    from packages.core.group_focus import PICTURE
-
     metrics = draft.metrics
     image = dict(metrics.get("group_images") or metrics.get("private_images") or {})
     count = len(draft.images)
     if count and not image.get("sent"):
         image.update(mode="quote" if quoted else "current", sent=count, requested=count,
                      quote=count if quoted else 0, reason="ok")
-    if not (count or image.get("candidates") or image.get("lookups") or PICTURE.search(question)):
+    if not (count or image.get("candidates") or image.get("lookups")):
         return
     if not enabled and not count:
         image["reason"] = "disabled"

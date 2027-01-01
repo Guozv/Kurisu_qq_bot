@@ -23,7 +23,7 @@ IMAGE = {"type": "image_url", "image_url": {"url": IMAGE_URL}}
 
 
 def make_chat(tmp_path, candidate=None, draft=DRAFT, **overrides):
-    settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900,
+    settings = Settings(_env_file=None, data_dir=tmp_path, bot_qq=800, owner_qq=900, allowed_groups="100",
                         websearch_enabled=False, vision_model="vision-test", **overrides)
     db = Database(settings.database_path)
     llm = AsyncMock()

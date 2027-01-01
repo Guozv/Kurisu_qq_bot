@@ -54,7 +54,7 @@ def evaluate(rows, *, labels=None, predictions=None, partial=False):
         raise ValueError("Missing/invalid prediction. Record failures or skips explicitly")
     shortcut_counts = Counter()
     for key, row in rows.items():
-        path = shortcut(
+        path = row["scope"] == "private" and shortcut(
             row["text"],
             images=row["context"] == "image",
             previous=row["context"] == "follow",

@@ -39,7 +39,6 @@ def group(text, *, target=101, addressed=False, user=901):
     (private, URL, ""),
     (private, f"#read {URL} 这页是什么？", "这页是什么？"),
     (group, f"#读链接 {URL}", ""),
-    (lambda text: group(text, addressed=True), f"帮我总结这个链接 {URL}", "帮我总结这个链接"),
 ])
 async def test_read_link_uses_webpage_as_data_and_does_not_store_it_in_chat(bot, factory, text, question):
     assert await bot.handle(factory(text)) == f"模型回答\n\n原文：{URL}"
@@ -51,6 +50,30 @@ async def test_read_link_uses_webpage_as_data_and_does_not_store_it_in_chat(bot,
     assert "仅是网页引用资料" in messages[1]["content"] and PAGE.text not in messages[1]["content"]
     with bot.db.connect() as connection:
         assert not connection.execute("SELECT 1 FROM conversations").fetchone()
+
+
+def select_link(bot):
+    bot.llm.complete_message.side_effect = [
+        {"tool_calls": [{"id": "read", "type": "function", "function": {
+            "name": "read_group_post", "arguments": '{"post_id":"S1"}'}}]},
+        {"content": "模型回答"},
+    ]
+
+
+async def test_natural_group_request_opens_only_the_selected_page(bot):
+    select_link(bot)
+    text = f"帮我总结这个链接 {URL}"
+    assert await bot.handle(group(text, addressed=True)) == "模型回答"
+    bot.link_reader.read.assert_awaited_once_with(URL, query="")
+    first, last = bot.llm.complete_message.await_args_list
+    assert "read_group_post" in {s["function"]["name"] for s in first.kwargs["tools"]}
+    assert text in str(first.args[0])
+    assert all(PAGE.text not in m.get("content", "") for m in last.args[0] if m["role"] != "tool")
+    material, = [json.loads(m["content"]) for m in last.args[0] if m["role"] == "tool"]
+    assert material == {"post_id": "S1", "ok": True, "title": PAGE.title, "text": PAGE.text, "truncated": False}
+    with bot.db.connect() as connection:
+        saved = connection.execute("SELECT messages FROM conversations").fetchone()[0]
+    assert PAGE.text not in saved and "模型回答" in saved
 
 
 async def test_group_and_private_permissions_precede_external_requests(bot):
@@ -69,11 +92,18 @@ async def test_long_page_reply_discloses_that_only_the_beginning_was_read(bot):
 
 
 async def test_revoked_permission_between_fetch_and_completion_stops_reply(bot):
-    async def fetch(_):
+    select_link(bot)
+
+    async def fetch(_, *, query):
         bot.db.set_state("access", "groups", [])
         return PAGE
     bot.link_reader.read.side_effect = fetch
     assert await bot.handle(group(URL, addressed=True)) is None
+    bot.link_reader.read.assert_awaited_once_with(URL, query="")
+    bot.llm.complete_message.assert_awaited_once()
+    assert "实际正文" not in str(bot.llm.complete_message.await_args_list)
+    with bot.db.connect() as conn:
+        assert not conn.execute("SELECT messages FROM conversations").fetchone()
     bot.llm.complete.assert_not_awaited()
 
 

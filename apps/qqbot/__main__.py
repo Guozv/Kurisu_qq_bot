@@ -13,7 +13,7 @@ from apps.qqbot.router import AGENT_UNAVAILABLE, Request, Router
 from apps.qqbot.document_chat import file_segments
 from apps.qqbot import personal
 from apps.qqbot.plugins import quiz
-from packages.core import ai_egress
+from packages.core import ai_egress, group_image_recall
 from packages.platform import usage
 from packages.core.agent_metrics import span
 from apps.qqbot.transport import send_reply
@@ -212,6 +212,12 @@ def main():
         except Exception as exc:
             logger.warning("QQ diagnostics error: {}", type(exc).__name__)
         if getattr(event, "notice_type", None) == "group_recall":
+            try:
+                if detached := group_image_recall.record(db, settings, event):
+                    scope = ConversationScope(settings.bot_qq, "group", event.group_id)
+                    await asyncio.to_thread(router.chat.image_history.unlink_detached, scope, detached)
+            except Exception as exc:
+                logger.warning("Group image recall error: {}", type(exc).__name__)
             try:
                 if router.relay.configured(event.group_id):
                     await router.relay.capture.recall(event, registered=True)

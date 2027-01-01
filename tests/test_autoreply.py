@@ -66,7 +66,7 @@ def test_judge_preserves_quoted_target_outside_recent_excerpt(quoted_sender, tar
 def test_judge_does_not_assume_unknown_quote_is_from_bot():
     req = Request(800, 201, "group", 101, "你怎么不回我", addressed=False, reply_message_id=77, quoted_text="一会儿聊")
     rendered = format_judge_context(ConversationScope(800, "group", 101), req, None, "Asia/Shanghai")
-    assert '未知成员 说："一会儿聊"' in rendered
+    assert '一会儿聊' not in rendered and '回复未列消息 成员1 →未知成员' in rendered
     assert "→机器人" not in rendered
 
 
@@ -546,9 +546,9 @@ async def test_autoreply_scheme_b_recent_group_images_and_deepseek_vision_judge(
         text = gpt_fn(list(messages), **kwargs)
         if len(seen_calls) == 2:
             assert router.chat.media.prepare.await_count == 0
-            assert "get_group_images" in [t["function"]["name"] for t in kwargs["tools"]]
+            assert "view_images" in [t["function"]["name"] for t in kwargs["tools"]]
             return {"role": "assistant", "tool_calls": [{"id": "visual", "type": "function",
-                "function": {"name": "get_group_images", "arguments": '{"image_ids":["P2"]}'}}]}
+                "function": {"name": "view_images", "arguments": '{"image_ids":["P2"]}'}}]}
         return {"role": "assistant", "content": text}
 
     router.chat.gpt_llm.complete_message = AsyncMock(side_effect=choose_image)

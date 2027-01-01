@@ -165,7 +165,8 @@ async def test_same_day_uses_local_calendar_and_no_future_or_unverified_saved_tu
 async def test_omitted_live_messages_still_available_but_not_sent_on_topic_switch_or_selector_failure(scene):
     rows = [message(i,201,f"前面说过的条件{i}",NOW-300+i) for i in range(1,10)]
     def switch(data):
-        assert len(data["own"]) == 4 and len(data["earlier_today"]["own"]) == 5
+        assert len(data["own"]) == 9 and "earlier_today" not in data
+        assert [r["utterance"].split()[0] for r in data["own"]] == [f"M{i}" for i in range(1,10)]
         return {"context_ids":[], "personal":"none", "evidence":"given"}
     await scene.send(rows, switch, text="不谈这些了")
     assert "前面说过的条件" not in scene.prompts[-1]

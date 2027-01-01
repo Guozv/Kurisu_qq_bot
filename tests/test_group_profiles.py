@@ -97,7 +97,9 @@ def _make_router(tmp_path, *, llm_complete=None, gpt_complete=None, history_mess
     db = Database(settings.database_path)
     llm = SimpleNamespace(
         complete=AsyncMock(side_effect=llm_complete or (lambda *a, **kw: "收到。")),
-        complete_message=AsyncMock(return_value={"role": "assistant", "content": "收到。"}),
+        complete_message=AsyncMock(
+            side_effect=lambda *a, **kw: {"role": "assistant", "content": llm_complete(*a, **kw) if llm_complete else "收到。"}
+        ),
         configured=True,
     )
     router = Router(settings, db, llm=llm)
@@ -231,6 +233,7 @@ async def test_chat_gpt_and_autoreply_inject_profiles_and_skip_bots(tmp_path):
     reply = await router.handle(Request(800, 201, "group", 101, "帮我喊下星辰", addressed=True, nickname="AlphaLeader", message_id=2))
     assert reply == "我这就喊他。"
     chat_calls = [call for call in ds_calls if call[1].get("thinking") != "disabled"]
+    assert "get_member_profile" in {t["function"]["name"] for t in chat_calls[0][1]["tools"]}
     ds_prompt = "\n".join(m["content"] for m in chat_calls[0][0] if isinstance(m.get("content"), str))
     assert "AlphaLeader / Northwind" in ds_prompt
     assert "Stardust / Starfield" in ds_prompt

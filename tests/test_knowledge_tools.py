@@ -590,7 +590,7 @@ async def test_standalone_example_retains_native_access_for_explicit_research(tm
 def test_code_review_hints_use_only_the_requested_mechanism():
     from packages.core.personas import code_review_hint
 
-    assert "共享内层" in code_review_hint("Python 列表别名与浅拷贝的嵌套例子")
+    assert code_review_hint("Python 列表别名与浅拷贝的嵌套例子") == code_review_hint("Python 给个字符串切片示例和输出")
     assert "共享内层" not in code_review_hint("Python 给个字符串切片示例和输出")
 
 
@@ -686,14 +686,17 @@ async def test_nickname_and_source_request_keep_native_evidence_and_custom_voice
 async def test_nickname_keeps_group_author_lookup_local(tmp_path):
     from packages.core.group_history import GroupContext
 
-    chat, turn = setup_turn(tmp_path, Model([], final="纸舟提的。"))
+    model = Model([{"tool_calls": [call("read_group_context", {"refs": ["成员2"]})]}, {"content": "纸舟提的。"}])
+    chat, turn = setup_turn(tmp_path, model)
     chat.settings.group_chat_persona = "kurisu"
     context = GroupContext(turn.scope.key, (
         {"role": "user", "speaker_id": 7, "speaker_name": "纸舟", "text": "我提议周日颁奖。"},
         {"role": "user", "speaker_id": 9, "speaker_name": "小鱼", "text": "我赞成。"},
     ))
     answer = await chat.reply(turn.scope, 9, "小鱼", "克里斯蒂娜，刚才是谁提议周日颁奖的？", group_context=context)
-    assert "纸舟" in str(chat.llm.finals[-1])
+    assert "纸舟" not in str(model.messages[0][0])
+    assert "read_group_context" in {s["function"]["name"] for s in model.messages[0][1]["tools"]}
+    assert "纸舟" in str(model.messages[-1][0])
     assert "纸舟" in answer and "小鱼" not in answer and not chat.search.calls
 
 

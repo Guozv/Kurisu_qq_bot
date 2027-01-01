@@ -34,11 +34,13 @@ def user_input(
     history = strip_reply_controls(stored)
     if group_view:
         history = GroupLine(user_id, name[:100], history).envelope()
-        stored = group_view.line(GroupLine(user_id, name[:100], effective))
+        stored = group_view.current_line(effective)
     if mention_only:
         stored = "成员1 单独 @ 了你，本条未附文字。"
     elif image_only:
-        stored = "成员1 本轮附图，未附文字。"
+        stored = group_view.current_event("本轮附图，未附文字。") if group_view else "[本轮附图，未附文字。]"
+    elif group_view and not effective:
+        stored = group_view.current_event("本轮未附正文。")
     return {"role": "user", "content": history}, stored
 
 

@@ -99,14 +99,18 @@ async def test_slide_payload_and_history_over_eight_originals_in_three_reads(tmp
 
 
 @pytest.mark.parametrize("depth", [2, 5, 6])
-async def test_only_verified_reply_chain_within_five_messages_can_attach(tmp_path, depth):
+async def test_only_verified_reply_chain_within_five_messages_can_link(tmp_path, depth):
     rows = [photo(1), *(reply(i, i - 1) for i in range(2, depth + 1)), photo(30)]
-    e = setup(tmp_path, *rows, replies=[call(1, "get_reply_context", depth=5), _completed_sse("答复")])
+    reads = [get(2, 1)] if depth <= 5 else []
+    e = setup(
+        tmp_path, *rows, replies=[call(1, "get_reply_context", depth=5), *reads, _completed_sse("答复")]
+    )
     quote(e, uid=202)
     await e.router.handle(ask("认得出来这是谁吗", reply_message_id=depth))
-    first, second = e.gpt_requests
+    first, second = e.gpt_requests[:2]
     expected = [url(1)] if depth <= 5 else []
-    assert images(first) == images(second) == expected
+    assert not images(first) and not images(second)
+    assert images(e.gpt_requests[-1]) == expected
     messages = output(second, 1)["messages"]
     assert len(messages) == min(depth, 5)
     assert messages[-1]["image_ids"] == (["P1"] if depth <= 5 else [])
@@ -115,7 +119,7 @@ async def test_only_verified_reply_chain_within_five_messages_can_attach(tmp_pat
 
 @pytest.mark.parametrize("receipt", [True, False])
 async def test_missing_original_page_with_confirmed_bot_reply(tmp_path, receipt):
-    e = setup(tmp_path, replies=[_completed_sse("上次说的内容"), _completed_sse("认得出来")])
+    e = setup(tmp_path, replies=[_completed_sse("上次说的内容"), get(1, 1), _completed_sse("认得出来")])
     draft = await e.router._chat_turn(
         ask("", 7, attachments=(MediaRef("image", "7"),)), text="", defer_commit=True
     )
@@ -126,13 +130,15 @@ async def test_missing_original_page_with_confirmed_bot_reply(tmp_path, receipt)
     e.router.group_history.fetch.return_value = context(*rows)
     quote(e)
     await e.router.handle(ask("认得出来这是谁吗", reply_message_id=9))
-    assert len(e.gpt_requests) == 2 and images(e.gpt_requests[-1]) == [url(7)]
+    assert [images(p) for p in e.gpt_requests] == [[url(7)], [], [url(7)]]
     assert len(e.router.chat.media.calls) == 1
 
 
 async def test_quoted_original_keeps_real_owner_on_followup_and_member_reset(tmp_path):
     origin = photo(7, author=202)
-    e = setup(tmp_path, origin, replies=[_completed_sse("上次说的内容"), _completed_sse("还是那张")])
+    e = setup(
+        tmp_path, origin, replies=[_completed_sse("上次说的内容"), get(1, 1), _completed_sse("还是那张")]
+    )
     quote(e, uid=202, refs=origin["refs"])
     await e.router.handle(ask("评价一下", 8, reply_message_id=7))
     e.router.group_history.fetch.return_value = context(
@@ -140,7 +146,7 @@ async def test_quoted_original_keeps_real_owner_on_followup_and_member_reset(tmp
     )
     quote(e)
     await e.router.handle(ask("认得出来这是谁吗", 10, reply_message_id=9))
-    assert [images(p) for p in e.gpt_requests] == [[url(7)], [url(7)]]
+    assert [images(p) for p in e.gpt_requests] == [[url(7)], [], [url(7)]]
     assert len(e.router.chat.media.calls) == 1
     assert [m["image_sources"][0]["speaker_id"] for m in read_history(e.db, GROUP)[::2]] == [202, 202]
     await e.router.chat.clear_member(GROUP, 202)
@@ -152,7 +158,7 @@ async def test_per_member_last_selection_and_global_latest(tmp_path):
         tmp_path,
         photo(1, count=2),
         photo(3, author=202, count=2),
-        replies=[_completed_sse("答复") for _ in range(5)],
+        replies=[r for i in (1, 4, 1, 4, 4) for r in (get(1, i), _completed_sse("答复"))],
     )
     for n, (uid, text) in enumerate(
         (
@@ -165,7 +171,10 @@ async def test_per_member_last_selection_and_global_latest(tmp_path):
         90,
     ):
         await e.router.handle(replace(ask(text, n), user_id=uid))
-    assert [images(p) for p in e.gpt_requests] == [[url(i)] for i in (1, 4, 1, 4, 4)]
+    assert not any(images(p) for p in e.gpt_requests[::2])
+    assert [images(p) for p in e.gpt_requests[1::2]] == [[url(i)] for i in (1, 4, 1, 4, 4)]
+    for n, previous in [(4, 1), (6, 4), (8, 1)]:
+        assert f"当前提问者上次查看 P{previous}" in str(e.gpt_requests[n]["input"])
     assert len(e.router.chat.media.calls) == 2
 
 
@@ -176,6 +185,7 @@ async def test_description_and_prior_answer_filter_across_topic_change(tmp_path)
         tmp_path,
         original,
         replies=[
+            get(1, 2),
             _completed_sse("系统蓝屏了。"),
             _completed_sse("晚饭吃面"),
             call(
@@ -196,14 +206,16 @@ async def test_description_and_prior_answer_filter_across_topic_change(tmp_path)
     e.router.group_history.fetch.return_value = context(original, dict(photo(3), text="晚饭 [图片]"))
     await e.router.handle(ask("晚饭吃什么", 86))
     await e.router.handle(ask("回到蓝屏的那张图，怎么办", 87))
-    assert [images(p) for p in e.gpt_requests] == [[url(2)], [], [], [], [url(2)]]
+    assert [images(p) for p in e.gpt_requests] == [[], [url(2)], [], [], [], [url(2)]]
     (record,) = output(e.gpt_requests[-2], 1)["images"]
     assert record["ordinal"] == 2 and record["image_id"] == "P2" and record["old_answer"] == "系统蓝屏了。"
     assert len(e.router.chat.media.calls) == 1
 
 
 async def test_cache_error_recovers_from_same_source(tmp_path, monkeypatch):
-    e = setup(tmp_path, photo(1), replies=[_completed_sse("答复"), _completed_sse("再次核对")])
+    e = setup(
+        tmp_path, photo(1), replies=[get(1, 1), _completed_sse("答复"), get(1, 1), _completed_sse("再次核对")]
+    )
     await e.router.handle(ask("看这张图", 80))
 
     def fail(*args):
@@ -211,7 +223,7 @@ async def test_cache_error_recovers_from_same_source(tmp_path, monkeypatch):
 
     monkeypatch.setattr(e.router.chat.image_history, "load", fail)
     await e.router.handle(ask("还是刚才那张图", 81))
-    assert [images(p) for p in e.gpt_requests] == [[url(1)], [url(1)]]
+    assert [images(p) for p in e.gpt_requests] == [[], [url(1)], [], [url(1)]]
     assert len(e.router.chat.media.calls) == 2
 
 
@@ -241,10 +253,14 @@ async def test_quoted_bot_other_subject_still_offers_tools_without_attaching(tmp
 
 
 async def test_anaphora_keeps_first_of_two_images(tmp_path):
-    e = setup(tmp_path, photo(1, count=2), replies=[_completed_sse("第一张"), _completed_sse("右上角")])
+    e = setup(
+        tmp_path,
+        photo(1, count=2),
+        replies=[get(1, 1), _completed_sse("第一张"), get(1, 1), _completed_sse("右上角")],
+    )
     await e.router.handle(ask("看第一张", 70))
     await e.router.handle(ask("这张图右上角是什么", 71))
-    assert [images(p) for p in e.gpt_requests] == [[url(1)], [url(1)]]
+    assert [images(p) for p in e.gpt_requests] == [[], [url(1)], [], [url(1)]]
     assert len(e.router.chat.media.calls) == 1
 
 
@@ -257,6 +273,7 @@ async def test_receipt_links_selected_image_while_incoming_message_keeps_origina
             get(1, 1),
             _completed_sse("换到旧图了"),
             call(2, "get_reply_context"),
+            get(3, 1),
             _completed_sse("这是旧图"),
             _completed_sse("这是原来的附图"),
         ],
@@ -270,7 +287,8 @@ async def test_receipt_links_selected_image_while_incoming_message_keeps_origina
     e.router.group_history.fetch.return_value = context(old, current, reply(8, 7, author=800))
     quote(e, text="换到旧图了")
     await e.router.handle(ask("这张图里是谁", 9, reply_message_id=8))
-    assert images(e.gpt_requests[2]) == images(e.gpt_requests[3]) == [url(1)]
+    assert images(e.gpt_requests[2]) == images(e.gpt_requests[3]) == []
+    assert images(e.gpt_requests[4]) == [url(1)]
     bot, original = output(e.gpt_requests[3], 2)["messages"]
     assert bot["image_ids"] == ["P1"] and original["image_ids"] == ["P2"]
     quote(e, uid=201, refs=current["refs"])
@@ -280,7 +298,7 @@ async def test_receipt_links_selected_image_while_incoming_message_keeps_origina
 
 @pytest.mark.parametrize("revocation", ["group", "access", "blacklist"])
 async def test_no_recreated_cache_after_late_revocation(tmp_path, revocation):
-    e = setup(tmp_path, photo(1, author=202))
+    e = setup(tmp_path, photo(1, author=202), replies=[get(1, 1), _completed_sse("看到了")])
     draft = await e.router._chat_turn(ask("看看这张图"), text="看看这张图", defer_commit=True)
     assert draft.images and draft.user["image_sources"][0]["speaker_id"] == 202
     if revocation == "group":
@@ -335,18 +353,18 @@ async def test_sticker_filter_does_not_renumber_originals(tmp_path):
     original = photo(1, count=2)
     first, second = original["refs"]
     original["refs"] = (replace(first, sticker_hint=True), second)
-    e = setup(tmp_path, original, replies=[_completed_sse("请引用原图"), _completed_sse("已看到")])
+    e = setup(tmp_path, original, replies=[_completed_sse("请引用原图"), get(1, 1), _completed_sse("已看到")])
     assert "引用" in await e.router.handle(ask("看第一张", 3))
     assert "view_images" in offered(e.gpt_requests[0])
     assert not e.router.chat.media.calls
     await e.router.handle(ask("看第二张", 4))
-    assert images(e.gpt_requests[-1]) == [url(2)]
+    assert not images(e.gpt_requests[-2]) and images(e.gpt_requests[-1]) == [url(2)]
     assert read_history(e.db, GROUP)[-2]["image_sources"][0]["index"] == 1
 
 
-async def test_compare_new_attachment_and_receipted_picture_on_first_request(tmp_path):
+async def test_compare_new_attachment_and_receipted_picture_after_model_read(tmp_path):
     original = photo(7)
-    e = setup(tmp_path, replies=[_completed_sse("上次说的内容"), _completed_sse("一起看了")])
+    e = setup(tmp_path, replies=[_completed_sse("上次说的内容"), get(1, 1), _completed_sse("一起看了")])
     draft = await e.router._chat_turn(ask("", 7, attachments=original["refs"]), text="", defer_commit=True)
     draft.assistant.update(message_id="8", message_ids=["8"])
     await e.router.chat._save(draft)
@@ -355,11 +373,11 @@ async def test_compare_new_attachment_and_receipted_picture_on_first_request(tmp
     await e.router.handle(
         ask("这张和上面那张图对比一下", 9, reply_message_id=8, attachments=photo(9)["refs"])
     )
-    assert [images(r) for r in e.gpt_requests] == [[url(7)], [url(9), url(7)]]
+    assert [images(r) for r in e.gpt_requests] == [[url(7)], [url(9)], [url(9), url(7)]]
     assert len(e.router.chat.media.calls) == 2
     saved = read_history(e.db, GROUP)[-2]
     assert [s["message_id"] for s in saved["image_sources"]] == ["9", "7"]
-    assert all(s.get("selected", True) for s in saved["image_sources"])
+    assert [s.get("selected", True) for s in saved["image_sources"]] == [False, True]
 
 
 @pytest.mark.parametrize("question", ["前面一组的第二张右下角是什么", "看第二张", "前面一组的第一张"])
@@ -376,4 +394,62 @@ async def test_earlier_group_or_ambiguous_ordinal_delegates_to_model(tmp_path, q
     first, second = e.gpt_requests
     assert not images(first) and "view_images" in offered(first)
     assert images(second) == [url(selected)]
+    assert len(e.router.chat.media.calls) == 1
+
+
+async def test_complete_directory_and_edges_use_one_numbering_without_reading(tmp_path):
+    page = context(photo(1, count=2), reply(3, 1), dict(photo(4, count=40), reply_to_message_id="3"))
+    # The ordinary text budget can drop the original. QQ's verified page still has the edges.
+    page = replace(
+        page,
+        image_messages=page.messages,
+        messages=page.messages[-1:],
+        recent_images=tuple(dict(row, offset=i) for row, i in zip(page.recent_images, (-3, -1), strict=True)),
+    )
+    e = setup(tmp_path)
+    tool = GroupImageTool(e.router.chat, GROUP, 201, page, GroupView(800, 201), [], None)
+    await tool.select("上一张", (), (), reply_id=4)
+    directory = tool.prompt()[1]["content"]
+    assert "P1 M1 第1张" in directory and "P2 M1 第2张" in directory
+    assert "P42 M3 第40张" in directory and "M3 引用 M2" in directory and "M2 引用 M1" in directory
+    assert {t["function"]["name"] for t in tool.tools} == {"view_images", "list_images", "get_reply_context"}
+    listed = await tool.call({"message_id": "M3", "ordinal": 40}, name="list_images")
+    assert listed["images"][0]["reply_to"] == "M2"
+    chain = await tool.call({}, name="get_reply_context")
+    assert [m["message_id"] for m in chain["messages"]] == ["M3", "M2", "M1"]
+    assert not e.router.chat.media.calls and not tool.images
+    assert (await tool.call({"image_ids": ["P1"]}, name="view_images"))["ok"]
+    assert [img["image_url"]["url"] for img in tool.images] == [url(1)]
+
+
+@pytest.mark.parametrize("case", ["unavailable", "empty", "member_reset", "blocked", "disabled", "sticker"])
+async def test_cached_directory_is_scoped_and_never_reads_before_selection(tmp_path, case, monkeypatch):
+    from unittest.mock import Mock
+
+    e = setup(tmp_path)
+    await e.router.handle(ask("这张图", 7, attachments=(MediaRef("image", "7"),)))
+    saved = read_history(e.db, GROUP)
+    if case == "member_reset":
+        e.db.set_state("group_member_reset", GROUP.key + ":201", {"at": time.time()})
+    if case == "blocked":
+        e.router.blacklist.add(201, 101)
+    if case == "disabled":
+        e.settings.group_context_enabled = False
+    if case == "sticker":
+        saved[0]["image_sources"][0]["sticker"] = True
+    load = Mock(wraps=e.router.chat.image_history.load)
+    monkeypatch.setattr(e.router.chat.image_history, "load", load)
+    page = replace(context(), note="" if case == "empty" else "QQ 暂时不可用")
+    tool = GroupImageTool(e.router.chat, GROUP, 202, page, GroupView(800, 202), saved, None)
+    await tool.select("帮我看看上一张", (), ())
+    load.assert_not_called()
+    if case != "unavailable":
+        assert not tool.tools and not tool.prompt()
+        return
+    assert "P1 M1 第1张" in str(tool.prompt())
+    await tool.call({}, "list_images")
+    load.assert_not_called()
+    await tool.call({"image_ids": ["P1"]}, "view_images")
+    load.assert_called_once()
+    assert [img["image_url"]["url"] for img in tool.images] == [url(7)]
     assert len(e.router.chat.media.calls) == 1

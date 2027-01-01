@@ -31,7 +31,7 @@ class ReplyTasks:
             async def run():
                 try:
                     def fresh():
-                        return not req or not req.turn or self.router.turns.review(req) == "keep"
+                        return not req or not req.turn or (self.router.turns.valid(req) and not self.router.turns.changed(req))
                     start = time.monotonic()
                     report = await callback(lambda: self.versions.get(scope.key) == generation and fresh())
                     if report and scope.kind == "group":

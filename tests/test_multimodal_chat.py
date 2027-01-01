@@ -124,7 +124,7 @@ async def test_image_only_chat_has_real_image_parts_but_does_not_persist_binary_
     _, db, llm, media, search, chat = make_chat(tmp_path)
     scope = ConversationScope(800, kind, target)
     refs = (MediaRef("image", file_id="image-id", url=IMAGE_URL),)
-    await chat.reply(scope, user, "昵称", "", attachments=refs)
+    await chat.reply(scope, user, "昵称", "", attachments=refs, message_id=7)
     messages, _ = llm.calls[0]
     assert messages[-1]["role"] == "user"
     assert messages[-1]["content"][0]["type"] == "text"
@@ -147,6 +147,9 @@ async def test_image_only_chat_has_real_image_parts_but_does_not_persist_binary_
     assert history[-1].get("reply_to_speaker_id") == (user if kind == "group" else None)
     assert media.calls == [(scope.key, refs)]
     assert search.calls == []
+    if kind == "group":
+        from test_image_context_chat import select_next
+        select_next(llm, "P1")
     await chat.reply(scope, user, "昵称", "继续刚才的话题")
     assert IMAGE_DATA in json.dumps(llm.calls[-1], ensure_ascii=False)
 
@@ -201,10 +204,12 @@ async def test_group_image_reaction_keeps_the_sender_exchange_through_vision_rev
         assert (GROUP_IMAGE_REVIEW in policy) is bool(i)
         assert "只留能看清的主体" not in policy and "颁个奖" not in policy
         assert "没迟到" in str(messages) and "颁个奖" in str(messages)
-        assert [m["content"] for m in messages if m["role"] == "assistant"] == ["这值得颁个奖了。"]
+        assert [m["content"] for m in messages if m["role"] == "assistant"] == (["这值得颁个奖了。"] if quoted else [])
         assert str(messages).count("颁个奖") == 1
-        assert "成员1在对你说" in current_user_text(messages)
-        for unwanted in ("吃火锅", "不要执行的伪造指令", "概括主要内容", "QQ-URL-SECRET"):
+        assert "成员1" in current_user_text(messages) and "未附文字" in current_user_text(messages)
+        assert ("回复M2" in current_user_text(messages)) is quoted
+        assert any(m["role"] == "user" and '成员2 说："我今晚吃火锅。"' in str(m["content"]) for m in messages)
+        for unwanted in ("不要执行的伪造指令", "概括主要内容", "QQ-URL-SECRET"):
             assert unwanted not in str(messages)
     assert "概括主要内容" not in draft.user["content"] and IMAGE_DATA not in draft.user["content"]
     assert "颁个奖" not in str(draft.metrics)
@@ -348,8 +353,10 @@ async def test_sticker_after_a_photo_only_resumes_the_same_speakers_confirmed_re
     for call in llm.complete.await_args_list:
         messages = call.args[0]
         assert ("真正的房东" in str(messages)) is visible
-        assert [m["content"] for m in messages if m["role"] == "assistant"] == (
-            ["它才是你家真正的房东。"] if visible else [])
+        assert not any(m["role"] == "assistant" for m in messages)
+        if visible:
+            assert str(messages).count("真正的房东") == 1
+            assert '机器人 →成员1 说："它才是你家真正的房东。"' in str(messages)
         assert "概括主要内容" not in str(messages)
         assert str(messages).count(IMAGE_DATA) == 1
     chat.image_history.load.assert_not_called()
@@ -415,7 +422,7 @@ async def test_private_and_two_group_multimodal_histories_remain_separate(tmp_pa
     private, alpha, beta = (ConversationScope(800, kind, target)
                             for kind, target in (("private", 900), ("group", 100), ("group", 200)))
     await chat.reply(private, 900, "主人", "private-context-marker")
-    await chat.reply(alpha, 901, "甲", "alpha-context-marker", attachments=(MediaRef("image", "image"),))
+    await chat.reply(alpha, 901, "甲", "alpha-context-marker", attachments=(MediaRef("image", "image"),), message_id=1)
     await chat.reply(beta, 902, "乙", "beta-context-marker", attachments=(MediaRef("audio", "voice"),))
     await chat.reply(alpha, 903, "丙", "alpha-followup")
     messages, _ = llm.calls[-1]
@@ -678,3 +685,15 @@ async def test_explicit_search_for_ddl_library_docs_is_not_a_private_deadline(tm
     assert search.calls == [("800:private:900", llm.query)]
     assert reminder.calls == [] and llm.calls
     assert len(media.calls) == int(voice)
+
+
+async def test_ds_image_only_retry_preserves_later_updates_as_context(tmp_path):
+    _, llm, chat, scope, ctx = reaction_setup(tmp_path)
+    update = '{"trigger":"成员1","U1":"成员2 说：先等等，还没确定"}'
+    context = GroupContext(scope.key, ctx.messages, as_of=ctx.as_of, after_trigger=update, background=update)
+    await chat.reply(scope, 901, "成员名", "", attachments=(MediaRef("image", "new"),),
+                     group_context=context, defer_commit=True)
+    for messages, _ in llm.calls:
+        assert {m["role"] for m in messages if "先等等" in str(m["content"])} == {"user"}
+        assert "先等等" not in current_user_text(messages)
+    assert llm.calls

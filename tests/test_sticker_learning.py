@@ -375,7 +375,8 @@ async def test_chat_stickers_preserve_short_reply_and_block_serious_turns(kit, m
     assert [message[0].type for message in wire[-2:]]==["text","image"]
     assert all(segment.type!="face" for message in wire for segment in message)
     assert any("牧濑红莉栖" in item["content"] for item in calls[-1] if item["role"]=="system")
-    assert "随口聊一两句" in calls[-1][0]["content"]
+    assert "别强凑梗" in calls[-1][0]["content"]
+    assert "红莉栖：" not in calls[-1][0]["content"]
     assert calls[-1][-1]["content"] == owner().text
     assert extract_sticker_hint("正文\n[[表情:开心]]\n[[表情:开心]]", ("开心",)) == ("正文", None)
 

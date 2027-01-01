@@ -88,11 +88,17 @@ def test_duplicated_face_is_bounded_multiple_picture_tags_are_ignored():
     '{"value":"哈哈[[qq:赞]]"}',
     '["哈哈[[qq:赞]]"]',
     "\x60\x60\x60\n哈哈[[qq:赞]]\n\x60\x60\x60",
-    "Docker 配置如下[[qq:赞]]。",
+    "Docker 配置如下\n\x60\x60\x60\n[[qq:赞]]\n\x60\x60\x60",
 ])
-def test_structured_or_technical_answer_is_plain(raw):
+def test_structured_answer_is_plain_even_when_emoji_is_requested(raw):
     parsed = parse_chat_reply(raw+"\n[[表情包:后:开心]]",("开心",),inline=True)
     assert parsed.inline == () and parsed.mood is None and "[[" not in parsed.text
+
+
+def test_a_technical_word_does_not_override_a_valid_model_control():
+    parsed = parse_chat_reply("Docker 终于跑通了[[qq:赞]]。", inline=True)
+    assert parsed.text == "Docker 终于跑通了。"
+    assert parsed.inline == (InlineFace(len("Docker 终于跑通了"), QQ_FACES["赞"]),)
 
 
 async def test_legacy_rows_do_not_consume_image_quota_or_appear_in_autopick(tmp_path, monkeypatch):

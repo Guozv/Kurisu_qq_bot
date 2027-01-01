@@ -13,7 +13,7 @@ from itertools import pairwise
 
 from packages.core.group_context import GroupLine, normalize_group_reply
 from packages.core.group_focus import has_image
-from packages.core.group_view import AUTHOR, DIALOGUE, DIALOGUE_SECONDS, GroupView, LABEL, NAME_QUESTION, REFERENCE, quoted
+from packages.core.group_view import DIALOGUE, DIALOGUE_SECONDS, GroupView, LABEL, REFERENCE, quoted, speaker_label
 from packages.core.group_decision import ContextDecision, DECIDE, TOPIC_CHOICE
 from packages.core.llm import LLMUnavailable
 from packages.core.search_evidence import remaining
@@ -107,8 +107,12 @@ class _Record:
     recent_at: float = 0
 
     @property
+    def speaker(self):
+        return speaker_label(self.line)
+
+    @property
     def own(self):
-        return self.line.startswith("成员1 ")
+        return self.speaker == "成员1"
 
 
 def same_day_context(turn, view, history, recent, *, at, zone, reply_id=None):
@@ -189,7 +193,7 @@ def same_day_context(turn, view, history, recent, *, at, zone, reply_id=None):
         if (row.mid in skip or (turn.explicit and stamp >= at)
                 or (turn.explicit or turn.personal) and row.speaker != view.current
                 or not row.text.strip() or row.text.strip() in ("[合并转发]", "[图片]", "[语音]", "[视频]", "[文件]")
-                or "[图片]" in row.text or NAME_QUESTION.fullmatch(row.text.strip()) or AUTHOR.search(row.text)):
+                or "[图片]" in row.text):
             continue
         size = min(len(row.text), 280) + (min(len(answer.text), 1000) if answer else 0)
         if size > remaining_chars or len(result) >= cfg.group_context_messages:
@@ -198,10 +202,11 @@ def same_day_context(turn, view, history, recent, *, at, zone, reply_id=None):
         if answer:
             paired.update((row.mid, answer.mid))
         if row.speaker != view.current and row.name and row.name != str(row.speaker):
-            view.names.setdefault(view.member(row.speaker), row.name)
+            if view.member(row.speaker) not in view.names:
+                view.remember(row)
         when = datetime.fromtimestamp(stamp, zone).strftime("%H:%M:%S")
         result.append((stamp, _Record(DIALOGUE if row.speaker == view.current else LABEL,
-                                      view.line(row, 280), view.line(answer, 1000) if answer else "", when=when)))
+                                      view.event_line(row, 280), view.event_line(answer, 1000) if answer else "", when=when)))
     turn.earlier = tuple(record for _, record in sorted(result, key=lambda p: p[0]))
     # Deduplicate by the original message ID, never by identical text.
     turn.paired_lines = tuple(i for i, mid in enumerate(view.visible_ids) if mid and mid in paired)
@@ -223,7 +228,7 @@ def _records(messages, previous_inputs=(), paired_lines=(), *, live_times=None, 
         for i, line in enumerate(content[len(label):].splitlines()):
             if label == LABEL and i in paired_lines:
                 continue
-            if label == DIALOGUE and line.startswith("机器人 ") and rows and rows[-1].label == DIALOGUE:
+            if label == DIALOGUE and speaker_label(line) == "机器人" and rows and rows[-1].label == DIALOGUE:
                 rows[-1] = _Record(label, rows[-1].line, line, next(inputs, ()), recent_at=next(times, 0))
             else:
                 rows.append(_Record(label, line, recent_at=(live_times or {}).get(i, 0) if label == LABEL else 0))
@@ -363,9 +368,6 @@ async def select_context(turn, messages, options):
     rows.extend(turn.earlier)
     if not rows and not turn.member_memory and not active:
         return
-    if any(m["content"].startswith("昵称资料") for m in messages[:-1]
-           if m["role"] == "user" and isinstance(m["content"], str)):
-        return  # Already scoped explicit name or attribution request.
     known_memory = bool(turn.member_memory) and any(m["content"] == turn.member_memory for m in messages[:-1])
     data = {"own": [], "room": [], "current": messages[-1]["content"], "has_own_memory": bool(turn.member_memory)}
     data["now"] = turn.today.isoformat(timespec="minutes")
@@ -404,10 +406,7 @@ async def select_context(turn, messages, options):
     prompt = [{"role": "system", "content": SELECT + DECIDE + (EARLIER if turn.earlier else "")
                + (TOPIC_CHOICE if turn.topics else "")},
               {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
-    if turn.personal and not turn.earlier and not any(row.own and row.reply for row in rows):
-        selection = {"context_ids": list(range(1, len(rows) + 1)), "personal": "memory"}
-    else:
-        selection = await _pick(getattr(turn, "aux_llm", turn.chat.llm), prompt, options)
+    selection = await _pick(getattr(turn, "aux_llm", turn.chat.llm), prompt, options)
     first = selection
     if active:
         selection = await _resolve_public(turn, data, selection, options)
@@ -418,8 +417,8 @@ async def select_context(turn, messages, options):
     else:
         # An unavailable selector cannot turn somebody else's question into ours.
         live = rows[:live_count]
-        shared = turn.discussion and not any(r.own for r in live)
-        selected = set([i for i, row in enumerate(live, 1) if row.own or shared][-2:])
+        shared = False
+        selected = {i for i, row in enumerate(live, 1) if row.own}
     if not turn.explicit:
         forget_background(messages)
     if known_memory and selection and personal != "memory" and not turn.recall:
@@ -502,7 +501,7 @@ async def select_context(turn, messages, options):
             blocks[row.label].append(row.reply)
     material = [k + "\n".join(rows) for k, rows in blocks.items() if rows]
     if turn.attribution:
-        authors = {rows[i-1].line.partition(" ")[0] for i in selected}
+        authors = {rows[i-1].speaker for i in selected}
         names = {k: v for k, v in turn.author_names.items() if k in authors}
         table = GroupView.display_names(names)
         turn.bound_name = next(iter(names.values())) if len(names) == 1 else ""

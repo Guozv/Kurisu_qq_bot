@@ -10,18 +10,24 @@ from test_autoreply import _make_router
 
 from apps.qqbot.router import Request
 from packages.core.chat import ConversationScope
+from packages.core.topics import REVIEW
 
 
 @pytest.mark.parametrize(
-    "direct,update,expected",
+    "direct,update,decision,expected",
     [
-        (False, "不用了，已经解决了", []),
-        (False, "补充，应该是 Python 版本有问题", ["补充后回复"]),
-        (False, "同问", ["初稿"]),
-        (True, "换个话题吧", ["初稿"]),
+        (False, "不用了，已经解决了", "CANCEL", []),
+        (False, "补充，应该是 Python 版本有问题", "RETRY", ["补充后回复"]),
+        (False, "同问", "KEEP", ["初稿"]),
+        (False, "这边没搞定，会员资格还没续", "KEEP", ["初稿"]),
+        (False, "同问", "CANCEL", []),
+        (False, "同问", "RETRY", ["补充后回复"]),
+        (False, "他说算了，可我还在问", "KEEP", ["初稿"]),
+        (False, "同问", "KEEP ANYWAY", []),
+        (True, "换个话题吧", None, ["初稿"]),
     ],
 )
-async def test_review_only_automatic(tmp_path, direct, update, expected):
+async def test_review_only_automatic(tmp_path, direct, update, decision, expected):
     started, finish = asyncio.Event(), asyncio.Event()
     calls = []
 
@@ -31,10 +37,19 @@ async def test_review_only_automatic(tmp_path, direct, update, expected):
             started.set()
             await finish.wait()
             return {"role": "assistant", "content": "初稿"}
-        assert "Python 版本" in calls[-1]
+        assert decision == "RETRY"
+        assert update in calls[-1] and "初稿" not in calls[-1]
         return {"role": "assistant", "content": "补充后回复"}
 
-    router, db, _ = _make_router(tmp_path, gpt_complete=lambda *a, **k: "REPLY")
+    reviews = []
+
+    def judge(messages, **kwargs):
+        if messages[0]["content"] == REVIEW:
+            reviews.append(json.loads(messages[1]["content"]))
+            return decision
+        return "REPLY"
+
+    router, db, _ = _make_router(tmp_path, gpt_complete=judge)
     router.chat.backends.set_group(101, "gpt")
     router.autoreply.set_enabled(101, True)
     router.chat.gpt_llm.complete_message.side_effect = model
@@ -48,6 +63,13 @@ async def test_review_only_automatic(tmp_path, direct, update, expected):
         finish.set()
         await task
     assert [call.args[0].extract_plain_text() for call in send.await_args_list] == expected
+    assert len(calls) == (2 if decision == "RETRY" else 1)
+    if direct:
+        assert not reviews
+    else:
+        assert len(reviews) == 1 and reviews[0]["draft"] == "初稿"
+        assert reviews[0]["trigger"]["text"] == "程序怎么修"
+        assert reviews[0]["updates"] == [{"from": "成员1", "text": update, "id": "U1"}]
     with closing(db.connect()) as conn:
         row = conn.execute("SELECT messages FROM conversations WHERE scope='800:group:101'").fetchone()
         if not expected:

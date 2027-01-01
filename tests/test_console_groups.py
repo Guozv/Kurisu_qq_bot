@@ -261,7 +261,7 @@ def test_group_memory_profile_and_runtime_actions(env, memory):
         visit(page, "groups/101/advanced/runtime")
         page.get_by_role("button", name="全部授权群").click()
         expect(page.get_by_text("2 个群 · 北京时间")).to_be_visible()
-        setting = page.get_by_role("switch", name="识别群内讨论话题")
+        setting = page.get_by_role("switch", name="用直接引用补充记忆检索")
         value = setting.get_attribute("aria-checked")
         setting.click()
         expect(setting).to_have_attribute("aria-checked", "false" if value == "true" else "true")

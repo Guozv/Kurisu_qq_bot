@@ -62,7 +62,9 @@ async def test_same_card_in_private_and_two_groups_keeps_histories_and_speakers_
         if scope.kind == "group":
             assert messages[-2] == {"role": "system", "content": reminder}
             assert messages[-1]["content"] == '成员1 说："继续刚才的话题"'
-            assert name not in serialized
+            data, = [m for m in messages if name in m["content"]]
+            assert data["role"] == "user" and data["content"].startswith("昵称资料")
+            assert f'成员1 的显示名 = "{name}"' in data["content"]
 
 
 async def test_enabling_group_persona_keeps_prior_group_messages_and_summary(tmp_path):
@@ -120,10 +122,11 @@ async def test_default_group_and_disabled_reminder_have_no_extra_role_message(tm
     assert group_system_prompt(settings) == expected
     assert group_role_reminder(settings) == ""
     assert messages[0] == {"role": "system", "content": expected}
-    assert len(messages) == 4
+    assert len(messages) == 5
     assert messages[1]["content"].endswith(NO_LIVE_POLICY)
-    assert messages[-2]["role"] == "system"
-    assert "成员编号" in messages[-2]["content"]
+    assert messages[-3]["role"] == "system"
+    assert "成员编号" in messages[-3]["content"]
+    assert messages[-2]["role"] == "user" and '成员1 的显示名 = "甲"' in messages[-2]["content"]
 
 
 async def test_group_role_context_is_not_persisted_or_sent_to_summary(tmp_path):

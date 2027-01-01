@@ -1,4 +1,6 @@
 import { ReasoningEditor } from '../system/Reasoning'
+import { QwenPanel } from '../system/analytics/QwenPanel'
+import { qwenTextNotice, qwenTextMode } from '../qwenText'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { post, useQueryPath } from '../api'
@@ -82,14 +84,30 @@ export default function Advanced({ data, part = 'settings' }: { data: Data; part
                     hybrid(
                       { mode },
                       mode === 'hybrid'
-                        ? '允许将「' +
-                            g.name +
-                            '」的脱敏文本发送到第三方 Qwen 服务器？个人信息可能无法完全识别，请先告知群成员并取得同意。'
+                        ? `允许「${g.name}」按${qwenTextMode(h.redact_text)}模式发送已选任务的文字？${qwenTextNotice} 请先告知群成员并取得同意。`
                         : undefined,
                     )
                   }
                 />
               </div>
+              <div className="field-row">
+                本群 Qwen 文字
+                <Choices
+                  label="本群 Qwen 文字"
+                  items={{ raw: '原文', redacted: '脱敏' }}
+                  value={h.redact_text ? 'redacted' : 'raw'}
+                  disabled={disabled}
+                  onChange={(mode) =>
+                    hybrid(
+                      { redact_text: mode === 'redacted' },
+                      mode === 'raw' ? `将「${g.name}」切换为原文？${qwenTextNotice}` : undefined,
+                    )
+                  }
+                />
+              </div>
+              <p className="small muted">
+                {qwenTextNotice} 仅影响本群已授权的辅助任务，不改变私人资料、群记忆和搬运授权。
+              </p>
               {h.mode === 'hybrid' &&
                 Object.entries(h.labels as Record<string, string>).map(([k, v]) => (
                   <Toggle
@@ -352,9 +370,7 @@ function Runtime({ g }: { g: Group }) {
                   chat: '聊天回复',
                   compression: '记忆压缩',
                   recall: '记忆召回',
-                  qwen: '辅助模型分流',
                   sticker: '自动配图',
-                  ...d.tasks,
                 }).map(([k, label]) => ({ label, ...d.stats[k] })) as Data[]
               }
               empty="暂无任务"
@@ -371,6 +387,7 @@ function Runtime({ g }: { g: Group }) {
               ]}
             />
           </section>
+          <QwenPanel stats={d.stats} tasks={d.tasks} rollups={d.task_rollups} live={d.qwen_live} />
           <RuntimeDetails data={d} path={path} />
           <section className="panel">
             <h2>本群设置 · {g.name}</h2>

@@ -94,7 +94,7 @@ def test_runtime_and_feedback_in_admin(env, width):
             chat_runtime.controls(env.db, 800, 101)["feedback"] is False
             and chat_runtime.controls(env.db, 800, 102)["feedback"] is True
         )
-        page.get_by_text("接话判断 · 6 秒").click()
+        page.get_by_text("接话判断 · 10 秒").click()
         field = page.get_by_label("接话判断超时秒数", exact=False)
         field.fill("4")
         field.locator("..").get_by_text("应用").click()

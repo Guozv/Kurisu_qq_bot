@@ -41,6 +41,26 @@ async def test_owner_and_directory_required(env):
         assert (await c.get(url + "/items?gid=103")).json()["items"] == []
 
 
+async def test_source_text_endpoint_requires_csrf_confirmation_and_matching_revision(env):
+    directory(env)
+    url = "/api/workspace/relay"
+    async with client(env) as c:
+        headers = await login(c)
+        params = dict(gid="103", rev=0, enabled=True, models=True, images=False, confirmed=True,
+                      operation_id=uuid.uuid4().hex)
+        assert (await c.post(url + "/source", json=params, headers=headers)).status_code == 200
+        src, = (await c.get(url)).json()["sources"]
+        assert src["redact_text"] is False and src["text_rev"] == 0
+        change = dict(gid="103", rev=src["rev"], text_rev=0, confirmed=True, redact_text=True,
+                      operation_id=uuid.uuid4().hex)
+        path = url + "/source_text"
+        assert (await c.post(path, json=change, headers={"Origin": ORIGIN})).status_code == 403
+        assert (await c.post(path, json=dict(change, confirmed=False), headers=headers)).status_code == 409
+        assert (await c.post(path, json=dict(change, text_rev=1), headers=headers)).status_code == 409
+        assert (await c.post(path, json=change, headers=headers)).status_code == 200
+        assert (await c.get(url)).json()["sources"] == [dict(src, redact_text=True, text_rev=1)]
+
+
 async def test_blind_history_never_sends_even_when_quota_warns(lab):
     lab.source()
     cache_id = lab.add("只有主动确认才可用于已有素材的盲测", historical=True)

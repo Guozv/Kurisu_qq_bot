@@ -554,8 +554,8 @@ async def test_v21_qwen_offline_backoff_and_auto_recovery(lab):
 
 async def test_v21_hybrid_relay_timeout_allows_90s_and_keeps_other_budgets(tmp_path):
     assert BUDGET["relay"] == 90
-    assert BUDGET["judge"] == 6
-    assert BUDGET["sticker"] == 10
+    assert BUDGET["judge"] == 10
+    assert BUDGET["sticker"] == 20
     assert BUDGET["url"] == 15
 
     captured_timeout = {}
@@ -579,7 +579,7 @@ async def test_v21_hybrid_relay_timeout_allows_90s_and_keeps_other_budgets(tmp_p
         assert captured_timeout["ext"]["read"] == 90
         # Non-relay task must stay capped at its own small BUDGET!
         await router._request("judge", call, call.messages(), config={"judge_seconds": 90})
-        assert captured_timeout["ext"]["read"] == 6
+        assert captured_timeout["ext"]["read"] == 10
     finally:
         await router.close()
 

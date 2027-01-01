@@ -164,4 +164,5 @@ async def test_failure_diagnostics_are_sanitized_and_distinct(env, problem, code
     assert secret not in env.hybrid.last_error
     if model == "qwen" and problem in (400, 413):
         assert env.hybrid.circuits["relay"] == (0, 0)
-        assert env.hybrid.capabilities["url"] and env.hybrid.capabilities.get("relay", True) == (problem == 413)
+        # Neither a bare 400 nor a 413 identifies an unsupported schema parameter.
+        assert env.hybrid.capabilities["url"] and env.hybrid.capabilities.get("relay", True) is True

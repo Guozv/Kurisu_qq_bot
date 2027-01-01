@@ -195,7 +195,9 @@ class IntakeStage:
         if self._outbound_waiting_qwen > 0:
             await asyncio.sleep(0)
         async with self.qwen_semaphore:
-            self.quota.reserve(origin=batch_origin(items_to_eval), model=model, stage="intake", gid=gid, v2=v2)
+            items_to_eval = self._qwen_batch(items_to_eval)
+            if not items_to_eval:
+                return False
             return await self._exec_intake_batch(gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys)
 
     async def _exec_intake_batch(self, gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys):
@@ -241,37 +243,45 @@ class IntakeStage:
                         and (not example_ids or self.prefs.examples_allowed(gid, example_ids)))
 
             if not self._batch_ready(items_to_eval, "intake", model, request_allowed):
-                self.quota.complete(model=model, stage="intake", gid=gid, reserved_at=reserved_at)
+                if model != "qwen":
+                    self.quota.complete(model=model, stage="intake", gid=gid, reserved_at=reserved_at)
                 return True
             try:
-                results, rejected, meta = await self.rt.ai.evaluate_intake(
-                    model,
-                    rows,
-                    request_allowed,
-                    vision=vision,
-                    image_ocr=ocr,
-                    preview_limit=preview_limit,
-                    preferences=pref_text,
-                    reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
-                    timeout=req_timeout,
-                    prompt_version=v2["prompt_version"],
-                )
+                with self._qwen_reservation(model, "intake", gid, items_to_eval, v2) as reservation:
+                    if reservation:
+                        reserved_at = reservation.reserved_at
+                    results, rejected, meta = await self.rt.ai.evaluate_intake(
+                        model,
+                        rows,
+                        request_allowed,
+                        vision=vision,
+                        image_ocr=ocr,
+                        preview_limit=preview_limit,
+                        preferences=pref_text,
+                        reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
+                        timeout=req_timeout,
+                        prompt_version=v2["prompt_version"],
+                    )
             except RelayAIError as exc:
                 msg = str(exc)
                 err_code = _classify_error(exc)
+                context_limit = getattr(exc, "context_limit", False)
                 invalid = err_code in ("invalid_json", "invalid_fields") or "格式无效" in msg
-                self.quota.complete(
-                    origin=batch_origin(items_to_eval),
-                    model=model, stage="intake", gid=gid, failed=(not exc.deferred and err_code != "busy"),
-                    error=msg, reserved_at=reserved_at,
-                )
+                if model != "qwen" or not getattr(exc, "not_sent", False):
+                    self.quota.complete(
+                        origin=batch_origin(items_to_eval),
+                        model=model, stage="intake", gid=gid, failed=(not exc.deferred and err_code != "busy"),
+                        error=msg, reserved_at=reserved_at,
+                    )
                 if err_code in _OFFLINE_CODES and model == "qwen":
                     until = self._record_qwen_offline(msg)
                     self._defer_offline([pair[0] for pair in items_to_eval], until, err_code, msg)
                     return True
                 if err_code in _SPLITTABLE_CODES:
                     items_to_eval = self._submitted_jobs(items_to_eval, exc)
-                    if self._split_truncated_batch(items_to_eval, stage="intake", v2=v2, error_code=err_code):
+                    if self._split_truncated_batch(
+                        items_to_eval, stage="intake", v2=v2, error_code=err_code, context_limit=context_limit,
+                    ):
                         return True
                 if err_code == "generation_timeout":
                     self._timeout_intake_streak += 1
@@ -288,7 +298,7 @@ class IntakeStage:
                     self._handle_model_failure(
                         j, item, model, v2, msg_eff,
                         deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid, error_code=err_code,
-                        precompacted=exc.precompacted,
+                        precompacted=exc.precompacted, context_limit=context_limit,
                     )
                 return True
         finally:

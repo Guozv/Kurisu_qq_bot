@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { job, useWritable } from '../api'
 import { Badge, Empty, Modal, useNotify } from '../ui'
+import { qwenTextNotice, qwenTextMode } from '../qwenText'
 import {
   Choice,
   destinations,
@@ -53,6 +54,7 @@ function SourceModal({
   const { act, group, writable, pending } = useRelay()
   const [consent, setConsent] = useState(false)
   const [text, setText] = useState(source?.models || false)
+  const [redact, setRedact] = useState(source?.redact_text ?? false)
   const [images, setImages] = useState(source?.images || false)
   const [count, setCount] = useState('50')
   return (
@@ -82,7 +84,7 @@ function SourceModal({
           <>
             <p>
               采集合并转发与纯图片，暂存最多 72
-              小时。仅在理解素材需要时临时提取匿名关联讨论。变更授权会停用相关规则。
+              小时。仅在理解素材需要时临时提取关联讨论。变更采集授权会停用相关规则。
             </p>
             <label>
               <input
@@ -93,8 +95,23 @@ function SourceModal({
                   if (!e.target.checked) setImages(false)
                 }}
               />
-              允许向 Qwen 与 GPT 发送脱敏文字
+              允许向 Qwen 与 GPT 发送文字
             </label>
+            {text && (
+              <>
+                {source ? (
+                  <p>本来源 Qwen 文字 · {qwenTextMode(redact)}。可在来源群列表单独切换。</p>
+                ) : (
+                  <Choice
+                    label="本来源 Qwen 文字"
+                    options={{ raw: '原文', redacted: '脱敏' }}
+                    value={redact ? 'redacted' : 'raw'}
+                    change={(v) => setRedact(v === 'redacted')}
+                  />
+                )}
+                <p className="small warn-text">{qwenTextNotice} GPT 与目标群匿名转发策略不变。</p>
+              </>
+            )}
             <label>
               <input
                 type="checkbox"
@@ -122,6 +139,7 @@ function SourceModal({
                     models: text,
                     images,
                     rev: source?.rev || 0,
+                    ...(!source && text ? { redact_text: redact } : {}),
                     confirmed: consent,
                   })
                 )
@@ -177,6 +195,7 @@ export function Sources({ search, change }: { search: string; change: (v: string
       </div>
       <p className="muted">
         开启或修改授权前，请先刷新群目录，并在 5 分钟内确认。开启采集不会授权机器人在群内聊天。
+        {qwenTextNotice} 逐来源切换仅影响 Qwen 文字，不改变 GPT、图片授权或目标群匿名转发策略。
       </p>
       <div className="panel">
         {rows.map((g) => {
@@ -195,9 +214,30 @@ export function Sources({ search, change }: { search: string; change: (v: string
                 <p className="muted small">
                   {g.allowed ? '已授权群' : '仅采集'} · 模型外发{' '}
                   {s?.models ? (s.images ? '文字与图片' : '仅文字') : '关闭'} {s?.report}
+                  {s && ' · Qwen 文字 ' + qwenTextMode(s.redact_text)}
                 </p>
               </div>
               <div className="row">
+                {s && (
+                  <button
+                    disabled={!writable || !g.joined}
+                    onClick={() =>
+                      void act(
+                        'source_text',
+                        {
+                          gid,
+                          rev: s.rev,
+                          text_rev: s.text_rev ?? 0,
+                          redact_text: !s.redact_text,
+                          confirmed: true,
+                        },
+                        `将「${name}」的 Qwen 文字切换为${qwenTextMode(!s.redact_text)}？${qwenTextNotice} 不改变采集与发送授权。`,
+                      )
+                    }
+                  >
+                    Qwen 改用{qwenTextMode(!s.redact_text)}
+                  </button>
+                )}
                 {g.joined && (
                   <button disabled={!writable} onClick={() => setEditing({ gid, source: s, history: false })}>
                     {s?.enabled ? '管理授权' : '开启采集'}

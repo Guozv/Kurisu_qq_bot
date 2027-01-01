@@ -206,6 +206,14 @@ async def _evaluate(pipeline, jobs, cfg):
             for job in live:
                 _defer(pipeline, job, "busy", "等待 Qwen 视觉能力恢复", retry_at=rt.next_probe)
             return
+    if wait := pipeline._background_wait():
+        for job in live:
+            _defer(pipeline, job, "busy", "等待前台任务完成", retry_at=getattr(wait, "retry_at", 0))
+        return
+    cap = pipeline._background_limit(len(live))
+    for extra in live[cap:]:
+        update_comparison(cache, extra)
+    live = live[:cap]
     kwargs = dict(
         vision=src.get("images", False) and rt.ai.vision_ready,
         preview_limit=v2[stage + "_preview_limit"],
@@ -238,7 +246,7 @@ async def _evaluate(pipeline, jobs, cfg):
         )
     if not one["input_level"] and v2["use_preferences"] and (not rule or rule.get("preferences_enabled", True)):
         kwargs["preferences"] = pipeline.prefs.retrieve_examples(**prefs)
-    rows = [dict(j["item"], _qwen_input_level=j["input_level"]) for j in live]
+    rows = [dict(j["item"], _qwen_input_level=j["input_level"], _compare=True) for j in live]
     # Singletons have a bounded retry budget. Never replay an identical
     # malformed response at zero temperature or expose the previous answer.
     if len(rows) == 1 and one["attempts"]:
@@ -253,7 +261,7 @@ async def _evaluate(pipeline, jobs, cfg):
         results, rejected, meta = await evaluate("qwen", rows, allowed, **kwargs)
     except RelayAIError as exc:
         code = _classify_error(exc)
-        if code not in ("busy", "revoked"):
+        if not getattr(exc, "not_sent", False):
             pipeline.quota.reserve(**ledger, v2=v2)
             pipeline.quota.complete(**ledger, failed=True, error=str(exc))
         submitted = {j["item_id"] for j in live} if exc.submitted_ids is None else exc.submitted_ids
@@ -309,6 +317,7 @@ async def step_reassessment(pipeline):
         or pipeline.qwen_semaphore.locked()
         or pipeline._outbound_waiting_qwen
         or pipeline._qwen_offline_until > pipeline.rt.clock()
+        or pipeline._background_wait()
     ):
         return False
     with closing(pipeline.rt.db.connect()) as main:
@@ -321,7 +330,7 @@ async def step_reassessment(pipeline):
     ):
         return False
     async with pipeline.review_turns(), pipeline.qwen_semaphore:
-        jobs = await asyncio.to_thread(lease_comparison, pipeline.cache, v2["intake_batch_size"])
+        jobs = await asyncio.to_thread(lease_comparison, pipeline.cache, pipeline._background_limit(v2["intake_batch_size"]))
         if not jobs:
             return False
         try:

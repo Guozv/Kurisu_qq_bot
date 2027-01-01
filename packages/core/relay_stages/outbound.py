@@ -316,7 +316,9 @@ class OutboundStage:
             self._outbound_waiting_qwen += 1
             try:
                 async with self.qwen_semaphore:
-                    self.quota.reserve(origin=batch_origin(items_to_eval), model=out_model, stage="outbound", gid=gid, v2=v2)
+                    items_to_eval = self._qwen_batch(items_to_eval)
+                    if not items_to_eval:
+                        return False
                     return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
             finally:
                 self._outbound_waiting_qwen = max(0, self._outbound_waiting_qwen - 1)
@@ -379,41 +381,49 @@ class OutboundStage:
                         and (not example_ids or self.prefs.examples_allowed(gid, example_ids)))
 
             if not self._batch_ready(items_to_eval, "outbound", model, request_allowed):
-                self.quota.complete(model=model, stage="outbound", gid=gid, reserved_at=reserved_at)
+                if model != "qwen":
+                    self.quota.complete(model=model, stage="outbound", gid=gid, reserved_at=reserved_at)
                 return True
             try:
-                results, rejected, meta = await self.rt.ai.evaluate_outbound(
-                    model,
-                    rows,
-                    request_allowed,
-                    lane=model_lane(rule),
-                    standard=standard,
-                    vision=vision,
-                    image_ocr=ocr,
-                    preview_limit=preview_limit,
-                    preferences=pref_text,
-                    reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
-                    timeout=req_timeout,
-                    prompt_version=v2["prompt_version"],
-                    intake_hints=None,
-                )
+                with self._qwen_reservation(model, "outbound", gid, items_to_eval, v2) as reservation:
+                    if reservation:
+                        reserved_at = reservation.reserved_at
+                    results, rejected, meta = await self.rt.ai.evaluate_outbound(
+                        model,
+                        rows,
+                        request_allowed,
+                        lane=model_lane(rule),
+                        standard=standard,
+                        vision=vision,
+                        image_ocr=ocr,
+                        preview_limit=preview_limit,
+                        preferences=pref_text,
+                        reasoning_effort=v2.get("gpt_reasoning_effort", "medium"),
+                        timeout=req_timeout,
+                        prompt_version=v2["prompt_version"],
+                        intake_hints=None,
+                    )
             except RelayAIError as exc:
                 msg = str(exc)
                 err_code = _classify_error(exc)
+                context_limit = getattr(exc, "context_limit", False)
                 invalid = err_code in ("invalid_json", "invalid_fields") or "格式无效" in msg
                 self._outbound_last_error = msg[:120]
-                self.quota.complete(
-                    origin=batch_origin(items_to_eval),
-                    model=model, stage="outbound", gid=gid, failed=(not exc.deferred and err_code != "busy"),
-                    error=msg, reserved_at=reserved_at,
-                )
+                if model != "qwen" or not getattr(exc, "not_sent", False):
+                    self.quota.complete(
+                        origin=batch_origin(items_to_eval),
+                        model=model, stage="outbound", gid=gid, failed=(not exc.deferred and err_code != "busy"),
+                        error=msg, reserved_at=reserved_at,
+                    )
                 if err_code in _OFFLINE_CODES and model == "qwen":
                     until = self._record_qwen_offline(msg)
                     self._defer_offline([pair[0] for pair in items_to_eval], until, err_code, msg)
                     return True
                 if err_code in _SPLITTABLE_CODES:
                     items_to_eval = self._submitted_jobs(items_to_eval, exc)
-                    if self._split_truncated_batch(items_to_eval, stage="outbound", v2=v2, error_code=err_code):
+                    if self._split_truncated_batch(
+                        items_to_eval, stage="outbound", v2=v2, error_code=err_code, context_limit=context_limit,
+                    ):
                         return True
                 for j, item, _ in items_to_eval:
                     if err_code == "truncated":
@@ -427,7 +437,7 @@ class OutboundStage:
                     self._handle_model_failure(
                         j, item, model, v2, msg_eff,
                         deferred=exc.deferred, retry_at=exc.retry_at, invalid=invalid, error_code=err_code,
-                        precompacted=exc.precompacted,
+                        precompacted=exc.precompacted, context_limit=context_limit,
                     )
                 return True
         finally:

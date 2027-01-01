@@ -19,7 +19,7 @@
 | 读私人文件、分析表格或生成图表 | [私人知识库](docs/private-documents.md) · [私聊工具](docs/owner-tools.md) · [部署断网计算沙箱](docs/sandbox.md) |
 | 管理项目、私人记忆和早晚报 | [项目与记忆](docs/personal-agent.md#私人记忆和项目) · [早报和待办](docs/personal-agent.md#早报和邮件投递) · [GPT 私聊推理分级](docs/personal-agent.md#模型和额度) |
 | 让机器人接上群里的话题 | [群聊与检索](docs/chat.md) · 按群选择模型，管理上下文、主动接话和表情 |
-| 让独立的 Qwen 分担高频任务 | [按群启用混合模式](docs/chat.md#可选的混合模式) · 聊天正文继续使用 GPT 或 DeepSeek，辅助模型离线时自动回退 |
+| 让独立的 Qwen 分担高频任务 | [按群启用混合模式](docs/chat.md#可选的混合模式) · 聊天正文继续使用 GPT 或 DeepSeek，已授权的接话、配图和链接任务默认传普通原文，可单群切换脱敏 |
 | 在群里发起竞猜 | [选择题、猜数字、猜时刻和猜时长](docs/commands.md#群竞猜) · 主人在网页或 QQ 开盘，群友引用公告参与，各群独立记账 |
 | 快速读完一篇文章 | [网页阅读](docs/chat.md#网页阅读) · 主动提问，或按群开启链接和 QQ 分享卡片自动概括 |
 | 跟进 CS2、游戏折扣和 AI 动态 | [订阅与通知](docs/notifications.md) · HLTV 赛果与 Top 20、Steam、AI 日报、Tibo 公告 |

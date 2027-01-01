@@ -9,6 +9,12 @@ export const flags: Record<string, string> = {
   quiet_memory: '提取低频群的长期记忆',
 }
 export const runtimeReasons: Record<string, string> = {
+  acquired: '已获得处理槽',
+  queue_timeout: '排队超时',
+  prepare_error: '请求准备失败',
+  context_limit: '上下文超限',
+  bad_request: '请求参数错误',
+  other: '其他原因',
   connect_failed: '连接失败',
   connect_timeout: '连接超时',
   first_timeout: '首段正文超时',
@@ -90,6 +96,13 @@ export const qualityLabels: Record<string, string> = {
   agent: '助理任务',
 }
 export const trendsReasons: Record<string, string> = {
+  queue_timeout: runtimeReasons.queue_timeout,
+  prepare_error: runtimeReasons.prepare_error,
+  context_limit: runtimeReasons.context_limit,
+  bad_request: runtimeReasons.bad_request,
+  skipped: runtimeReasons.skipped,
+  stale: runtimeReasons.stale,
+  other: runtimeReasons.other,
   paused: '暂停',
   busy: '并发已满',
   privacy: '隐私拦截',

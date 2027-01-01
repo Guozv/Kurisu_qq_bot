@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import secrets
-from contextlib import closing
+from contextlib import closing, nullcontext
 
 from ..relay_ai import RelayAIError
 from ..relay_delivery import available
+from ..relay_ratings import batch_origin
 from ..relay_state import config
 from ..relay_v2 import (
     OFFLINE_BACKOFF,
@@ -24,6 +25,8 @@ def _model_rows(model, items):
     job = items[0][0]
     level = job.get("input_level", 0) if model == "qwen" else 0
     rows = [dict(item, _qwen_input_level=level) if level else item for _, item, *_ in items]
+    if job.get("rule_id", "").startswith("manual:compare:"):
+        rows = [dict(row, _compare=True) for row in rows]
     if model == "qwen" and len(rows) == 1 and job.get("last_error_code") in {"invalid_json", "invalid_fields"}:
         rows[0] = dict(rows[0], _qwen_format_retry=max(1, job["attempts"]))
     return level, rows
@@ -60,6 +63,10 @@ def _classify_error(exc: RelayAIError) -> str:
     return "error"
 
 
+def _size_label(context_limit):
+    return "上下文超限" if context_limit else "请求超限（HTTP 413）"
+
+
 def _retry_delay(attempts: int, backoff: list[int] | tuple[int, ...]) -> int:
     if not backoff:
         backoff = [60, 300, 900]
@@ -67,6 +74,40 @@ def _retry_delay(attempts: int, backoff: list[int] | tuple[int, ...]) -> int:
 
 
 class ScoringStage:
+    def _background_limit(self, limit):
+        app = getattr(self.rt, "app", None) or getattr(self.rt.ai, "app", None)
+        resize = getattr(getattr(app, "hybrid", None), "background_limit", None)
+        cap = resize(limit) if callable(resize) else limit
+        return cap if type(cap) is int and 0 < cap <= limit else limit
+
+    def _background_wait(self):
+        ai = self.rt.ai
+        metrics = getattr(ai, "metrics", None)
+        slots = getattr(metrics, "bg_slots", None)
+        if self.stopping or getattr(metrics, "foreground", False) or (slots and slots.locked()):
+            return True
+        wait = getattr(ai, "_qwen_wait", None)
+        return wait("relay") if wait else None
+
+    def _qwen_batch(self, items):
+        # Foreground demand may change while awaiting the shared physical slot.
+        # Release any unsubmitted jobs under their generation, preserving the
+        # split group, priority, retry budget and original eligibility time.
+        if wait := self._background_wait():
+            due = max(self.rt.clock() + 2, getattr(wait, "retry_at", 0))
+            for job, *_ in items:
+                self.cache.update_leased_job(job, lease_owner="", lease_until=0, next_attempt_at=due)
+            return []
+        cap = self._background_limit(len(items))
+        for job, *_ in items[cap:]:
+            self.cache.update_leased_job(job, lease_owner="", lease_until=0)
+        return items[:cap]
+
+    def _qwen_reservation(self, model, stage, gid, items, v2):
+        if model != "qwen":
+            return nullcontext()
+        return self.quota.qwen_reservation(stage=stage, gid=gid, origin=batch_origin(items), v2=v2)
+
     def _record_qwen_success(self, v2: dict, *, stage="intake") -> None:
         if self._qwen_offline_streak:
             # Include work that arrived while disconnected, even when it wasn't leased yet.
@@ -171,12 +212,13 @@ class ScoringStage:
                 self.cache.update_leased_job(pair[0], lease_owner="", lease_until=0)
         return submitted
 
-    def _split_truncated_batch(self, items_to_eval: list, *, stage: str, v2: dict, error_code: str = "truncated") -> bool:
+    def _split_truncated_batch(self, items_to_eval: list, *, stage: str, v2: dict,
+                               error_code: str = "truncated", context_limit=False) -> bool:
         """Persist both halves in one transaction. Never merge a child batch back into its siblings."""
         if len(items_to_eval) < 2:
             return False
         now = self.rt.clock()
-        label = {"request_too_large": "请求超限（HTTP 413）", "generation_timeout": "生成超时", "first_timeout": "首包超时",
+        label = {"request_too_large": _size_label(context_limit), "generation_timeout": "生成超时", "first_timeout": "首包超时",
                  "invalid_json": "JSON 格式错误", "invalid_fields": "评分字段或编号无效",
                  "bad_request": "请求参数被拒绝（HTTP 400）"}.get(error_code, "输出截断")
         with self.cache._db(write=True) as c:
@@ -216,7 +258,7 @@ class ScoringStage:
     def _handle_model_failure(
         self, job: dict, item: dict, model: str, v2: dict, error: str, *,
         deferred: bool = False, retry_at: float = 0.0, invalid: bool = False,
-        error_code: str = "", precompacted: bool = False,
+        error_code: str = "", precompacted: bool = False, context_limit: bool = False,
     ):
         expected_gen = int(job.get("cancel_generation", 0) or 0)
         if not self.cache.job_not_cancelled(job["id"], expected_gen):
@@ -237,11 +279,11 @@ class ScoringStage:
                     job, status="pending_" + job["stage"], input_level=next_level,
                     batch_group="fit:" + job["id"], batch_limit=1, qwen_retry=1,
                     max_attempts=0, last_error_code=error_code,
-                    error=f"请求超限（HTTP 413），下次{hint}", next_attempt_at=now + 1,
+                    error=f"{_size_label(context_limit)}，下次{hint}", next_attempt_at=now + 1,
                     lease_owner="", lease_until=0,
                 )
                 return
-            error = "Qwen 请求超限（HTTP 413），已使用最小输入，稍后单独重试"
+            error = f"Qwen {_size_label(context_limit)}，已使用最小输入，稍后单独重试"
         if error_code == "busy":
             # Busy model yields briefly without counting as a failure!
             self.cache.update_job_if_active(

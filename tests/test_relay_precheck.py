@@ -75,6 +75,8 @@ def configure(lab, **changes):
     (("reaction", "uncertain"), "disputed"),
 ])
 async def test_only_two_blind_reactions_discard(staged, answers, expected):
+    src = staged.rt.source(101)
+    staged.act("source_text", gid="101", rev=src["rev"], text_rev=src["text_rev"], redact_text=True)
     original = copy.deepcopy(staged.item)
     assert await run(staged, *answers) == expected
     assert staged.item == original

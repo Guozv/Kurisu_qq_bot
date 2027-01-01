@@ -187,7 +187,10 @@ async def _article(log, scope, article, pieces, forward, send, permitted, report
 async def _sticker(after_text, report, send, permitted, current):
     choice=None
     try:
-        choice=await after_text.choose(report.text,report.id)
+        if choose_current := getattr(after_text, "choose_current", None):
+            choice=await choose_current(report.text, report.id, lambda: current() and permitted())
+        else:
+            choice=await after_text.choose(report.text,report.id)
         if choice is not None:
             if not current() or not permitted() or not after_text.current(choice):
                 after_text.finish(choice,"skipped")

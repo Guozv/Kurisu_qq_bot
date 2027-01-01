@@ -18,15 +18,19 @@ AUX = ("judge", "sticker", "url")
 KEYS = (*AUX, "gpt", "qq", "agent")
 
 # Same denominators as the runtime page. No synthetic probes are written to chat_events.
-BYPASS = {"busy", "paused", "privacy", "input_limit", "blocked", "unconfigured", "foreground"}
+BYPASS = {"busy", "paused", "privacy", "input_limit", "blocked", "unconfigured", "foreground",
+          "queue_timeout", "prepare_error", "stale", "skipped"}
 TIMEOUT = {"timeout", "connect_timeout", "first_timeout", "generation_timeout"}
 FORMAT = {"invalid", "candidate", "bad_shape", "invalid_json", "invalid_response", "empty"}
 QWEN = BYPASS | TIMEOUT | FORMAT | {
     "success", "connect_failed", "network", "server", "rate_limit", "auth", "model", "http",
     "unsafe_output", "truncated", "thinking_limit", "incomplete_stream",
+    "context_limit", "request_too_large", "bad_request",
 }
 KINDS_BY_KEY = {
     **{"qwen_" + task: QWEN for task in AUX},
+    **{"qwen_retry_" + task: QWEN for task in AUX},
+    **{"qwen_skip_" + task: {"timeout"} for task in AUX},
     **{"fallback_" + task: {"success", "failed", "empty", "timeout", "cancelled", "revoked"} for task in AUX},
     "gpt": KINDS | {"ok"},
     "qq": {"generated", "failed", "sent", "uncertain"},
@@ -38,6 +42,23 @@ def _rate(count, total):
     return round(100 * count / total, 2) if total else None
 
 
+def qwen_counts(outcomes, retries, skips):
+    """One final result per eligible task. Retries are calls, skip markers are neither."""
+    eligible = outcomes.total()
+    bypassed = sum(outcomes[k] for k in BYPASS)
+    skipped = skips + Counter({k: outcomes[k] for k in ("stale", "skipped")})
+    # Older releases recorded only the final Qwen result, without a fallback receipt.
+    return {
+        "eligible": eligible, "bypassed": bypassed,
+        "attempts": eligible - bypassed + retries.total(),
+        "retries": retries.total(), "retry_reasons": dict(retries),
+        "skipped": skipped.total(), "skip_reasons": dict(skipped),
+        "fallbacks": max(0, eligible - outcomes["success"] - skipped.total()),
+        "format_errors": sum(outcomes[k] + retries[k] for k in FORMAT),
+        "timeouts": sum(outcomes[k] + retries[k] for k in TIMEOUT),
+    }
+
+
 def _summary(rows, key, legacy=False):
     data = rows.get("qwen_" + key if key in AUX else key, Counter())
     success = {"agent": "", "gpt": "ok", "qq": "sent"}.get(key, "success")
@@ -45,19 +66,20 @@ def _summary(rows, key, legacy=False):
     total = data.total()
     extra = {}
     if key in AUX:
-        attempts = total - sum(data[k] for k in BYPASS)
+        counts = qwen_counts(data, rows.get("qwen_retry_" + key, Counter()),
+                             rows.get("qwen_skip_" + key, Counter()))
+        attempts = counts["attempts"]
         fallback = rows.get("fallback_" + key, Counter())
-        errors = sum(data[k] for k in FORMAT)
-        timeouts = sum(data[k] for k in TIMEOUT)
+        errors = counts["format_errors"]
         extra = {
-            "eligible": total, "bypassed": total - attempts,
+            **counts, "completion_rate": _rate(ok, total),
             "format_errors": errors if not legacy else None,
             "format_rate": _rate(errors, attempts) if not legacy else None,
-            "timeouts": timeouts, "timeout_rate": _rate(timeouts, attempts),
+            "timeout_rate": _rate(counts["timeouts"], attempts),
             "fallback_events": fallback.total(), "fallback_success": fallback["success"],
-            "fallback_rate": _rate(total - ok, total),
+            "fallback_rate": _rate(counts["fallbacks"], total),
             "fallback_success_rate": _rate(fallback["success"], fallback.total()),
-            "fallback_gap": fallback.total() != total - ok,
+            "fallback_gap": fallback.total() != counts["fallbacks"],
         }
         total = attempts
     return {

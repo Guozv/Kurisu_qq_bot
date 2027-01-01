@@ -372,6 +372,13 @@ export function Overview() {
           items={{
             今日采集: s.today_collected,
             待预检: s.prescreen_pending ?? 0,
+            预检等待中: s.prescreen_waiting ?? '未上报',
+            预检最长等待:
+              s.prescreen_pending && s.prescreen_oldest_seconds != null
+                ? s.prescreen_oldest_seconds + ' 秒'
+                : '—',
+            预检媒体失败: s.prescreen_media_failed ?? '未上报',
+            预检模型失败: s.prescreen_model_failed ?? '未上报',
             纯表情未入库: s.prescreen_dropped ?? 0,
             实时初评: f.intake_completed,
             初评通过: f.intake_passed,

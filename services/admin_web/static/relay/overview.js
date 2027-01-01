@@ -5,6 +5,8 @@ import {
 } from './shared.js';
 import { decisionHistory, deliveries } from './records.js';
 
+const textNotice = '默认将已授权的普通文字原文发送给第三方 Qwen，可能包含昵称、QQ 号和联系方式。凭据另行遮盖。脱敏仍可能漏识别。GPT、图片授权与目标群匿名转发策略不变。';
+
 function overview(data) {
   const stats = data.stats, blind = data.blind;
   const funnel = data.funnel || {}, quota = data.quota || {}, gptQ = quota.gpt || {};
@@ -37,6 +39,9 @@ function overview(data) {
   const jc = funnel.job_counts || {};
   const stages = [
     ['待预检',stats.prescreen_pending ?? 0],['纯表情未入库',stats.prescreen_dropped ?? 0],
+    ['预检等待中',stats.prescreen_waiting ?? '未上报'],
+    ['预检最长等待',stats.prescreen_pending && stats.prescreen_oldest_seconds!=null ? stats.prescreen_oldest_seconds+' 秒':'—'],
+    ['预检媒体失败',stats.prescreen_media_failed ?? '未上报'],['预检模型失败',stats.prescreen_model_failed ?? '未上报'],
     ['等待初评',jc.pending_intake || 0],['等待上下文',jc.pending_context || 0],
     ['等待复评',funnel.pending_outbound || 0],['待人工审核',funnel.pending_manual || 0],
     ['初评未达标',jc.intake_below || 0],['超出规则范围',jc.category_mismatch || 0],['待核',jc.review_pending || 0],['已跳过',jc.skipped || 0],
@@ -87,16 +92,21 @@ function sourceEditor(data,gid,s) {
     note(scope),note('持续收集新素材，历史需手动补拉。最多暂存 72 小时。采集不改变群聊授权，也不会自动启用转发。'));
   const consent = check(d.body,'我已告知群成员采集及跨群使用范围，并取得授权');
   d.body.append(node('strong','模型授权（可选）'),note('不勾选时仅在本地采集。文字筛选只用已打包的聊天记录。变更授权或暂停会停用相关规则。'));
-  const text = check(d.body,'允许向 Qwen 与 GPT 发送脱敏文字进行筛选',s?.models);
+  const text = check(d.body,'允许向 Qwen 与 GPT 发送文字进行筛选',s?.models);
+  d.body.append(note(textNotice));
+  const redact = s ? null : check(d.body,'向 Qwen 发送前脱敏（默认原文）');
+  if (s) d.body.append(note('本来源 Qwen 文字 · '+(s.redact_text?'脱敏':'原文')+'。可在来源群列表单独切换。'));
   const images = check(d.body,'允许向 Qwen 与 GPT 发送图片进行筛选',s?.images);
   text.onchange = () => {
     images.disabled = !text.checked;
+    if (redact) redact.disabled = !text.checked;
     if (!text.checked) images.checked = false;
   };
   text.onchange();
   d.body.append(note('图片可能包含可识别的昵称、头像和水印，无法保证自动去除。'),
     node('strong','素材库自动评分'),note(autoReview),note(reviewPolicy),note(reviewScope));
   const save = d.action(s?.enabled?'保存授权':'确认开启', () => data.act('source',{
+    ...(!s && text.checked ? {redact_text:redact.checked} : {}),
     gid,rev:s?.rev || 0,enabled:true,models:text.checked,images:images.checked,confirmed:consent.checked
   },d),primary);
   save.disabled = true;
@@ -112,6 +122,7 @@ function sources(data) {
   const panel = card('');
   const refresh = button('刷新群目录',() => U.job('ui.refresh',{kind:'groups',force:true}));
   panel.append(head('来源群',refresh),note(scope),note('仅限已加入的群。开启或变更授权请先刷新群目录，并在 5 分钟内确认。仅采集模式不会授权机器人在群里聊天。'));
+  panel.append(note(textNotice));
   const search = field(panel,'','query','','search');
   search.placeholder = '搜索来源群名或群号';
   search.setAttribute('aria-label',search.placeholder);
@@ -128,9 +139,16 @@ function sources(data) {
       const src = box('',actions(node('h3',title),badge(collecting?'采集中':s?'已暂停':'未开启',collecting)));
       const extra = [group?.joined ? (group.allowed?'已授权群':'仅采集') : '待核对群成员身份'];
       if (s) extra.push('模型外发 · '+([s.models?'文字':'',s.images?'图片':''].filter(Boolean).join('、') || '关闭'));
+      if (s) extra.push('Qwen 文字 · '+(s.redact_text?'脱敏':'原文'));
       src.append(note(extra.join('　')));
       if (s?.report) src.append(note(s.report));
       const buttons = actions();
+      if (s && group?.joined) {
+        const label = 'Qwen 改用'+(s.redact_text?'原文':'脱敏');
+        buttons.append(button(label,() => confirmAction(label,'仅切换「'+title+'」的 Qwen 文字设置。'+textNotice,
+          '确认切换',d => data.act('source_text',{gid,rev:s.rev,text_rev:s.text_rev??0,
+            redact_text:!s.redact_text,confirmed:true},d))));
+      }
       if (group?.joined) buttons.append(button(s?.enabled?'管理授权':'开启采集',() => sourceEditor(data,gid,s),s?.enabled?{}:primary));
       if (s?.enabled) {
         buttons.append(button('补拉历史',() => backfill(data,gid),{disabled:!group?.joined}),

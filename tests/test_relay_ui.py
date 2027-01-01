@@ -274,7 +274,7 @@ def test_relay_center(env, width):
         click("开启采集", source)
         pw.expect(d.get_by_role("button", name="确认开启")).to_be_disabled()
         d.get_by_label("我已告知").check()
-        d.get_by_label("允许向 Qwen 与 GPT 发送脱敏文字").check()
+        d.get_by_label("允许向 Qwen 与 GPT 发送文字").check()
         pw.expect(d).to_contain_text("新采集和手动补拉的素材会自动评分，不调用 GPT")
         pw.expect(d).to_contain_text("每条最多发送 5 张预览图")
         pw.expect(d).to_contain_text("评分仅供审阅")

@@ -98,7 +98,7 @@ def review_request(app, cache, rows, *, image_ocr=True):
         raise ValueError()
     rejected = {}
     original, messages, index = _prepare(
-        app, cache, int(rows[0]["gid"]), rows, "", True, "fun", rejected=rejected, image_ocr=image_ocr
+        app, cache, int(rows[0]["gid"]), rows, "", True, "fun", rejected=rejected, image_ocr=image_ocr, model="qwen"
     )
     if not index:
         return None, [], None, {}, rejected
@@ -120,6 +120,7 @@ def review_request(app, cache, rows, *, image_ocr=True):
         lambda raw: _decode(raw, keys, tags, counts, categories=categories, context=context,
                             sanitize=lambda text: _safe(text, app.settings, privacy)),
         temperature=0,
+        plain_text_mode=original.plain_text_mode,
     )
     output = call.messages()
     if isinstance(messages[1]["content"], list):

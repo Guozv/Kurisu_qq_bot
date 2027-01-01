@@ -6,6 +6,8 @@ window.KurisuQualityTrends = (() => {
     gpt:'GPT 请求', qq:'QQ 投递', agent:'助理任务',
   };
   const reasons = {
+    queue_timeout:'排队超时', prepare_error:'请求准备失败', context_limit:'上下文超限', bad_request:'请求参数错误',
+    stale:'内容过时', skipped:'已跳过',
     paused:'暂停', busy:'并发已满', privacy:'隐私拦截', blocked:'已拦截', unconfigured:'未配置',
     foreground:'为前台让出资源', input_limit:'输入超限', auth:'授权', certificate:'证书',
     rate_limit:'限流', quota:'额度', provider:'服务商', model:'找不到模型', connect:'连接失败',
@@ -122,13 +124,15 @@ window.KurisuQualityTrends = (() => {
         metrics.append(tile);
       }
       panel.append(metrics);
-      note(panel,'按成功次数 / 实际次数统计。Qwen 排除合成探测和未发出的任务。QQ 仅统计聊天投递，最多保留 7 天、2,048 条。');
+      note(panel,'按成功次数 / 实际次数统计。Qwen 含重试，排除合成探测和未发出的任务。QQ 仅统计聊天投递，最多保留 7 天、2,048 条。');
       panel.append(U.segments('查看趋势',Object.entries(labels),key,k=>draw(panel,data,period,k)));
       chart(panel,period==='day' ? data.hours : data.days,key,period==='day');
       const r = range[key];
       if (r.eligible!=null) {
-        note(panel,'跳过 Qwen '+r.bypassed+' 次 · 转回原模型的比例 '+pct(r.fallback_rate)+' · 原模型正常返回率 '+
+        note(panel,'整体完成率 '+pct(r.completion_rate)+'（'+r.success+' / '+r.eligible+'） · 未发出 '+r.bypassed+
+          ' · 实际调用 '+r.total+'（含重试 '+r.retries+'） · 跳过 '+r.skipped+' · 回退 '+r.fallbacks+'（'+pct(r.fallback_rate)+'） · 原模型正常返回率 '+
           pct(r.fallback_success_rate)+'（'+r.fallback_success+' / '+r.fallback_events+'）');
+        if (r.retries) note(panel,'重试原因 · '+Object.entries(r.retry_reasons).map(([k,n])=>(reasons[k]||'其他')+' '+n).join(' / '));
         if (r.fallback_gap) note(panel,'部分任务缺少对应的回退记录，成功率只使用有结果的样本。');
       }
       if (key==='gpt' && !data.gpt_available) note(panel,'此版本尚未开始采集 GPT 连接指标。');

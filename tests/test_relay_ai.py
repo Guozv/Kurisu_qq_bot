@@ -453,9 +453,21 @@ async def test_image_only_wrong_class_without_schema_keeps_valid_score_for_diagn
             await env.run("gpt", rows, vision=True)
 
 
+async def test_ambiguous_400_does_not_disable_relay_schema(env):
+    verified_schema(env)
+    env.answers = [httpx.Response(400), SELECT]
+    with pytest.raises(RelayAIError) as exc:
+        await env.run()
+    assert exc.value.error_code == "bad_request"
+    assert len(env.bodies) == 1 and not env.gpt.complete.called
+    assert (await env.run())["ids"]
+    assert all("response_format" in body for body in env.bodies)
+
+
 async def test_rejected_relay_schema_not_repeated_or_reused_across_models(env):
     verified_schema(env)
-    env.answers = [httpx.Response(400), SELECT, SELECT]
+    rejection = {"error": {"code": "unsupported_parameter", "param": "response_format"}}
+    env.answers = [httpx.Response(400, json=rejection), SELECT, SELECT]
     with pytest.raises(RelayAIError):
         await env.run()
     assert len(env.bodies) == 1 and "response_format" in env.bodies[0]

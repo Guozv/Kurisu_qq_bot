@@ -16,7 +16,7 @@ from .hybrid import Revoked, UnsafePayload
 from .relay_ai import RelayAIError, _PREVIEW_SIDES, _preview_part
 from .relay_capture import _stage_io
 from .relay_delivery import active, available
-from .relay_prescreen_queue import Lease
+from .relay_prescreen_queue import Lease, Retry
 from .relay_prompts_v2 import build_intake_request
 from .relay_ratings import origin
 from .relay_reactions import _blind_call
@@ -96,41 +96,56 @@ def _shrink(messages, side):
 async def _vote(rt, item, v2, call, messages, fmt, views, authorized):
     pipe = rt.v2
     key = dict(model="qwen", stage="precheck", gid=str(item["gid"]), origin=origin({}, item))
-    reserved_at = rt.clock()
-    if not pipe.quota.reserve(**key, v2=v2).allowed:
-        raise RelayAIError("预检暂缓", deferred=True, error_code="rate_limit")
     meta, error = {}, "interrupted"
-    try:
-        votes, meta = await rt.ai._run_v2_call(
-            model="qwen", gid=int(item["gid"]), call=call, messages=messages, fmt=fmt,
-            submitted_ids=("staged",), authorized=authorized, timeout=min(45, v2["qwen_timeout"]),
-        )
-        vote = votes.get("staged")
-        error = "" if vote else "invalid_fields"
-        return vote
-    except RelayAIError as exc:
-        error = exc.error_code or "error"
-        if error in _OFFLINE_CODES:
-            pipe._record_qwen_offline("Qwen 表情预检连接失败")
-        raise
-    finally:
-        pipe.quota.complete(
-            **key, reserved_at=reserved_at, preview_images=views, failed=bool(error), error=error,
-            ms=meta.get("ms", 0), input_tokens=meta.get("input_tokens"), output_tokens=meta.get("output_tokens"),
-        )
+    with pipe.quota.qwen_reservation(stage="precheck", gid=key["gid"], origin=key["origin"], v2=v2) as decision:
+        if not decision.allowed:
+            raise RelayAIError("预检暂缓", deferred=True, retry_at=decision.recover_at, error_code="rate_limit")
+        try:
+            votes, meta = await rt.ai._run_v2_call(
+                model="qwen", gid=int(item["gid"]), call=call, messages=messages, fmt=fmt,
+                submitted_ids=("staged",), authorized=authorized, timeout=min(45, v2["qwen_timeout"]),
+            )
+            vote = votes.get("staged")
+            error = "" if vote else "invalid_fields"
+            return vote
+        except RelayAIError as exc:
+            error = None if getattr(exc, "not_sent", False) else exc.error_code or "error"
+            if error in _OFFLINE_CODES:
+                pipe._record_qwen_offline("Qwen 表情预检连接失败")
+            raise
+        finally:
+            if error is not None:
+                pipe.quota.complete(
+                    **key, reserved_at=decision.reserved_at, preview_images=views, failed=bool(error), error=error,
+                    ms=meta.get("ms", 0), input_tokens=meta.get("input_tokens"), output_tokens=meta.get("output_tokens"),
+                )
 
 
 def busy(rt, *, holding_slot=False):
     """Known wait conditions that do not require a fresh QQ message or its media."""
     ai, pipe = rt.ai, rt.v2
-    metrics = getattr(ai, "metrics", None)
-    wait = getattr(ai, "_qwen_wait", None)
-    return bool(
-        pipe.stopping or pipe._outbound_waiting_qwen or pipe._qwen_offline_until > rt.clock()
-        or (not holding_slot and pipe.qwen_semaphore.locked())
-        or (metrics and (metrics.foreground or metrics.bg_slots.locked()))
-        or (wait and wait("relay"))
-    )
+    now = rt.clock()
+    # Recheck long local outages periodically. A successful probe by another
+    # worker can end them early. Provider retry deadlines are honored in full.
+    until = max(pipe._qwen_offline_until, 0 if ai.vision_ready else getattr(rt, "next_probe", 0))
+    if until > now:
+        return Retry(retry_at=min(until, now + 30))
+    identity = getattr(ai, "_qwen", None)
+    if identity and (not getattr(ai, "metrics", None) or not identity()):
+        return Retry(retry_at=now + 30)
+    if pipe._outbound_waiting_qwen or (not holding_slot and pipe.qwen_semaphore.locked()):
+        return Retry()
+    if reason := pipe._background_wait():
+        return Retry(retry_at=getattr(reason, "retry_at", 0))
+    return None
+
+
+def _retry(allowed, retry=None):
+    # Keep the public verdict stable for offline replay. The live lease also
+    # carries a scheduling result, never included in the item's model input.
+    if isinstance(allowed, Lease):
+        allowed.retry = retry or Retry()
+    return "retry"
 
 
 async def screen(rt, item, images, allowed) -> str:
@@ -139,24 +154,26 @@ async def screen(rt, item, images, allowed) -> str:
         return "skipped"
     policy = _policy(rt, item, allowed)
     if isinstance(policy, str):
-        return policy
+        return _retry(allowed) if policy == "retry" else policy
     v2, src, ocr = policy
     ai, pipe = rt.ai, rt.v2
     metrics = getattr(ai, "metrics", None)
     if not metrics or not (identity := ai._qwen()):
-        return "retry"
+        return _retry(allowed)
 
     def authorized():
         return (not pipe.stopping and rt.ai is ai and ai.metrics is metrics and ai._qwen() == identity
                 and ai.vision_ready and _policy(rt, item, allowed) == policy)
 
     try:
-        if busy(rt):
-            return "retry"
+        if wait := busy(rt):
+            return _retry(allowed, wait)
         async with pipe.qwen_semaphore:
             if pipe._maybe_probe_vision("qwen", src):
                 await rt._probe()
-            if not authorized() or busy(rt, holding_slot=True):
+            if wait := busy(rt, holding_slot=True):
+                return _retry(allowed, wait)
+            if not authorized():
                 raise Revoked()
             evidence = await _stage_io(_evidence, ai.app, item, images, v2, ocr)
             if not authorized():
@@ -172,7 +189,9 @@ async def screen(rt, item, images, allowed) -> str:
                 call = replace(blind, system=system)
                 messages = [dict(prompt[0], content=system), prompt[1]]
                 while True:
-                    if not authorized() or busy(rt, holding_slot=True):
+                    if wait := busy(rt, holding_slot=True):
+                        return _retry(allowed, wait)
+                    if not authorized():
                         raise Revoked()
                     try:
                         vote = await _vote(rt, item, v2, call, messages, fmt, views, authorized)
@@ -187,16 +206,26 @@ async def screen(rt, item, images, allowed) -> str:
                 if index == 0 and vote == "reaction" and lease:
                     # Commit before another await can interrupt the second blind call.
                     if not await _stage_io(lease.remember_reaction):
-                        return "retry"
+                        return _retry(allowed)
                 if not authorized():
                     raise Revoked()
                 if not vote:
-                    return "retry"
+                    return _retry(allowed, Retry("model_failed"))
                 pipe._record_qwen_success(v2, stage="precheck")
                 if vote != "reaction":
                     return "standalone" if not index and vote == "standalone" else "disputed"
             return "reaction"
     except (UnsafePayload, AssessmentFieldError):
         return "skipped"
-    except (Revoked, RelayAIError, TimeoutError, agent_metrics.BudgetExceeded):
-        return "skipped" if _policy(rt, item, allowed) == "skipped" else "retry"
+    except (Revoked, RelayAIError, TimeoutError, agent_metrics.BudgetExceeded) as exc:
+        policy = _policy(rt, item, allowed)
+        if policy == "skipped":
+            return "skipped"
+        if policy == "retry" or isinstance(exc, (Revoked, agent_metrics.BudgetExceeded)):
+            return _retry(allowed)
+        if isinstance(exc, RelayAIError):
+            if (exc.deferred or exc.error_code in _OFFLINE_CODES
+                    or exc.error_code in {"busy", "foreground", "paused", "rate_limit", "revoked"}):
+                return _retry(allowed, Retry(retry_at=max(exc.retry_at, pipe._qwen_offline_until)))
+            return _retry(allowed, Retry("model_failed", exc.retry_at))
+        return _retry(allowed, Retry("model_failed"))

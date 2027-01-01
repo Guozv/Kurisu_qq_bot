@@ -100,6 +100,9 @@ class AutoSticker:
             async def choose(self,answer,delivery_id):
                 return await auto.choose(req,answer,delivery_id,req.sticker_context)
 
+            async def choose_current(self, answer, delivery_id, current):
+                return await auto.choose(req,answer,delivery_id,req.sticker_context,current=current)
+
             def current(self,choice):
                 return auto.current(req,choice)
 
@@ -114,7 +117,7 @@ class AutoSticker:
             if status!="selected":
                 conn.execute("DELETE FROM sticker_auto_leases WHERE delivery_id=?",(delivery_id,))
 
-    async def choose(self,req,answer,delivery_id,context):
+    async def choose(self,req,answer,delivery_id,context,*,current=lambda:True):
         from packages.core.stickers import AUTO_COOLDOWN, AUTO_TTL, REPEAT_WINDOW, _scoped
         scope=_scoped(req)
         now=self.service.clock()
@@ -235,12 +238,16 @@ class AutoSticker:
             }, 64, decode)
 
         try:
-            async with asyncio.timeout(15):
+            # Selection is optional and starts after the text receipt. A Qwen timeout
+            # is terminal. Other errors can still use the existing 5-second selector.
+            async with asyncio.timeout(25):
                 raw = await auxiliary(
                     getattr(self, "hybrid", None), req.target_id if req.kind == "group" else None,
                     "sticker", original, prepare,
-                    lambda: self.service._allowed(req) and self.notes.policy(scope) == policy,
+                    lambda: current() and self.service._allowed(req) and self.notes.policy(scope) == policy,
                 )
+            if raw is None:
+                return stop("selector_timeout")
             if not isinstance(raw,str) or len(raw)>2000:
                 raise ValueError("Invalid sticker selection")
             data=json.loads(raw.strip().removeprefix("```json").removesuffix("```"))
@@ -254,7 +261,7 @@ class AutoSticker:
             return stop("selector_timeout")
         except Exception:
             return stop("selector_error")
-        if not self.service._allowed(req) or not self.notes.policy(scope)["enabled"]:
+        if not current() or not self.service._allowed(req) or not self.notes.policy(scope)["enabled"]:
             return stop("disabled")
         with closing(self.db.connect()) as conn:
             row=conn.execute("SELECT * FROM sticker_assets WHERE id=? AND scope IN (?,?)",(chosen["id"],scope,self.service.global_scope)).fetchone()

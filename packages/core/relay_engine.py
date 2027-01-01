@@ -110,6 +110,7 @@ def _eligible(rows, rule, *, trial, vision, used, now, anchors, filtered):
 class RelayRuntime(RelayStore):
     def __init__(self, app, *, clock=time.time):
         super().__init__(app.settings, app.db, clock=clock)
+        self.app = app
         self.v2 = RelayPipelineV2(self)
         self.capture = RelayCapture(
             app,
@@ -129,7 +130,7 @@ class RelayRuntime(RelayStore):
         # Do not reconsider material captured before this classifier was introduced.
         # A normal restart must not advance this boundary or reset the owner's rules.
         with self.db.transaction() as c:
-            migrate_scoring(c, self.s)
+            migrate_scoring(c, self.s, now=self.clock())
             c.execute(
                 "INSERT OR IGNORE INTO state(namespace,key,value) VALUES('relay_cutover',?,?)",
                 (self.key, packed(self.clock())),
@@ -166,7 +167,7 @@ class RelayRuntime(RelayStore):
     def _prescreen_wait(self):
         from .relay_precheck import busy
 
-        return busy(self) or (self.next_probe > self.clock() and not self.ai.vision_ready)
+        return busy(self)
 
     async def _prescreen(self, item, images, allowed):
         from .relay_precheck import screen
@@ -663,7 +664,8 @@ class RelayRuntime(RelayStore):
     async def _review_library(self, cfg):
         """One low-priority batch, independent of relay decisions and delivery."""
         now = self.clock()
-        if now < self.review_after or cfg["blind"].get("running") or cfg["blind"].get("model") != "qwen":
+        if (now < self.review_after or cfg["blind"].get("running") or cfg["blind"].get("model") != "qwen"
+                or self.v2._background_wait()):
             return
         sources = [gid for gid, src in cfg["sources"].items() if src["enabled"] and src["models"]]
         for offset in range(len(sources)):
@@ -683,7 +685,7 @@ class RelayRuntime(RelayStore):
                 images=images,
                 before=now - 5,
                 retry_before=now - 600,
-                limit=4,
+                limit=self.v2._background_limit(4),
             )
             if not rows:
                 continue

@@ -51,6 +51,11 @@ type Bucket = {
   success: number
   rate: number | null
   eligible?: number
+  completion_rate?: number | null
+  retries?: number
+  retry_reasons?: Record<string, number>
+  skipped?: number
+  fallbacks?: number
   reasons: Record<string, number>
   bypassed?: number
   fallback_rate?: number
@@ -237,8 +242,8 @@ function Trends() {
           <Reload query={query} label="刷新趋势" />
         </div>
         <p className="muted small">
-          截至 {stamp(d.at)} · 汇总已授权群及主人私人助理。Qwen 排除合成探测和未发出的任务，QQ 最多保留 7
-          天、2,048 条聊天投递。
+          截至 {stamp(d.at)} · 汇总已授权群及主人私人助理。Qwen
+          趋势按实际调用计算，含重试，排除合成探测与未发出的任务。QQ 最多保留 7 天、2,048 条聊天投递。
         </p>
         {range && current ? (
           <>
@@ -262,11 +267,16 @@ function Trends() {
             <Chart rows={period === 'day' ? d.hours : d.days} hourly={period === 'day'} metric={metric} />
             {current.eligible != null && (
               <p className="small muted">
-                跳过 Qwen {current.bypassed} 次 · 回退比例 {pct(current.fallback_rate)} · 原模型正常返回{' '}
+                整体完成率 {pct(current.completion_rate)}（{current.success} / {current.eligible}） · 未发出{' '}
+                {current.bypassed} · 实际调用 {current.total}（含重试 {current.retries}） · 跳过{' '}
+                {current.skipped} · 回退 {current.fallbacks}（{pct(current.fallback_rate)}） · 原模型正常返回{' '}
                 {pct(current.fallback_success_rate)}（{current.fallback_success} / {current.fallback_events}）
                 {current.fallback_gap && '部分任务缺少回退记录。'}
               </p>
             )}
+            {current.retry_reasons && current.retries ? (
+              <p className="small muted">重试原因 · {describe(current.retry_reasons, trendsReasons)}</p>
+            ) : null}
             {metric === 'gpt' && (
               <p>GPT 请求成功率目标 99%。{!d.gpt_available && '此版本尚未采集 GPT 连接指标。'}</p>
             )}

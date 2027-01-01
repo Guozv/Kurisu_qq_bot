@@ -4,12 +4,19 @@ import { CheckCircle, Cpu, DatabaseZap, RefreshCw, TestTube2 } from 'lucide-reac
 import { Badge, Empty, Switch } from '../ui'
 import { defaults, Line, Links, Load, ListField, stamp, useAction, type Data } from './common'
 import { Reasoning } from './Reasoning'
+import { qwenTextNotice } from '../qwenText'
 import css from './system.module.css'
 
 export const levels = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max' }
 const original = { provider_default: '模型默认', ...levels }
 const chats = { deepseek: 'DeepSeek', gpt: 'GPT' }
 const errors: Record<string, string> = {
+  queue_timeout: '排队超时',
+  prepare_error: '请求准备失败',
+  context_limit: '上下文超限',
+  bad_request: '请求参数错误',
+  stale: '内容过时',
+  skipped: '已跳过',
   connect_failed: '连接失败',
   connect_timeout: '连接超时',
   first_timeout: '首段超时',
@@ -231,12 +238,15 @@ function Hybrid({ data: h }: { data: Data }) {
                 'ui.hybrid.enabled',
                 { enabled },
                 enabled
-                  ? '重新启用已选择混合模式的群？脱敏内容将按群设置发送给辅助模型。'
+                  ? '按各群原文或脱敏设置重新启用已选择混合模式的群？' + qwenTextNotice
                   : '暂停全部群聊分流，保留每个群的配置？',
               )
             }
           />
         </Line>
+        <p className="small muted">
+          {qwenTextNotice} <Link to="/system/analytics">查看分任务完成率、排队与回退</Link>
+        </p>
         <Line
           title={r.model || '辅助模型'}
           detail={

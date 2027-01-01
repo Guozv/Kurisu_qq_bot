@@ -3,6 +3,8 @@ export type Counts = Record<string, number>
 export type Source = {
   gid: string
   rev: number
+  text_rev?: number
+  redact_text?: boolean
   enabled: boolean
   models: boolean
   images: boolean

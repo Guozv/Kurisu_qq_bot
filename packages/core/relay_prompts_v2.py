@@ -8,8 +8,8 @@ import time
 from dataclasses import dataclass
 
 from . import llama_tasks
-from .hybrid import LocalCall
-from .relay_ai import _PREVIEW_SIDES, _check_extra_fields, _json_reply, _prepare, _preview_part
+from .hybrid import LocalCall, UnsafePayload
+from .relay_ai import _PREVIEW_SIDES, _check_extra_fields, _json_reply, _prepare, _preview_part, _privacy, _safe
 from .relay_art import ART_GUIDE, REVIEW_GUIDE
 from .relay_v2 import (
     ALL_CATEGORIES,
@@ -176,7 +176,7 @@ def _wire_category(entry: dict):
 
 def _decode_batch(
     raw, keys, counts, *, model, model_version, prompt_version, samples, required_context,
-    category=None, portraits=False, available_context=(), format_retry=0,
+    category=None, portraits=False, available_context=(), format_retry=0, scrub=None,
 ):
     data = _json_reply(raw, 16384)
     # Only unwrap a singleton. The original ID, field and action checks
@@ -233,6 +233,13 @@ def _decode_batch(
             validated = validate(
                 entry, model=model, model_version=model_version, prompt_version=prompt_version,
             )
+            # Scrub untrusted model fields before attaching local review receipts.
+            if scrub:
+                for field in ("reason", "description", "context_reason"):
+                    if field in validated:
+                        validated[field] = scrub(validated[field])
+                if "tags" in validated:
+                    validated["tags"] = [cleaned for tag in validated["tags"] if (cleaned := scrub(tag))]
             if undecided:
                 if format_retry < 1:
                     raise AssessmentFieldError("category 和 review_status（双空）")
@@ -288,10 +295,11 @@ def decode_intake_batch(
     samples: dict | None = None,
     required_context: tuple = (),
     format_retry: int = 0,
+    scrub=None,
 ) -> AssessmentBatch:
     return _decode_batch(
         raw, keys, counts, model=model, model_version=model_version, prompt_version=prompt_version,
-        samples=samples, required_context=required_context, format_retry=format_retry,
+        samples=samples, required_context=required_context, format_retry=format_retry, scrub=scrub,
     )
 
 
@@ -307,11 +315,12 @@ def decode_outbound_batch(
     required_context: tuple = (),
     lane: str = "fun",
     available_context: tuple = (),
+    scrub=None,
 ) -> AssessmentBatch:
     return _decode_batch(
         raw, keys, counts, model=model, model_version=model_version, prompt_version=prompt_version,
         samples=samples, required_context=required_context, category=LANE_CATEGORY[_rule_lane(lane)],
-        portraits=lane == "art_extended", available_context=available_context,
+        portraits=lane == "art_extended", available_context=available_context, scrub=scrub,
     )
 
 
@@ -350,6 +359,21 @@ def _fit_items(app, model, prompt, payload, index, per_item, samples, level):
     del records[len(counts):]
     keys = {key: index[int(key)][0] for key in counts}
     return keys, counts, sum(counts.values()), precompacted, prompt + guide
+
+
+def _output_scrubber(call, app, rows):
+    """Qwen can quote source text in a verdict. Never cache those identities as preference examples."""
+    if not call.plain_text_mode:
+        return None
+    privacy = _privacy(app, int(rows[0]["gid"]), rows)
+
+    def scrub(text):
+        try:
+            return _safe(text, app.settings, privacy)
+        except UnsafePayload:
+            return ""
+
+    return scrub
 
 
 def _attach_image_parts(call, previews, views, level):
@@ -435,6 +459,7 @@ def build_intake_request(
         samples=samples,
         input_level=level,
         previews=previews,
+        model=model,
     )
     if not index:
         return None, [], None, {}, rejected, 0
@@ -453,17 +478,19 @@ def build_intake_request(
         app, model, prompt, payload, index, 512, samples, level
     )
     max_tokens = 512 * len(records)
+    scrub = _output_scrubber(original, app, rows)
     call = _ScoringCall(
         prompt,
         payload,
         max_tokens,
         lambda raw: decode_intake_batch(
             raw, keys, counts, model=model, model_version=model_version, prompt_version=prompt_version,
-            format_retry=retry, samples=samples,
+            format_retry=retry, samples=samples, scrub=scrub,
             required_context=tuple(r["id"] for r in records if r.get("requires_context")),
         ),
         temperature=0,
         precompacted=compact,
+        plain_text_mode=original.plain_text_mode,
     )
     output = _attach_image_parts(call, previews, total_views, level)
     return call, output, intake_schema(list(keys)), keys, rejected, total_views
@@ -508,6 +535,7 @@ def build_outbound_request(
         samples=samples,
         input_level=level,
         previews=previews,
+        model=model,
     )
     if not index:
         return None, [], None, {}, rejected, 0
@@ -536,18 +564,20 @@ def build_outbound_request(
         app, model, prompt, payload, index, 384, samples, level
     )
     max_tokens = 384 * len(records)
+    scrub = _output_scrubber(original, app, rows)
     call = _ScoringCall(
         prompt,
         payload,
         max_tokens,
         lambda raw: decode_outbound_batch(
             raw, keys, counts, model=model, model_version=model_version, prompt_version=prompt_version,
-            samples=samples, lane=lane,
+            samples=samples, lane=lane, scrub=scrub,
             required_context=tuple(r["id"] for r in records if r.get("requires_context")),
             available_context=tuple(r["id"] for r in records if r.get("context")),
         ),
         temperature=0.1,
         precompacted=compact,
+        plain_text_mode=original.plain_text_mode,
     )
     output = _attach_image_parts(call, previews, total_views, level)
     return call, output, outbound_schema(list(keys)), keys, rejected, total_views

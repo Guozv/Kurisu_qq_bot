@@ -77,7 +77,7 @@ async def test_backoff_and_single_half_open_trial_even_with_parallel_capacity(en
     await e.aux.detect_llama()
     e.s.local_llm_max_concurrency = 4
     for _ in range(3):
-        e.responses.append(httpx.Response(500))
+        e.responses.extend([httpx.Response(500), httpx.Response(500)])
         assert await e.run() == "cloud"
     for delay in [60, 120, 300]:
         assert e.aux.circuits["judge"][1] - e.now[0] == delay
@@ -144,6 +144,8 @@ class Broken(httpx.AsyncByteStream):
 async def test_transport_boundaries_and_outcome_rates(env, response, reason):
     e = env
     e.responses.append(response)
+    if reason == "connect_timeout":
+        e.responses.append(httpx.ConnectTimeout("synthetic second attempt"))
     assert await e.run() == "cloud"
     assert events(e) == [reason]
     e.aux.active = e.s.local_llm_max_concurrency
@@ -154,7 +156,7 @@ async def test_transport_boundaries_and_outcome_rates(env, response, reason):
         stats, *_ = _events(conn, 800, [101], 0, 4e9)
     for key in ("qwen", "qwen_judge"):
         summary = stats[key].summary(routed=True)
-        assert summary["attempts"] == 1 and summary["fallback_events"] == 2
+        assert summary["attempts"] == 1 + int(reason == "connect_timeout") and summary["fallback_events"] == 2
         assert summary["fallback_rate"] == 100 and summary["fallback_success_rate"] == 50
         assert summary["fallback_latency"]["samples"] == 2
         assert summary["fallback_reasons"] == {"timeout": 1}

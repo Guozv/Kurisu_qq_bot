@@ -76,6 +76,7 @@ def fit(call, task, config, *, slow=False):
     for _ in range(40):
         raw = call.system + json.dumps(data, ensure_ascii=False)
         if len(raw.encode()) <= headroom and size(raw) <= limit:
+            call.recent_scores = tuple(priority)
             return
         if task == "url" and len(data.get("page_text", "")) > 100:
             page = data["page_text"]
@@ -95,6 +96,31 @@ def fit(call, task, config, *, slow=False):
         else:
             raise InputLimit("task input exceeds budget")
     raise InputLimit("unbounded task")
+
+
+def compact_retry(call, task):
+    """A rejected foreground request may retry once, only with a smaller projection."""
+    data = call.payload
+    if task == "url" and len(data.get("page_text", "")) > 100:
+        text = data["page_text"]
+        data.update(page_text=text[:max(80, len(text) // 2)], truncated=True)
+    elif task == "sticker" and reduce_details(data):
+        while reduce_details(data):
+            pass
+    elif recent := data.get("recent"):
+        scores = list(call.recent_scores)
+        for _ in range((len(recent) + 1) // 2):
+            idx = scores.index(min(scores)) if len(scores) == len(recent) else 0
+            recent.pop(idx)
+            if scores:
+                scores.pop(idx)
+        call.recent_scores = tuple(scores)
+    elif task == "sticker" and len(data.get("candidates", [])) > 1:
+        # IDs and their decoder map stay in the original order.
+        del data["candidates"][(len(data["candidates"]) + 1) // 2:]
+    else:
+        return False
+    return True
 
 
 async def _lines(response):

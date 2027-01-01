@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import secrets
+from dataclasses import dataclass
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS relay_prescreen_queue(
@@ -12,6 +13,13 @@ CREATE TABLE IF NOT EXISTS relay_prescreen_queue(
     PRIMARY KEY(gid,mid)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS relay_prescreen_due ON relay_prescreen_queue(owner,due);
+CREATE TABLE IF NOT EXISTS relay_prescreen_retry(
+    gid TEXT NOT NULL, mid TEXT NOT NULL,
+    reason TEXT NOT NULL CHECK(reason IN ('waiting','media_failed','model_failed')),
+    failures INTEGER NOT NULL,
+    PRIMARY KEY(gid,mid),
+    FOREIGN KEY(gid,mid) REFERENCES relay_prescreen_queue(gid,mid) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS relay_prescreen_totals(
     day INTEGER PRIMARY KEY, dropped INTEGER NOT NULL
 );
@@ -21,10 +29,18 @@ CREATE TABLE IF NOT EXISTS relay_prescreen_totals(
 _LEASE = 1800
 
 
+@dataclass(frozen=True)
+class Retry:
+    reason: str = "waiting"
+    retry_at: float = 0
+
+
 def ensure_columns(conn):
     # An old queued reference with no local timestamp cannot prove that
     # the original arrived after a new intake-only authorization.
     columns = {r[1] for r in conn.execute("PRAGMA table_info(relay_prescreen_queue)")}
+    if columns and "reaction_seen" not in columns:
+        conn.execute("ALTER TABLE relay_prescreen_queue ADD COLUMN reaction_seen INTEGER NOT NULL DEFAULT 0")
     if columns and "first_seen" not in columns:
         conn.execute("ALTER TABLE relay_prescreen_queue ADD COLUMN first_seen REAL NOT NULL DEFAULT 0")
 
@@ -46,15 +62,28 @@ def count_discard(conn, now):
 
 
 def counts(conn, now, owner):
-    if not conn.execute("PRAGMA table_info(relay_prescreen_totals)").fetchone():
-        return {"prescreen_pending": 0, "prescreen_dropped": 0}
-    row = conn.execute("SELECT dropped FROM relay_prescreen_totals WHERE day=?", (_day(now),)).fetchone()
-    return {
-        "prescreen_pending": conn.execute(
-            "SELECT count(*) FROM relay_prescreen_queue WHERE owner=?", (owner,)
-        ).fetchone()[0],
-        "prescreen_dropped": row[0] if row else 0,
-    }
+    result = dict(prescreen_pending=0, prescreen_dropped=0, prescreen_waiting=0,
+                  prescreen_media_failed=0, prescreen_model_failed=0, prescreen_oldest_seconds=0)
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(relay_prescreen_queue)")}
+    if not columns:
+        return result
+    # A read-only dashboard may run before the first worker migrates the cache.
+    seen = "coalesce(nullif(first_seen,0),at)" if "first_seen" in columns else "at"
+    pending_count, oldest = conn.execute(
+        f"SELECT count(*),min({seen}) FROM relay_prescreen_queue WHERE owner=?", (owner,)
+    ).fetchone()
+    result["prescreen_pending"] = pending_count
+    result["prescreen_oldest_seconds"] = max(0, int(now - oldest)) if oldest is not None else 0
+    if conn.execute("PRAGMA table_info(relay_prescreen_retry)").fetchone():
+        for reason, count in conn.execute(
+            """SELECT reason,count(*) FROM relay_prescreen_retry JOIN relay_prescreen_queue USING(gid,mid)
+               WHERE owner=? GROUP BY reason""", (owner,)
+        ):
+            result["prescreen_" + reason] = count
+    if conn.execute("PRAGMA table_info(relay_prescreen_totals)").fetchone():
+        row = conn.execute("SELECT dropped FROM relay_prescreen_totals WHERE day=?", (_day(now),)).fetchone()
+        result["prescreen_dropped"] = row[0] if row else 0
+    return result
 
 
 def cancel(conn, gid, mid=None):
@@ -88,6 +117,7 @@ class Lease:
         self.cache, self.gid, self.mid = cache, gid, mid
         self.token, self.allowed = token, allowed
         self.reaction_seen = reaction_seen
+        self.retry = Retry("model_failed")
 
     def __call__(self):
         return self.allowed() and current(self.cache, self.gid, self.mid, self.token)
@@ -118,6 +148,8 @@ def reserve(cache, item, rev, at, count, policy_state, *, defer=False):
             (cache.owner, gid, mid, rev, item["uid"], at, int(item["historical"]),
              item["kind"], count, due, token, item.get("first_seen", cache.clock())),
         ).rowcount
+        if inserted and paused:
+            conn.execute("INSERT INTO relay_prescreen_retry VALUES(?,?,'waiting',0)", (gid, mid))
         return token if inserted else None
 
 
@@ -146,16 +178,31 @@ def claim(cache, ttl):
 
 def finish(cache, gid, mid, token, *, retry):
     """Only change our own lease. A recall, clear or successful save wins."""
+    if not token:
+        return
     with cache._db(write=True) as conn:
-        if retry:
+        args = cache.owner, gid, mid, token
+        if not retry:
             conn.execute(
-                """UPDATE relay_prescreen_queue
-                   SET due=? + min(900, 15 << min(attempts,6)), attempts=attempts+1, token=''
-                   WHERE owner=? AND gid=? AND mid=? AND token=?""",
-                (cache.clock(), cache.owner, gid, mid, token),
+                "DELETE FROM relay_prescreen_queue WHERE owner=? AND gid=? AND mid=? AND token=?", args,
             )
-        else:
-            conn.execute(
-                "DELETE FROM relay_prescreen_queue WHERE owner=? AND gid=? AND mid=? AND token=?",
-                (cache.owner, gid, mid, token),
-            )
+            return
+        if not pending(conn, gid, mid, token, owner=cache.owner):
+            return
+        # Legacy attempts also counted every resource wait. Keep the old counter
+        # for continuity, but only use observed failures for exponential backoff.
+        if retry is True:
+            retry = Retry("model_failed")
+        failed = int(retry.reason != "waiting")
+        failures = conn.execute(
+            """INSERT INTO relay_prescreen_retry VALUES(?,?,?,?)
+               ON CONFLICT(gid,mid) DO UPDATE SET
+                 reason=excluded.reason, failures=failures+excluded.failures RETURNING failures""",
+            (gid, mid, retry.reason, failed),
+        ).fetchone()[0]
+        delay = min(900, 15 << min(failures - 1, 6)) if failed else 5
+        conn.execute(
+            """UPDATE relay_prescreen_queue SET due=?,attempts=attempts+?,token=''
+               WHERE owner=? AND gid=? AND mid=? AND token=?""",
+            (max(cache.clock() + delay, retry.retry_at), failed, *args),
+        )

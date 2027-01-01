@@ -221,7 +221,7 @@ def current(app, step):
         return {"changes": {k: cfg[k] for k in p["changes"]}}
     if action == "ui.group.hybrid":
         config = store.hybrid.group(gid)
-        return dict(config["tasks"], mode=config["mode"], revision=config["revision"])
+        return dict(config["tasks"], mode=config["mode"], revision=config["revision"], redact_text=config["redact_text"])
     if action == "ui.group.stickers":
         return app.db.get_state("sticker_auto_policy", f"{store.bot}:group:{gid}", {})
     if action == "ui.group.profiles":
@@ -350,7 +350,7 @@ def describe(app, step):
     if a == "ui.group.access" and not p["enabled"]:
         label += "（同步清理本群配置、画像、记忆和待发通知）"
     if a == "ui.group.hybrid":
-        label += "（启用后会将所选任务的脱敏文字发往已配置的外部模型）"
+        label += "（启用后将所选任务发往外部 Qwen，接话、配图和链接默认可含昵称及联系方式。可在群设置开启脱敏）"
     if a == "bot.delivery":
         label += "（请先核实 QQ 确实未收到）"
     arg = p.get("changes", p)

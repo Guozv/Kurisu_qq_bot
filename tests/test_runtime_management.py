@@ -140,8 +140,10 @@ def test_control_inheritance_and_parameter_limits(env):
     assert chat_runtime.controls(env.db, 800, 102)["progress"] is False
     assert chat_runtime.controls(env.db, 800)["private_delay"] == 60
     assert "private_delay" not in env.client.get(ONE).json()["settings"]["values"]
+    assert save(ONE, judge_seconds=10, sticker_seconds=20).status_code == 200
     for bad in [{"thinking": "SECRET"}, {"judge_input": True}, {"context": 8193}, {"progress": 1},
-                {"private_delay": 10}, {"judge_seconds": 7}, {"url_output": 12}, {"unknown": True}]:
+                {"private_delay": 10}, {"judge_seconds": 11}, {"sticker_seconds": 21},
+                {"url_output": 12}, {"unknown": True}]:
         assert save(ONE, feedback=False, **bad).status_code == 422
     assert chat_runtime.controls(env.db, 800, 101)["feedback"] is True
     assert save(ONE, progress=None).json()["values"]["progress"] is False

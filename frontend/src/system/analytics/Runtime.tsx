@@ -4,41 +4,19 @@ import { useQueryPath } from '../../api'
 import { Empty } from '../../ui'
 import { root, pct, describe, stamp, Metrics, Choices, Toggle, Reload, Wait, useControl } from './common'
 import { flags, runtimeReasons, thinking } from './labels'
+import {
+  QwenPanel,
+  Summary,
+  timing,
+  usage,
+  type Stats,
+  type Counts,
+  type Timing,
+  type Live,
+} from './QwenPanel'
 import css from './analytics.module.css'
 
 const path = root + 'runtime'
-type Counts = Record<string, number>
-type Timing = { samples: number; p50: number | null; p95: number | null }
-type Stats = {
-  events: number
-  success: number
-  success_rate: number
-  latency: Timing
-  first: Timing
-  usage: number
-  input: number
-  output: number
-  truncated: number
-  truncation_rate: number
-  timeouts: number
-  fallbacks: number
-  attempts?: number
-  accepted_rate?: number
-  timeout_rate?: number
-  format_errors?: number
-  format_rate?: number
-  thinking?: number
-  fallback_rate?: number
-  fallback_success?: number
-  fallback_events?: number
-  fallback_success_rate?: number
-  fallback_latency?: Timing
-  fallback_reasons: Counts
-  reasons: Counts
-  units: number
-  ignored: number
-  quiet_saved: number
-}
 type Settings = {
   values: Record<string, boolean | number | string>
   overrides: string[]
@@ -61,6 +39,8 @@ type Report = {
   lifecycle: Counts
   stats: Record<string, Stats>
   tasks: Record<string, string>
+  task_rollups: Record<string, string>
+  qwen_live: Live | null
   expired: number
   sticker_blocked: number
   delivery: {
@@ -72,53 +52,7 @@ type Report = {
     queue: Timing
   }
 }
-const timing = (t?: Timing) => (t?.samples ? t.p50 + ' / ' + t.p95 + ' ms' : '未上报')
 const wait = (n: number) => (n == null ? '—' : Math.floor(n / 60) + ' 分钟')
-const usage = (s: Stats) => (s.usage ? s.input + ' / ' + s.output : '未上报')
-function Summary({ stats: s }: { stats: Stats }) {
-  return (
-    <div className="stack">
-      <Metrics
-        values={{
-          '成功 / 总计': s.success + ' / ' + s.events,
-          成功率: pct(s.success_rate),
-          '耗时 P50 / P95': timing(s.latency),
-          '首包 P50 / P95': timing(s.first),
-          '输入 / 输出 Token': usage(s),
-          '截断 / 截断率': s.truncated + ' / ' + pct(s.truncation_rate),
-          超时: s.timeouts,
-          回退: s.fallbacks,
-          ...(s.attempts != null
-            ? {
-                '实际请求 / 成功率': s.attempts + ' / ' + pct(s.accepted_rate),
-                请求超时率: pct(s.timeout_rate),
-                '格式错误 / 占比': s.format_errors + ' / ' + pct(s.format_rate),
-                含思考内容: s.thinking,
-                回退率: pct(s.fallback_rate),
-                '回退成功 / 已记录':
-                  s.fallback_success + ' / ' + s.fallback_events + ' · ' + pct(s.fallback_success_rate),
-                '回退额外耗时 P50 / P95': timing(s.fallback_latency),
-              }
-            : {}),
-        }}
-      />
-      {!!s.events && (
-        <span className="small muted">
-          耗时样本 {s.latency.samples} · 首包样本 {s.first.samples} · 用量样本 {s.usage}
-        </span>
-      )}
-      {[s.reasons, s.fallback_reasons].map(
-        (r, i) =>
-          describe(r, runtimeReasons) && (
-            <p key={i} className="small warn-text">
-              {i ? '回退异常' : '原因'} · {describe(r, runtimeReasons)}
-            </p>
-          ),
-      )}
-    </div>
-  )
-}
-
 function Defaults({ settings: s }: { settings: Settings }) {
   const { disabled, save } = useControl(path + '?')
   function change(k: string, v: unknown) {
@@ -387,6 +321,7 @@ function Analysis({ data: d }: { data: Report }) {
           </details>
         </section>
       )}
+      <QwenPanel stats={s} tasks={d.tasks} rollups={d.task_rollups} live={d.qwen_live} />
       <Defaults settings={d.settings} />
       <section className="panel stack">
         <div className="between">
@@ -406,20 +341,6 @@ function Analysis({ data: d }: { data: Report }) {
             }}
           />
         </details>
-      </section>
-      <section className="panel stack">
-        <h2>辅助模型分流</h2>
-        <Summary stats={s.qwen} />
-        {Object.entries(d.tasks)
-          .filter(([k]) => s[k]?.events)
-          .map(([k, name]) => (
-            <details key={k}>
-              <summary>
-                {name} · {s[k].success} / {s[k].events} 成功
-              </summary>
-              <Summary stats={s[k]} />
-            </details>
-          ))}
       </section>
       <section className="panel stack">
         <h2>记忆压缩与召回</h2>

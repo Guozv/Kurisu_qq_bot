@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from .relay_v2 import bj_day_and_hour, next_bj_hour, next_bj_midnight
@@ -24,6 +25,7 @@ class QuotaDecision:
     hourly_used: int = 0
     daily_limit: int = 30
     hourly_limit: int = 6
+    reserved_at: float = 0.0
 
 
 def _usage(conn, owner, day, model, origin, *, requests=0, failures=0, hits=0, inputs=0, outputs=0):
@@ -126,11 +128,36 @@ class RelayQuota:
             _usage(conn, owner, day, model, origin, requests=1)
             return QuotaDecision(
                 allowed=True,
+                reserved_at=now,
                 daily_used=daily_used + 1,
                 hourly_used=hourly_used + 1,
                 daily_limit=daily_limit,
                 hourly_limit=hourly_limit,
             )
+
+    @contextmanager
+    def qwen_reservation(self, *, stage, gid, origin, v2):
+        """Undo this one local reservation only on confirmed pre-dispatch failure."""
+        decision = self.reserve(model="qwen", stage=stage, gid=gid, origin=origin, v2=v2)
+        try:
+            yield decision
+        except Exception as exc:
+            if decision.allowed and getattr(exc, "not_sent", False) is True:
+                day, hour = bj_day_and_hour(decision.reserved_at)
+                with self.cache._db(write=True) as conn:
+                    changed = conn.execute(
+                        """UPDATE relay_model_usage SET requests=requests-1
+                           WHERE owner=? AND day=? AND hour_bucket=? AND stage=? AND model='qwen'
+                             AND gid=? AND requests>0""",
+                        (self.cache.owner, day, hour, stage, str(gid or "")),
+                    ).rowcount
+                    if changed:
+                        conn.execute(
+                            """UPDATE relay_usage_origins SET requests=requests-1
+                               WHERE owner=? AND day=? AND model='qwen' AND origin=? AND requests>0""",
+                            (self.cache.owner, day, origin),
+                        )
+            raise
 
     def complete(
         self,

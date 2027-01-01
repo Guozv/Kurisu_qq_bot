@@ -1,5 +1,7 @@
 """Persistent relay permissions and work references. Never store chat bodies here."""
 
+from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import re
@@ -77,21 +79,59 @@ def _upgrade_scoring(cfg):
     return changed
 
 
-def migrate_scoring(c, s):
+def migrate_scoring(c, s, *, now=None):
     cfg = state(c, "relay", scope(s), {})
-    if _upgrade_scoring(cfg):
+    changed = _upgrade_scoring(cfg)
+    # Establish a one-time boundary for existing sources without re-queuing
+    # any older material or advancing the grant used by pending deliveries.
+    for src in cfg.get("sources", {}).values():
+        if "redact_text" not in src and now is not None:
+            src.update(redact_text=False, text_rev=0, plain_since=now)
+            changed = True
+    if changed:
         save(c, s, cfg)
 
 
 def config(c, s):
     cfg = state(c, "relay", scope(s), {"sources": {}, "rules": {}, "probe": {}, "blind": {}, "revision": 0})
     _upgrade_scoring(cfg)
+    for source in cfg["sources"].values():
+        source.setdefault("redact_text", False)
+        source.setdefault("text_rev", 0)
     for rule in cfg["rules"].values():
         rule.setdefault("image_ocr", True)
         rule.setdefault("context_enabled", True)
         rule.setdefault("preferences_enabled", True)
     cfg["v2"] = normalize_v2_config(cfg.get("v2"))
     return cfg
+
+
+@dataclass(frozen=True)
+class SourceTextPolicy:
+    source_rev: int
+    text_rev: int
+    redact_text: bool
+    plain_since: float
+
+    def allows_plain(self, row):
+        # first_seen survives deferred collection. A later relaxation must not
+        # turn items queued under redaction into plain text on their next try.
+        return not self.redact_text and (
+            not self.plain_since or row.get("first_seen", row.get("at", 0)) > self.plain_since
+        )
+
+
+def source_text_policy(db, settings, gid):
+    """Snapshot only the grant and text revision, independent of delivery and scoring versions."""
+    gid = str(gid)
+    with closing(db.connect()) as c:
+        c.execute("BEGIN")
+        src = state(c, "relay", scope(settings), {}).get("sources", {}).get(gid)
+        if not (src and src.get("enabled") is True and src.get("models") is True
+                and gid in directory(c, settings)):
+            return None
+        return SourceTextPolicy(src["rev"], src.get("text_rev", 0), src.get("redact_text", False) is not False,
+                                src.get("plain_since", 0))
 
 
 def v2_config(cfg):

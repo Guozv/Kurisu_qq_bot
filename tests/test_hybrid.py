@@ -142,7 +142,9 @@ async def test_gates_and_probes_do_not_expose_credentials(env):
         assert KEY not in str([tuple(row) for row in conn.execute("SELECT * FROM state")])
 
 
-async def test_busy_and_priority_do_not_queue(env):
+async def test_bounded_foreground_wait_and_background_yield(env, monkeypatch):
+    from packages.core.qwen_slots import WAIT_LIMIT
+    monkeypatch.setitem(WAIT_LIMIT, "judge", .04)
     e = env
     started, finish = asyncio.Event(), asyncio.Event()
     e.st.update(101, {"memory": True})
@@ -165,7 +167,7 @@ async def test_busy_and_priority_do_not_queue(env):
     assert await e.run(task="memory") == "OK"
     e.aux.flush()
     assert len(e.requests) == 2
-    assert e.st.view()["total"]["reasons"] == {"busy": 1, "foreground": 1}
+    assert e.st.view()["total"]["reasons"] == {"queue_timeout": 1, "foreground": 1}
 
 
 @pytest.mark.parametrize("status,reason", [(401, "auth"), (403, "auth"), (404, "model"), (429, "rate_limit")])
@@ -240,7 +242,8 @@ async def test_no_replay_after_revoke_reset_or_cancel(env):
     e.cloud.assert_not_awaited()
 
 
-async def test_anonymous_judge_gpt_writes_reply_and_private_stays_original(tmp_path):
+@pytest.mark.parametrize("redact", [True, False])
+async def test_judge_text_policy_gpt_writes_reply_and_private_stays_original(tmp_path, redact):
     history = (
         {
             "message_id": "555",
@@ -259,6 +262,8 @@ async def test_anonymous_judge_gpt_writes_reply_and_private_stays_original(tmp_p
         return reply("REPLY")
 
     attach(r.settings, db, handler, r.hybrid)
+    if redact:
+        r.hybrid.store.update(101, {"redact_text": True})
     r.autoreply.set_enabled(101, True)
     r.chat.backends.set_group(101, "gpt")
     req = Request(
@@ -271,8 +276,10 @@ async def test_anonymous_judge_gpt_writes_reply_and_private_stays_original(tmp_p
     assert r.chat.gpt_llm.complete.await_count == 0
     assert r.chat.gpt_llm.complete_message.await_count == 1
     assert len(requests) == 1
-    for secret in ("小明", "阿强", "privatevalue", "abc@example.org", "13812345678", "555", "333"):
+    for secret in ("阿强", "privatevalue", "555", "333"):
         assert secret not in requests[0]
+    for ordinary in ("小明", "abc@example.org", "13812345678"):
+        assert (ordinary in requests[0]) is (not redact)
     r.chat.backends.set_private("gpt")
     await r.handle(Request(800, 900, "private", 900, "主人的私聊", message_id=444))
     await r.handle(Request(800, 202, "group", 101, "直接提问", message_id=445))

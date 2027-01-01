@@ -29,6 +29,7 @@ from .message_images import (
 from .napcat import NapCatClient
 from .private_hybrid import clean
 from .relay_cache import TTL
+from .relay_prescreen_queue import Retry
 from .relay_topics import GAME_SHARE, MAX_NODES, eligible
 from .share_cards import MAX_CARD_BYTES, SHARE_CARD_TYPES, parse_share_card
 
@@ -370,6 +371,8 @@ class _Material:
             response = await self.capture.napcat.call("get_forward_msg", {"message_id": identifier},
                                                       timeout=10, max_response_bytes=_FORWARD_BYTES)
             nodes = response.get("messages") if isinstance(response, dict) else None
+            if not nodes:
+                raise _Unavailable
         if not nodes or not isinstance(nodes, list):
             raise _Skip
         for node in nodes:
@@ -406,8 +409,10 @@ class _Material:
             try:
                 await _stage_io(images.add, key, body, mime)
                 del body
+            except _Skip:
+                raise
             except Exception:
-                raise _Skip from None
+                raise _Unavailable from None
 
 
 class RelayCapture:
@@ -506,21 +511,30 @@ class RelayCapture:
             await asyncio.sleep(5)
 
     async def _leased(self, gid, mid, token, work):
-        outcome = "deferred"
+        # Graceful cancellation releases the lease as a wait, including when
+        # interrupted between the two votes. Never consume a failure on shutdown.
+        outcome = Retry()
         try:
             outcome = await work
         except _Unavailable:
-            pass
+            outcome = Retry("media_failed")
         except _Skip:
             outcome = "skipped"
         except Exception as exc:
             logger.warning("Relay prescreen deferred (%s)", type(exc).__name__)
+            outcome = Retry("media_failed")
         finally:
             # Successful save/discard consumes the lease in its own transaction.
             if outcome != "saved":
                 await _stage_io(prescreen_queue.finish, self.cache, gid, mid, token,
-                                retry=outcome == "deferred")
-        return outcome
+                                retry=outcome if isinstance(outcome, Retry) else None)
+        return "deferred" if isinstance(outcome, Retry) else outcome
+
+    def _wait(self):
+        reason = self.prescreen_wait and self.prescreen_wait()
+        if reason:
+            return reason if isinstance(reason, Retry) else Retry()
+        return None
 
     async def retry_prescreen(self):
         if not self.cache.owner or self.cache.owner != str(self.settings.owner_qq):
@@ -546,13 +560,15 @@ class RelayCapture:
         policy = self.prescreen_policy(gid, rev, historical)
         if not policy or job["at"] <= self.cache.clock() - TTL:
             return "skipped"
-        if policy == "paused" or (self.prescreen_wait and self.prescreen_wait()):
-            return "deferred"
+        if policy == "paused":
+            return Retry(retry_at=self.cache.clock() + 30)
+        if wait := self._wait():
+            return wait
         async with asyncio.timeout(20):
             row = await self.napcat.call("get_msg", {"message_id": int(mid)},
                                          timeout=15, max_response_bytes=_FORWARD_BYTES)
         if not isinstance(row, dict) or not row:
-            return "deferred"
+            return Retry("media_failed")
         if (not self._same_group(row, gid) or _message_id(row.get("message_id")) != mid
                 or str(_sender(row)) != job["uid"] or _timestamp(row.get("time")) != job["at"]):
             return "skipped"
@@ -562,6 +578,8 @@ class RelayCapture:
         if (revision is None or not self._same_group(row, gid)
                 or any(row.get(key) for key in ("recalled", "is_recalled", "deleted", "is_deleted"))):
             return "skipped"
+        if _job and not row.get("message"):
+            return Retry("media_failed")
         segments, quoted = _standalone(row.get("message")) or (None, False)
         if not segments or (row.get("reply") and _segment(segments[0])[0] != "image"):
             return "skipped"
@@ -608,7 +626,7 @@ class RelayCapture:
                 if not state:
                     return "skipped"
                 if state == "paused":
-                    return "deferred"
+                    return Retry(retry_at=self.cache.clock() + 30)
             elif state:
                 token = await _stage_io(prescreen_queue.reserve, self.cache, item, revision, at,
                                         len(material.refs), policy_state, defer=_defer)
@@ -645,6 +663,8 @@ class RelayCapture:
             return (allowed() and item["at"] > self.cache.clock() - TTL
                     and policy_state() == ("qwen" if token else None))
 
+        if token and (wait := self._wait()):
+            return wait
         # Roll larger bundles to a private temporary file, closed on every exit path.
         with tempfile.SpooledTemporaryFile(max_size=_IMAGE_BYTES, dir=self.cache.path.parent) as stream:
             images = _StagedImages(stream)
@@ -656,22 +676,26 @@ class RelayCapture:
                 screen_allowed = prescreen_queue.Lease(self.cache, gid, mid, token, save_allowed,
                                                        reaction_seen=reaction_seen)
                 if not screen_allowed():
-                    return "deferred" if policy_state() == "paused" else "skipped"
-                verdict = await self.prescreen(item, images, screen_allowed)
+                    return Retry() if policy_state() == "paused" else "skipped"
+                try:
+                    verdict = await self.prescreen(item, images, screen_allowed)
+                except Exception as exc:
+                    logger.warning("Relay prescreen model deferred (%s)", type(exc).__name__)
+                    return Retry("model_failed")
                 if not screen_allowed():
-                    return "deferred" if policy_state() == "paused" else "skipped"
+                    return Retry() if policy_state() == "paused" else "skipped"
                 if verdict == "reaction":
                     await _stage_io(self.cache.discard_prescreen, gid, mid, token)
                     return "skipped"
                 if verdict == "skipped":
                     return "skipped"
                 if verdict not in ("standalone", "disputed"):
-                    return "deferred"
+                    return screen_allowed.retry
                 item["purpose_gate"] = verdict
             policy = self.intake_policy(str(gid)) if self.intake_policy else None
             enqueue_intake = bool(policy and policy.get("enqueue"))
             if token and (not enqueue_intake or policy.get("model") != "qwen"):
-                return "deferred"
+                return Retry()
             outcome = await _stage_io(
                 self.cache.save,
                 item,
@@ -686,7 +710,7 @@ class RelayCapture:
                 prescreen_token=token,
             )
             if token and outcome == "skipped" and policy_state() == "paused":
-                return "deferred"
+                return Retry()
             if outcome == "saved":
                 if enqueue_intake and self.on_saved:
                     self.on_saved(str(gid), historical=historical)

@@ -2,6 +2,8 @@
 window.KurisuHybrid = (() => {
   const U = window.KurisuUI;
   const reasons = {
+    queue_timeout:'排队超时', prepare_error:'请求准备失败', context_limit:'上下文超限', bad_request:'请求参数错误',
+    stale:'内容过时', skipped:'已跳过', request_too_large:'请求过大',
     connect_failed:'连接失败', connect_timeout:'连接超时', first_timeout:'首段正文超时', generation_timeout:'正文生成超时',
     incomplete_stream:'流式响应提前结束', thinking_limit:'思考耗尽额度', bad_shape:'输出格式错误',
     candidate:'候选编号越界', unsafe_output:'输出含隐私信息', probe_failed:'合成测试未通过',
@@ -34,7 +36,7 @@ window.KurisuHybrid = (() => {
       }
       content.append(metrics);
       const why = Object.entries(counts.reasons).map(([code,n]) => (reasons[code] || code) + ' ' + n);
-      if (why.length) note(content, '回退原因 · ' + why.join(' / '));
+      if (why.length) note(content, '未完成原因 · ' + why.join(' / '));
       note(content, '本地成功次数 / 分流任务数（含忙时直接回退）');
       for (const [task,label] of Object.entries(data.labels)) {
         const count = counts.tasks[task];
@@ -71,6 +73,8 @@ window.KurisuHybrid = (() => {
       Boolean(configured && data.enabled && !blocked && info.last_success && info.last_success >= info.last_error_at),
       Boolean(blocked || !configured)));
     card.append(head);
+    const notice = '默认将已授权的普通文字原文发送给第三方 Qwen，可能包含昵称、QQ 号和联系方式。凭据另行遮盖。脱敏仍可能漏识别。';
+    note(card,notice);
     for (const [key, until] of paused) note(card, (data.labels?.[key]||key)+' 暂停至 '+U.stamp(until)+'，期间使用原模型。');
     if (configured && info.llama_mode) {
       const mode = {none:'已验证 reasoning_effort',template:'已验证模板参数',default:'使用接口默认参数'};
@@ -82,8 +86,12 @@ window.KurisuHybrid = (() => {
         {label:'更新本群分流', confirm});
       card.append(U.segments('运行模式', [['original','原模式'], ['hybrid','混合模式']], data.mode,
         mode => mode === data.mode ? null : save({mode}, mode === 'hybrid' ?
-          '允许将本群所选任务的脱敏文本发送到由第三方管理的 Qwen 服务器？对方可以看到这些文本。请先告知群成员。' : ''),
+          '允许本群按'+(data.redact_text?'脱敏':'原文')+'模式发送已选任务的文字？'+notice+' 请先取得群成员同意。' : ''),
         '切回原模式会保留任务开关。'));
+      card.append(U.segments('本群 Qwen 文字', [['raw','原文'], ['redacted','脱敏']], data.redact_text?'redacted':'raw',
+        mode => (mode==='redacted')===!!data.redact_text ? null :
+          save({redact_text:mode==='redacted'},mode==='raw'?'将本群切换为原文？'+notice:''),
+        '只影响本群已授权的辅助任务，不改变私人资料、群记忆和搬运授权。'));
       if (data.mode === 'hybrid') {
         if (!configured || !data.enabled || blocked) note(card,'暂时使用原模型。全局配置恢复后，以下已选任务会自动分流。');
         note(card,'正文中的个人信息可能无法全部识别。只在已获同意的群开启。记忆与画像任务可能处理历史发言。');
@@ -97,7 +105,8 @@ window.KurisuHybrid = (() => {
       if (!info.available) note(card,'请在 qqbot 服务设置 HYBRID_ENABLED=true，并加载独立模型配置。');
       else {
         card.append(U.toggle('全局允许分流', data.enabled, enabled =>
-          U.job('ui.hybrid.enabled', {enabled}, {label:enabled?'启用分流':'全部停用'}),
+          U.job('ui.hybrid.enabled', {enabled}, {label:enabled?'启用分流':'全部停用',
+            confirm:enabled?'按各群设置恢复混合分流？'+notice:''}),
           '关闭后所有群立即恢复原模式，各群选择保留。'));
         note(card, '模型服务 · ' +
           (info.active ? '正在处理 ' + info.active + ' 个请求' : '空闲') +

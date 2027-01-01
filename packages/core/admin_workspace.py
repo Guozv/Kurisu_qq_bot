@@ -100,7 +100,7 @@ def validate_operation(action, params, confirmed=False):
             validate_changes(params["changes"])
         except ValueError as exc:
             raise ProfileError(str(exc)) from None
-        danger = params["changes"].get("mode") == "hybrid"
+        danger = params["changes"].get("mode") == "hybrid" or params["changes"].get("redact_text") is False
     if action == "ui.hybrid.resume" and "kind" in params and params["kind"] not in ("judge", "sticker", "url"):
         raise ProfileError("请选择要恢复的分流任务。")
     if action == "ui.hybrid.check" and params["kind"] not in ("models", "inference"):

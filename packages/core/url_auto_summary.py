@@ -643,8 +643,9 @@ async def summarize_url_with_deepseek(llm, settings, page: Page, *, known_ids=()
             return None
 
     def prepare(privacy):
-        clean = {**payload, "page_title": privacy.text(payload["page_title"], 200),
-                 "page_text": privacy.required(_clean_plain(page.text or "", known_ids=known_ids, limit=24000), 24000),
+        raw = getattr(privacy, "plain", False)
+        clean = {**payload, "page_title": privacy.text((page.title or "") if raw else payload["page_title"], 200),
+                 "page_text": privacy.required((page.text or "") if raw else _clean_plain(page.text or "", known_ids=known_ids, limit=24000), 24000),
                  "published_at": privacy.text(payload["published_at"], 40)}
         clean["truncated"] = bool(page.truncated or len(page.text or "") > 24000)
         return LocalCall(SUMMARIZE_PROMPT, clean, 800, decode_local, .2, before_fallback=before_fallback)

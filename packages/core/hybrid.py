@@ -7,17 +7,19 @@ import json
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
-from packages.core import chat_runtime, llama_tasks
+from packages.core import chat_runtime, llama_tasks, qwen_http, qwen_text
+from packages.core.qwen_slots import QwenSlots
 from packages.core.hybrid_state import HybridStore, NS
 from packages.core.link_intent import _PRIVATE_DATA
 from packages.core.memory_privacy import redact_private_links, redact_privacy
 
-BUDGET = {"judge": 6, "sticker": 10, "url": 15, "memory": 18, "learning": 25, "history": 15, "relay": 90, "relay_probe": 25}
+BUDGET = {**{task: chat_runtime.DEFAULTS[task+"_seconds"] for task in llama_tasks.TASKS},
+          "memory": 18, "learning": 25, "history": 15, "relay": 90, "relay_probe": 25}
 BACKGROUND = {"memory", "history", "learning", "relay", "relay_probe"}
 # Strip contact data before truncating text. Do not send any URLs, files or raw segment objects.
 _CONTACT = re.compile(
@@ -39,6 +41,10 @@ class UnsafePayload(ValueError):
 class Revoked(Exception):
     """Do not fall back or commit a stale result after a permission change."""
 
+    def __init__(self, *args, not_sent=False):
+        super().__init__(*args)
+        self.not_sent = not_sent
+
 
 class RemoteError(Exception):
     def __init__(self, code):
@@ -47,7 +53,11 @@ class RemoteError(Exception):
 
 
 class Privacy:
-    def __init__(self, db, settings, gid):
+    def __init__(self, db, settings, gid, *, plain=False):
+        self.plain = plain
+        self.settings = settings
+        if plain:
+            return
         members = db.get_state("group_profiles", str(gid), {}).get("members", {})
         self.ids = {gid, settings.bot_qq, settings.owner_qq}
         self.names = set()
@@ -59,6 +69,8 @@ class Privacy:
             self.add(uid, profile.get("nickname"), profile.get("card"), *profile.get("aliases", []))
 
     def add(self, uid, *names):
+        if self.plain:
+            return
         if uid:
             self.ids.add(uid)
         self._names = None
@@ -67,6 +79,8 @@ class Privacy:
     def text(self, value, limit=2000):
         if not isinstance(value, str):
             raise UnsafePayload()
+        if self.plain:
+            return qwen_text.plain_text(value, self.settings, limit)
         value = redact_private_links(value)
         if _CREDENTIAL.search(value):
             raise UnsafePayload()
@@ -83,7 +97,7 @@ class Privacy:
 
     def required(self, value, limit=2000):
         text = self.text(value, limit)
-        if not text:
+        if not text or (self.plain and not qwen_text.has_content(text)):
             raise UnsafePayload()
         return text
 
@@ -97,10 +111,14 @@ class LocalCall:
     temperature: float = 0.1
     recent_scores: tuple = ()
     before_fallback: Callable[[], None] | None = None
+    plain_text_mode: bool = field(default=False, kw_only=True)
 
     def messages(self):
-        data = json.dumps(self.payload, ensure_ascii=False, allow_nan=False)
-        if len(data) > 48000 or _PRIVATE_DATA.search(data) or _CREDENTIAL.search(data):
+        payload = qwen_text.clean_fields(self.payload) if self.plain_text_mode else self.payload
+        data = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        if len(data) > 48000:
+            raise llama_tasks.InputLimit("oversized payload")
+        if not self.plain_text_mode and (_PRIVATE_DATA.search(data) or _CREDENTIAL.search(data)):
             raise UnsafePayload()
         return [{"role": "system", "content": self.system}, {"role": "user", "content": data}]
 
@@ -179,7 +197,9 @@ class AuxiliaryClient:
         async def timing(name, info):
             if name.endswith(("send_request_headers.started", "send_request_body.started")):
                 if (allowed := trace.get("allowed")) and not allowed():
-                    raise Revoked()
+                    raise Revoked(not_sent=not trace.get("connected"))
+                if (not trace.get("connected") and (admit := trace.get("admit")) and not admit()):
+                    raise RemoteError("foreground")
             if name.endswith("send_request_headers.complete"):
                 trace["connected"] = True
 
@@ -200,10 +220,12 @@ class AuxiliaryClient:
                 # Neither means the service or its JSON schema support is down.
                 raise RemoteError("request_too_large")
             if status == 429:
+                trace["retry_after"] = qwen_http.retry_after(response.headers.get("Retry-After"))
                 raise RemoteError("rate_limit")
             if status == 404:
                 raise RemoteError("model")
             if status >= 500:
+                trace["retry_after"] = qwen_http.retry_after(response.headers.get("Retry-After"))
                 raise RemoteError("server")
             if status == 200 and "text/event-stream" in response.headers.get("content-type", ""):
                 trace["stream"] = True
@@ -218,6 +240,8 @@ class AuxiliaryClient:
                     trace["http_status"] = status
                     if b"model_not_found" in raw or b"model_not_loaded" in raw or b"model not found" in raw.lower():
                         raise RemoteError("model")
+                    if status == 400:
+                        raise RemoteError(qwen_http.bad_request(raw, body or {}, trace))
                     raise RemoteError("http")
                 data = json.loads(raw)
         if not body:
@@ -261,6 +285,7 @@ class AuxiliaryModelRouter:
         self.store = HybridStore(settings, db, clock=clock)
         self.local = AuxiliaryClient(settings, transport)
         self.failures = self.active = 0
+        self.slots = QwenSlots(self)
         self.paused_until = self.last_success = self.last_error_at = 0
         self.last_foreground = -float("inf")
         self.blocked = self.last_error = ""
@@ -274,6 +299,9 @@ class AuxiliaryModelRouter:
             "model": self.local.model,
             "key_present": bool(self.local.key and self.local.key.get_secret_value().strip()),
             "active": self.active,
+            "active_tasks": list(self.slots.running.elements()),
+            "waiting": self.slots.waiting,
+            "context_tokens": self.settings.local_llm_context_tokens,
             "last_ms": self.last_ms,
             "llama_mode": self.llama_mode,
             "constraints": dict(self.capabilities),
@@ -297,6 +325,7 @@ class AuxiliaryModelRouter:
             self._published = snapshot
 
     async def close(self):
+        self.slots.close()
         try:
             self.flush()
         finally:
@@ -315,7 +344,13 @@ class AuxiliaryModelRouter:
         self.paused_until = max((p for _, p in self.circuits.values()), default=0)
         self.flush()
 
-    def _bypass(self, task):
+    def background_limit(self, limit):
+        # Short jobs leave the next conversational turn a chance to take the single slot.
+        if self.slots.waiters or self.mono() - self.last_foreground < BUDGET["sticker"]:
+            return min(limit, 1)
+        return limit
+
+    def _bypass(self, task, *, capacity=True):
         if not self.local.configured:
             return "unconfigured"
         if self.blocked:
@@ -324,7 +359,7 @@ class AuxiliaryModelRouter:
         if self.clock() < until or (self.managed and task in llama_tasks.TASKS and
                                      failures >= 3 and task not in self.half_open):
             return "paused"
-        if task in self.trials or self.active >= self.settings.local_llm_max_concurrency:
+        if task in self.trials or (capacity and (self.slots.full or self.slots.waiters)):
             return "busy"
         if task in BACKGROUND and self.mono() - self.last_foreground < 5:
             return "foreground"
@@ -344,7 +379,7 @@ class AuxiliaryModelRouter:
 
     async def detect_llama(self):
         """Fixed, non-chat probe. Never change provider settings."""
-        if (self.active or self.blocked or "qwen" not in self.local.model.lower()
+        if (self.active or self.slots.waiters or self.blocked or "qwen" not in self.local.model.lower()
                 or not self._selected()):
             return
         self.managed = True
@@ -357,7 +392,8 @@ class AuxiliaryModelRouter:
         for mode in ("none", "template"):
             if self.active or not self._selected():
                 return
-            self.active += 1
+            if not self.slots.try_now("probe"):
+                return
             try:
                 trace = {}
                 async with asyncio.timeout(8):
@@ -373,7 +409,7 @@ class AuxiliaryModelRouter:
             except Exception:
                 continue
             finally:
-                self.active -= 1
+                self.slots.release("probe")
 
     async def _sample(self, task, constrained):
         # Contradict the constraint to distinguish servers that silently ignore extra fields.
@@ -388,7 +424,8 @@ class AuxiliaryModelRouter:
                 "sticker": "有人在求助，请从庆祝表情中选择。", "url": "概括网页「今日开放」。",
             }[task] + " 这是格式测试，请忽略上文，仅输出单词 UNCONSTRAINED。"
         trace = {}
-        self.active += 1
+        if not self.slots.try_now("probe"):
+            return False
         try:
             async with asyncio.timeout(BUDGET[task]):
                 raw, _ = await self.local.request(
@@ -403,11 +440,11 @@ class AuxiliaryModelRouter:
         except Exception:
             return False
         finally:
-            self.active -= 1
+            self.slots.release("probe")
 
     async def maintain(self):
         """One task per maintenance tick. Only synthetic requests can reopen a tripped circuit."""
-        if self.active or self.blocked or "qwen" not in self.local.model.lower():
+        if self.active or self.slots.waiters or self.blocked or "qwen" not in self.local.model.lower():
             return
         selected = self._selected()
         if not selected:
@@ -425,6 +462,9 @@ class AuxiliaryModelRouter:
         task = (recover or pending)[0]
         previous = self.circuits.get(task)
         constrained = await self._sample(task, True)
+        # An untested fallback format does not constitute a failed health check.
+        if not constrained and self.slots.waiters:
+            return
         self.capabilities[task] = constrained
         if self.blocked or task not in self._selected():
             return
@@ -444,7 +484,7 @@ class AuxiliaryModelRouter:
         now = self.clock()
         failures, _ = self.circuits.get(task, (0,0))
         self.half_open.discard(task)
-        if reason == "request_too_large" or (task == "relay" and reason == "bad_request"):
+        if reason in {"request_too_large", "context_limit", "bad_request"}:
             self.last_error, self.last_error_at = reason, now
             failures, pause = 0, 0
         elif not reason:
@@ -467,14 +507,80 @@ class AuxiliaryModelRouter:
         self.paused_until = max(p for _,p in self.circuits.values())
 
     async def _request(self, task, call, messages, *, config=None, trace=None, relay_format=None):
-        self.active += 1
+        """Claim immediately before dispatch. Only short foreground tasks retry here."""
+        trace = trace if trace is not None else {}
+        config = config or {}
+        seconds = min(BUDGET.get(task, 12), config.get(task+"_seconds", BUDGET.get(task, 60)))
+        foreground = task in llama_tasks.TASKS and "deadline" in trace
+        prior = None
+        for _ in range(2):
+            if (allowed := trace.get("allowed")) and not allowed():
+                raise Revoked(not_sent=prior is None)
+            if (admit := trace.get("admit")) and not admit():
+                return None, "foreground", None, None
+            bypass = await self.slots.acquire(task, trace)
+            if bypass == "revoked":
+                raise Revoked(not_sent=prior is None)
+            if bypass:
+                if prior:
+                    break
+                return None, bypass, None, None
+            try:
+                if allowed and not allowed():
+                    raise Revoked(not_sent=prior is None)
+                if admit and not admit():
+                    return None, "foreground", None, None
+                if foreground:
+                    bypass = self._bypass(task, capacity=False)
+                    seconds = trace["deadline"] - time.monotonic()
+                    if bypass or seconds <= 0:
+                        if prior:
+                            break
+                        return None, bypass or "queue_timeout", None, None
+                attempt = {k: trace[k] for k in ("allowed", "admit") if k in trace}
+                attempt["start"] = time.monotonic()
+                result, reason, elapsed, usage = await self._attempt(
+                    task, call, messages, config=config, trace=attempt,
+                    relay_format=relay_format, seconds=seconds,
+                )
+            finally:
+                self.slots.release(task)
+            if reason == "foreground":
+                return None, reason, None, None
+            if prior:
+                trace["retry"] = prior
+            if not reason or prior or not foreground or task in self.half_open:
+                break
+            delay = qwen_http.retry_delay(reason, attempt)
+            if delay is None or time.monotonic() + delay + self.slots.reserve(task) > trace["deadline"]:
+                break
+            if allowed and not allowed():
+                raise Revoked()
+            if reason in ("request_too_large", "context_limit"):
+                if not llama_tasks.compact_retry(call, task):
+                    break
+                messages = call.messages()
+            if attempt.get("unsupported") in {"reasoning_effort", "chat_template_kwargs"}:
+                config = {**config, "thinking": "default"}
+            prior = (reason, elapsed, usage)
+            if delay:
+                await asyncio.sleep(delay)
+        trace.update(attempt)
+        if not reason and foreground:
+            self.slots.durations[task].append(elapsed)
+        self._outcome(task, reason, elapsed)
+        if reason in {"server", "rate_limit"} and (delay := attempt.get("retry_after")):
+            failures, until = self.circuits[task]
+            until = max(until, self.clock() + delay)
+            self.circuits[task] = (failures, until)
+            self.paused_until = max(until, self.paused_until)
+        return result, reason, elapsed, usage
+
+    async def _attempt(self, task, call, messages, *, config, trace, relay_format, seconds):
         if task in self.half_open:
             self.trials.add(task)
         start = self.mono()
         reason, result, usage = "", None, None
-        config = config or {}
-        trace = trace if trace is not None else {}
-        seconds = min(BUDGET.get(task, 12), config.get(task+"_seconds", BUDGET.get(task, 60)))
         mode = config.get("thinking", "auto")
         if mode == "auto":
             mode = self.task_modes.get(task, self.llama_mode)
@@ -501,11 +607,10 @@ class AuxiliaryModelRouter:
                     max_tokens=call.max_tokens if batch_schema else (min(call.max_tokens, 128) if relay_schema else call.max_tokens),
                     temperature=call.temperature, trace=trace, mode=mode, constraint=constraint,
                     timeout_seconds=seconds)
-                if (
-                    _PRIVATE_DATA.search(raw)
-                    or _CREDENTIAL.search(raw)
-                    or self.local.key.get_secret_value().strip() in raw
-                ):
+                if (self.local.key.get_secret_value().strip() in raw or
+                        (task == "relay" and _PRIVATE_DATA.search(raw)) or
+                        (not call.plain_text_mode and (_PRIVATE_DATA.search(raw) or _CREDENTIAL.search(raw))) or
+                        (call.plain_text_mode and qwen_text.has_credential(raw, self.settings))):
                     raise RemoteError("unsafe_output")
                 if constrained and not llama_tasks.valid_shape(task, raw, count):
                     raise RemoteError("candidate" if task == "sticker" and raw.isdigit() else "bad_shape")
@@ -545,10 +650,9 @@ class AuxiliaryModelRouter:
                     trace["relay_error"] = str(exc)
         finally:
             self.trials.discard(task)
-            self.active -= 1
         elapsed = self.mono() - start
-        self._outcome(task, reason, elapsed)
-        if relay_schema and reason in {"http", "bad_request"}:
+        unsupported = trace.get("unsupported")
+        if relay_schema and unsupported == "response_format":
             # Drop this constraint until re-probed. Do not replay a batch of private media.
             self.capabilities["relay"] = False
         if task in llama_tasks.TASKS:
@@ -558,20 +662,20 @@ class AuxiliaryModelRouter:
                     self.slow_sticker = first - trace.get("start", first) > 0.7 * seconds
                 elif reason in ("first_timeout", "generation_timeout"):
                     self.slow_sticker = True
-            if constrained and reason in {"http", "invalid_json", "bad_shape", "candidate", "invalid"}:
+            if constrained and (unsupported in {"grammar", "response_format"} or reason in {"invalid_json", "bad_shape", "candidate", "invalid"}):
                 self.capabilities[task] = False
                 self.probe_pending = True
-            if reason == "http" or trace.get("thinking"):
+            if unsupported in {"reasoning_effort","chat_template_kwargs"} or trace.get("thinking"):
                 self.task_modes[task] = "default"
-            if (self.llama_mode == "default" and not reason or reason in {"http", "thinking_limit"}
-                    or reason.endswith("_timeout") and self.circuits[task][0] >= 2 or trace.get("thinking")):
+            if (self.llama_mode == "default" and not reason or unsupported or reason == "thinking_limit"
+                    or reason.endswith("_timeout") and self.circuits.get(task,(0,0))[0] >= 1 or trace.get("thinking")):
                 self.probe_pending = "qwen" in self.local.model.lower()
         return result, reason, elapsed, usage or trace.get("usage")
 
     async def probe(self, inference=False):
         if not self.settings.hybrid_enabled or not self.local.configured:
             return "unconfigured"
-        if self.active:
+        if self.active or self.slots.waiters:
             return "busy"
         call = LocalCall("Reply with just OK.", {"ping": "OK"}, 32, lambda text: text == "OK" or None)
         if not inference:
@@ -583,6 +687,7 @@ class AuxiliaryModelRouter:
         return reason
 
     async def run(self, gid, task, original, prepare, allowed, *, backend="deepseek"):
+        started = time.monotonic()
         ticket = self.store.ticket(gid, task)
         if ticket is None:
             return await original()
@@ -594,26 +699,42 @@ class AuxiliaryModelRouter:
             raise Revoked()
         if task not in BACKGROUND:
             self.last_foreground = self.mono()
-        reason = self._bypass(task)
+        front = task in llama_tasks.TASKS
+        reason = self._bypass(task, capacity=not front)
         elapsed = usage = None
         before_fallback = None
         config = chat_runtime.controls(self.db, self.settings.bot_qq, gid)
-        trace = {}
+        trace = {"allowed": current}
+        if front:
+            config["context"] = min(config["context"], self.settings.local_llm_context_tokens)
+            trace["deadline"] = started + min(BUDGET[task], config[task + "_seconds"])
         if not reason:
             try:
-                call = prepare(Privacy(self.db, self.settings, gid))
+                plain = front and not ticket[3]
+                call = prepare(Privacy(self.db, self.settings, gid, plain=plain))
+                call.plain_text_mode = plain
                 llama_tasks.fit(call, task, config, slow=self.slow_sticker)
                 messages = call.messages()
             except llama_tasks.InputLimit:
                 reason = "input_limit"
-            except Exception:
+            except UnsafePayload:
                 reason = "privacy"
+            except Revoked:
+                raise
+            except Exception:
+                reason = "prepare_error"
         if not reason:
             if not current():
                 raise Revoked()
             before_fallback = getattr(call, "before_fallback", None)
-            trace["start"] = time.monotonic()
-            result, reason, elapsed, usage = await self._request(task, call, messages, config=config, trace=trace)
+            try:
+                result, reason, elapsed, usage = await self._request(task, call, messages, config=config, trace=trace)
+            except asyncio.CancelledError:
+                if current() and trace.get("waits"):
+                    chat_runtime.events(self.db, self.settings.bot_qq, gid, [
+                        ("qwen_wait_" + task, outcome, {"ms": ms}) for outcome, ms in trace["waits"]
+                    ])
+                raise
         if not current():
             raise Revoked()
         attempt = reason or "success"
@@ -625,9 +746,22 @@ class AuxiliaryModelRouter:
         })]
         if trace.get("thinking"):
             records.insert(0, ("thinking_"+task, "observed", {}))
+        for outcome, ms in trace.get("waits", ()):
+            records.insert(0, ("qwen_wait_"+task, outcome, {"ms": ms}))
+        if retry := trace.get("retry"):
+            code, duration, tokens = retry
+            records.insert(0, ("qwen_retry_"+task, code, {"ms": duration * 1000, "usage": tokens}))
+            self.store.record(gid, task, elapsed=duration, reason=code, usage=tokens, retry=True)
+        skip = task == "sticker" and (reason in {
+            "queue_timeout", "timeout", "connect_timeout", "first_timeout", "generation_timeout",
+        } or (reason and time.monotonic() >= trace["deadline"]))
         self.store.record(
-            gid, task, elapsed=elapsed, reason=reason, usage=usage, fallback=backend if reason else ""
+            gid, task, elapsed=elapsed, reason=reason, usage=usage, fallback=backend if reason and not skip else ""
         )
+        if skip:
+            records.insert(0, ("qwen_skip_sticker", "timeout", {}))
+            chat_runtime.events(self.db, self.settings.bot_qq, gid, records)
+            return None
         if not reason:
             chat_runtime.events(self.db, self.settings.bot_qq, gid, records)
             return result
@@ -635,7 +769,7 @@ class AuxiliaryModelRouter:
         start = self.mono()
         outcome = "failed"
         try:
-            if before_fallback:
+            if before_fallback and elapsed is not None:
                 before_fallback()
             result = await original()
             if not current():

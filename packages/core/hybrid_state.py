@@ -38,7 +38,7 @@ def _date(stamp, offset=0):
 
 
 def validate_changes(changes):
-    if not isinstance(changes, dict) or not changes or changes.keys() - (TASKS.keys() | {"mode"}):
+    if not isinstance(changes, dict) or not changes or changes.keys() - (TASKS.keys() | {"mode","redact_text"}):
         raise ValueError("混合设置包含未知任务。")
     for name, value in changes.items():
         if name == "mode":
@@ -101,6 +101,7 @@ class HybridStore:
         cfg = self.db.get_state(NS, self.key(gid), {})
         return {
             "mode": cfg.get("mode", "original"),
+            "redact_text": cfg.get("redact_text", False) is not False,
             "tasks": {**DEFAULT_TASKS, **cfg.get("tasks", {})},
             "revision": cfg.get("revision"),
         }
@@ -120,6 +121,7 @@ class HybridStore:
                 key,
                 {
                     "mode": changes.get("mode", cfg.get("mode", "original")),
+                    "redact_text": changes.get("redact_text", cfg.get("redact_text", False)),
                     "tasks": tasks,
                     "revision": uuid.uuid4().hex,
                 },
@@ -151,18 +153,18 @@ class HybridStore:
                     (self.key(gid), self.key(gid) + ":%"),
                 )
             )
-            return global_cfg.get("revision"), cfg["revision"], resets
+            return global_cfg.get("revision"), cfg["revision"], resets, cfg.get("redact_text", False) is not False
 
     def clear_group(self, gid):
         self.pending.pop(gid, None)
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM state WHERE namespace IN (?,?) AND key=?", (NS, STATS, self.key(gid)))
 
-    def record(self, gid, task, *, elapsed=None, reason="", fallback="", usage=None):
+    def record(self, gid, task, *, elapsed=None, reason="", fallback="", usage=None, retry=False):
         # A logical auxiliary task counts once, including bypasses. Only actual HTTP attempts have latency.
         day = _date(self.clock())
         row = self.pending.setdefault(gid, {}).setdefault(day, {}).setdefault(task, Counter())
-        row["eligible"] += 1
+        row["retries" if retry else "eligible"] += 1
         if elapsed is not None:
             ms = max(0, round(elapsed * 1000))
             row["attempts"] += 1

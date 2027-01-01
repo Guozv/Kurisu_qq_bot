@@ -900,12 +900,12 @@ class RelayStore:
                     return {"message": prior["message"], "correction": data["decision"]}
                 return {"message": prior["message"]}
             cfg = config(c, self.s)
-            if action in ("source", "clear", "rule", "remove", "select_model", "send", "delete", "v2_settings", "rescore", "catchup_start", "correct_reaction"):
+            if action in ("source", "source_text", "clear", "rule", "remove", "select_model", "send", "delete", "v2_settings", "rescore", "catchup_start", "correct_reaction"):
                 require(data.get("confirmed") is True, "请确认本次操作。", 409)
             status, params = "done", {}
             msg = "已保存。"
             extra = {}
-            if action in ("source", "clear", "backfill"):
+            if action in ("source", "source_text", "clear", "backfill"):
                 gid = str(number(data.get("gid")))
                 src = cfg["sources"].get(gid)
                 if action == "backfill":
@@ -920,7 +920,19 @@ class RelayStore:
                         "来源配置已变化，请刷新。",
                         409,
                     )
-                    if action == "clear":
+                    if action == "source_text":
+                        require(src, "来源未登记。")
+                        require(type(data.get("text_rev")) is int and data["text_rev"] == src["text_rev"],
+                                "来源文字设置已变化，请刷新。", 409)
+                        redact = bool_field(data, "redact_text")
+                        # This is a model input policy only. Keep the source grant,
+                        # delivery references, scoring cache and rule revisions intact.
+                        if src["redact_text"] != redact:
+                            src.update(redact_text=redact, text_rev=src["text_rev"] + 1)
+                            if not redact:
+                                src["plain_since"] = now
+                        msg = "已启用 Qwen 文字脱敏。" if redact else "已切换为 Qwen 原文模式。"
+                    elif action == "clear":
                         require(src, "来源未登记。")
                         detach(c, self.s, cfg, gid, remove=True)
                         clear = gid
@@ -933,8 +945,15 @@ class RelayStore:
                             require(src)
                         models, images = bool_field(data, "models"), bool_field(data, "images")
                         require(not images or models, "允许图像筛选前请先确认模型授权。")
+                        redact = (src or {}).get("redact_text", False)
+                        if "redact_text" in data:
+                            redact = bool_field(data, "redact_text")
+                            require(not src or src["redact_text"] == redact, "请单独调整 Qwen 文字脱敏。", 409)
                         detach(c, self.s, cfg, gid)
                         cfg["sources"][gid] = dict(
+                            redact_text=redact,
+                            text_rev=(src or {}).get("text_rev", 0),
+                            plain_since=(src or {}).get("plain_since", 0),
                             gid=gid,
                             enabled=enabled,
                             models=models,

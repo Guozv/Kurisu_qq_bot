@@ -72,7 +72,8 @@ def _blind_call(call, messages, selected):
         evidence.append(record)
     if not keys or len(keys) != len(selected) or len(images) > 5:
         raise AssessmentFieldError("items")
-    check = LocalCall(_PROMPT, {"items": evidence}, 128, lambda raw: _decode(raw, keys), temperature=0)
+    check = LocalCall(_PROMPT, {"items": evidence}, 128, lambda raw: _decode(raw, keys),
+                      temperature=0, plain_text_mode=call.plain_text_mode)
     prompt = check.messages()
     if images:
         user = [{"type": "text", "text": prompt[1]["content"]}]
@@ -149,7 +150,9 @@ async def check_purpose(ai, gid, call, messages, keys, results, ready, auth, tim
     except (RelayAIError, UnsafePayload, AssessmentFieldError) as exc:
         if getattr(exc, "error_code", "") == "revoked" or not auth():
             raise Revoked() from None
-        if usage:
+        if getattr(exc, "not_sent", False):
+            usage = None
+        elif usage:
             usage["error"] = getattr(exc, "error_code", "invalid_fields")
     if not auth():
         raise Revoked()

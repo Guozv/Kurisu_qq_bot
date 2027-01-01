@@ -19,8 +19,10 @@ from PIL import Image
 from packages.core import agent_metrics, chat_runtime, document_text, llama_tasks
 from packages.core.hybrid import LocalCall, Privacy, Revoked, UnsafePayload
 from packages.core.private_hybrid import clean
+from packages.core.qwen_text import has_content, plain_text
 from packages.core.relay_art import ART_GUIDE, PORTRAIT_CATEGORIES, REVIEW_GUIDE, is_art_album
 from packages.core.relay_frames import sample_frames
+from packages.core.relay_state import source_text_policy
 from packages.core.relay_topics import eligible, text_candidate
 from packages.core.relay_v2 import (
     ART, CONTEXT_GUIDE, FUN, PROMPT_VERSION, REACTION_GUIDE, REVIEW_STATUSES, SHARE_CATEGORIES,
@@ -99,11 +101,13 @@ _JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.I | re.S)
 
 
 class RelayAIError(Exception):
-    def __init__(self, message, *, deferred=False, retry_at=0, error_code=""):
+    def __init__(self, message, *, deferred=False, retry_at=0, error_code="", not_sent=False, context_limit=False):
         super().__init__(message)
         self.deferred = deferred
         self.retry_at = retry_at
         self.error_code = error_code
+        self.not_sent = not_sent
+        self.context_limit = context_limit
         self.submitted_ids: frozenset[str] | None = None
         self.precompacted = False
 
@@ -125,6 +129,8 @@ def _qwen_error(aux, task, reason, detail=""):
         return RelayAIError(detail or _INVALID, retry_at=until, error_code=reason)
     if reason == "unsafe_output":
         return RelayAIError("Qwen 回复未通过隐私检查。", retry_at=until, error_code="invalid_fields")
+    if reason == "context_limit":
+        return RelayAIError("Qwen 上下文超限，需缩小本次输入。", error_code="request_too_large", context_limit=True)
     if reason == "request_too_large":
         return RelayAIError("Qwen 请求超限（HTTP 413），需缩小本次输入。", error_code=reason)
     if reason == "rate_limit":
@@ -470,6 +476,19 @@ def _privacy(app, gid, rows):
     return privacy
 
 
+def _text_policy(app, model, rows):
+    if model != "qwen" or not rows or any(row.get("_compare") for row in rows):
+        return None
+    return source_text_policy(app.db, app.settings, rows[0]["gid"])
+
+
+def _text_guard(app, model, rows, allowed):
+    if model != "qwen":
+        return allowed
+    snapshot = _text_policy(app, model, rows)
+    return lambda: allowed() and snapshot == _text_policy(app, model, rows)
+
+
 def _safe(text, settings, privacy):
     if not text.strip():
         return ""
@@ -550,8 +569,10 @@ def _preview_part(panel, max_side=640):
 
 def _prepare(
     app, cache, gid, rows, standard, vision, lane, *, rejected=None, image_ocr=True, preview_limit=_PREVIEW_BUDGET,
-    complementary=False, samples=None, input_level=0, previews=None,
+    complementary=False, samples=None, input_level=0, previews=None, model="",
 ):
+    if any(str(item["gid"]) != str(gid) for item in rows):
+        raise ValueError("mixed relay sources")
     if rejected is None:
         rejected = {}
     budget_limit = max(1, min(int(preview_limit or _PREVIEW_BUDGET), _PREVIEW_BUDGET))
@@ -559,6 +580,8 @@ def _prepare(
     if input_level >= 2:
         budget_limit = min(budget_limit, 2 if input_level == 2 else 1)
     privacy = _privacy(app, gid, rows)
+    policy = _text_policy(app, model, rows) if lane != "blind" else None
+    plain_mode = False
     try:
         preference = _safe(standard, app.settings, privacy)
     except UnsafePayload:
@@ -591,12 +614,14 @@ def _prepare(
         required = bool(item.get("context_required"))
         notice = False
         pending, cursor = len(positions), 0
+        plain = policy is not None and policy.allows_plain(item)
         try:
             for node in item["nodes"]:
-                text = _safe(node["text"], app.settings, privacy)
+                text = (plain_text(node["text"], app.settings) if plain
+                        else _safe(node["text"], app.settings, privacy))
                 if omit and not node["text"].strip():
                     continue
-                if not text and (omit or not node["images"]):
+                if (not text or (plain and not has_content(text))) and (omit or not node["images"]):
                     raise UnsafePayload()
                 entry = dict(speaker=speakers.setdefault(node["speaker"], len(speakers) + 1), text=text)
                 if not omit and node["images"]:
@@ -655,7 +680,12 @@ def _prepare(
             record["reply_hint"] = True
         if notice:
             record["context_hint"] = True
-        size = llama_tasks.size(json.dumps(record, ensure_ascii=False)) + 640 * len(images)
+        size = llama_tasks.size(json.dumps(record, ensure_ascii=False))
+        # Qwen and paired comparisons size the actual views after projection.
+        # Charging full-sized thumbnails here would reject a long forward before
+        # the 8K preflight could downsize or resample its images.
+        if previews is None or (model != "qwen" and lane != "blind"):
+            size += 640 * len(images)
         if cost + size > context:
             if base_cost + size > context:
                 rejected[key] = "input_limit"
@@ -666,6 +696,7 @@ def _prepare(
         if samples is not None:
             samples[str(ordinal)] = sampling
         topics.append([record])
+        plain_mode |= plain and any(node["text"] for node in nodes)
     call = LocalCall(
         rules,
         dict(standard=preference, groups=topics),
@@ -674,6 +705,7 @@ def _prepare(
             raw, index, lane, _context_ids(topics), diagnostics=True, animated=_animation_ids(topics),
             sanitize=lambda text: _safe(text, app.settings, privacy),
         ),
+        plain_text_mode=plain_mode,
     )
     messages = call.messages()
     if previews is not None:
@@ -764,7 +796,8 @@ class RelayAI:
 
     async def _request_qwen(self, gid, call, messages, response_format, authorized, *, timeout=90):
         aux = self.app.hybrid
-        trace = {"allowed": authorized}
+        metrics = self.metrics
+        trace = {"allowed": authorized, "admit": lambda: not metrics.foreground}
         result, reason, elapsed, usage = await aux._request(
             "relay",
             call,
@@ -774,7 +807,9 @@ class RelayAI:
             relay_format=response_format,
         )
         if not authorized():
-            raise Revoked()
+            raise Revoked(not_sent=elapsed is None)
+        if elapsed is None and reason in ("busy", "foreground"):
+            raise RelayAIError(_BUSY, deferred=True, error_code="busy", not_sent=True)
         aux.store.record(gid, "relay", elapsed=elapsed, reason=reason, usage=usage)
         chat_runtime.event(
             self.app.db,
@@ -803,6 +838,7 @@ class RelayAI:
         metrics = self.metrics
         identity = self._qwen()
         vision = any(n["images"] for row in rows for n in row["nodes"])
+        allowed = _text_guard(self.app, "qwen", rows, allowed)
 
         def authorized():
             return (
@@ -828,13 +864,10 @@ class RelayAI:
         if not keys:
             return {}, rejected
 
-        def current():
-            return not metrics.foreground and authorized()
-
         async with metrics.bg_slots:
             with metrics.track("maintenance"):
                 try:
-                    result, _ = await self._request_qwen(int(rows[0]["gid"]), call, messages, fmt, current)
+                    result, _ = await self._request_qwen(int(rows[0]["gid"]), call, messages, fmt, authorized)
                 except Revoked:
                     raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
         return result, rejected
@@ -865,12 +898,17 @@ class RelayAI:
         if model == "qwen":
             async with metrics.bg_slots:
                 with metrics.track("maintenance"):
-                    if not current():
-                        raise Revoked()
+                    if not authorized():
+                        raise RelayAIError(_REVOKED, deferred=True, error_code="revoked", not_sent=True)
+                    if metrics.foreground:
+                        raise RelayAIError(_BUSY, deferred=True, error_code="busy", not_sent=True)
                     try:
                         result, usage = await self._request_qwen(
-                            gid, call, messages, fmt, current, timeout=timeout
+                            gid, call, messages, fmt, authorized, timeout=timeout
                         )
+                    except Revoked as exc:
+                        raise RelayAIError(_REVOKED, deferred=True, error_code="revoked",
+                                           not_sent=exc.not_sent) from None
                     except RelayAIError as exc:
                         exc.submitted_ids = frozenset(submitted_ids)
                         exc.precompacted = getattr(call, "precompacted", False)
@@ -884,6 +922,8 @@ class RelayAI:
                 "model_version": (self._qwen() or ("", "configured-model"))[1],
                 "item_errors": getattr(result, "errors", {}),
             }
+        if model != "gpt" or call.plain_text_mode:
+            raise Revoked()
         client = self.app.chat.gpt_llm
         if not client or not client.configured:
             raise RelayAIError("GPT 未配置。", deferred=True, error_code="unconfigured")
@@ -957,8 +997,10 @@ class RelayAI:
             raise RelayAIError("后台计量服务不可用。", error_code="offline")
         identity = self._qwen() if model == "qwen" else None
         if model == "qwen" and (not identity or (vision and self._vision != identity)):
-            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured")
+            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured", not_sent=True)
         model_version = identity[1] if identity else (getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
+
+        allowed = _text_guard(self.app, model, rows, allowed)
 
         def auth():
             if not allowed() or self.metrics is not metrics:
@@ -969,10 +1011,11 @@ class RelayAI:
 
         def ready():
             if not auth():
-                raise Revoked()
+                raise RelayAIError(_REVOKED, deferred=True, error_code="revoked", not_sent=True)
             if metrics.foreground or metrics.bg_slots.locked():
-                raise RelayAIError(_BUSY, deferred=True, error_code="busy")
+                raise RelayAIError(_BUSY, deferred=True, error_code="busy", not_sent=True)
             if model == "qwen" and (wait := self._qwen_wait("relay")):
+                wait.not_sent = True
                 raise wait
 
         try:
@@ -1032,8 +1075,9 @@ class RelayAI:
             raise
         except agent_metrics.BudgetExceeded:
             raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True, error_code="rate_limit") from None
-        except Revoked:
-            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
+        except Revoked as exc:
+            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked",
+                               not_sent=exc.not_sent) from None
         except Exception as exc:
             raise _exception_error(exc) from None
 
@@ -1064,8 +1108,10 @@ class RelayAI:
             raise RelayAIError("后台计量服务不可用。", error_code="offline")
         identity = self._qwen() if model == "qwen" else None
         if model == "qwen" and (not identity or (vision and self._vision != identity)):
-            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured")
+            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured", not_sent=True)
         model_version = identity[1] if identity else (getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
+
+        allowed = _text_guard(self.app, model, rows, allowed)
 
         def auth():
             if not allowed() or self.metrics is not metrics:
@@ -1076,10 +1122,11 @@ class RelayAI:
 
         def ready():
             if not auth():
-                raise Revoked()
+                raise RelayAIError(_REVOKED, deferred=True, error_code="revoked", not_sent=True)
             if metrics.foreground or metrics.bg_slots.locked():
-                raise RelayAIError(_BUSY, deferred=True, error_code="busy")
+                raise RelayAIError(_BUSY, deferred=True, error_code="busy", not_sent=True)
             if model == "qwen" and (wait := self._qwen_wait("relay")):
+                wait.not_sent = True
                 raise wait
 
         try:
@@ -1125,8 +1172,9 @@ class RelayAI:
             raise
         except agent_metrics.BudgetExceeded:
             raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True, error_code="rate_limit") from None
-        except Revoked:
-            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
+        except Revoked as exc:
+            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked",
+                               not_sent=exc.not_sent) from None
         except Exception as exc:
             raise _exception_error(exc) from None
 
@@ -1139,8 +1187,9 @@ class RelayAI:
             raise
         except agent_metrics.BudgetExceeded:
             raise RelayAIError("后台 GPT 请求已达到限额。", deferred=True, error_code="rate_limit") from None
-        except Revoked:
-            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
+        except Revoked as exc:
+            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked",
+                               not_sent=exc.not_sent) from None
         except Exception as exc:
             raise _exception_error(exc) from None
 
@@ -1195,11 +1244,14 @@ class RelayAI:
             raise RelayAIError("后台计量服务不可用。", error_code="offline")
         identity = self._qwen() if model == "qwen" else None
         if model == "qwen" and (not identity or vision and self._vision != identity):
-            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured")
+            raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured", not_sent=True)
         if model == "gpt":
             client = self.app.chat.gpt_llm
             if not client or not client.configured:
                 raise RelayAIError("GPT 未配置。", deferred=True, error_code="unconfigured")
+
+        projection_model = model if compare is None and lane != "blind" else ""
+        allowed = _text_guard(self.app, projection_model, rows, allowed)
 
         def authorized():
             if not allowed() or self.metrics is not metrics:
@@ -1224,8 +1276,10 @@ class RelayAI:
                     def current():
                         return not metrics.foreground and authorized()
 
-                    if not current():
-                        raise Revoked()
+                    if not authorized():
+                        raise RelayAIError(_REVOKED, deferred=True, error_code="revoked", not_sent=True)
+                    if metrics.foreground:
+                        raise RelayAIError(_BUSY, deferred=True, error_code="busy", not_sent=True)
                     if model == "qwen":
                         result, usage = await self._request_qwen(
                             gid,
@@ -1236,7 +1290,7 @@ class RelayAI:
                                 lane,
                                 _context_ids(call.payload["groups"]),
                             ),
-                            current,
+                            authorized,
                         )
                         tokens = sum(usage) if usage else None
                     else:
@@ -1293,6 +1347,7 @@ class RelayAI:
                     image_ocr=(image_ocr is not False or lane == "blind"),
                     input_level=sampling,
                     previews=previews,
+                    model=projection_model,
                 )
                 prepared_level = sampling
                 if first_id is not None and (not index or index[1][0] != first_id):

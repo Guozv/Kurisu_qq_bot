@@ -7,6 +7,8 @@ window.KurisuRuntime = (() => {
     quiet_memory:'提取低频群的长期记忆',
   };
   const reasons = {
+    acquired:'已获得处理槽', queue_timeout:'排队超时', prepare_error:'请求准备失败', context_limit:'上下文超限',
+    bad_request:'请求参数错误',
     connect_failed:'连接失败', connect_timeout:'连接超时', first_timeout:'首段正文超时', generation_timeout:'正文生成超时',
     incomplete_stream:'流式响应提前结束', thinking_limit:'思考耗尽额度', bad_shape:'输出格式错误',
     candidate:'候选编号越界', unsafe_output:'输出含隐私信息', probe_failed:'合成测试未通过',
@@ -51,7 +53,9 @@ window.KurisuRuntime = (() => {
     ]));
     if (stats.attempts != null) {
       node.append(metrics([
-        ['实际请求 / 成功率',stats.attempts+' / '+percent(stats.accepted_rate)],
+        ['实际调用 / 通过率',stats.attempts+' / '+percent(stats.accepted_rate)],
+        ['排队 P50 / P95',timing(stats.queue)],['排队样本',stats.queue.samples],
+        ['重试',stats.retries],['跳过',stats.skipped],
         ['请求超时率',percent(stats.timeout_rate)],
         ['格式错误 / 占比',stats.format_errors+' / '+percent(stats.format_rate)],
         ['含思考内容',stats.thinking],['回退率',percent(stats.fallback_rate)],
@@ -60,6 +64,10 @@ window.KurisuRuntime = (() => {
       ]));
       const errors = Object.entries(stats.fallback_reasons).map(([k,n]) => (reasons[k]||'其他原因')+' '+n);
       if (errors.length) node.append(U.node('p','回退异常 · '+errors.join(' / '),'muted'));
+      for (const [label,counts] of [['跳过原因',stats.skip_reasons],['重试原因',stats.retry_reasons],['排队结果',stats.wait_outcomes]]) {
+        const values = Object.entries(counts).map(([k,n]) => (reasons[k]||'其他原因')+' '+n);
+        if (values.length) node.append(U.node('p',label+' · '+values.join(' / '),'muted'));
+      }
     }
     if (stats.events) {
       node.append(U.node('p','耗时样本 '+stats.latency.samples+' · 首包样本 '+stats.first.samples+
@@ -156,13 +164,31 @@ window.KurisuRuntime = (() => {
       ]), U.node('p','尚未处理数含最近消息窗口。已完成提取、耗尽重试和机器人发言均不计入未处理过期。'+
         (life.legacy_expired ? '旧版另有 '+life.legacy_expired+' 条过期记录，无法区分原因。':''),'muted'));
     }
-    const routed = U.card('辅助模型分流','含忙时和暂停时转回原模型的任务。未发出请求的任务不计入时延。');
+    const routed = U.card('Qwen 辅助模型分流','默认 8K 上下文、单槽，配置值不超过服务实际上限。接话默认 10 秒超时回退，表情默认 20 秒超时跳过，链接概括默认 15 秒。');
+    routed.append(U.node('p','整体完成率按符合分流条件的任务计算，实际调用含重试。接话 SKIP 和表情 0 均算完成。回退按未完成且未标记跳过的任务估算。','muted'));
+    const live = result.qwen_live;
+    if (live) {
+      const relay = live.relay || {}, waiting = live.waiting && Object.entries(live.waiting)
+        .filter(([,n]) => n).map(([k,n]) => live.labels[k]+' '+n);
+      routed.append(U.node('p','全局槽位快照 · 状态可能延迟 15 秒。','muted'),metrics([
+        ['当前占用任务',live.active_tasks ? live.active_tasks.map(k=>live.labels[k]).join('、')||'空闲':'未上报'],
+        ['等待中',waiting ? waiting.join('、')||'无':'未上报'],['服务上下文上限',live.context_tokens ?? '未上报'],
+        ['前台有效上限',live.effective_context ?? '未上报'],
+      ]));
+      if (live.relay !== undefined) routed.append(metrics([
+        ['搬运待预检',relay.prescreen_pending ?? '未上报'],['搬运等待中',relay.prescreen_waiting ?? '未上报'],
+        ['搬运最长等待',relay.prescreen_pending && relay.prescreen_oldest_seconds!=null ? relay.prescreen_oldest_seconds+' 秒':'—'],
+        ['搬运媒体失败',relay.prescreen_media_failed ?? '未上报'],['搬运模型失败',relay.prescreen_model_failed ?? '未上报'],
+      ]));
+    }
+    routed.append(U.node('h3','前台群聊任务'));
     summary(routed,stats.qwen,'qwen');
+    routed.append(U.node('h3','后台群聊任务'));
+    summary(routed,stats.qwen_background,'qwen_background');
     for (const [key,name] of Object.entries(result.tasks)) {
       const item = stats[key];
-      if (!item.events) continue;
       const section = U.node('details');
-      section.append(U.node('summary',name+' · '+item.success+' / '+item.events+' 成功'));
+      section.append(U.node('summary',name+' · 整体完成率 '+percent(item.success_rate)+'（'+item.success+'/'+item.events+'） · 调用通过率 '+percent(item.accepted_rate)));
       summary(section,item,key);
       routed.append(section);
     }

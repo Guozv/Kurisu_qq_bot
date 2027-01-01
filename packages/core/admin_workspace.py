@@ -466,6 +466,7 @@ class WorkspaceStore:
         from packages.core.reasoning_policy import policy
 
         flags = self.flags()
+        allowed = self.allowed()
         with closing(self.db.connect()) as conn:
             blocks = (
                 [
@@ -479,7 +480,7 @@ class WorkspaceStore:
                 else []
             )
             issue = state(conn, "aidaily", f"{self.bot}:{self.settings.owner_qq}", {})
-            tibo = state(conn, "tibo", "poll", {})
+            tibo = tibo_admin.poll_summary(conn, enabled=flags["tibo"], allowed=allowed)
             announcements = (
                 [
                     dict(r)
@@ -491,7 +492,7 @@ class WorkspaceStore:
                 else []
             )
         member_names = {}
-        for gid in self.allowed():
+        for gid in allowed:
             for uid, profile in self.profiles.get_group(gid)["members"].items():
                 member_names.setdefault(uid, profile.get("card") or profile.get("nickname") or "")
             for member in self.cache(f"members:{gid}")["items"]:
@@ -519,12 +520,7 @@ class WorkspaceStore:
                 "forward": issue.get("forward", {}),
                 "receipts": bool(issue.get("receipts")),
             },
-            "tibo": {
-                "state": tibo.get("state", "idle"),
-                "source": tibo.get("source", ""),
-                "last_success_at": tibo.get("last_success_at"),
-                "announcements": announcements,
-            },
+            "tibo": {**tibo, "announcements": announcements},
         }
 
 
@@ -973,7 +969,11 @@ async def execute(app, action, params, operation_id):
         return tibo_admin.preview_receipt(post_id, await app.tibo.preview(post_id))
     elif action == "ui.tibo.check":
         result = await app.tibo.tick(force=True)
-        if result in {"source_error", "model_error", "disabled"}:
+        if result == "source_stale":
+            raise ProfileError("数据源内容滞后，无法确认是否有新公告。请查看来源诊断。", 409)
+        if result == "idle":
+            raise ProfileError("没有已获准的订阅群，未检查公告。", 409)
+        if result not in {"ok", "queued"}:
             raise ProfileError("检查尚未完成，请查看公告服务状态。", 409)
         return {"message": "已检查全部订阅群；符合条件的新公告按已有订阅推送。", "data": {"state": result}}
     elif action == "ui.private.reset":

@@ -17,7 +17,7 @@ import {
   workspace,
 } from './common'
 import Poster from './Posters'
-import Tibo, { TiboPreview } from './Tibo'
+import Tibo, { TiboMonitor, TiboPreview } from './Tibo'
 import css from './system.module.css'
 
 const Downloads = lazy(() => import('../groups/Services').then((m) => ({ default: m.PersonalDownloads })))
@@ -329,7 +329,7 @@ function Daily({ data: d }: { data: Data }) {
               立即检查
             </button>
           </header>
-          <small className="muted">最近成功检查 · {stamp(d.tibo.last_success_at)}（北京时间）</small>
+          <TiboMonitor poll={d.tibo} />
           <Tibo />
         </section>
         <section className="stack panel">

@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing, nullcontext
+from dataclasses import replace
 from datetime import datetime
 
 from packages.core import tibo_archive as archive
@@ -127,6 +128,7 @@ def delivery_allowed(settings, db, row):
             ).fetchone()
             return bool(
                 saved
+                and not archive.is_archived(conn, identifier)
                 and saved["body"] == row["body"]
                 and _still_selected(conn, group, identifier, saved)
                 and (
@@ -152,7 +154,7 @@ class TiboService:
     ):
         self.settings, self.db = settings, db
         self.llm_getter, self.clock = llm_getter, clock
-        self.source = source or TiboFeed(settings)
+        self.source = source or TiboFeed(settings, clock=clock, known_posts=self._known_posts)
         self.metrics_getter = metrics_getter
         self._standalone = None
         self.editor = (
@@ -160,6 +162,32 @@ class TiboService:
         )
         self.lock = asyncio.Lock()
         db.execute_script(SCHEMA)
+
+    def _known_posts(self):
+        with closing(self.db.connect()) as conn:
+            return dict(
+                conn.execute(
+                    "SELECT post_id,published_at FROM tibo_posts WHERE published_at<=? "
+                    "ORDER BY published_at DESC LIMIT 1",
+                    (self.clock() + 300,),
+                )
+            )
+
+    async def _fetch(self, now):
+        timeline = await self.source.fetch()
+        if timeline.stale or timeline.detail_ids is None:
+            return timeline, None
+        with closing(self.db.connect()) as conn:
+            subs = self._subscriptions(conn) if _enabled(self.settings, conn) else []
+            prior = _state(conn, FEATURE, "detail_retry", {})
+            pending, batch = archive.detail_plan(
+                conn, timeline, prior, now, lambda p: any(_eligible(p, s) for s in subs)
+            )
+        if batch:
+            responses = await self.source.details(batch)
+            posts = archive.merge_details(timeline.posts, pending, batch, responses, now)
+            timeline = replace(timeline, posts=posts)
+        return timeline, pending if prior or pending else None
 
     def _subscriptions(self, conn):
         allowed = _allowed(self.settings, conn)
@@ -175,7 +203,7 @@ class TiboService:
         groups = list(dict.fromkeys(groups))
         if not groups or any(type(gid) is not int or not 0 < gid < 2**63 for gid in groups):
             raise ValueError("请填写有效的 QQ 群号。")
-        with (nullcontext(conn) if conn is not None else self.db.transaction()) as conn:
+        with nullcontext(conn) if conn is not None else self.db.transaction() as conn:
             if any(gid not in _allowed(self.settings, conn) for gid in groups):
                 raise ValueError("存在未获准的群，请先用 #group allow 群号 加入允许名单。")
             added = sum(
@@ -231,6 +259,7 @@ class TiboService:
             "awaiting_baseline": "等待首次检查建立基线",
             "ready": "正常监控",
             "source_error": "数据源暂不可用，将自动重试",
+            "source_stale": "来源滞后，保留上次收录位置，稍后复查",
             "model_error": "有公告暂未处理完成，可在管理页查看原因",
             "polling": "正在检查",
         }
@@ -242,7 +271,10 @@ class TiboService:
             "订阅群："
             + (
                 "、".join(
-                    str(row["group_id"]) + " · " + LABELS[row["section"]] + ("（待建基线）" if row["baseline_id"] is None else "")
+                    str(row["group_id"])
+                    + " · "
+                    + LABELS[row["section"]]
+                    + ("（待建基线）" if row["baseline_id"] is None else "")
                     for row in groups
                 )
                 or "无"
@@ -253,13 +285,24 @@ class TiboService:
         source = status.get("source")
         if source:
             lines.append(
-                "数据源："
-                + source
-                + ("（备用归档，可能滞后）" if source == "codexreset.live" else "（公开 RSS）")
+                "数据源：" + source + ("（备用归档，可能滞后）" if source == "codexreset.live" else "")
             )
+        labels = {
+            "ok": "可用",
+            "stale": "滞后",
+            "blocked": "访问受限",
+            "invalid": "无法解析",
+            "empty": "没有可核验的推文",
+            "error": "请求失败",
+        }
+        for reading in status.get("sources", ()):
+            if isinstance(reading, dict) and reading.get("name"):
+                lines.append(f"  {reading['name']} · {labels.get(reading.get('status'), '未知')}")
+
         for key, label in (
             ("last_success_at", "上次成功检查"),
-            ("latest_post_at", "数据源最新推文"),
+            ("source_latest_at", "本次来源最新推文"),
+            ("latest_post_at", "库内最新推文"),
             ("last_queued_at", "上次排入推送"),
             ("last_backfill_at", "上次手动补发"),
         ):
@@ -424,7 +467,7 @@ class TiboService:
                 yield post, result, None, None
 
     def _queue(self, conn, post, decision, subs, now, *, requested_at=None):
-        if not decision["notify"]:
+        if not decision["notify"] or archive.is_archived(conn, post.id):
             return 0
         bodies = {}
         count = 0
@@ -487,7 +530,8 @@ class TiboService:
             if datetime.fromtimestamp(self.clock(), BEIJING).date() != day:
                 return []
             return [
-                s for s in self._subscriptions(conn)
+                s
+                for s in self._subscriptions(conn)
                 if requested.get(s["group_id"]) == (s["created_at"], s["section"])
             ]
 
@@ -497,8 +541,10 @@ class TiboService:
             if not active(conn):
                 return {"state": "idle"}
         try:
-            timeline = await self.source.fetch()
+            timeline, detail_retry = await self._fetch(now)
         except TiboSourceUnavailable:
+            return {"state": "source_error"}
+        if timeline.stale:
             return {"state": "source_error"}
         valid = [
             p
@@ -513,8 +559,14 @@ class TiboService:
             if not active(conn):
                 return {"state": "idle"}
             normal = self._subscriptions(conn)
-            archive.observe(conn, valid, now, lambda post: any(_eligible(post, s) for s in normal))
-            rows = [archive.by_id(conn, p.id) for p in valid]
+            archive.observe(
+                conn,
+                valid,
+                now,
+                lambda post: any(_eligible(post, s) for s in normal),
+                detail_retry=detail_retry,
+            )
+            rows = [row for p in valid if (row := archive.by_id(conn, p.id)) and row["status"] != "archived"]
         decisions = {r["post_id"]: json.loads(r["decision"]) for r in rows if r["decision"]}
         unknown = [r for r in rows if not r["decision"]]
         try:
@@ -569,6 +621,12 @@ class TiboService:
             if not self._subscriptions(conn):
                 return "idle"
             meta = _state(conn, FEATURE, "poll", {})
+            latest_stored = (
+                conn.execute(
+                    "SELECT MAX(published_at) FROM tibo_posts WHERE published_at<=?", (now + 300,)
+                ).fetchone()[0]
+                or 0
+            )
         if not force and meta.get("next_poll_at", 0) > now:
             return "waiting"
         self._update_meta(state="polling", last_attempt_at=now)
@@ -576,25 +634,36 @@ class TiboService:
         problem = meta.get("source_error", "")
         failures = meta.get("failures", 0)
         posts = ()
+        update = {}
         if force or now >= fetch_at or meta.get("next_poll_at") == 0:
             try:
-                timeline = await self.source.fetch()
+                timeline, detail_retry = await self._fetch(now)
                 posts = tuple(p for p in timeline.posts if 0 < p.published_at <= now + 300)
                 if not posts:
-                    raise TiboSourceUnavailable("empty_timeline")
+                    raise TiboSourceUnavailable("empty_timeline", sources=timeline.sources)
             except TiboSourceUnavailable as exc:
                 failures += 1
                 problem = str(exc)
                 fetch_at = now + min(1800, 60 * 2 ** min(failures, 5))
+                update.update(source="", source_latest_at=None, sources=exc.sources)
             else:
-                failures = 0
-                problem = ""
+                newest = max(p.published_at for p in posts)
+                update.update(source=timeline.source, source_latest_at=newest, sources=timeline.sources)
                 fetch_at = now + getattr(self.settings, "tibo_poll_seconds", 300)
-                self._update_meta(
-                    last_success_at=now,
-                    source=timeline.source,
-                    latest_post_at=max(p.published_at for p in posts),
-                )
+                if (
+                    timeline.stale
+                    or newest < latest_stored
+                    or (timeline.source == "codexreset.live" and newest < now - MAX_AGE)
+                ):
+                    # A cache or a lagging mirror must neither establish a first
+                    # subscription baseline nor advance the last success time.
+                    problem = "source_stale"
+                    failures += 1
+                    posts = ()
+                else:
+                    failures = 0
+                    problem = ""
+                    update["last_success_at"] = now
         with self.db.transaction() as conn:
             if not _enabled(self.settings, conn):
                 return "disabled"
@@ -611,7 +680,20 @@ class TiboService:
                             (baseline, sub["group_id"]),
                         )
                 subs = self._subscriptions(conn)
-                archive.observe(conn, posts, now, lambda p: any(_eligible(p, s) for s in subs))
+                # Switching providers can expose an entire archive. Existing
+                # subscriptions need recent gaps, not another historical import.
+                incoming = (
+                    p
+                    for p in posts
+                    if not latest_stored or p.published_at >= now - MAX_AGE or p.published_at > latest_stored
+                )
+                archive.observe(
+                    conn,
+                    incoming,
+                    now,
+                    lambda p: any(_eligible(p, s) for s in subs),
+                    detail_retry=detail_retry,
+                )
             queued = 0
             for row in archive.pending_groups(conn, now):
                 queued += self._queue(conn, archive.load(row), json.loads(row["decision"]), subs, now)
@@ -649,10 +731,19 @@ class TiboService:
             failed += 1
         with self.db.transaction() as conn:
             waiting, first = archive.maintenance(conn, self.clock())
+            latest = conn.execute(
+                "SELECT MAX(published_at) FROM tibo_posts WHERE published_at<=?", (self.clock() + 300,)
+            ).fetchone()[0]
         next_poll = min(fetch_at, max(first, self.clock() + 1)) if waiting else fetch_at
-        state = "source_error" if problem else "model_error" if failed else "ready"
+        state = (
+            ("source_stale" if problem == "source_stale" else "source_error")
+            if problem
+            else ("model_error" if failed else "ready")
+        )
         values = dict(
             state=state,
+            latest_post_at=latest,
+            **update,
             failures=failures,
             error=problem or ("review_deferred" if failed else None),
             source_error=problem,

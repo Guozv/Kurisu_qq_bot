@@ -71,7 +71,7 @@ async def collect(app):
     state = await app.tibo.tick()
     if state == "waiting":
         state = app.tibo.status()["state"]
-    if state in {"source_error","model_error"}:
+    if state in {"source_error","source_stale","model_error"}:
         raise RuntimeError(state)
 
 

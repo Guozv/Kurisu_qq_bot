@@ -11,7 +11,7 @@ from packages.core.tibo_sections import event_section
 from packages.core.tibo_render import format_notice, timing_text
 
 POST_ID = re.compile(r"[1-9][0-9]{16,19}")
-STATUSES = ("pending", "waiting", "skipped", "ready", "invalid", "expired")
+STATUSES = ("pending", "waiting", "skipped", "ready", "invalid", "expired", "archived")
 PREVIEWS = {
     "ok": "已生成预览",
     "skipped": "本次判断为跳过",
@@ -46,6 +46,68 @@ def _timestamp(value):
 
 def _items(value, limit=20):
     return [item for item in value[:limit] if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _count(value):
+    return value if type(value) is int and 0 <= value < 2**53 else None
+
+
+def poll_summary(conn, *, enabled, allowed):
+    """Expose only public feed identifiers and counters, never fetch errors or URLs."""
+    from packages.core.tibo_feed import SOURCES
+
+    row = conn.execute("SELECT value FROM state WHERE namespace='tibo' AND key='poll'").fetchone()
+    meta = _object(row[0]) if row else {}
+    names = {s[0] for s in SOURCES} | {"nitter.cf", "nitter.gq", "codexreset.live"}
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'tibo_%'")
+    }
+    groups = 0
+    if "tibo_subscriptions" in tables:
+        permitted = set(allowed)
+        groups = sum(r[0] in permitted for r in conn.execute("SELECT group_id FROM tibo_subscriptions"))
+    stored = None
+    if "tibo_posts" in tables:
+        stored = _timestamp(conn.execute("SELECT max(published_at) FROM tibo_posts").fetchone()[0])
+    status = meta.get("state", "awaiting_baseline")
+    if status not in ("ready", "polling", "awaiting_baseline", "source_stale", "source_error", "model_error"):
+        status = "unknown"
+    reported = _timestamp(meta.get("latest_post_at"))
+    newest = _timestamp(meta.get("source_latest_at"))
+    # Older pollers stored only the last feed's maximum, even for a lagging fallback.
+    if "source_latest_at" not in meta and status in ("ready", "model_error"):
+        newest = reported
+    latest = max(stored or 0, reported or 0) or None
+    if status == "ready" and newest and latest and newest < latest:
+        status = "source_stale"
+    sources = []
+    for item in _items(meta.get("sources")):
+        name = item.get("name")
+        if not isinstance(name, str) or name not in names:
+            continue
+        result = item.get("status")
+        if result not in ("ok", "stale", "empty", "blocked", "error", "invalid"):
+            result = "unknown"
+        sources.append(
+            dict(
+                name=name,
+                status=result,
+                latest=_timestamp(item.get("latest")),
+                count=_count(item.get("count")),
+            )
+        )
+    source = meta.get("source")
+    return {
+        "enabled": enabled,
+        "subscriptions": groups,
+        "state": status,
+        "source": source if isinstance(source, str) and source in names else "",
+        "sources": sources,
+        "latest_post_at": latest,
+        "source_latest_at": newest,
+        "pending": _count(meta.get("pending")),
+        **{key: _timestamp(meta.get(key)) for key in ("last_attempt_at", "last_success_at", "next_fetch_at")},
+    }
 
 
 def _url(value):
@@ -147,7 +209,8 @@ def _history(conn):
         WITH posts AS (SELECT p.*, {fields} FROM tibo_posts p {join}),
         history AS (
             SELECT *, CASE
-                WHEN status IN ('pending','waiting','skipped','ready','invalid','expired') THEN status
+                WHEN status IN ('pending','waiting','skipped','ready','invalid','expired','archived') THEN status
+                WHEN status='baseline' THEN NULL
                 WHEN json_valid(decision) THEN CASE json_type(decision,'$.notify')
                     WHEN 'true' THEN 'ready' WHEN 'false' THEN 'skipped' END
             END AS review_status FROM posts
@@ -167,8 +230,10 @@ def _summary(row, decision):
         "phase": _text(first.get("phase") or decision.get("phase"), 40),
         "event_count": len(events),
         "sections": list(dict.fromkeys(event_section(e) for e in events or [decision]))
-        if decision.get("notify") is True else [],
+        if decision.get("notify") is True
+        else [],
         "status": row["review_status"],
+        **({"reason": _text(row["reason"])} if row["review_status"] == "archived" else {}),
     }
 
 
@@ -182,7 +247,7 @@ def history(db, status="", offset=0, limit=12):
         rows = conn.execute(
             query
             + """
-            SELECT post_id,published_at,text,decision,review_status FROM history
+            SELECT post_id,published_at,text,decision,review_status,reason FROM history
             WHERE review_status IS NOT NULL AND (?='' OR review_status=?)
             ORDER BY published_at DESC,post_id DESC LIMIT ? OFFSET ?
         """,

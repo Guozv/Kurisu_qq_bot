@@ -125,6 +125,16 @@ async def _status_page(feed, url):
                 return main, parent
         except _ERRORS:
             continue
+    # A verified public JSON status can still provide a quoted announcement
+    # when both HTML timeline providers are unavailable.
+    from packages.core.tibo_mirrors import public_status
+
+    item = await public_status(feed, url)
+    if item:
+        links = list(item.links)
+        if item.quote_url:
+            links.append(item.quote_url)
+        return (url, item.text, tuple(links), item.images), None
     return None, None
 
 

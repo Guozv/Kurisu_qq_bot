@@ -12,6 +12,7 @@ const states = {
   pending: '待分析',
   invalid: '待核对',
   expired: '已过期',
+  archived: '仅归档',
 }
 const sections = { reset: '重置相关', product: 'GPT / Codex 动态' }
 const kinds = {
@@ -64,6 +65,93 @@ function Status({ value }: { value: string }) {
     <Badge tone={value === 'ready' ? 'ok' : value === 'waiting' || value === 'invalid' ? 'warn' : 'muted'}>
       {label(states, value, '未知')}
     </Badge>
+  )
+}
+
+const pollStates = {
+  awaiting_baseline: '等待首次检查',
+  polling: '正在检查',
+  ready: '检查完成',
+  source_stale: '来源滞后',
+  source_error: '来源不可用',
+  model_error: '分析未完成',
+}
+const feedStates = {
+  ok: '读取成功',
+  stale: '内容滞后',
+  empty: '没有记录',
+  blocked: '访问受限',
+  error: '读取失败',
+  invalid: '内容无效',
+}
+
+export function TiboMonitor({ poll }: { poll: Data }) {
+  const feeds: Data[] = poll.sources ?? []
+  const active = poll.enabled && poll.subscriptions > 0
+  const monitor =
+    poll.enabled === false
+      ? '监控已关闭'
+      : poll.subscriptions === 0
+        ? '暂无有效订阅群'
+        : active
+          ? '监控已开启'
+          : '监控状态未记录'
+  const mixed = feeds.some((s) => s.status === 'ok') && feeds.some((s) => s.status !== 'ok')
+  const ready = poll.state === 'ready'
+  const reading = ready || poll.state === 'source_stale' || poll.state === 'model_error'
+  return (
+    <section className={css.meta} aria-label="Tibo 监控状态">
+      <div className="between">
+        <div className="row">
+          <Badge tone={active ? 'info' : 'muted'}>{monitor}</Badge>
+          {active && <span>{poll.subscriptions} 个订阅群</span>}
+          {poll.pending != null && <span>待分析 {poll.pending} 条</span>}
+        </div>
+        <small>北京时间</small>
+      </div>
+      <div className="between">
+        <span>最近轮询 · {stamp(poll.last_attempt_at)}</span>
+        <Badge tone={!active || poll.state === 'polling' ? 'muted' : ready && !mixed ? 'ok' : 'warn'}>
+          {ready && mixed ? '部分来源可用' : label(pollStates, poll.state, '暂无轮询结果')}
+        </Badge>
+      </div>
+      {poll.state === 'source_stale' && <p>仅取得滞后内容，无法确认是否有新公告。</p>}
+      {poll.state === 'source_error' && <p>未取得可用内容，无法确认是否有新公告。</p>}
+      <div className="between">
+        <span>本轮来源最新帖</span>
+        <span>{reading && poll.source_latest_at ? stamp(poll.source_latest_at) : '暂无记录'}</span>
+      </div>
+      <div className="between">
+        <span>库内最新帖</span>
+        <span>{stamp(poll.latest_post_at)}</span>
+      </div>
+      <div className="between">
+        <small>上次成功读取 · {stamp(poll.last_success_at)}</small>
+        {active && poll.next_fetch_at && <small>下次抓取 · {stamp(poll.next_fetch_at)}</small>}
+      </div>
+      {feeds.length > 0 ? (
+        <div className={css.section} role="group" aria-label="来源诊断">
+          <h3>来源诊断</h3>
+          {feeds.map((feed, index) => (
+            <div className="between" key={index}>
+              <div className="row">
+                <Badge tone={feed.status === 'ok' ? 'ok' : 'warn'}>
+                  {label(feedStates, feed.status, '未识别')}
+                </Badge>
+                {feed.name}
+                {reading && feed.name === poll.source && <small>本轮采用</small>}
+              </div>
+              <small>
+                {feed.count != null && `${feed.count} 条`}
+                {feed.latest && ` · 最新 ${stamp(feed.latest)}`}
+              </small>
+            </div>
+          ))}
+        </div>
+      ) : (
+        reading && poll.enabled != null && poll.source && <small>记录来源 · {poll.source}</small>
+      )}
+    </section>
   )
 }
 
@@ -334,6 +422,9 @@ export default function Tibo() {
                       {item.event_count > 1 && ' 等 ' + item.event_count + ' 项'}
                       <span className={css.stamp}>{stamp(item.published_at)}</span>
                     </span>
+                    {item.status === 'archived' && item.reason && (
+                      <small className={css.reason}>{item.reason}</small>
+                    )}
                     <ChevronRight size={16} />
                   </button>
                 ))}

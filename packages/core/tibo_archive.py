@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import closing
 
-from packages.core.tibo_feed import post_meta, restore_post, richer_post
+from packages.core.tibo_feed import post_meta, restore_post, richer_post, same_post
 
 MAX_AGE = 24 * 3600
 BACKOFF = (120, 300, 900, 1800)
@@ -32,8 +32,67 @@ def load(row):
     return restore_post(row, json.loads(row["metadata"] or "{}"))
 
 
-def observe(conn, posts, now, eligible):
+# Supplementing a public post and classifying its contents are independent.
+# Persist only outstanding detail work, separate from the model retry count.
+DETAIL_BACKOFF = (300, 900, 1800)
+
+
+def detail_plan(conn, timeline, previous, now, eligible):
+    listed = {p.id: p for p in timeline.posts}
+    outstanding, due = {}, []
+    if not isinstance(previous, dict):
+        previous = {}
+    for key in timeline.detail_ids | previous.keys():
+        if key in listed and key not in timeline.detail_ids:
+            continue  # Full RSS evidence arrived meanwhile.
+        row = by_id(conn, key)
+        if row:
+            if key not in previous or row["status"] not in {"pending", "waiting", "skipped", "invalid"}:
+                continue
+            post = listed.get(key) or load(row)
+        elif key in listed:
+            post = listed[key]
+        else:
+            continue
+        if not (now - MAX_AGE < post.published_at <= now + 300 and eligible(post)):
+            continue
+        entry = previous.get(key, (0, 0))
+        if not (
+            isinstance(entry, (list, tuple))
+            and len(entry) == 2
+            and type(entry[0]) is int
+            and 0 <= entry[0] <= len(DETAIL_BACKOFF)
+            and type(entry[1]) in (int, float)
+        ):
+            continue
+        attempts, retry_at = entry
+        outstanding[key] = (attempts, retry_at)
+        if now >= retry_at:
+            due.append(post)
+    due.sort(key=lambda p: (outstanding[p.id][0], p.published_at, p.id))
+    return outstanding, due[:BATCH_SIZE]
+
+
+def merge_details(posts, outstanding, batch, responses, now):
+    result = {p.id: p for p in posts}
+    for item in batch:
+        attempts, _ = outstanding.pop(item.id)
+        detail = responses.get(item.id)
+        if detail and same_post(item, detail):
+            improved = richer_post(item, detail)
+            result[item.id] = improved
+            if not improved.truncated:
+                continue
+        if attempts < len(DETAIL_BACKOFF):
+            outstanding[item.id] = (attempts + 1, now + DETAIL_BACKOFF[attempts])
+    # A retry can be older than a full page of newer posts.
+    return tuple(sorted(result.values(), key=lambda post: int(post.id)))
+
+
+def observe(conn, posts, now, eligible, *, detail_retry=None):
     """Never reactivate archived v1 notices, completed posts or an initial baseline."""
+    if detail_retry is not None:
+        conn.execute("INSERT OR REPLACE INTO state VALUES('tibo','detail_retry',?)", (packed(detail_retry),))
     for post in posts:
         row = conn.execute(_SELECT + " WHERE p.post_id=?", (post.id,)).fetchone()
         if row is None:
@@ -47,7 +106,9 @@ def observe(conn, posts, now, eligible):
                 (post.id, status, packed(post_meta(post)), now),
             )
             continue
-        if row["status"] in ("expired", "ready") or (row["decision"] and row["status"] != "skipped"):
+        if row["status"] in ("expired", "ready", "archived") or (
+            row["decision"] and row["status"] != "skipped"
+        ):
             continue
         old = load(row)
         improved = richer_post(old, post)
@@ -68,6 +129,7 @@ def observe(conn, posts, now, eligible):
                 or (not old.quote_links and improved.quote_links)
                 or (not old.images and improved.images)
                 or (not old.quote_images and improved.quote_images)
+                or (not old.reply_url and improved.reply_url)
             )
         )
         conn.execute(
@@ -167,7 +229,18 @@ def defer(conn, post, error, vote, now):
     )
 
 
+def is_archived(conn, identifier):
+    return (
+        conn.execute(
+            "SELECT 1 FROM tibo_reviews WHERE post_id=? AND status='archived'", (identifier,)
+        ).fetchone()
+        is not None
+    )
+
+
 def finish(conn, post, decision, now):
+    if is_archived(conn, post.id):
+        return
     if not conn.execute(
         "UPDATE tibo_posts SET decision=?,classified_at=? WHERE post_id=? AND decision=''",
         (packed(decision), now, post.id),

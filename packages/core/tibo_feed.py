@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -20,6 +21,8 @@ HANDLE = "thsottiaux"
 SOURCES = (
     ("nitter.cf", "https://nitter.cf/thsottiaux/rss", "rss"),
     ("nitter.gq", "https://nitter.gq/thsottiaux/rss", "rss"),
+    ("tiboreset.com", "https://tiboreset.com/X-posts", "posts"),
+    ("www.codexreset-news.com", "https://www.codexreset-news.com/api/v1/tibo/history?limit=30", "history"),
     ("codexreset.live", "https://codexreset.live/tibo/x", "archive"),
 )
 TRUSTED = {name.lower(): name for name in (HANDLE, "OpenAI", "OpenAIDevs", "ChatGPT")}
@@ -33,6 +36,12 @@ _ERRORS = (LinkReadUnavailable, httpx.HTTPError, TimeoutError, OSError, ValueErr
 
 
 class TiboSourceUnavailable(Exception):
+    def __init__(self, code, *, sources=()):
+        super().__init__(code)
+        self.sources = tuple(sources)
+
+
+class _Blocked(LinkReadUnavailable):
     pass
 
 
@@ -61,6 +70,9 @@ class TiboPost:
 class Timeline:
     posts: tuple[TiboPost, ...]
     source: str
+    sources: tuple[dict, ...] = ()
+    stale: bool = False
+    detail_ids: frozenset[str] | None = None
 
 
 def _status(value):
@@ -201,13 +213,29 @@ def _extends(short, long):
     return " ".join(long.split()).startswith(prefix)
 
 
+def _same_body(left, right):
+    # Some providers strip the platform's leading reply addresses. Only
+    # accept an exact remainder, never use @text as a reply or author ID.
+    if _extends(left, right) or _extends(right, left):
+        return True
+
+    def strip_addresses(value):
+        return re.sub(r"^(?:@[a-zA-Z0-9_]{1,15}\s+)+", "", value).strip()
+
+    return bool(left and right) and (strip_addresses(left) == right or strip_addresses(right) == left)
+
+
+def same_post(old, new):
+    return (
+        old.id == new.id
+        and not (old.quote_url and new.quote_url and old.quote_url != new.quote_url)
+        and _same_body(old.text, new.text)
+    )
+
+
 def richer_post(old, new):
     """Merge observations of one status without transferring attribution between quotes."""
-    if old.id != new.id:
-        return old
-    if old.quote_url and new.quote_url and old.quote_url != new.quote_url:
-        return old
-    if not (_extends(old.text, new.text) or _extends(new.text, old.text)):
+    if not same_post(old, new):
         return old
 
     # Keep the quotation, the handle, and the URL from the same observation.
@@ -252,7 +280,7 @@ def _timestamp(value, *, rss=False):
     try:
         stamp = parsedate_to_datetime(value) if rss else datetime.fromisoformat(value.replace("Z", "+00:00"))
         return stamp.timestamp() if stamp.tzinfo is not None else None
-    except (ValueError, TypeError, AttributeError, OverflowError):
+    except (ValueError, TypeError, AttributeError, OverflowError, OSError):
         return None
 
 
@@ -424,10 +452,28 @@ def _partial(post):
     )
 
 
+_RSS_HOSTS = frozenset(name for name, _, kind in SOURCES if kind == "rss")
+
+
+def _merge(readings, *, include_stale=False):
+    by_id = {}
+    # A delayed RSS feed can still carry a missing quote for a status
+    # independently seen in a current feed. It cannot advance the cursor.
+    for info, posts in sorted(readings, key=lambda r: r[0]["status"] != "ok"):
+        for post in posts:
+            old = by_id.get(post.id)
+            if not include_stale and info["status"] != "ok" and not (old and info["name"] in _RSS_HOSTS):
+                continue
+            by_id[post.id] = richer_post(old, post) if old else post
+    return _unique(by_id.values())
+
+
 class TiboFeed:
-    def __init__(self, settings, *, transport=None):
+    def __init__(self, settings, *, transport=None, known_posts=None, clock=time.time):
         self.reader = LinkReader(settings, transport=transport)
         self.transport = transport
+        self.known_posts = known_posts
+        self.clock = clock
 
     async def _request(self, url, types, limit=MAX_BYTES):
         # Only fixed timeline/status hosts and separately validated photo URLs reach here.
@@ -447,42 +493,110 @@ class TiboFeed:
         ):
             response = await self.reader._fetch(client, httpx.URL(url), accept=", ".join(types))
             try:
+                if response.status_code in (401, 403, 429):
+                    raise _Blocked("unavailable")
                 if response.status_code != 200 or _content_type(response) not in types:
                     raise LinkReadUnavailable("unavailable")
                 return await _body(response, limit)
             finally:
                 await response.aclose()
 
-    async def fetch(self):
-        first = None
-        for source, url, kind in SOURCES:
-            try:
-                types = (
-                    ("application/rss+xml", "application/xml", "text/xml")
-                    if kind == "rss"
-                    else ("text/html",)
-                )
-                payload = await self._request(url, types)
-                posts = await asyncio.to_thread(parse_rss if kind == "rss" else parse_archive, payload)
-            except (TiboSourceUnavailable, *_ERRORS):
-                continue
-            if not posts:
-                continue
-            if first is None:
-                first = Timeline(posts, source)
+    async def _read_source(self, source, now, latest):
+        from packages.core.tibo_mirrors import parse_news_history, parse_tibo_reset
+
+        name, url, kind = source
+        info = {"name": name, "latest": None, "count": 0, "status": "error"}
+        try:
+            types = ("text/html",)
+            cached = False
+            if kind == "rss":
+                types = ("application/rss+xml", "application/xml", "text/xml")
+            elif kind == "history":
+                types = ("application/json",)
+            raw = await self._request(url, types)
+            if kind == "history":
+                posts, cached = await asyncio.to_thread(parse_news_history, raw)
             else:
-                alternatives = {p.id: p for p in posts}
-                first = Timeline(
-                    tuple(
-                        richer_post(p, alternatives[p.id]) if p.id in alternatives else p for p in first.posts
-                    ),
-                    first.source,
+                parser = {"rss": parse_rss, "posts": parse_tibo_reset, "archive": parse_archive}[kind]
+                posts = await asyncio.to_thread(parser, raw)
+        except _Blocked:
+            info["status"] = "blocked"
+        except (TiboSourceUnavailable, ValueError, RecursionError, OverflowError):
+            info["status"] = "invalid"
+        except _ERRORS:
+            pass
+        else:
+            if now is not None:
+                posts = tuple(p for p in posts if 0 < p.published_at <= now + 300)
+            if not posts:
+                info["status"] = "empty"
+            else:
+                stamp = max(p.published_at for p in posts)
+                # A silent account is not itself a failure. An expired historical
+                # snapshot, an explicit cache warning or a receding cursor is.
+                if now is not None and kind in ("history", "archive"):
+                    from packages.core.tibo_archive import MAX_AGE
+
+                    cached = cached or stamp < now - MAX_AGE
+                info.update(
+                    latest=stamp, count=len(posts), status="stale" if cached or stamp < latest else "ok"
                 )
-            if not any(_partial(p) for p in first.posts[-12:]):
-                break
-        if first is None:
-            raise TiboSourceUnavailable("all_sources_unavailable")
-        return first
+                return info, posts
+        return info, ()
+
+    async def fetch(self):
+        """Poll independent timelines together. Stateless reads can stop at a complete RSS page."""
+        monitor = self.known_posts is not None
+        now = self.clock() if monitor else None
+        known = self.known_posts() if monitor else {}
+        latest = max(known.values(), default=0)
+        readings = []
+        if monitor:
+            # RSS carries full media. The public mirrors also include replies,
+            # which may arrive in different orders or be missing in one feed.
+            primary = [s for s in SOURCES if s[2] != "archive"]
+            readings.extend(await asyncio.gather(*(self._read_source(s, now, latest) for s in primary)))
+        else:
+            for source in SOURCES:
+                if source[2] == "archive":
+                    continue
+                readings.append(await self._read_source(source, now, latest))
+                merged = _merge(readings)
+                if merged and not any(_partial(p) for p in merged[-12:]):
+                    break
+        if not any(info["status"] == "ok" for info, _ in readings):
+            for source in SOURCES:
+                if source[2] == "archive":
+                    readings.append(await self._read_source(source, now, latest))
+
+        sources = tuple(info for info, _ in readings)
+        usable = [info for info in sources if info["status"] == "ok"]
+        origins = usable or [info for info in sources if info["count"]]
+        if not origins:
+            raise TiboSourceUnavailable("all_sources_unavailable", sources=sources)
+        winner = max(origins, key=lambda info: info["latest"])
+        posts = _merge(readings, include_stale=not usable)
+        full = {
+            p.id for info, batch in readings if info["name"] in _RSS_HOSTS for p in batch if not _partial(p)
+        }
+        missing = frozenset(p.id for p in posts if p.id not in full or _partial(p))
+        return Timeline(posts, winner["name"], sources, not usable, missing if monitor else None)
+
+    async def details(self, batch):
+        from packages.core.tibo_mirrors import public_status
+
+        slots = asyncio.Semaphore(2)
+
+        async def one(item):
+            async with slots:
+                try:
+                    async with asyncio.timeout(5):
+                        return await public_status(self, item.url)
+                except TimeoutError:
+                    return None
+
+        results = await asyncio.gather(*(one(p) for p in batch))
+        return {p.id: p for p in results if p}
 
     async def enrich(self, post, *, history=()):
         from packages.core.tibo_sources import enrich

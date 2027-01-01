@@ -48,10 +48,6 @@ _CLOCK = re.compile(
     r"(?<!\d)(?:[0-2]?\d:\d\d(?:\s*[ap]\.?m\.?)?|\d{1,2}\s*[ap]\.?m\.?)\s*(?:PST|PDT|PT|ET|EST|EDT|JST|UTC|GMT|Pacific Time|Eastern Time)\b",
     re.I,
 )
-_RELEASE = re.compile(
-    r"\b(?:releas\w*|introduc\w*|launche?[sd]?|roll(?:ing|ed)? out|available|deployed|shipping|shipped|live (?:for|in|now)|now (?:available|supports?|open|on|in)|access to|can now|now you can|expanded|expanding|announc\w*|extended|until|deadline|delayed|effective|free for|doubled|increas\w*)\b|上线|发布|开放|延期|额度",
-    re.I,
-)
 _RESET = re.compile(r"reset(?:ting|s)?\b|rate limits?|usage limit|propagat\w*|back to \d+%|重置", re.I)
 _PROGRESS = re.compile(
     r"pressed|propagat\w*|all set|done now|rolled out|(?:give it|takes?) \d+|it is time", re.I
@@ -132,24 +128,6 @@ def _authority(sources):
     )
 
 
-def screening_hint(post):
-    """Only escalate to a reader. These signals never authorize a notification."""
-    text = _authority(primary(post))
-    if _RESET.search(text) or _PROGRESS.search(text) or _FACTOR.search(text):
-        return "quota"
-    if (
-        _RELEASE.search(text)
-        or post.images
-        or post.quote_images
-        or post.links
-        or post.quote_links
-        or post.reply_url
-        or post.reply_author
-    ):
-        return "review"
-    return ""
-
-
 def _instants(event, posted):
     """Clock anchors in the same local timezone, independent of prose/qualifiers."""
     instants = []
@@ -223,11 +201,13 @@ def _numbers(text):
     return numbers
 
 
+def _model_ids(normalized):
+    return {s.replace(" ", "").replace("-", "") for s in _MODEL.findall(normalized)}
+
+
 def _entities(text):
     text = norm(_URL.sub("", text))
-    return {s.replace(" ", "").replace("-", "") for s in _MODEL.findall(text)} | {
-        "plan:" + s for s in _PLAN.findall(text)
-    }
+    return _model_ids(text) | {"plan:" + s for s in _PLAN.findall(text)}
 
 
 def _factors(text):
@@ -265,17 +245,6 @@ def _fact_check(body, cited, product_context):
         raise InvalidFacts("未明确全员适用，不能推断所有用户获益")
 
 
-def _essential(text):
-    """Explicit names, plan labels, quantities and deadlines that often get lost."""
-    text = _URL.sub("", text)
-    plans = set()
-    for m in _PLAN.finditer(text):
-        if m[0] in {"Plus", "Pro", "Business", "Business Standard", "Enterprise", "Edu", "Team"}:
-            plans.add("plan:" + m[0].lower())
-    models = {s.lower().replace(" ", "").replace("-", "") for s in _MODEL.findall(text)}
-    return plans | models
-
-
 def _complete(post, events, sources, prior):
     # Only the current announcement and officially quoted news are mandatory.
     # Related documents, history and institutional boilerplate are not a checklist.
@@ -289,8 +258,11 @@ def _complete(post, events, sources, prior):
     times = " ".join(t["quote"] for e in events for t in e["timing"])
     if _platforms(authority) - _platforms(words):
         raise InvalidFacts("保留正文及直接引用的官方公告明确列出的各个平台")
-    if _essential(authority) - _entities(words):
-        raise InvalidFacts("遗漏正文或直接引用的官方模型名、版本、套餐。保留原文产品全名，历史事实放在背景")
+    # A plan label can also be ordinary prose. Validate the editor's actual
+    # plan claims against each event's citations in _fact_check, not as a
+    # checklist of capitalized words from the entire post.
+    if _model_ids(norm(authority)) - _model_ids(norm(words)):
+        raise InvalidFacts("遗漏正文或直接引用的官方模型名、版本。保留原文产品全名，历史事实放在背景")
     if not _factors(authority) <= _factors(words):
         raise InvalidFacts("遗漏额度倍率或百分比，请保留数字与单位并区分背景")
     for clock in _CLOCK.finditer(authority):
@@ -696,20 +668,6 @@ def validate(post, data, materials_in, prior, model):
     rows = data.get("events")
     if not isinstance(rows, list) or not 1 <= len(rows) <= 6:
         raise InvalidFacts("每条公告应有 1 至 6 个事件")
-    # Marketing figures about infrastructure throughput are not a change
-    # to user limits or service availability.
-    raw_news = _authority(materials_in)
-    if (
-        all(isinstance(row, dict) and row.get("event_type") == "service_update" for row in rows)
-        and re.search(r"\b(?:TPM|compute|infrastructure|GPU fleet)\b", raw_news, re.I)
-        and not re.search(
-            r"\b(?:outage|back online|recovered|restored|downtime|degraded|incident|unavailable|maintenance|disruption|resolved|slower|interruption)\b",
-            raw_news,
-            re.I,
-        )
-    ):
-        result["reason"] = "仅披露基础设施或需求数据，没有确认用户权益或可用性变化"
-        return result
     parsed = [_parse_event(row, sources) for row in rows]
     _complete(post, parsed, materials_in, prior)
     if sum(len(_words(e)) for e in parsed) > 640:

@@ -271,17 +271,19 @@ class ChatService:
             transcript = prepared.transcript if prepared else ""
             text_quote_only = bool(prepared and prepared.text_quote_only
                                    and not (attachments or images or transcript or prepared.notes))
+            from packages.agent.context import CURRENT
+            autonomous = getattr(CURRENT.get(), "_autonomous_revision", None) is not None
             effective = text.strip()
             owner_ddl_text = effective
             card_context = render_share_cards(share_cards)
-            if scope.kind != "group" and card_context and not effective:
+            if scope.kind != "group" and not autonomous and card_context and not effective:
                 effective = "看看这条分享卡片。"
             if transcript:
                 effective = effective + "\n\n语音转写：" + transcript if effective else transcript
                 owner_ddl_text = (owner_ddl_text + "\n" + transcript) if owner_ddl_text else transcript
             group_images = scope.kind == "group" and bool(images)
             image_only = group_images and not effective
-            if not effective and images and not group_images:
+            if not effective and images and not group_images and not autonomous:
                 effective = "请理解这张图片，概括主要内容；如果有文字，也请识别并解释。"
             empty_group_turn = (scope.kind == "group" and not auto_reply and not effective and not images
                                 and not (attachments or attachment_context or reply_message_id or mentioned_user_ids))
@@ -291,7 +293,8 @@ class ChatService:
             group_event = scope.kind == "group" and (
                 attachment_context or card_context or mentioned_user_ids or reply_message_id
             )
-            if not (effective or image_only or mention_only or group_event):
+            owner_media = autonomous and (images or attachment_context or card_context or reply_message_id)
+            if not (effective or image_only or mention_only or group_event or owner_media):
                 return "\n".join(prepared.notes) if prepared and prepared.notes else "请发送文字、图片或语音。"
             if len(effective) > 6000:
                 return "文字和语音转写较长，请分段后再发送。"
@@ -306,8 +309,9 @@ class ChatService:
             attachment_context = redact_private_links(attachment_context)
             row, summary, history, recall, fresh, view, focus, recent, active = load_history(
                 self, scope, user_id, message_id, effective, group_context, reply_message_id, attachment_context, images,
+                autonomous=autonomous,
             )
-            display_sources = show_sources(effective, self.settings.websearch_show_sources)
+            display_sources = autonomous or show_sources(effective, self.settings.websearch_show_sources)
             vision_enabled = (self.settings.vision_enabled and
                               self.db.get_state("features", "multimodal", self.settings.multimodal_enabled))
             group_view = GroupView(scope.bot_id, user_id, mention_only=mention_only) if scope.kind == "group" else None
@@ -325,8 +329,6 @@ class ChatService:
                     attachment=attachment_context, message_id=message_id,
                     sticker_positions=getattr(prepared, "sticker_positions", ()),
                 )
-            from packages.agent.context import CURRENT
-            autonomous = getattr(CURRENT.get(), "_autonomous_revision", None) is not None
             if autonomous and (
                 active_backend != "gpt" or auto_reply or not self._owner_agent(scope, user_id)
                 or not hasattr(self.personal, "answer") or (authorize_tools and not authorize_tools())

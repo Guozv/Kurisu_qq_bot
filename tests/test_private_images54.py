@@ -363,3 +363,77 @@ async def test_bot_receipt_is_only_a_hint_for_multi_image_or_unrelated_replies(l
     listing = json.loads(model.await_args_list[3].args[0][-1]["content"])
     assert [r["image_id"] for r in listing["images"]] == ["P2"]
     assert listing["quoted"] == ["P1", "P2", "P3", "P4"]
+
+
+async def test_responses_body_contains_owner_event_and_directory_before_selected_pixels(live, tmp_path):
+    from test_gpt_chat_backend import _completed_sse, _make_gpt_client
+
+    requests = []
+    answers = iter(
+        [
+            _completed_sse("沿江的路。"),
+            _completed_sse("山林。"),
+            _completed_sse(tool_calls=[("see", "view_images", {"image_ids": ["P1"]})]),
+            _completed_sse("左边有桥。"),
+        ]
+    )
+
+    def post(req):
+        requests.append(json.loads(req.content))
+        return next(answers)
+
+    client, _ = _make_gpt_client(tmp_path, post)
+    live.router.chat.gpt_llm = client
+    try:
+        await deliver(live, incoming(live, 121, "", 1))
+        await deliver(live, incoming(live, 122, "换个地方", 2))
+        result = await deliver(live, incoming(live, 123, "左边呢", quote=1121))
+        assert result.text == "左边有桥。"
+    finally:
+        await client.close()
+    first, second, query, checked = requests
+
+    def media(payload):
+        return [
+            part["image_url"]
+            for msg in payload["input"]
+            for part in msg.get("content", ())
+            if part["type"] == "input_image"
+        ]
+
+    assert media(first) == urls(1) and media(second) == urls(2)
+    assert "本条无文字" in str(first["input"]) and "请理解这张图片" not in str(first)
+    assert "manage_ddl" not in str(first["tools"])
+    assert media(query) == [] and media(checked) == urls(1)
+    assert "M1" in query["instructions"] and "附图1=P1" in query["instructions"]
+    assert "M3" in query["instructions"] and "附图1=P2" in query["instructions"]
+    assert "本条引用M2" in query["instructions"] and "回复M1 看过P1" in query["instructions"]
+    assert {"discover_tools", "read_tool", *NAMES} <= {tool["name"] for tool in query["tools"]}
+    assert query["tool_choice"] == "auto" and "左边呢" in str(query["input"][-1])
+    assert "opaque-private" not in str(requests) and "1121" not in str(query["input"])
+
+
+async def test_quoting_a_previous_quote_is_not_a_direct_photo(live):
+    model = fake(live, {"content": "海上"}, {"content": "收到"}, {"content": "继续"})
+    await deliver(live, incoming(live, 131, "海边", 3))
+    req = incoming(live, 132, "这朵云", quote=131)
+    live.router.message_images.resolve = AsyncMock(
+        return_value=ResolvedMessageImages(
+            refs=(MediaRef("image", "opaque-private-3"),),
+            context=json.dumps(
+                {
+                    "shared_message_context": [
+                        dict(source="quote", speaker_id=900, image_numbers=[1], text="海边")
+                    ]
+                }
+            ),
+        )
+    )
+    await deliver(live, req)
+    cache = live.router.chat.image_history
+    cache.load = Mock(wraps=cache.load)
+    await deliver(live, incoming(live, 133, "换个话题", quote=132))
+    assert pixels(model.await_args_list[1]) == urls(3)
+    assert "直接引用" in str(model.await_args_list[1].args[0][-1])
+    cache.load.assert_not_called()
+    assert not pixels(model.await_args) and "引用1=P2" in model.await_args.args[0][0]["content"]

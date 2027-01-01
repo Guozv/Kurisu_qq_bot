@@ -150,6 +150,7 @@ def private_history(personal, history, rendered_history, *, source_rows=None):
                     message_id=item["incoming"],
                     image_ids=item.get("image_ids", []),
                     image_authors=item.get("image_authors", []),
+                    image_origins=item.get("image_origins", []),
                     reply_to_message_id=item.get("reply_to_message_id"),
                 )
             else:
@@ -599,7 +600,10 @@ class Dialogue:
                 and not getattr(req, "_generated_outputs", None)
                 and not getattr(req, "_private_tool_used", False)
                 and not getattr(req, "_hub_query", False)
-                and not re.search("日程|提醒|待办|DDL|邮箱|邮件", req.text, re.I)
+                and (
+                    getattr(req, "_autonomous_revision", None) is not None
+                    or not re.search("日程|提醒|待办|DDL|邮箱|邮件", req.text, re.I)
+                )
             ):
                 question = _safe_text(req.text, self.s)
                 answer = _safe_text(result.text, self.s)
@@ -631,6 +635,7 @@ class Dialogue:
                 image_ids=user.get("image_ids", []),
                 image_links=bot.get("image_links", []),
                 image_authors=user.get("image_authors", []),
+                image_origins=user.get("image_origins", []),
                 reply_to_message_id=user.get("reply_to_message_id"),
                 question=_safe_text(req.text, self.s) or "[图片]",
                 incoming=str(req.message_id),

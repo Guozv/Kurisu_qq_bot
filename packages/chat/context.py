@@ -62,7 +62,8 @@ class ModelContext:
 
 
 def load_history(
-    chat, scope, user_id, message_id, effective, group_context, reply_message_id, attachment_context, images
+    chat, scope, user_id, message_id, effective, group_context, reply_message_id, attachment_context, images,
+    *, autonomous=False,
 ):
     with closing(chat.db.connect()) as conn:
         row = conn.execute("SELECT * FROM conversations WHERE scope=?", (scope.key,)).fetchone()
@@ -73,6 +74,13 @@ def load_history(
         history = [m for m in history if not m.get("agent_private")]
         if chat._owner_agent(scope, user_id):
             history = recent_messages(history, message_id)
+            if autonomous:
+                # Only trusted tool results may restore a private reminder.
+                view = [
+                    {**m, "content": "[先前私人提醒已隐藏]"} if m.get("ddl_private") else m
+                    for m in history
+                ]
+                return row, summary, history, False, False, view, None, (), history
     recall = scope.kind == "private" and bool(re.search(r"(?:复述|回忆|当时|上次).{0,15}(?:说|回答|提到)|只问当时", effective))
     recall = recall and not CURRENT_TIME.search(effective)
     fresh = scope.kind == "private" and bool(VOLATILE.search(effective) and not recall)

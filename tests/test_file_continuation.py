@@ -324,3 +324,23 @@ async def test_wait_for_all_candidates_before_resolving_a_unique_match(ready, fi
         parse(x, body=TRANSCRIPT if yes else "无关资料")
     assert await fc.tick(x.app)
     assert len(x.jobs) == 1 and x.jobs[0]["supplement"]["id"] == matching
+
+
+@pytest.mark.parametrize("text", ["根据这个来", "就是这份", ""])
+async def test_autonomous_pending_document_does_not_consume_owner_chat_or_photo(ready, text):
+    from packages.core import agent_mode
+    from test_private_images54 import incoming, pixels, urls
+
+    x = ready
+    x.db.set_state(agent_mode.AUTONOMOUS_NS, x.lib.scope, dict(enabled=True, revision=2))
+    x.gpt.reset_mock()
+    x.gpt.return_value = {"content": "你想接着看哪份？"}
+    message = req(text, 315) if text else incoming(x.app, 315, "", 3)
+    result = await x.app.route(message, AsyncMock(return_value={"message_id": 405}))
+    assert result.text == "你想接着看哪份？" and x.gpt.await_count == 1
+    assert "discover_tools" in str(x.gpt.await_args.kwargs["tools"])
+    if text:
+        assert x.gpt.await_args.args[0][-1]["content"] == text
+    else:
+        assert pixels(x.gpt.await_args) == urls(3)
+    assert not x.jobs and not getattr(message, "_file_wait", None)

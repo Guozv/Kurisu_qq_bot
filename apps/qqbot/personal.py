@@ -8,7 +8,6 @@ import time
 from contextlib import closing, nullcontext
 from apps.qqbot.question_retry import QuestionRetry
 from packages.agent import entry, work
-from packages.chat.routing import select
 from packages.core.agent_metrics import GUARD, RUN, Metrics, BudgetExceeded, RunLimitExceeded, span
 from packages.core.agent_research import Research, decode_object
 from packages.core.agent_store import JobStore, LABELS, Stale
@@ -207,10 +206,20 @@ class PersonalAgent:
 
         if not owner(self.settings, req):
             return None
-        if not forced_backend and not select(req).command and self.router._direct_gpt(req):
+        # The router has already consumed registered commands. A leading hash in
+        # ordinary text must not switch an owner turn back to legacy classifiers.
+        direct = not forced_backend and self.router._direct_gpt(req)
+        if direct:
             req._autonomous_revision = agent_mode.autonomous_revision(self.settings, self.db)
         autonomous = getattr(req, "_autonomous_revision", None) is not None
-        if disabled := self.answer_disabled():
+        disabled = self.answer_disabled()
+        if direct and not autonomous:
+            # A disabled agent or expired route must never give an autonomous
+            # message to a legacy action handler.
+            with closing(self.db.connect()) as c:
+                if agent_mode.autonomous_policy(c, self.settings)["enabled"]:
+                    return disabled or AGENT_UNAVAILABLE
+        if disabled:
             # Owner controls can report why the feature is disabled.
             if not autonomous and not forced_backend:
                 from apps.qqbot import bot_management

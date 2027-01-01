@@ -282,3 +282,82 @@ async def test_unnecessary_background_email_fallback_blocked(live):
     )
     assert not result["ok"] and "正文" in result["error"] and live.store.claim() is None
     assert "read_attachment" in {f["function"]["name"] for f in t.specs()}
+
+
+async def test_owner_history_is_not_rewritten_by_current_question(live):
+    prior = [
+        dict(role="user", content="上次的记录", message_id="21"),
+        dict(role="assistant", content="当时版本 2.7", evidence_meta={"as_of": "旧记录"}),
+        dict(role="user", content="隐藏的私人提醒标题", ddl_private=True, message_id="22"),
+        dict(role="assistant", content="隐藏的提醒回执", ddl_private=True),
+    ]
+    with live.db.transaction() as c:
+        c.execute("INSERT INTO conversations VALUES(?,?,?,?)", (live.memory.scope, "", json.dumps(prior), 1))
+    client = fake(live, {"content": "答复甲"}, {"content": "答复乙"})
+    texts = ["最新版本是多少", "#话题# 复述上次说的版本"]
+    for mid, text in enumerate(texts, 41):
+        await live.router.handle(q(text, mid))
+    first, second = client.await_args_list
+    for request, text in zip([first, second], texts, strict=True):
+        assert "当时版本 2.7" in str(request.args)
+        assert "隐藏的私人提醒标题" not in str(request.args) and "隐藏的提醒回执" not in str(request.args)
+        assert request.args[0][-1]["content"] == text
+        assert request.kwargs["tool_choice"] == "auto" and "discover_tools" in names(request)
+    assert first.kwargs["tools"] == second.kwargs["tools"]
+
+
+async def test_personal_fact_is_retrieved_only_by_gpt_while_owner_style_is_visible(live):
+    live.memory.record("create", text="我喜欢桂花乌龙茶，习惯不加糖。")
+    live.memory.record("create", text="先给一句简短结论。", kind="procedure")
+    client = fake(live, reply(call("search_memory", 1, query="桂花乌龙茶")), {"content": "不用加糖。"})
+    assert "不用加糖" in await live.router.handle(q("桂花乌龙茶应该怎么点"))
+    before, after = client.await_args_list
+    assert "先给一句简短结论" in str(before.args) and "习惯不加糖" not in str(before.args)
+    assert "习惯不加糖" in after.args[0][-1]["content"]
+
+
+async def test_owner_project_scope_does_not_follow_a_prefix_or_short_time_gap(live):
+    project = live.memory.project("create", name="合成计划", keywords=["双螺旋"])
+    with live.db.transaction() as c:
+        live.memory._activate(c, live.memory._options(c), project, False)
+    live.memory.record("create", text="项目内先看图表。", kind="procedure", project=project)
+    client = fake(live, *({"content": "收到"} for _ in range(4)))
+    for mid, text in enumerate(["继续说", "换个说法", "双螺旋的进展"], 71):
+        await live.router.handle(q(text, mid))
+    live.memory.project("switch", project=project)
+    await live.router.handle(q("继续说", 74))
+    assert ["项目内先看图表" in str(c.args) for c in client.await_args_list] == [False, False, True, True]
+
+
+async def test_autonomous_active_project_is_not_changed_by_words_in_a_question(live):
+    project = live.memory.project("create", name="嘉木", keywords=[])
+    live.memory.record("create", text="先给概略。", kind="procedure", project=project)
+    live.memory.project("switch", project=project)
+    model = fake(live, {"content": "可以。"}, {"content": "不要。"})
+    for mid, text in enumerate(["新建项目按钮的字太小吗", "按钮的字太小吗"], 86):
+        await live.router.handle(q(text, mid))
+    assert model.await_count == 2
+    assert all("先给概略" in str(a.args) for a in model.await_args_list)
+
+
+async def test_autonomous_private_working_turn_uses_real_grants_not_ddl_words(live):
+    live.memory.record("create", text="用中文答。", kind="procedure")
+    model = fake(live, {"content": "四个音节。"}, {"content": "可以。"})
+    sender = AsyncMock(return_value={"message_id": 554})
+    result = await live.route(q("「日程提醒」有几个音节", 440), sender)
+    assert result.state == "sent"
+    await live.router.handle(q("转成拼音呢", 441))
+    history = model.await_args_list[-1].args[0][:-1]
+    assert any("「日程提醒」有几个音节" in str(row) for row in history)
+    assert any("四个音节" in str(row) for row in history)
+
+
+async def test_autonomous_disabled_agent_cannot_fall_through_to_legacy_actions(live, monkeypatch):
+    from packages.agent import entry
+
+    legacy = AsyncMock(return_value="不应执行")
+    monkeypatch.setattr(entry, "controls", legacy)
+    live.db.set_state(agent_mode.NS, live.memory.scope, {"enabled": False, "revision": 3})
+    assert "已关闭" in await live.router.handle(q("打开这个群的自动接话", 333))
+    legacy.assert_not_awaited()
+    live.router.chat.gpt_llm.complete_message.assert_not_awaited()

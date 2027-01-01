@@ -263,10 +263,14 @@ class PrivateMemory:
                     if len(ids) == 1 and _match_word(word, _without_longer(query, word, exact.values())):
                         matches.update(ids)
             return next(iter(matches)) if len(matches) == 1 else None
-        if re.search(r"(?:新建|创建|切换到?|指定|换个|另一个)项目|项目[：:]", query):
+        legacy = getattr(req, "_autonomous_revision", None) is None
+        if legacy and re.search(r"(?:新建|创建|切换到?|指定|换个|另一个)项目|项目[：:]", query):
             return None
         if cfg["active"] and cfg["active"] in {p["id"] for p in projects}:
-            if cfg.get("pinned") or (_FOLLOW.search(query) and self.clock() - cfg.get("active_at", 0) < 1800):
+            if cfg.get("pinned") or (
+                legacy and _FOLLOW.search(query)
+                and self.clock() - cfg.get("active_at", 0) < 1800
+            ):
                 return cfg["active"]
         return 0
 
@@ -702,8 +706,12 @@ class PrivateMemory:
             )
             ranked.append((score, row))
         ranked.sort(key=lambda pair: (-pair[0], -pair[1]["updated"], -pair[1]["id"]))
+        return self._background(row for _, row in ranked)
+
+    @staticmethod
+    def _background(rows):
         hits, lines, seen = [], [], set()
-        for _, row in ranked:
+        for row in rows:
             if len(hits) >= 5:
                 break
             if _key(row["text"]) in seen:
@@ -753,9 +761,18 @@ class PrivateMemory:
                 if not rows:
                     return context
                 vectors = None
-                if getattr(self.semantic, "ready", False) and any(r["vector"] for r in rows):
-                    vectors = await self.semantic._encode([query], 0.16)
-                background, hits = await asyncio.to_thread(self._rank, rows, query, vectors, pid)
+                if getattr(req, "_autonomous_revision", None) is not None:
+                    # Only the owner's standing procedures and direct receipt are
+                    # automatic. GPT can search other records with its own query.
+                    background, hits = self._background(
+                        row
+                        for row in rows
+                        if row["receipt"] or (row["origin"] == "owner" and row["kind"] == "procedure")
+                    )
+                else:
+                    if getattr(self.semantic, "ready", False) and any(r["vector"] for r in rows):
+                        vectors = await self.semantic._encode([query], 0.16)
+                    background, hits = await asyncio.to_thread(self._rank, rows, query, vectors, pid)
             context.update(text=background, hits=hits)
             return context if self.valid(context) else {}
         except (TimeoutError, sqlite3.Error, ValueError, TypeError):

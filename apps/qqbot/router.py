@@ -542,7 +542,7 @@ class Router:
         private_owner = owner and req.kind == "private"
         selection = select(req)
         command, argument = selection.command, selection.argument
-        natural = not command and selection.help_topic is None
+        natural = selection.api_turn(self.plugins) and not selection.oneshot
         if owner and req.kind == "group" and self.personal and natural:
             from apps.qqbot import bot_management
             managed = await bot_management.handle(self, req)
@@ -721,8 +721,6 @@ class Router:
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         private_owner = owner and req.kind == "private"
         gpt_turn = (forced_backend or self.chat.backends.resolve(scope)) == "gpt"
-        if req.kind == "private" and req.share_cards and not text.strip():
-            text = "看看这条分享卡片。"
         check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
         if not auto_reply and getattr(req, "_autonomous_revision", None) is None:
             handled, result = await self._chat_shortcut(req, scope, text, gpt_turn, defer_commit)
@@ -774,7 +772,9 @@ class Router:
                 kwargs["attachment_context"] = attachment_context
             if req.message_id is not None:
                 kwargs["message_id"] = req.message_id
-            if req.kind == "group" and req.reply_message_id is not None:
+            if req.reply_message_id is not None and (
+                req.kind == "group" or getattr(req, "_autonomous_revision", None) is not None
+            ):
                 kwargs["reply_message_id"] = req.reply_message_id
             if req.kind == "group" and req.mentioned_user_ids:
                 kwargs["mentioned_user_ids"] = req.mentioned_user_ids

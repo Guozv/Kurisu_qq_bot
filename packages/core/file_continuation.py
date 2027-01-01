@@ -322,23 +322,34 @@ def begin(app, req):
         if not items or not _enabled(c, app.settings):
             return
         text = req.text.strip()
-        image = len(req.attachments) == 1 and getattr(req.attachments[0], "kind", None) == "image"
+        autonomous = getattr(req, "_autonomous_revision", None) is not None
+        # An ordinary owner photo is a chat attachment. Only an upload or an
+        # explicit file-number choice can consume a waiting document request.
+        image = (
+            not autonomous
+            and len(req.attachments) == 1
+            and getattr(req.attachments[0], "kind", None) == "image"
+        )
         valid_upload = bool(len(req.document_files) == 1 or image)
-        bare = file_context.bare(text) or _AGAIN.fullmatch(text)
+        bare = not autonomous and (file_context.bare(text) or _AGAIN.fullmatch(text))
         choice = _CHOOSE.fullmatch(text)
         respond = not (req.share_cards or req.forward_ids or (req.attachments and not image)) and (
-            bare or choice or (not text and (valid_upload or req.reply_message_id))
+            bare or choice or (not text and (valid_upload or (not autonomous and req.reply_message_id)))
         )
         target = None
-        single = not (
-            req.reply_message_id
-            or req.attachments
-            or req.document_files
-            or req.share_cards
-            or req.forward_ids
-        ) and re.match(
-            r"^(?:请)?只(?:看|分析|核对|总结|读)(?:新发的|这份|刚发的)?(?:成绩单|补充资料|附件|新文件|报告|表格)",
-            text,
+        single = (
+            not autonomous
+            and not (
+                req.reply_message_id
+                or req.attachments
+                or req.document_files
+                or req.share_cards
+                or req.forward_ids
+            )
+            and re.match(
+                r"^(?:请)?只(?:看|分析|核对|总结|读)(?:新发的|这份|刚发的)?(?:成绩单|补充资料|附件|新文件|报告|表格)",
+                text,
+            )
         )
         if single and not file_context._ACTION.search(text):
             for item in items:

@@ -1225,3 +1225,34 @@ async def test_chatgpt_pool_reuse_stale_socket_free_retry_and_close(tmp_path, mo
     # 3) close() closes the active pool cleanly.
     await client.close()
     assert created[-1].is_closed
+
+
+@pytest.mark.parametrize("body,allowed", [
+    ("帮我翻译下面这段并打开原链接核对术语 https://example.org/x", True),
+    ("核对错别字时请参考网页 https://example.org/x", True),
+    ("请翻译下面这段，只在本地处理 https://example.org/x", False),
+    ("别联网，帮我改写以下内容 https://example.org/x", False),
+])
+async def test_group_editing_words_are_not_access_controls(tmp_path, body, allowed):
+    env = _setup_router(tmp_path, ds_replies=[], gpt_sse=[_completed_sse("仅据内容作答。")])
+    env.router.chat.backends.set_group(101, "gpt")
+    env.router.link_reader.read = AsyncMock()
+    env.router.set_feature("linkreader", True)
+    await env.router.handle(Request(800, 201, "group", 101, body, message_id=739))
+    packet = env.gpt_requests[-1]
+    assert any(t.get("name") == "read_webpage" for t in packet.get("tools", [])) is allowed
+    env.router.link_reader.read.assert_not_awaited()
+
+
+async def test_unavailable_quoted_body_keeps_relation_without_guessing_author(tmp_path):
+    env = _setup_router(tmp_path, ds_replies=[], gpt_sse=[_completed_sse("你指的是哪条？")])
+    env.router.chat.backends.set_group(101, "gpt")
+    env.router.set_feature("multimodal", False)
+    env.router.message_images.resolve = AsyncMock()
+    req = Request(800, 202, "group", 101, "这件事呢", reply_message_id=8154331, message_id=631,
+                  quoted_text="不能假设这段话属于目前会话")
+    await env.router.handle(req)
+    packet = env.gpt_requests[-1]
+    assert "回复未列消息" in str(packet["input"][-1])
+    assert "8154331" not in str(packet) and req.quoted_text not in str(packet)
+    env.router.message_images.resolve.assert_not_awaited()

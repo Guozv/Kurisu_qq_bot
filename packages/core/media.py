@@ -41,6 +41,7 @@ class MediaRef:
     url: str = field(default="", repr=False)
     # Presentation metadata must not change attachment identity or image numbering.
     sticker_hint: bool = field(default=False, compare=False, repr=False)
+    ephemeral: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,7 @@ def extract_media(message, *, include_market=False) -> tuple[MediaRef, ...]:
             url = fallback
         if market and not (url or file_id):
             continue
-        result.append(MediaRef("image", file_id, url, sticker_hint=hint))
+        result.append(MediaRef("image", file_id, url, sticker_hint=hint, ephemeral=data.get("type") == "flash"))
     return tuple(result)
 
 

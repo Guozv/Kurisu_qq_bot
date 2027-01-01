@@ -361,3 +361,22 @@ async def test_autonomous_disabled_agent_cannot_fall_through_to_legacy_actions(l
     assert "已关闭" in await live.router.handle(q("打开这个群的自动接话", 333))
     legacy.assert_not_awaited()
     live.router.chat.gpt_llm.complete_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("typed,spoken", [
+    ("", "不要联网，只看本地资料"),
+    ("读一下校历", "别联网"),
+    ("别联网", "帮我看一下今天的课表"),
+])
+async def test_explicit_owner_network_denial_applies_to_typed_or_spoken_message(live, typed, spoken):
+    from packages.core.media import MediaRef, PreparedMedia
+
+    req = q(typed, 381)
+    req.attachments = (MediaRef("record", "local-voice"),)
+    live.router.chat.media.prepare = AsyncMock(return_value=PreparedMedia(transcript=spoken))
+    client = fake(live, reply(call("read_hub", 1, target="timetable")), {"content": "本轮没有联网。"})
+    await live.router.handle(req)
+    first = client.await_args_list[0]
+    assert spoken in str(first.args[0]) and "本轮禁止联网" in str(first.args[0])
+    assert not names(first) & {"read_hub", "search_public", "read_webpage"}
+    site_reader.rpc.assert_not_awaited()

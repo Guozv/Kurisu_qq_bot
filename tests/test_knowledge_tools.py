@@ -80,8 +80,8 @@ def messages(turn):
     [
         "别搜，Python 现在的版本",
         "不用查当前价格",
-        "搜索一下这句话里的错别字",
-        "帮我翻译这段话",
+        "只在本地处理，搜索一下这句话里的错别字",
+        "别联网，帮我翻译这段话",
         "今晚吃什么",
         "猎鹰加油！",
         "早安",
@@ -92,6 +92,21 @@ async def test_no_tools_and_no_executor_bypass(tmp_path, text):
     chat, turn = setup_turn(tmp_path, Model([]), text)
     assert not await turn.schemas()
     assert (await turn.dispatch("web_search", {"query": "示例"}))["status"] == "denied"
+    assert not chat.search.calls and not turn.sources
+
+
+@pytest.mark.parametrize("text", ["搜索一下这句话里的错别字", "帮我翻译这段话"])
+async def test_editing_keeps_model_choice_without_triggering_search(tmp_path, text):
+    model = Model([{"role": "assistant", "content": "请发原文。"}])
+    chat, turn = setup_turn(tmp_path, model, text)
+    result = await turn.run(messages(turn), {})
+    assert result.text == "请发原文。" and len(model.messages) == 1
+    tools = model.messages[0][1]
+    assert any(row["function"]["name"] == "web_search" for row in tools["tools"])
+    assert tools.get("tool_choice") in (None, "auto")
+    assert not chat.search.calls and not turn.sources
+    chat.db.set_state("features", "websearch", False)
+    assert (await turn.dispatch("web_search", {"query": "示例"}))["status"] in {"denied", "disabled"}
     assert not chat.search.calls and not turn.sources
 
 

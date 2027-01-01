@@ -788,7 +788,9 @@ class Router:
             from apps.qqbot.governance import Session
 
             interactive = not auto_reply and not forced_backend and getattr(req, "_autonomous_revision", None) is None
-            session = Session(self, req, scope) if interactive else None
+            session = Session(
+                self, req, scope, spoken=prepared.transcript if prepared else ""
+            ) if interactive else None
             session_token = governance.CURRENT.set(session)
             trace_token = memory_trace.bind(req.turn)
             try:

@@ -320,7 +320,9 @@ class ChatService:
             image_tool = None
             original_attachment = attachment_context
             if group_view and vision_enabled and (
-                images or getattr(group_context, "recent_images", ()) or any(m.get("image_ids") for m in history)
+                images or getattr(group_context, "recent_images", ())
+                or any(row.get("refs") for row in getattr(group_context, "later_rows", ()))
+                or any(m.get("image_ids") for m in history)
             ):
                 image_tool = GroupImageTool(self, scope, user_id, group_context, group_view, history, authorize_tools)
                 await image_tool.select(

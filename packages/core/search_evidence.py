@@ -57,7 +57,6 @@ _NO_SEARCH = re.compile(
     r"(?:联网|上网|搜|查|检索)(?![^，,。！!\n]{0,16}[吗嘛么呢？?])|"
     r"(?:^|[\s，。！？,!?])(?:不联网|不上网|不搜(?:索)?|不查|不检索)(?=$|[\s，。！？,!?]|了|也|直接)|"
     r"\b(?:do\s+not|don['’]t|without|no)\s+(?:(?:web|online)\s*)?(?:search|brows|look\s+up|fetch)", re.I)
-_LOCAL_EDIT = re.compile(r"(?:搜索|搜一下|查找|查一下|找出|检查|校对).{0,28}(?:错别字|错字|拼写错误|语病|typos?)", re.I)
 CURRENT_TIME = re.compile(r"现在|目前|当前|如今|今天|明天|本周|本月|今年|最近|近期|最新|实时|"
                           r"\b(?:latest|today|current|tomorrow)\b", re.I)
 VOLATILE = re.compile(CURRENT_TIME.pattern + r"|现任|这次|这届|本届|本赛季|这赛季|夺冠|晋级|淘汰|出局|风评|口碑|"
@@ -117,9 +116,8 @@ def without_source_limits(text):
 def network_forbidden(text):
     if not isinstance(text, str):
         return False
-    instruction = _QUOTED.sub(" ", text)
-    supplied_text = re.search(r"(?:只|仅|帮我|请)?(?:润色|校对|改写|翻译)(?:这段|这句|以下|下面|这一段|成英文|成中文|[:：])|把这(?:段话|句话|个词).{0,8}(?:改写|润色|翻译|改成小写|改成大写)",instruction)
-    return bool(_NO_SEARCH.search(instruction) or _LOCAL_EDIT.search(instruction) or supplied_text)
+    instruction = _permission_text(text)
+    return bool(_NO_SEARCH.search(instruction) or _LOCAL_ONLY.search(instruction))
 
 
 def canonical_url(url):

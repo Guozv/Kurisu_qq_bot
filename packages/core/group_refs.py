@@ -36,6 +36,20 @@ def bind(view, context, mentions=()) -> dict[str, str]:
             view.member(uid)
     for uid in mentions:
         view.member(uid)
+    labels.update(bind_updates(view, getattr(context, "later_rows", ())))
+    return labels
+
+
+def bind_updates(view, updates):
+    """Use separate stable U labels for new events, after the original M labels."""
+    labels = {}
+    for index, row in enumerate(updates, 1):
+        view.member(row.get("speaker_id"))
+        if row.get("message_id"):
+            labels[str(row["message_id"])] = f"U{index}"
+    for row in updates:
+        for uid in row.get("mentioned_speaker_ids") or ():
+            view.member(uid)
     return labels
 
 

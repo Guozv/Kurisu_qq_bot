@@ -170,10 +170,11 @@ def _plan(app, req, args):
 class Session:
     names = frozenset(TOOLS)
 
-    def __init__(self, app, req, scope):
+    def __init__(self, app, req, scope, *, spoken=""):
         self.app, self.req, self.scope = app, req, scope
         self.key = ledger.turn_key(req)
         self.text = req.text.strip()
+        self.network_blocked = network_forbidden(self.text) or network_forbidden(spoken)
         self.context = (tuple(req.mentioned_user_ids), req.reply_message_id)
         self.backend = app.chat.backends.resolve(scope)
 
@@ -205,7 +206,7 @@ class Session:
         if (
             _secret(app.settings.brave_image_api_key).strip()
             and app.db.get_state("features", "imagesearch", app.settings.imagesearch_enabled)
-            and not network_forbidden(self.text)
+            and not self.network_blocked
             and clean("资料 " + self.text, app.settings, limit=1, for_model=True)
         ):
             specs.append(PUBLIC_IMAGE)

@@ -43,6 +43,7 @@ class GroupContext:
     image_messages: tuple[dict, ...] = field(default=(), repr=False, compare=False)
     after_trigger: str = field(default="", repr=False, compare=False)
     expanded: dict = field(default_factory=dict, repr=False, compare=False)
+    later_rows: tuple[dict, ...] = field(default=(), repr=False, compare=False)
 
     def validate(self, scope):
         if scope.kind != "group" or self.scope_key != scope.key:
@@ -269,13 +270,16 @@ class GroupHistoryClient:
             image_refs = tuple(
                 ref for ref in extract_media(raw_segments, include_market=True) if ref.kind == "image"
             )
-            if image_refs and not any(_segment(seg)[1].get("type") == "flash" for seg in raw_segments):
+            ephemeral = any(_segment(seg)[1].get("type") == "flash" for seg in raw_segments)
+            if image_refs and not ephemeral:
                 image_refs_by_id[identifier] = image_refs
             name = sender.get("card") or sender.get("nickname") or str(speaker_id)
             candidates.append({"message_id": identifier, "time": stamp, "speaker_id": speaker_id,
                                "speaker_name": str(name)[:100], "role": "assistant" if speaker_id == scope.bot_id else "user",
                                "text": text, "mentioned_speaker_ids": mentioned, "reply_to_message_id": reply_id,
                                "sequence": _integer(message.get("real_seq")) or 0})
+            if not ephemeral and any(_segment(seg)[0] == "forward" for seg in raw_segments):
+                candidates[-1]["forward_attachment"] = True
         candidates.sort(key=lambda message: (message["time"], message["sequence"]))
         current_index = next((index for index, item in enumerate(candidates) if item["message_id"] == current_id), None)
         if current_index is not None:

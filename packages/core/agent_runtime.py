@@ -346,7 +346,8 @@ async def answer(
 
     s = chat.settings
     tier = reasoning_turn.resolve(chat, scope, False)
-    turn = Turn(chat.personal, req, authorize, read_only=tier.read_only_retry)
+    turn = Turn(chat.personal, req, authorize, read_only=tier.read_only_retry,
+                spoken=prepared.transcript if prepared else "")
     req._agent_check = turn.valid_resources
     req._private_image_turn = None
     sources = []

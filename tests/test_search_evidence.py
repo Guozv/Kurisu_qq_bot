@@ -19,9 +19,14 @@ MODEL = "Qwen3-Next-80B-A3B-Instruct"
 
 
 @pytest.mark.parametrize("text", ["别搜，Python 现在的版本", "不用搜", "不要查", "别联网",
-                                  "搜索一下这段话里的错别字：天气晴朗", "don't search please"])
+                                  "只在本地处理，查一下错别字", "don't search please"])
 def test_hard_permission(text):
     assert network_forbidden(text)
+
+
+@pytest.mark.parametrize("text", ["搜索一下这段话里的错别字：天气晴朗", "翻译下面这句话，打开链接核对原文"])
+def test_editing_request_is_not_in_itself_a_network_denial(text):
+    assert not network_forbidden(text)
 
 
 def test_quoted_prohibition_is_not_a_current_command():

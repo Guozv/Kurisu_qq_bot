@@ -122,11 +122,13 @@ def _release(turn):
 class Turn:
     """A request-local registry, cache and resource bindings. Never shared across messages."""
 
-    def __init__(self, app, req, authorize, *, read_only=False, catalog=None):
+    def __init__(self, app, req, authorize, *, read_only=False, catalog=None, spoken=""):
         self.app, self.req, self.authorize = app, req, authorize
         self.mid = "qq:" + str(req.message_id)
         self.read_only = read_only
-        self.restrictions = network_restrictions(req.text)
+        # A denial from either current input must survive mixed text + voice.
+        # Never promote quotes, file text or history to owner instructions.
+        self.restrictions = network_restrictions(req.text) | network_restrictions(spoken)
         self.offline = "*" in self.restrictions
         self.guards = []
         self.refs = {}

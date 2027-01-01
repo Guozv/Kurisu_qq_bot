@@ -170,3 +170,70 @@ async def test_unquoted_group_chat_and_commands_do_not_launch_feedback_judge(tmp
         await router.observe_group(req)
         assert not req.feedback
     router.chat.gpt_llm.complete.assert_not_awaited()
+
+
+@pytest.mark.parametrize("choice", ["view", "text", "blocked", "flash", "card"])
+async def test_auto_review_keeps_late_nontext_events_as_scoped_metadata(tmp_path, choice):
+    import time
+    from packages.core.group_history import GroupContext
+    from packages.core.media import extract_media
+    from test_image_context_chat import ImageMedia, image_for
+
+    review_payloads, drafts = [], []
+    def review(messages, **kwargs):
+        if messages[0]["content"] == REVIEW:
+            review_payloads.append(json.loads(messages[1]["content"]))
+            return "RETRY"
+        return "REPLY"
+
+    router, db, _ = _make_router(tmp_path, gpt_complete=review)
+    router.chat.backends.set_group(101, "gpt")
+    router.autoreply.set_enabled(101, True)
+    router.settings.group_context_enabled = True
+    router.group_history.configured = True
+    router.group_history.fetch.return_value = GroupContext("800:group:101", as_of=time.time() - 10)
+    router.chat.media = media = ImageMedia()
+    sample = {"file": "76", "url": "https://example.org/history?credential=FAKE_QQ_HANDLE"}
+    if choice == "flash":
+        sample["type"] = "flash"
+    refs = extract_media([{"type": "image", "data": sample}], include_market=True)
+    update = Request(800, 207, "group", 101, "", addressed=False, message_id=25,
+                     reply_message_id=21, attachments=refs)
+    if choice == "card":
+        update.attachments = ()
+        update.has_quoted_share_card = True
+        update.forward_ids = ("not-a-model-id",)
+
+    async def generate(messages, **kwargs):
+        drafts.append(json.dumps(messages, ensure_ascii=False))
+        assert "FAKE_QQ_HANDLE" not in drafts[-1] and "not-a-model-id" not in drafts[-1]
+        if len(drafts) == 1:
+            await router.observe_group(update)
+            if choice == "blocked":
+                router.blacklist.add(207, 101)
+            return {"role": "assistant", "content": "第一稿"}
+        if len(drafts) == 2:
+            assert not media.calls and "data:image" not in drafts[-1] and "U1" in drafts[-1]
+            if choice in ("blocked", "flash", "card"):
+                assert "P1 U1" not in drafts[-1]
+            else:
+                assert "P1 U1 第1张" in drafts[-1]
+                assert any(t["function"]["name"] == "view_images" for t in kwargs["tools"])
+            if choice == "view":
+                return {"tool_calls": [{"id": "see", "type": "function", "function": {
+                    "name": "view_images", "arguments": json.dumps(dict(image_ids=["P1"]))}}]}
+        if len(drafts) == 3:
+            assert choice == "view" and image_for(76)["image_url"]["url"] in drafts[-1]
+        return {"role": "assistant", "content": "第二稿"}
+
+    router.chat.gpt_llm.complete_message.side_effect = generate
+    req = Request(800, 202, "group", 101, "在聊这件事", addressed=False, message_id=21)
+    result = await router.handle(req)
+    if choice == "blocked":
+        assert not media.calls and result is None
+        return
+    assert len(review_payloads) == 1 and "FAKE_QQ_HANDLE" not in str(review_payloads)
+    row = review_payloads[0]["updates"][0]
+    assert row["id"] == "U1" and row["from"] == "成员2" and row["reply_to"] == "trigger"
+    assert row["attachments"] == (["forward"] if choice == "card" else ["image"])
+    assert len(media.calls) == int(choice == "view") and result == "第二稿"

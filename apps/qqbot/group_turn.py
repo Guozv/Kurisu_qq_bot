@@ -7,10 +7,13 @@ import logging
 import json
 import time
 from weakref import WeakValueDictionary
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 
 from packages.core import chat_runtime, memory_trace
 from packages.core.group_history import GroupContext
+from packages.core.group_image_recall import withdrawn
+from packages.core.profile_memory import state
 from packages.core.memory_privacy import redact_private_links
 from packages.core.semantic_memory import SemanticMemory
 from packages.core.topics import TopicTracker, review_messages, updates_for
@@ -24,6 +27,7 @@ class Turn:
     trace: object = None
     hits: list = field(default_factory=list)
     updates: list = field(default_factory=list)
+    reviewed: tuple = field(default_factory=tuple)
     trigger: str = ""
     started: float = field(default_factory=time.time)
 
@@ -53,17 +57,29 @@ class GroupTurns:
         if req.kind != "group" or req.bot_id != self.chat.settings.bot_qq:
             return
         turn = self.watching.get(f"{req.bot_id}:group:{req.target_id}")
-        if turn is None or not req.text or req.text.lstrip().startswith(("#", "/")):
+        if turn is None or req.text.lstrip().startswith(("#", "/")):
+            return
+        kinds = [ref.kind for ref in req.attachments[:4] if ref.kind in {"image", "video", "audio"}]
+        if req.share_cards:
+            kinds.append("share_card")
+        if req.forward_ids:
+            kinds.append("forward")
+        if not (req.text or kinds or req.mentioned_user_ids or req.reply_message_id):
             return
         mid = str(req.message_id or "")
         if req.message_time and req.message_time < int(turn.started):
             return
         if mid and (mid == turn.trigger or any(x["message_id"] == mid for x in turn.updates)):
             return
+        received_at = time.time()
         turn.updates.append(
             {
                 "message_id": mid,
-                "time": time.time(),
+                "time": min(received_at, req.message_time or received_at),
+                "attachments": kinds,
+                # Media handles are ephemeral and never form part of the review JSON.
+                "refs": tuple(ref for ref in req.attachments if ref.kind == "image")
+                if not any(getattr(ref, "ephemeral", False) for ref in req.attachments) else (),
                 "speaker_id": req.user_id,
                 "speaker_name": req.nickname[:100],
                 "role": "user",
@@ -84,6 +100,9 @@ class GroupTurns:
         if retried or not allowed() or not self.valid(req):
             return "cancel"
         updates = tuple(req.turn.updates)
+        req.turn.reviewed = updates
+        if not self.valid(req):
+            return "cancel"
         result = getattr(answer, "assistant", None)
         draft = result.get("content") if isinstance(result, dict) else answer
         scope = getattr(answer, "scope", None)
@@ -115,9 +134,11 @@ class GroupTurns:
 
     def updated_context(self, scope, req, context):
         context = context or GroupContext(scope.key)
-        extra = updates_for(req, context, req.turn.updates)
+        rows = tuple(req.turn.updates)
+        extra = updates_for(req, context, rows)
         req.turn.updates.clear()
-        return replace(context, after_trigger=json.dumps(extra, ensure_ascii=False))
+        req.turn.reviewed = rows
+        return replace(context, after_trigger=json.dumps(extra, ensure_ascii=False), later_rows=rows)
 
     def config(self, req):
         return chat_runtime.controls(self.chat.db, req.bot_id, req.target_id)
@@ -129,9 +150,30 @@ class GroupTurns:
         key = f"{req.bot_id}:group:{req.target_id}"
         if turn.generation != self.generations.get(key, 0):
             return False
+        if turn.reviewed and not self._visible_updates(key, req, turn.reviewed):
+            return False
         if turn.trace and not turn.trace.valid(self.chat.group_memory):
             return False
         return not turn.hits or (self.config(req)["recall"] and self.semantic.valid(req.target_id, turn.hits))
+
+    def _visible_updates(self, key, req, updates):
+        # Keep all U labels stable. A withdrawn source invalidates the automatic
+        # turn rather than transferring its label to a different message.
+        with closing(self.chat.db.connect()) as conn:
+            conn.execute("BEGIN")
+            if withdrawn(conn, key, [row["message_id"] for row in updates]):
+                return False
+            authors = {row["speaker_id"] for row in updates}
+            if state(conn, "features", "blacklist", True) and conn.execute(
+                "SELECT 1 FROM group_reply_blacklist WHERE bot_id=? AND group_id IN (0,?) "
+                "AND user_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+                (req.bot_id, req.target_id, json.dumps(list(authors))),
+            ).fetchone():
+                return False
+            cutoff = state(conn, "group_context_reset", key, {}).get("at", 0)
+            limits = {uid: max(cutoff, state(conn, "group_member_reset", f"{key}:{uid}", {}).get("at", 0))
+                      for uid in authors}
+            return all(row["time"] > limits[row["speaker_id"]] for row in updates)
 
     async def prepare(self, scope, req, text, context):
         if context:

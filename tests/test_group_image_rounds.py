@@ -453,3 +453,47 @@ async def test_cached_directory_is_scoped_and_never_reads_before_selection(tmp_p
     load.assert_called_once()
     assert [img["image_url"]["url"] for img in tool.images] == [url(7)]
     assert len(e.router.chat.media.calls) == 1
+
+
+@pytest.mark.parametrize("case", ["actual", "fake_text", "wrong_sender", "other_message", "reset"])
+async def test_forward_images_are_listed_only_for_original_visible_qq_bundle(tmp_path, case, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from packages.core.group_history import GroupHistoryClient
+    from packages.core.message_images import ResolvedMessageImages
+    from test_group_history import message
+
+    e = setup(tmp_path)
+    refs = (MediaRef("image", "3"), MediaRef("image", "4"))
+    body = json.dumps({"shared_message_context": [
+        {"source": "forward", "speaker_id": 202, "text": "第一页图注", "image_numbers": [1]},
+        {"source": "forward", "speaker_id": 203, "text": "第二页图注", "image_numbers": [2]},
+    ]}, ensure_ascii=False)
+    e.router.message_images.resolve = AsyncMock(return_value=ResolvedMessageImages(refs, body))
+    await e.router.handle(ask("这是打包材料", 7, forward_ids=("not-for-model",)))
+    prior = read_history(e.db, GROUP)
+    seq = 9 if case == "other_message" else 7
+    actor = 202 if case == "wrong_sender" else 201
+    raw = message(seq, "[合并转发]", group_id=101, user_id=actor, time=int(time.time())-1)
+    if case != "fake_text":
+        raw["message"] = [{"type": "forward", "data": {"id": "not-for-model"}}]
+    if case == "reset":
+        e.db.set_state("group_member_reset", GROUP.key + ":201", {"at": time.time(), "message_id": "7"})
+    history = GroupHistoryClient(e.settings, e.db)
+    rows, pictures = history._parse_with_images(GROUP, [raw], "40", time.time())
+    page = replace(context(*rows), recent_images=pictures)
+    view = GroupView(800, 206)
+    view.bind(page)
+    reader = GroupImageTool(e.router.chat, GROUP, 206, page, view, prior, None)
+    load = Mock(wraps=e.router.chat.image_history.load)
+    monkeypatch.setattr(e.router.chat.image_history, "load", load)
+    await reader.select("上次那张海报呢", (), ())
+    load.assert_not_called()
+    if case != "actual":
+        assert not reader.catalog
+        return
+    directory = reader.prompt()[1]["content"]
+    assert "P1 M1 第1张" in directory and "P2 M1 第2张" in directory
+    assert "第二页图注" in directory.split("P2 M1 第2张")[1] and "not-for-model" not in directory
+    assert (await reader.call({"image_ids": ["P2"]}, name="view_images"))["ok"]
+    load.assert_called_once()
+    assert reader.images[0]["image_url"]["url"] == url(4)

@@ -86,7 +86,6 @@ from packages.chat.knowledge_policy import (
     GENERAL_POLICY as GENERAL_POLICY,
     POLICY as POLICY,
     HLTV_TOOL_POLICY as HLTV_TOOL_POLICY,
-    LOCAL_EDIT as LOCAL_EDIT,
     SOCIAL as SOCIAL,
     LIVE_FACT as LIVE_FACT,
     CURRENT_ATTRIBUTE as CURRENT_ATTRIBUTE,
@@ -229,10 +228,9 @@ class KnowledgeTurn:
             self.evidence_question += " 单图"
             if re.search("rating", " ".join(self.context[:2]), re.I):
                 self.evidence_question += " Rating"
-        editing = LOCAL_EDIT.search(question)
         self.allowed = not (
             retired_search_command(question) or network_forbidden(question)
-            or editing or PRIVATE_SUBJECT.search(question) or self.ddl_clarification_turn or self.pure_ddl_turn
+            or PRIVATE_SUBJECT.search(question) or self.ddl_clarification_turn or self.pure_ddl_turn
         )
         self.local_only = bool(LOCAL_RECORD.search(question))
         self.address, self.body = split_address(question)
@@ -273,7 +271,7 @@ class KnowledgeTurn:
         self.personal = scope.kind == "private" and private_material
         if scope.kind == "group" and private_material:
             self.allowed = False
-        local = recall or observation or self.social or private_material or editing
+        local = recall or observation or self.social or private_material
         self.requested_check = (not self.integrated_group and not local and self.allowed
                                 and bool(LOOKUP.search(question) or show_sources(question)))
         self.risk = not self.integrated_group and not local and bool(

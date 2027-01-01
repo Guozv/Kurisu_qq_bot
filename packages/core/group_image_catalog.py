@@ -40,7 +40,7 @@ LIST_TOOL = _schema(
     "筛选本群近期图片，仅返回目录。时间可用本地 HH:MM[:SS] 或 ISO 日期时间。关键词匹配配文和旧回答。",
     {
         "author": {"type": "string", "description": "如成员1，或群显示名"},
-        "message_id": {"type": "string", "description": "本轮 M 编号"},
+        "message_id": {"type": "string", "description": "本轮 M 或 U 编号"},
         "ordinal": {"type": "integer", "minimum": 1, "description": "原消息内第几张图，从 1 开始"},
         "start_time": {"type": "string"},
         "end_time": {"type": "string"},
@@ -55,7 +55,7 @@ REPLY_TOOL = _schema(
     "get_reply_context",
     "沿本群消息的引用向上查找图文关系。省略消息编号时从当前引用查起。",
     {
-        "message_id": {"type": "string", "description": "本轮 M 编号"},
+        "message_id": {"type": "string", "description": "本轮 M 或 U 编号"},
         "depth": {"type": "integer", "minimum": 1, "maximum": MAX_DEPTH},
     },
 )

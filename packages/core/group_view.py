@@ -108,7 +108,7 @@ class GroupView:
         self.parents = {str(r["message_id"]): str(r["reply_to_message_id"]) for r in group_refs.rows(context)
                         if r.get("message_id") and r.get("reply_to_message_id")}
         if reply_id:
-            self.reply_handle = self.handles.get(str(reply_id), "")
+            self.reply_handle = self.handles.get(str(reply_id), "未列消息")
             self.reply_target = group_refs.target({"reply_to_message_id": reply_id}, context)
 
     def current_line(self, text):

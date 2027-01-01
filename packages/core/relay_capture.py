@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -20,7 +21,7 @@ from PIL import Image
 from . import qwen_text, relay_cache, relay_prescreen_queue as prescreen_queue
 from .group_history import _timestamp
 from .link_intent import LinkIntentError, _decoded_component, _strip_link_end, normalize_link_url
-from .media import MediaService, MediaTooLarge, extract_media
+from .media import MediaTooLarge, extract_media
 from .memory_privacy import PRIVATE_LINK_PLACEHOLDER, _PRIVACY_URL_RE, contains_private_link, safe_display_name
 from .message_images import (
     MAX_DEPTH, MAX_LOOKUPS, MAX_SEGMENTS, _PRIVATE_RESULT, _forward_id, _integer,
@@ -29,6 +30,7 @@ from .message_images import (
 from .napcat import NapCatClient
 from .private_hybrid import clean
 from .relay_cache import TTL
+from .relay_compression import MAX_OUTPUT, MAX_SOURCE, Options, RelayMedia, compress
 from .relay_prescreen_queue import Retry
 from .relay_state import source_text_policy
 from .relay_topics import GAME_SHARE, MAX_NODES, eligible
@@ -54,7 +56,7 @@ _NERONET_NESTED_ID = re.compile(
     r"[A-Za-z0-9+/]{62}(?:[A-Za-z0-9+/]{2}|[A-Za-z0-9+/]=|==)"
     r"@[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 )
-_IMAGE_BYTES = 8 * 1024**2
+_IMAGE_BYTES = MAX_OUTPUT
 _FORWARD_BYTES = 4 * 1024**2
 MAX_TEXT = 16_000
 
@@ -250,11 +252,20 @@ async def _stage_io(fn, *args, **kwargs):
 class _StagedImages(Mapping):
     """Let the cache read one original at a time while preserving QQ order."""
 
-    def __init__(self, stream):
+    def __init__(self, stream, policy=Options(False), *, limit=MAX_OUTPUT):
         self.stream = stream
         self.entries = {}
+        self.policy = policy
+        self.limit = limit
+        self.changes = []
+        self.source_hashes = []
 
     def add(self, key, body, mime):
+        compressed, mime, details = compress(body, mime, self.policy, limit=self.limit)
+        if details:
+            self.source_hashes.append(hashlib.sha256(body).hexdigest())
+            self.changes.append(dict(details, index=len(self.entries)+1))
+        body = compressed
         offset = self.stream.tell()
         if offset + len(body) > relay_cache.MAX_BYTES:
             raise _Skip
@@ -449,15 +460,19 @@ class _Material:
             if not self.allowed():
                 raise _Skip
             try:
-                body, mime = await self.capture.media._image_bytes(ref, limit=_IMAGE_BYTES, fallback_to_file=True)
+                limit = MAX_SOURCE if images.policy.enabled else _IMAGE_BYTES
+                body, mime = await self.capture.media._image_bytes(ref, limit=limit, fallback_to_file=True)
             except MediaTooLarge:
                 raise
             except Exception:
                 raise _Unavailable from None
             try:
-                await _stage_io(images.add, key, body, mime)
+                async with self.capture.encode_slot:
+                    if not self.allowed():
+                        raise _Skip
+                    await _stage_io(images.add, key, body, mime)
                 del body
-            except _Skip:
+            except (_Skip, MediaTooLarge):
                 raise
             except Exception:
                 raise _Unavailable from None
@@ -465,7 +480,8 @@ class _Material:
 
 class RelayCapture:
     def __init__(self, app, cache, source, *, intake_policy=None, on_saved=None, on_paused_saved=None,
-                 prescreen_policy=None, prescreen=None, prescreen_wait=None, prescreen_turn=nullcontext):
+                 prescreen_policy=None, prescreen=None, prescreen_wait=None, prescreen_turn=nullcontext,
+                 compression_policy=None):
         self.settings, self.blacklist = app.settings, app.blacklist
         self.db = getattr(app, "db", None)
         self.cache, self.source = cache, source
@@ -477,7 +493,9 @@ class RelayCapture:
         self.on_paused_saved = on_paused_saved
         self.queue = asyncio.Queue(maxsize=256)
         self.napcat = NapCatClient(self.settings)
-        self.media = MediaService(self.settings, napcat=self.napcat)
+        self.media = RelayMedia(self.settings, napcat=self.napcat)
+        self.compression_policy = compression_policy
+        self.encode_slot = asyncio.Semaphore(1)
 
     def _revision(self, gid):
         if self.prescreen_policy and self.cache.owner != str(self.settings.owner_qq or ""):
@@ -736,7 +754,8 @@ class RelayCapture:
             return wait
         # Roll larger bundles to a private temporary file, closed on every exit path.
         with tempfile.SpooledTemporaryFile(max_size=_IMAGE_BYTES, dir=self.cache.path.parent) as stream:
-            images = _StagedImages(stream)
+            compression = self.compression_policy() if self.compression_policy and material.refs else Options(False)
+            images = _StagedImages(stream, compression, limit=getattr(self.settings, "media_max_image_bytes", MAX_OUTPUT))
             # MediaService still enforces the configured per-image deadline.
             try:
                 async with asyncio.timeout(min(900, max(60, len(material.refs) * self.media.timeout))):
@@ -745,6 +764,8 @@ class RelayCapture:
                 # Backoff cannot make an oversized original pass the same local cap.
                 return Retry("oversized", item["at"] + TTL) if token else "skipped"
             check_senders()
+            if images.changes:
+                item.update(compression=images.changes, source_hashes=images.source_hashes)
             if token:
                 screen_allowed = prescreen_queue.Lease(self.cache, gid, mid, token, save_allowed,
                                                        reaction_seen=reaction_seen)

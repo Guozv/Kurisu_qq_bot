@@ -155,7 +155,7 @@ def _digest(projected):
 def _hashes(rows):
     return {
         "exact": [r["fingerprint"] for r in rows],
-        "images": [v for r in rows for v in r.get("sha256s", [])],
+        "images": [v for r in rows for v in (*r.get("sha256s", []), *r.get("source_hashes", []))],
         "similar": [h for r in rows for h in r.get("phashes", []) if 6 <= int(h, 16).bit_count() <= 58],
     }
 

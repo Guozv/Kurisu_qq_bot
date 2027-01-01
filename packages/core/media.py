@@ -159,7 +159,9 @@ def _decode_base64(value, limit):
 def _image_type(data):
     if len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
         width, height = int.from_bytes(data[16:20]), int.from_bytes(data[20:24])
-        if not width or not height or width * height > 40_000_000:
+        if width * height > 40_000_000:
+            raise MediaTooLarge("图片尺寸过大或无效，请缩小后再发送。")
+        if not width or not height:
             raise MediaUnavailable("图片尺寸过大或无效，请缩小后再发送。")
         return "image/png"
     if len(data) >= 4 and data.startswith(b"\xff\xd8\xff"):
@@ -330,6 +332,9 @@ class MediaService:
         configured_limit = getattr(self.settings, "media_max_image_bytes", 8 * 1024 * 1024)
         bounded = limit is not None
         limit = min(limit, configured_limit) if bounded else configured_limit
+        return await self._read_image(ref, limit=limit, bounded=bounded, fallback_to_file=fallback_to_file)
+
+    async def _read_image(self, ref, *, limit, bounded, fallback_to_file):
         # Passive collection does not pass paths (including relative paths) or
         # URLs to an adapter as a file ID. NeroNet indexes received filenames.
         local_id = bool(re.fullmatch(r"[-A-Za-z0-9_+={}.]{1,512}", ref.file_id)

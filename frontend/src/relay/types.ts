@@ -129,6 +129,15 @@ export type QueueJob = Task & {
 }
 type Message = { speaker: string; text: string }
 export type Material = ReviewInfo & {
+  compression?: {
+    index: number
+    before: number
+    after: number
+    original_size: number[]
+    size: number[]
+    frames: number
+    format: string
+  }[]
   id: string
   gid: string
   name?: string
@@ -301,6 +310,7 @@ export type Queue = {
   }[]
 }
 export type RelayData = {
+  compression?: { enabled: boolean; target_kib: number; max_edge: number; rev: number }
   groups: { id: string; name: string; joined: boolean; allowed: boolean }[]
   rules: Rule[]
   sources: Source[]

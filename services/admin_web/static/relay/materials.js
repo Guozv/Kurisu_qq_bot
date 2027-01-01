@@ -193,6 +193,11 @@ function itemDetailModal(data, item) {
   const pending = state==='pending';
   const reason = state && reviewReason(item);
   meta.append(correctionButtons(data,item,d));
+  for (const p of item.compression||[]) {
+    meta.append(note('第 '+p.index+' 张 · '+p.original_size.join(' × ')+' → '+p.size.join(' × ')+' px · '+
+      (p.before/1048576).toFixed(2)+' → '+(p.after/1048576).toFixed(2)+' MiB · '+p.format+
+      (p.frames>1?' · '+p.frames+' 帧':'')));
+  }
   if (category(item) && !corrected(item)) meta.append(node('strong',category(item)));
   if (state) meta.append(actions(badge(reviewLabels[state],false,pending),note(reason||'')));
   if (item.intake) {

@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom'
+import { Compression } from './Compression'
 import { Badge, Empty, ErrorState, Loading } from '../ui'
 import { useQueryPath } from '../api'
 import {
@@ -414,6 +415,7 @@ export function Overview() {
             .join(' · ')}
         </p>
       </section>
+      {data.compression && <Compression settings={data.compression} />}
       <div className="panel stack">
         <div className="between">
           <h3>{data.v2.enabled ? 'V2 双阶段筛选' : 'V1 兼容模式'}</h3>

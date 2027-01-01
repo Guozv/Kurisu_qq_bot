@@ -128,7 +128,7 @@ const progress = blind => {
 
 function jobs(data) {
   const list = card('后台任务');
-  const labels = {backfill:'历史补拉', probe:'模型探测', blind_start:'盲测', trial:'规则试运行', send:'手动发送'};
+  const labels = {backfill:'历史补拉', probe:'模型探测', blind_start:'盲测', trial:'规则试运行', send:'手动发送',compression:'图片压缩'};
   for (const job of data.jobs) {
     list.append(box('relay-row',box('',node('strong',labels[job.action] || job.action),
       note(stamp(job.at) + ' · ' + job.message)),status(job.status)));

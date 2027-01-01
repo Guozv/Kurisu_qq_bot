@@ -320,6 +320,7 @@ export function ItemDetails({ item }: { item: Material }) {
           {state && <Badge tone={pending ? 'warn' : 'muted'}>{reviewLabels[state]}</Badge>}
           <Badge>{item.delivery_mode === 'images_only' ? '打包图集' : kinds[item.kind]}</Badge>
           {item.historical && <Badge>历史补拉</Badge>}
+          {!!item.compression?.length && <Badge>已压缩 {item.compression.length} 张</Badge>}
           {item.excluded && <Badge tone="warn">已排除</Badge>}
           {item.archived && <Badge tone="warn">已归档</Badge>}
           {item.incomplete && <Badge tone="warn">内容不全</Badge>}
@@ -333,6 +334,13 @@ export function ItemDetails({ item }: { item: Material }) {
             .filter(Boolean)
             .join(' · ')}
         </p>
+        {item.compression?.map((image) => (
+          <p key={image.index} className="muted small">
+            第 {image.index} 张 · {image.original_size.join(' × ')} → {image.size.join(' × ')} px ·{' '}
+            {(image.before / 1048576).toFixed(2)} → {(image.after / 1048576).toFixed(2)} MiB · {image.format}
+            {image.frames > 1 && ' · ' + image.frames + ' 帧'}
+          </p>
+        ))}
       </div>
       <div className={css.scoreline}>
         <span>

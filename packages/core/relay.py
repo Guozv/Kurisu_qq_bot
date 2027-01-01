@@ -7,7 +7,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 
-from . import relay_correction
+from . import relay_compression, relay_correction
 from .profile_memory import ProfileError, number, packed, state, text
 from .relay_art import accepts_art_item, is_art_album
 from .relay_cache import RelayCache
@@ -149,6 +149,9 @@ class RelayStore:
         cfg = self.db.get_state("relay", self.key, {})
         return str(gid) in cfg.get("sources", {})
 
+    def compression_policy(self):
+        return relay_compression.options(self.db.get_state("relay", self.key, {}))
+
     def source(self, gid):
         with closing(self.db.connect()) as c:
             cfg = config(c, self.s)
@@ -245,6 +248,7 @@ class RelayStore:
             with closing(self.db.connect()) as c:
                 modes = manual_modes(c, self.s, self.cache, rows)
             for row in rows:
+                row.pop("source_hashes", None)
                 row["delivery_mode"] = modes[row["id"]]
                 if row["delivery_mode"] == "images_only" and is_art_album(row):
                     row["art_album"] = True
@@ -786,6 +790,7 @@ class RelayStore:
             return dict(
                 groups=groups,
                 sources=list(cfg["sources"].values()),
+                compression=dict(relay_compression.options(cfg).state(), rev=cfg.get("compression_rev", 0)),
                 rules=list(cfg["rules"].values()),
                 jobs=jobs,
                 picks=picks,
@@ -900,7 +905,7 @@ class RelayStore:
                     return {"message": prior["message"], "correction": data["decision"]}
                 return {"message": prior["message"]}
             cfg = config(c, self.s)
-            if action in ("source", "source_text", "clear", "rule", "remove", "select_model", "send", "delete", "v2_settings", "rescore", "catchup_start", "correct_reaction"):
+            if action in ("source", "source_text", "compression", "clear", "rule", "remove", "select_model", "send", "delete", "v2_settings", "rescore", "catchup_start", "correct_reaction"):
                 require(data.get("confirmed") is True, "请确认本次操作。", 409)
             status, params = "done", {}
             msg = "已保存。"
@@ -992,6 +997,18 @@ class RelayStore:
                 invalidate(c, self.s, rule_id=r["id"])
                 if local_changed:
                     extra["local_re_evaluated"] = True
+            elif action == "compression":
+                revision = cfg.get("compression_rev", 0)
+                require(type(data.get("rev")) is int and data["rev"] == revision, "压缩设置已变化，请刷新后重试。", 409)
+                values = data.get("settings")
+                require(isinstance(values, dict) and set(values) == {"enabled", "target_kib", "max_edge"},
+                        "请提供完整的图片压缩设置。")
+                try:
+                    policy = relay_compression.Options(**values)
+                except (TypeError, ValueError):
+                    raise ProfileError("目标应为 256 到 8192 KiB，最长边填 0 或 320 到 8192 像素。") from None
+                cfg.update(compression=policy.state(), compression_rev=revision+1)
+                msg = "图片压缩设置已保存，只影响后续采集。"
             elif action == "v2_settings":
                 cur_v2 = normalize_v2_config(cfg.get("v2"))
                 patch = data.get("settings")

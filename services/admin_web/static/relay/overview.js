@@ -7,6 +7,36 @@ import { decisionHistory, deliveries } from './records.js';
 
 const textNotice = '默认将已授权的普通文字原文发送给第三方 Qwen，可能包含昵称、QQ 号和联系方式。凭据另行遮盖。脱敏仍可能漏识别。GPT、图片授权与目标群匿名转发策略不变。';
 
+function compressionCard(data) {
+  const cfg = data.compression;
+  const panel = card('');
+  const label = cfg.enabled
+    ? '单图最多 '+cfg.target_kib/1024+' MiB · '+(cfg.max_edge ? '最长边 '+cfg.max_edge+' px' : '按需缩放')
+    : '已关闭 · 超过 8 MiB 的单图会停止重试';
+  panel.append(head('图片压缩',button('调整图片大小',()=>{
+    const d=modal('调整图片大小');
+    const enabled=check(d.body,'自动压缩搬运图片',cfg.enabled);
+    const target=field(d.body,'单图上限（MiB）','target_mib',cfg.target_kib/1024,'number');
+    const edge=field(d.body,'最长边（像素）','max_edge',cfg.max_edge,'number');
+    Object.assign(target,{min:'0.25',max:'8',step:'any'});
+    Object.assign(edge,{min:'0',max:'8192',step:'1'});
+    enabled.onchange=()=>{ target.disabled=edge.disabled=!enabled.checked; };
+    enabled.onchange();
+    d.body.append(note('单图上限 0.25 至 8 MiB。最长边填 0 表示按需缩放，也可填 320 至 8192。保持比例，不放大小图。'),
+      note('仅影响新采集。原图最多临时读取 24 MiB，已达标的图片保持原样。无法完整保留动图或仍然超限时停止处理。不重试旧图。'));
+    d.action('保存压缩设置',()=>{
+      const target_kib=enabled.checked ? Number(target.value)*1024 : cfg.target_kib;
+      const max_edge=enabled.checked ? Number(edge.value) : cfg.max_edge;
+      if(!Number.isInteger(target_kib)||target_kib<256||target_kib>8192||!Number.isInteger(max_edge)||
+          (enabled.checked && !edge.value)||(max_edge!==0&&(max_edge<320||max_edge>8192))) {
+        throw new Error('请检查数值范围，大小需能换算成整 KiB。');
+      }
+      return data.act('compression',{rev:cfg.rev,confirmed:true,settings:{enabled:enabled.checked,target_kib,max_edge}},d);
+    },primary);
+  })),note(label));
+  return panel;
+}
+
 function overview(data) {
   const stats = data.stats, blind = data.blind;
   const funnel = data.funnel || {}, quota = data.quota || {}, gptQ = quota.gpt || {};
@@ -84,7 +114,8 @@ function overview(data) {
   test.classList.add('relay-stack');
   test.append(head('Qwen 与 GPT',more('blind','查看盲测')),progress(blind),
     note(blind.report || '盲测期间仅比较结果，不向任何群发送。'));
-  return box('relay-stack',metrics,funnelCard,box('relay-columns',setup,box('relay-stack',test,deliveries(data,3))),jobs(data));
+  return box('relay-stack',metrics,funnelCard,...(data.compression?[compressionCard(data)]:[]),
+    box('relay-columns',setup,box('relay-stack',test,deliveries(data,3))),jobs(data));
 }
 
 function sourceEditor(data,gid,s) {

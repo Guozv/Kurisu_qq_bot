@@ -306,7 +306,12 @@ export function Metrics({ items }: { items: Record<string, ReactNode> }) {
 }
 export function Jobs() {
   const { data } = useRelay()
-  const names: Fields = { backfill: '历史补拉', probe: '模型探测', trial: '规则试运行' }
+  const names: Fields = {
+    backfill: '历史补拉',
+    probe: '模型探测',
+    trial: '规则试运行',
+    compression: '图片压缩',
+  }
   return (
     <section className="panel">
       <h3>后台任务</h3>

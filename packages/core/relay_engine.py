@@ -117,6 +117,7 @@ class RelayRuntime(RelayStore):
             self.cache,
             self.source,
             intake_policy=self.v2.intake_policy,
+            compression_policy=self.compression_policy,
             prescreen_policy=self._prescreen_policy,
             prescreen=self._prescreen,
             prescreen_wait=self._prescreen_wait,

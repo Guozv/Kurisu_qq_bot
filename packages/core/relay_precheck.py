@@ -9,11 +9,11 @@ from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from . import agent_metrics, llama_tasks
 from .hybrid import Revoked, UnsafePayload
-from .relay_ai import RelayAIError, _PREVIEW_SIDES, _preview_part
+from .relay_ai import RelayAIError, _PREVIEW_BUDGET, _PREVIEW_SIDES, _preview_part
 from .relay_capture import _stage_io
 from .relay_delivery import active, available
 from .relay_prescreen_queue import Lease, Retry
@@ -91,6 +91,31 @@ def _shrink(messages, side):
             data = base64.b64decode(part["image_url"]["url"].split(",", 1)[1])
             with Image.open(io.BytesIO(data), formats=("JPEG",)) as panel:
                 part.update(_preview_part(panel, side))
+
+
+def _sheet(content, views):
+    """Pack approved thumbnails into one image if the gateway charges per image.
+
+    Keep the original evidence indices, panel and animation groups, and count
+    the logical views against quota. Never fetch originals or add more views.
+    """
+    panels = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+    if len(panels) != views or not 2 <= views <= _PREVIEW_BUDGET:
+        raise AssessmentFieldError("images")
+    columns = 2 if views <= 4 else 3
+    rows = (views + columns - 1) // columns
+    cell = min(_PREVIEW_SIDES[-1] + 24, _PREVIEW_SIDES[0] // columns)
+    canvas = Image.new("RGB", (columns * cell, rows * cell), "#282828")
+    draw = ImageDraw.Draw(canvas)
+    for i, url in enumerate(panels):
+        left, top = (i % columns) * cell, (i // columns) * cell
+        draw.text((left + 4, top), str(i + 1), fill="white", font_size=16)
+        data = base64.b64decode(url.split(",", 1)[1])
+        with Image.open(io.BytesIO(data), formats=("JPEG",)) as panel:
+            panel.thumbnail((cell - 4, cell - 24), Image.Resampling.LANCZOS)
+            canvas.paste(panel, (left + (cell - panel.width) // 2, top + 22 + (cell - 24 - panel.height) // 2))
+    note = f"下图按行从左到右排版。编号 1 到 {views} 对应图号，编号和留白不属于原图。看不清选 uncertain。"
+    return [content[0], {"type": "text", "text": note}, _preview_part(canvas)]
 
 
 async def _vote(rt, item, v2, call, messages, fmt, views, authorized):
@@ -181,6 +206,7 @@ async def screen(rt, item, images, allowed) -> str:
             if isinstance(evidence, str):
                 return evidence
             blind, prompt, fmt, views, systems, side = evidence
+            sheet_used = False
             # Offline replay passes a plain predicate and starts with a fresh pair.
             lease = allowed if isinstance(allowed, Lease) else None
             first = 1 if lease and lease.reaction_seen else 0
@@ -199,10 +225,16 @@ async def screen(rt, item, images, allowed) -> str:
                     except RelayAIError as exc:
                         if exc.error_code != "request_too_large":
                             raise
-                        if side == _PREVIEW_SIDES[-1]:
+                        if side != _PREVIEW_SIDES[-1]:
+                            side = _PREVIEW_SIDES[-1]
+                            await asyncio.to_thread(_shrink, prompt, side)
+                        elif views > 1 and not sheet_used:
+                            # Multi-image requests can still fail at the minimum size.
+                            # A partial sample cannot prove the whole item is a reaction.
+                            prompt[1]["content"] = await asyncio.to_thread(_sheet, prompt[1]["content"], views)
+                            sheet_used = True
+                        else:
                             return "disputed"
-                        side = _PREVIEW_SIDES[-1]
-                        await asyncio.to_thread(_shrink, prompt, side)
                 if index == 0 and vote == "reaction" and lease:
                     # Commit before another await can interrupt the second blind call.
                     if not await _stage_io(lease.remember_reaction):

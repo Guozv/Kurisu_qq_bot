@@ -262,6 +262,70 @@ async def test_413_after_first_vote_retains_multiple_views(staged):
     assert staged.calls[1]["messages"][0] == staged.calls[2]["messages"][0]
 
 
+@pytest.mark.parametrize("last,expected", [
+    ("standalone", "standalone"), ("reaction", "reaction"), ("uncertain", "disputed"),
+    (httpx.Response(413), "disputed"),
+])
+async def test_repeated_size_limit_keeps_five_views_on_one_numbered_sheet(staged, last, expected):
+    policy(staged, image_ocr=True)
+    colors = [(215, 20, 10), (0, 160, 0), (0, 10, 213), (200, 200, 10), (171, 40, 190)]
+    names = staged.item["nodes"][0]["images"] = []
+    for n, color in enumerate(colors):
+        names.append(f"secret-{n}")
+        buf = io.BytesIO()
+        Image.new("RGB", (500 + n, 460), color).save(buf, "PNG")
+        staged.images.add(names[-1], buf.getvalue(), "image/png")
+    assert await run(staged, httpx.Response(413), httpx.Response(413), last, "reaction") == expected
+    assert staged.ocr.call_count == 5
+    attempts = [req["messages"] for req in staged.calls]
+    assert [len(parts(m)) for m in attempts] == ([5, 5, 1, 1] if last == "reaction" else [5, 5, 1])
+    compact = attempts[2][1]["content"]
+    assert compact[0] == attempts[0][1]["content"][0]
+    assert "编号" in compact[1]["text"] and "uncertain" in compact[1]["text"]
+    assert "secret-" not in compact[0]["text"]
+    jpg = base64.b64decode(parts(attempts[2])[0].split(",", 1)[1])
+    with Image.open(io.BytesIO(jpg)) as panel:
+        assert max(panel.size) <= 640
+        for n, rgb in enumerate(colors):
+            center = (panel.width * (2 * (n % 3) + 1) // 6, panel.height * (2 * (n // 3) + 1) // 4)
+            assert max(abs(a - b) for a, b in zip(panel.getpixel(center), rgb)) < 9
+    if last == "reaction":
+        assert attempts[-1][0] != attempts[-2][0] and attempts[-1][1] == attempts[-2][1]
+    with staged.rt.cache._db() as c:
+        usage = c.execute("SELECT requests, failures, preview_images FROM relay_model_usage").fetchone()
+        assert tuple(usage) == (len(attempts), 3 if isinstance(last, httpx.Response) else 2, 5 * len(attempts))
+
+
+async def test_second_blind_vote_can_use_sheet_but_cannot_override_conflict(staged):
+    staged.images.add("secret-image", *_gif())
+    assert await run(staged, "reaction", httpx.Response(413), httpx.Response(413), "standalone") == "disputed"
+    assert [len(parts(c["messages"])) for c in staged.calls] == [4, 4, 4, 1]
+    orig = staged.calls[1]["messages"][1]["content"][0]
+    merged = staged.calls[-1]["messages"][1]["content"][0]
+    assert orig == merged and "animation_frames" in merged["text"]
+
+
+@pytest.mark.parametrize("revoked", [True, False])
+async def test_sheet_rechecks_consent_and_foreground_before_sending(staged, monkeypatch, revoked):
+    from packages.core import relay_precheck
+
+    staged.images.add("secret-image", *_gif())
+    make_sheet = relay_precheck._sheet
+
+    def interrupt(*args):
+        sheet = make_sheet(*args)
+        if revoked:
+            staged.active = False
+        else:
+            staged.rt.ai.metrics.foreground = 1
+        return sheet
+
+    monkeypatch.setattr(relay_precheck, "_sheet", interrupt)
+    result = await run(staged, httpx.Response(413), httpx.Response(413))
+    assert result == ("skipped" if revoked else "retry")
+    assert len(staged.calls) == 2
+
+
 async def test_revoked_while_preparing_images(staged):
     def revoke(_data):
         staged.active = False

@@ -10,7 +10,7 @@ import { Tools, Activity } from './Tools'
 const Analytics = lazy(() => import('./analytics'))
 const sections = [
   ['features', '全局开关'],
-  ['models', '模型与分流'],
+  ['models', '模型中心'],
   ['analytics', '运行监控'],
   ['permissions', '权限与限制'],
   ['tools', '工具与订阅'],

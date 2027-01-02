@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { CheckCircle, Cpu, DatabaseZap, RefreshCw, TestTube2 } from 'lucide-react'
 import { Badge, Empty, Switch } from '../ui'
 import { defaults, Line, Links, Load, ListField, stamp, useAction, type Data } from './common'
+import { ModelCenter } from './modelCenter'
 import { Reasoning } from './Reasoning'
 import { qwenTextNotice } from '../qwenText'
 import css from './system.module.css'
@@ -367,7 +368,10 @@ export function Models({ part, tab }: { part: string; tab: string }) {
       <Links
         label="模型设置"
         links={{
-          '/system/models': '对话模型',
+          '/system/models': '任务路由',
+          '/system/models/providers': '提供方与型号',
+          '/system/models/usage': '用量与限额',
+          '/system/models/chat': '对话模型',
           '/system/models/hybrid': 'Qwen 分流',
           '/system/models/reasoning': '推理分级',
           '/system/models/reasoning/review': '分类评测与纠错',
@@ -375,10 +379,12 @@ export function Models({ part, tab }: { part: string; tab: string }) {
       />
       {part === 'reasoning' ? (
         <Reasoning tab={tab} />
-      ) : (
+      ) : part === 'hybrid' || part === 'chat' ? (
         <Load path={defaults}>
           {(d) => (part === 'hybrid' ? <Hybrid data={d.hybrid} /> : <General data={d} />)}
         </Load>
+      ) : (
+        <ModelCenter part={part} />
       )}
     </>
   )

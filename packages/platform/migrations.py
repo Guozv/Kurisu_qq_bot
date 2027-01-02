@@ -70,6 +70,12 @@ def _memory_candidates(c):
         PRIMARY KEY(bot,gid,day,metric)) WITHOUT ROWID""")
 
 
+def _model_center(c):
+    from packages.core.model_center.schema import install
+
+    install(c)
+
+
 MIGRATIONS = (
     (1, "owner_operations", _owner_operations),
     (2, "usage_daily", _usage),
@@ -77,6 +83,7 @@ MIGRATIONS = (
     (4, "group_summaries", _group_summaries),
     (5, "agent_timing_minutes", _timing_minutes),
     (6, "memory_candidates", _memory_candidates),
+    (7, "model_center", _model_center),
 )
 
 

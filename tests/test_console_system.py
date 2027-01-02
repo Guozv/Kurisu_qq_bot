@@ -154,7 +154,10 @@ def test_system_read_only_navigation_and_layout(system, width):
         main = page.locator("main")
         for target, label in [
             ("features", "总开关影响全部群"),
-            ("models", "离线目录模型"),
+            ("models", "任务路由"),
+            ("models/providers", "Qoder CN"),
+            ("models/usage", "任务用量"),
+            ("models/chat", "离线目录模型"),
             ("models/hybrid", "本地分流样例"),
             ("models/reasoning", "GPT 推理策略"),
             ("models/reasoning/private", "跟随全局默认值"),
@@ -173,6 +176,10 @@ def test_system_read_only_navigation_and_layout(system, width):
                 main.get_by_label("筛选全局功能").fill("群聊竞猜")
                 expect(main.get_by_role("switch", name="群聊竞猜")).to_be_disabled()
             elif target == "models":
+                expect(main.get_by_label("搜索任务或型号")).to_be_visible()
+                main.get_by_label("搜索任务或型号").fill("Tibo")
+                expect(main.get_by_text("动态初筛", exact=True).first).to_be_visible()
+            elif target == "models/chat":
                 expect(main.get_by_role("button", name="刷新模型")).to_be_disabled()
                 expect(main.get_by_role("combobox", name="全局默认")).to_be_disabled()
             elif target == "models/hybrid":
@@ -234,7 +241,7 @@ def test_system_features_models_and_permissions(system):
         assert feature["confirmed"] and "群聊竞猜" in dialogs[-1]
         expect(quiz).to_have_attribute("aria-checked", str(not active).lower())
 
-        visit(page, "models")
+        visit(page, "models/chat")
         private = page.get_by_role("combobox", name="主人私聊")
         backend = run_job(system, page, "ui.model.backend", lambda: private.select_option("gpt"))
         assert backend["params"] == dict(scope="private", backend="gpt")

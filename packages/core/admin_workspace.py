@@ -626,6 +626,8 @@ async def refresh_directory(app, kind, group=None, force=False):
 
 
 async def refresh_background(app):
+    from packages.core.model_center import catalog
+
     store = workspace(app)
     for kind in ("groups", "models"):
         cached = store.cache(kind)
@@ -635,6 +637,7 @@ async def refresh_background(app):
             await refresh_directory(app, kind)
         except ProfileError:
             pass
+    await catalog.background(app)
 
 
 def checked_text(value, limit=2000):

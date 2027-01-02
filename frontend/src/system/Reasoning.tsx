@@ -110,7 +110,7 @@ function Editor({ audience, data }: { audience: string; data: Data }) {
         />
         {c.mode === 'original' ? (
           <p className="muted">
-            使用<Link to="/system/models">对话模型</Link>中的原有推理档位和响应时限。
+            使用<Link to="/system/models/chat">对话模型</Link>中的原有推理档位和响应时限。
           </p>
         ) : (
           <>

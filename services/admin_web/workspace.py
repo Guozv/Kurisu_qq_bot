@@ -206,6 +206,12 @@ def install(app, settings, db, authenticated):
     def tibo_detail(post_id: str):
         return call(tibo_admin.detail, db, post_id)
 
+    @app.get("/api/workspace/models", dependencies=[Depends(authenticated)])
+    def models(scope: str = "global", days: int = 7):
+        from packages.core.model_center.routing import dashboard
+
+        return call(dashboard, settings, db, scope, days)
+
     @app.get("/api/workspace/global", dependencies=[Depends(authenticated)])
     async def global_view():
         data = store.global_view()

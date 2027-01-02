@@ -1,0 +1,252 @@
+"""Qoder admission and separate content-free telemetry for actual model calls.
+
+Reservations limit dispatches across all bots sharing the database. They are
+neither evidence of a completed call nor a measure of billed account credits.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import sqlite3
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from .catalog import NAMES
+from .qoder import QoderError, valid_model_id
+from .tasks import TASKS
+
+_HOUR = 3600
+_DAY = 24 * _HOUR
+_BEIJING = 8 * _HOUR
+_LEASE = 200  # Gateway deadline is 180 s. A dead worker cannot hold a slot indefinitely.
+_QODER = "qoder_cn"
+
+
+def _day(now):
+    return (now + _BEIJING) // _DAY * _DAY - _BEIJING
+
+
+def qoder_counts(conn, *, now=None) -> dict[str, int]:
+    """Count even unconfirmed dispatches for quota. Active slots span Beijing midnight."""
+    now = time.time() if now is None else now
+    start = _day(now)
+    daily, hourly, active = conn.execute(
+        """SELECT count(*) FILTER (WHERE started >= ?),
+                  count(*) FILTER (WHERE started >= ?),
+                  count(*) FILTER (WHERE active_until > ?)
+           FROM model_reservations WHERE provider=? AND started BETWEEN ? AND ?""",
+        (start, now // _HOUR * _HOUR, now, _QODER, start - _LEASE, now),
+    ).fetchone()
+    return {"daily": daily, "hourly": hourly, "active": active}
+
+
+def _blocked(conn, bot, now):
+    row = conn.execute(
+        "SELECT value FROM state WHERE namespace='model_limits' AND key=?", (str(bot),)
+    ).fetchone()
+    try:
+        limits = json.loads(row[0]) if row else {}
+    except (TypeError, ValueError, RecursionError):
+        limits = {}
+    if not isinstance(limits, dict) or any(
+        type(limits.get(k)) is not int or limits[k] <= 0 for k in ("daily", "hourly")
+    ):
+        return "qoder_disabled"
+    counts = qoder_counts(conn, now=now)
+    if counts["daily"] >= limits["daily"]:
+        return "qoder_daily_limit"
+    if counts["hourly"] >= limits["hourly"]:
+        return "qoder_hourly_limit"
+    if counts["active"] >= 2:
+        return "qoder_busy"
+    return None
+
+
+def reserve_qoder(db, bot, *, now=None) -> str:
+    """Use the same BEGIN IMMEDIATE for reading live limits, counting and claiming."""
+    try:
+        with db.transaction() as conn:
+            now = time.time() if now is None else now
+            conn.execute(
+                "DELETE FROM model_reservations WHERE provider=? AND started<? AND active_until<=?",
+                (_QODER, _day(now), now),
+            )
+            reason = _blocked(conn, bot, now)
+            if not reason:
+                token = secrets.token_hex(16)
+                conn.execute(
+                    "INSERT INTO model_reservations(id,provider,started,active_until) VALUES(?,?,?,?)",
+                    (token, _QODER, now, now + _LEASE),
+                )
+    except sqlite3.Error:
+        raise QoderError("qoder_unavailable") from None
+    if reason:
+        raise QoderError(reason)
+    return token
+
+
+def finish_qoder(db, token, *, sent=True, now=None):
+    """Refund only an explicitly unsent live lease. A settled or expired lease stays charged."""
+    try:
+        with db.transaction() as conn:
+            now = time.time() if now is None else now
+            if sent is False:
+                conn.execute(
+                    "DELETE FROM model_reservations WHERE id=? AND provider=? AND active_until>?",
+                    (token, _QODER, now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE model_reservations SET active_until=0 WHERE id=? AND provider=?",
+                    (token, _QODER),
+                )
+    except sqlite3.Error:
+        # If settlement fails, leave the claim charged until reset and let the lease expire.
+        # Propagating the error could trigger a second provider call after dispatch.
+        return
+
+
+_SCOPE = re.compile(r"global|private|(?:group|source):[0-9]{1,19}|rule:[A-Za-z0-9_-]{1,64}")
+_OUTCOMES = {"ok", "error", "timeout", "cancelled", "blocked", "busy", "rate_limit", "failed"}
+
+
+def _number(value):
+    return value if type(value) is int and 0 <= value < 2**53 else None
+
+
+def _milliseconds(value):
+    return round(value) if type(value) in (int, float) and 0 <= value < 2**53 else None
+
+
+def record(
+    db,
+    bot,
+    *,
+    task,
+    scope,
+    provider,
+    model,
+    outcome,
+    elapsed_ms,
+    first_ms=None,
+    input_tokens=None,
+    output_tokens=None,
+    fallback=False,
+    revision=0,
+    now=None,
+):
+    """Best effort. The caller supplies registry IDs, never an exception, prompt or response."""
+    try:
+        bot = int(bot)
+        now = time.time() if now is None else now
+        elapsed = _milliseconds(elapsed_ms)
+        if task not in TASKS or not _SCOPE.fullmatch(scope) or elapsed is None:
+            return
+        if provider not in NAMES:
+            provider = "unknown"
+        if not valid_model_id(model) or model.lower().startswith(("sk-", "ghp_", "github_pat_", "xoxb-")):
+            model = ""
+        if outcome == "success":
+            outcome = "ok"
+        elif not isinstance(outcome, str) or outcome not in _OUTCOMES:
+            outcome = "error"
+        with db.transaction() as conn:
+            conn.execute(
+                """INSERT INTO model_calls(
+                       bot,at,task,scope,provider,model,outcome,fallback,elapsed_ms,first_ms,input,output,revision
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    bot,
+                    now,
+                    task,
+                    scope,
+                    provider,
+                    model,
+                    outcome,
+                    int(fallback is True),
+                    elapsed,
+                    _milliseconds(first_ms),
+                    _number(input_tokens),
+                    _number(output_tokens),
+                    _number(revision) or 0,
+                ),
+            )
+            conn.execute("DELETE FROM model_calls WHERE bot=? AND at<?", (bot, _day(now) - 29 * _DAY))
+    except Exception:
+        # Diagnostics must not trigger retries or log sensitive exception details.
+        return
+
+
+def _percentiles(samples):
+    if not samples:
+        return None, None
+    samples.sort()
+    # Nearest rank, as in the auxiliary-model metrics. Omitted first-token times stay unknown.
+    return samples[(len(samples) - 1) // 2], samples[(95 * len(samples) - 1) // 100]
+
+
+@dataclass
+class _Stats:
+    elapsed: list[int] = field(default_factory=list)
+    first: list[int] = field(default_factory=list)
+    failures: int = 0
+    fallbacks: int = 0
+    inputs: int | None = None
+    outputs: int | None = None
+
+    def add(self, outcome, fallback, elapsed, first, inputs, outputs):
+        self.elapsed.append(elapsed)
+        if first is not None:
+            self.first.append(first)
+        self.failures += outcome != "ok"
+        self.fallbacks += fallback
+        if inputs is not None:
+            self.inputs = (self.inputs or 0) + inputs
+        if outputs is not None:
+            self.outputs = (self.outputs or 0) + outputs
+
+    def summary(self):
+        p50, p95 = _percentiles(self.elapsed)
+        first_p50, first_p95 = _percentiles(self.first)
+        return dict(
+            calls=len(self.elapsed),
+            failures=self.failures,
+            fallbacks=self.fallbacks,
+            input=self.inputs,
+            output=self.outputs,
+            p50_ms=p50,
+            p95_ms=p95,
+            first_p50_ms=first_p50,
+            first_ms=first_p95,
+        )
+
+
+def usage(conn, bot, scope, days, *, now=None) -> dict:
+    """Group real attempts by task and model for Beijing calendar days including today."""
+    if type(days) is not int or days not in (1, 7, 30):
+        raise ValueError("invalid_days")
+    now = time.time() if now is None else now
+    start = _day(now) - (days - 1) * _DAY
+    tasks = defaultdict(_Stats)
+    providers = defaultdict(lambda: defaultdict(_Stats))
+    rows = conn.execute(
+        """SELECT task,provider,model,outcome,fallback,elapsed_ms,first_ms,input,output
+           FROM model_calls WHERE bot=? AND at BETWEEN ? AND ? AND (?='global' OR scope=?)""",
+        (bot, start, now, scope, scope),
+    )
+    for task, provider, model, *metrics in rows:
+        tasks[task].add(*metrics)
+        providers[task][provider, model].add(*metrics)
+    return {
+        task: dict(
+            stats.summary(),
+            providers=[
+                dict(provider=provider, model=model, **values.summary())
+                for (provider, model), values in sorted(providers[task].items())
+            ],
+        )
+        for task, stats in tasks.items()
+    }

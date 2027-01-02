@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 
+from .. import relay_models
 from ..relay_ratings import batch_origin, origin
 from ..relay_ai import RelayAIError
 from ..relay_delivery import available
@@ -71,6 +72,10 @@ class IntakeStage:
         if not jobs:
             self._intake_state = "idle"
             return False
+        with relay_models.batch("intake", jobs[0]) as selection:
+            return await self._score_intake(jobs, cfg, v2, selection)
+
+    async def _score_intake(self, jobs, cfg, v2, selection):
         gid = jobs[0]["gid"]
         self._intake_last_gid = gid
         is_manual = str(jobs[0].get("rule_id", "")).startswith("manual:")
@@ -81,11 +86,12 @@ class IntakeStage:
             return True
         # P1-4: Manual rescore honors the exact model stored on the job!
         model = jobs[0]["model"] if (is_manual and jobs[0]["model"] in ("qwen", "gpt")) else effective_intake_model(v2, gid)
+        model = selection.provider(model)
         if model == "paused":
             for j in jobs:
                 self.cache.update_leased_job(j, lease_owner="", lease_until=0)
             return False
-        if model == "qwen" and self._qwen_offline_until > now:
+        if model == "qwen" and self._qwen_offline_until > self.rt.clock():
             self._defer_offline(jobs, self._qwen_offline_until)
             return False
         # P1-1: Auto-probe Qwen vision capability if due!
@@ -95,12 +101,12 @@ class IntakeStage:
         ocr = self._ocr_policy(cfg, gid)
         preview_limit = int(v2.get("intake_preview_limit", 5))
         has_img_consent = bool(src.get("images"))
-        vision = has_img_consent and (model == "gpt" or self.rt.ai.vision_ready)
+        vision = has_img_consent and (model in ("gpt", "qoder_cn") or self.rt.ai.vision_ready)
 
         items_to_eval = []
         cache_keys = {}
         version = int(v2.get("intake_config_version", v2.get("config_version", 1)))
-        identity = getattr(self.rt.ai, "evaluation_identity", str)(model)
+        identity = selection.identity(getattr(self.rt.ai, "evaluation_identity", str)(model))
         seen_item_ids = set()
         now = self.rt.clock()
         for j in jobs:
@@ -191,6 +197,13 @@ class IntakeStage:
                     return True
                 return await self._exec_intake_batch(gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys)
 
+        if model == "qoder_cn":
+            # Only the model center reserves Qoder capacity. The relay ledger
+            # records attribution, independently of the GPT and Qwen budgets.
+            return await self._exec_intake_batch(
+                gid, rev, model, ocr, vision, preview_limit, v2, cfg, items_to_eval, cache_keys
+            )
+
         # Shared physical Qwen concurrency gate (Part D 6.3): yield briefly if outbound Qwen is waiting.
         if self._outbound_waiting_qwen > 0:
             await asyncio.sleep(0)
@@ -243,11 +256,11 @@ class IntakeStage:
                         and (not example_ids or self.prefs.examples_allowed(gid, example_ids)))
 
             if not self._batch_ready(items_to_eval, "intake", model, request_allowed):
-                if model != "qwen":
+                if model == "gpt":
                     self.quota.complete(model=model, stage="intake", gid=gid, reserved_at=reserved_at)
                 return True
             try:
-                with self._qwen_reservation(model, "intake", gid, items_to_eval, v2) as reservation:
+                with self._provider_reservation(model, "intake", gid, items_to_eval, v2) as reservation:
                     if reservation:
                         reserved_at = reservation.reserved_at
                     results, rejected, meta = await self.rt.ai.evaluate_intake(
@@ -267,7 +280,7 @@ class IntakeStage:
                 err_code = _classify_error(exc)
                 context_limit = getattr(exc, "context_limit", False)
                 invalid = err_code in ("invalid_json", "invalid_fields") or "格式无效" in msg
-                if model != "qwen" or not getattr(exc, "not_sent", False):
+                if model == "gpt" or not getattr(exc, "not_sent", False):
                     self.quota.complete(
                         origin=batch_origin(items_to_eval),
                         model=model, stage="intake", gid=gid, failed=(not exc.deferred and err_code != "busy"),
@@ -357,7 +370,7 @@ class IntakeStage:
             if iid in results:
                 res = results[iid]
                 apply_prescreen(fresh_item, res)
-                if model == "qwen" and res.get("is_reaction") and res.get("category") in ("", "屎", "涩图"):
+                if model in ("qwen", "qoder_cn") and res.get("is_reaction") and res.get("category") in ("", "屎", "涩图"):
                     if res.get("reaction_conflict"):
                         mark(res, "disputed")
                     elif (res.get("samples") or {}).get("reaction_check") != "confirmed":

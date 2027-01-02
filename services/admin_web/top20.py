@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from packages.core.cs_top20 import CsTop20Service
+from packages.core.model_center import pins
 from packages.core import top20_posters as cards
 
 MAX_BACKGROUND_BYTES = 12 * 1024 * 1024
@@ -157,6 +158,11 @@ def install(app, settings, db, auth):
                     error='',due=0,attempts=0,version=version+1""",
                     pair,
                 )
+                if not row or row["original"] is None:
+                    # This confirmed action creates a new acquisition, distinct from an automatic retry.
+                    ident = f"{op.year}:{op.rank}"
+                    pins.forget(c, settings.bot_qq, "top20_inspect", ident)
+                    pins.remember(c, settings.bot_qq, "top20_inspect", ident)
             elif op.action == "edit" and row and row["art"] and op.alias.strip() and op.comment.strip():
                 info = dict(json.loads(row["info"]), alias=op.alias.strip(), comment=op.comment.strip())
                 background = row["art"]

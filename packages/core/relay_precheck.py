@@ -1,4 +1,4 @@
-"""Classify staged relay images before saving. Only two blind Qwen votes can discard a reaction."""
+"""Classify staged relay images before saving. Only two blind votes can discard a reaction."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from PIL import Image, ImageDraw
 
-from . import agent_metrics, llama_tasks
+from . import agent_metrics, llama_tasks, relay_models
 from .hybrid import Revoked, UnsafePayload
 from .relay_ai import RelayAIError, _PREVIEW_BUDGET, _PREVIEW_SIDES, _preview_part
 from .relay_capture import _stage_io
@@ -63,8 +63,10 @@ def _policy(rt, item, allowed):
 def _evidence(app, item, images, v2, ocr):
     # The intake projector handles local OCR, anonymization, panels, frames and the view cap.
     staged = SimpleNamespace(image=lambda gid, key: images[key][:2])
+    route = relay_models.current()
+    model = route.provider("qwen") if route else "qwen"
     call, messages, _, keys, rejected, views = build_intake_request(
-        app, staged, [dict(item, id="staged")], model="qwen", image_ocr=ocr,
+        app, staged, [dict(item, id="staged")], model=model, image_ocr=ocr,
         preview_limit=v2["intake_preview_limit"],
     )
     if not views:
@@ -120,14 +122,15 @@ def _sheet(content, views):
 
 async def _vote(rt, item, v2, call, messages, fmt, views, authorized):
     pipe = rt.v2
-    key = dict(model="qwen", stage="precheck", gid=str(item["gid"]), origin=origin({}, item))
+    model = relay_models.current().provider("qwen")
+    key = dict(model=model, stage="precheck", gid=str(item["gid"]), origin=origin({}, item))
     meta, error = {}, "interrupted"
-    with pipe.quota.qwen_reservation(stage="precheck", gid=key["gid"], origin=key["origin"], v2=v2) as decision:
+    with pipe.quota.non_gpt_reservation(**key, v2=v2) as decision:
         if not decision.allowed:
             raise RelayAIError("预检暂缓", deferred=True, retry_at=decision.recover_at, error_code="rate_limit")
         try:
             votes, meta = await rt.ai._run_v2_call(
-                model="qwen", gid=int(item["gid"]), call=call, messages=messages, fmt=fmt,
+                model=model, gid=int(item["gid"]), call=call, messages=messages, fmt=fmt,
                 submitted_ids=("staged",), authorized=authorized, timeout=min(45, v2["qwen_timeout"]),
             )
             vote = votes.get("staged")
@@ -135,7 +138,7 @@ async def _vote(rt, item, v2, call, messages, fmt, views, authorized):
             return vote
         except RelayAIError as exc:
             error = None if getattr(exc, "not_sent", False) else exc.error_code or "error"
-            if error in _OFFLINE_CODES:
+            if model == "qwen" and error in _OFFLINE_CODES:
                 pipe._record_qwen_offline("Qwen 表情预检连接失败")
             raise
         finally:
@@ -200,7 +203,8 @@ async def screen(rt, item, images, allowed) -> str:
                 return _retry(allowed, wait)
             if not authorized():
                 raise Revoked()
-            evidence = await _stage_io(_evidence, ai.app, item, images, v2, ocr)
+            with relay_models.source("precheck", item):
+                evidence = await _stage_io(_evidence, ai.app, item, images, v2, ocr)
             if not authorized():
                 raise Revoked()
             if isinstance(evidence, str):
@@ -220,7 +224,8 @@ async def screen(rt, item, images, allowed) -> str:
                     if not authorized():
                         raise Revoked()
                     try:
-                        vote = await _vote(rt, item, v2, call, messages, fmt, views, authorized)
+                        with relay_models.source("precheck", item) as selection:
+                            vote = await _vote(rt, item, v2, call, messages, fmt, views, authorized)
                         break
                     except RelayAIError as exc:
                         if exc.error_code != "request_too_large":
@@ -243,7 +248,8 @@ async def screen(rt, item, images, allowed) -> str:
                     raise Revoked()
                 if not vote:
                     return _retry(allowed, Retry("model_failed"))
-                pipe._record_qwen_success(v2, stage="precheck")
+                if selection.provider("qwen") == "qwen":
+                    pipe._record_qwen_success(v2, stage="precheck")
                 if vote != "reaction":
                     return "standalone" if not index and vote == "standalone" else "disputed"
             return "reaction"

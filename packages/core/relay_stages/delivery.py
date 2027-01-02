@@ -9,6 +9,7 @@ from ..profile_memory import ProfileError
 from ..relay_art import accepts_art_item, art_intake_only
 from ..relay_delivery import active, enqueue, material, next_recovery_slot
 from ..relay_state import config, ident, in_hours, targets
+from .. import relay_models
 from ..relay_v2 import (
     STOPPED_CANDIDATE_STATUSES,
     art_approval_matches,
@@ -186,7 +187,8 @@ class DeliveryStage:
 
         Returns empty string if authorized to send, otherwise clear skip reason.
         """
-        out_model = effective_outbound_model(rule, v2)
+        with relay_models.select("relay.outbound", "rule:" + rule["id"], item.get("model_revision", 0)) as route:
+            out_model = route.provider(effective_outbound_model(rule, v2))
         lane = rule.get("lane", "fun")
         if lane == "art" and not accepts_art_item(rule, item):
             return "不符合当前插画或写真图集范围"

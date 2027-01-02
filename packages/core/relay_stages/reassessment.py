@@ -12,6 +12,7 @@ from ..relay_context import related
 from ..relay_reactions import mark, record_check
 from ..relay_reassessment import comparison_allowed, lease_comparison, update_comparison
 from ..relay_state import config
+from .. import relay_models
 from ..relay_v2 import (
     PROMPT_VERSION,
     assessment_matches,
@@ -256,9 +257,10 @@ async def _evaluate(pipeline, jobs, cfg):
             _defer(pipeline, job, "revoked", "授权或素材变化，等待复查")
         return
     evaluate = rt.ai.evaluate_outbound if rule else rt.ai.evaluate_intake
-    ledger = dict(model="qwen", origin="reassessment", stage="audit_" + stage, gid=gid)
+    model = relay_models.current().provider("qwen")
+    ledger = dict(model=model, origin="reassessment", stage="audit_" + stage, gid=gid)
     try:
-        results, rejected, meta = await evaluate("qwen", rows, allowed, **kwargs)
+        results, rejected, meta = await evaluate(model, rows, allowed, **kwargs)
     except RelayAIError as exc:
         code = _classify_error(exc)
         if not getattr(exc, "not_sent", False):
@@ -334,7 +336,8 @@ async def step_reassessment(pipeline):
         if not jobs:
             return False
         try:
-            await _evaluate(pipeline, jobs, cfg)
+            with relay_models.source("reassessment", jobs[0]["item"]):
+                await _evaluate(pipeline, jobs, cfg)
         except Exception:
             for job in jobs:
                 _defer(pipeline, job, "internal", "内部错误，未保存模型结果")

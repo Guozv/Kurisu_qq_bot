@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from packages.core.model_center.runtime import bind
 from packages.core.ai_daily_sources import Edition, FeedUnavailable, Story, collect
 from packages.core.ai_daily import NoImportantNews
 from packages.core.link_intent import LinkIntentError, normalize_link_url
@@ -125,7 +126,7 @@ class ResearchCollector:
                    "lookback_hours":48,"previous_titles":list(previous_titles)[-100:],
                    "already_reported_urls":sorted(excluded)[-100:]}
         async with asyncio.timeout(210):
-            response = await self.llm.complete_message([
+            response = await bind(self.llm, "daily.research").complete_message([
                 {"role":"system","content":DISCOVERY_PROMPT},
                 {"role":"user","content":json.dumps(payload,ensure_ascii=False)},
             ],web_search=True,include_web_sources=True,reasoning_effort="high")

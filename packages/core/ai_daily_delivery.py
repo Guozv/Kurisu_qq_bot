@@ -7,6 +7,8 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import Denied, override, track
 from packages.core.ai_daily import InvalidIssue, Issue, NoImportantNews, generate
 from packages.core.ai_daily_sources import FeedUnavailable, WEEK, collect
 from packages.core.search_evidence import canonical_url
@@ -198,26 +200,36 @@ class DailyDigest:
             allow_research = used < MAX_RESEARCH_ROUNDS
             # One reservation shared across restarts and concurrent workers. It expires
             # after the longest bounded collection and generation attempt.
-            job = {"date": stamp, "next": now.timestamp() + RETRY, "status": "采集中"}
+            revision = job.get("model_revision", 0) if job.get("date") == stamp else pins.current()
+            if revision is None:
+                revision = pins.freeze(conn, self.settings.bot_qq)
+            job = {"date": stamp, "next": now.timestamp() + RETRY, "status": "采集中",
+                   "model_revision": revision}
             if isinstance(research_ready,bool):
                 job["research_rounds"] = used + int(research_ready and allow_research)
             _save(conn, self.job, job)
         history = [h for h in previous.get("history", []) if h["day"] >= (day - WEEK).isoformat()]
         urls = {url for h in history for url in h["urls"]}
         titles = [title for h in history for title in h["titles"]]
+
+        def allowed():
+            with closing(self.db.connect()) as conn:
+                return (_enabled(self.settings, conn) and route(conn, self.settings) == cfg
+                        and (not cfg or personal_briefing.enabled(conn, cfg)))
+
         try:
             async with asyncio.timeout(300):
                 source_options = {"partial":bool(cfg) or now.hour >= 10,"previous_titles":titles}
                 if isinstance(research_ready,bool):
                     source_options["allow_research"] = allow_research and (not cfg or now.minute < 45)
-                edition = await self.source(day, urls, **source_options)
+                with pins.pinned(revision):
+                    edition = await self.source(day, urls, **source_options)
             if edition.day != day:
                 raise FeedUnavailable
             if not edition.stories:
                 raise NoImportantNews
-            with closing(self.db.connect()) as conn:
-                if not _enabled(self.settings, conn):
-                    return "disabled"
+            if not allowed():
+                return "disabled"
             if cfg and self._now().hour >= 8:
                 return "outside"
             writer = self.llm_getter() if self.llm_getter else self.llm
@@ -226,16 +238,30 @@ class DailyDigest:
             if isinstance(stats,dict) and stats.get("fallback") and fallback_ready:
                 writer = self.fallback_llm
             try:
-                issue = await generate(writer, edition, titles)
+                with pins.pinned(revision):
+                    policy = override("daily.write")
+                    issue = await generate(writer, edition, titles, allowed=allowed)
             except NoImportantNews:
                 raise
             except InvalidIssue:
-                if not fallback_ready or writer is self.fallback_llm:
+                # An explicit backup has already been attempted by the router.
+                if not fallback_ready:
                     raise
-                with closing(self.db.connect()) as conn:
-                    if not _enabled(self.settings,conn):
-                        return "disabled"
-                issue = await generate(self.fallback_llm,edition,titles,attempts=1)
+                if policy:
+                    if policy.fallback != "original" or policy.provider == "deepseek":
+                        raise
+                elif writer is self.fallback_llm:
+                    raise
+                if not allowed():
+                    return "disabled"
+                with pins.pinned(revision), track(
+                    "daily.write", "global", "deepseek", self.settings.llm_model, fallback=True
+                ):
+                    issue = await generate(self.fallback_llm, edition, titles, attempts=1, original=True)
+        except Denied:
+            if not allowed():
+                return "disabled"
+            job["status"] = "模型或权限不可用，等待下一次检查"
         except (FeedUnavailable, TimeoutError):
             job["status"] = "等待当日消息源，上午自动重试"
         except NoImportantNews:

@@ -8,6 +8,8 @@ import logging
 import re
 from contextlib import contextmanager
 
+from packages.core.model_center.catalog import NAMES
+from packages.core.model_center.runtime import Denied, bind, override
 from packages.core import agent_metrics
 from packages.core.tibo_facts import (
     InvalidFacts,
@@ -66,7 +68,12 @@ def _object(raw):
     return value
 
 
-def _label(client, prefix):
+def _label(client, prefix, task):
+    selected = override(task)
+    if selected:
+        provider = getattr(client, "used_provider", "") or selected.provider
+        model = getattr(client, "used_model", "") or selected.model
+        return f"{NAMES[provider]} ({model})"
     model = getattr(client, "model", None) or getattr(getattr(client, "settings", None), "llm_model", None)
     if client and hasattr(client, "login") and hasattr(client, "_select_model"):
         try:
@@ -78,9 +85,14 @@ def _label(client, prefix):
     return prefix
 
 
-def _client(getter):
+def _client(getter, task):
     client = getter() if callable(getter) else getter
-    return client if client is not None and getattr(client, "configured", True) else None
+    if not override(task):
+        if client is None or not getattr(client, "configured", True):
+            return None
+        return bind(client, task)
+    routed = bind(client, task)
+    return routed if getattr(routed, "configured", True) else None
 
 
 def _context(history, before):
@@ -112,7 +124,8 @@ async def screen(getter, posts, history, prior):
     """Screen once for the whole poll. Missing / malformed votes never mean skip."""
     if not posts:
         return {}
-    model = _client(getter)
+    model = _client(getter, "tibo.screen")
+    policy = override("tibo.screen")
     votes = {}
     if model is not None:
         payload = dict(
@@ -156,15 +169,19 @@ async def screen(getter, posts, history, prior):
                         pass
             for key in duplicates:
                 votes.pop(key, None)
+        except Denied:
+            return {}
         except Exception as exc:
-            log.warning("Tibo triage deferred to reader (%s)", type(exc).__name__)
+            log.warning("Tibo triage unavailable (%s)", type(exc).__name__)
     result = {}
     for post in posts:
         vote = votes.get(post.id)
         if vote is None:
+            if policy and policy.fallback != "original":
+                continue
             vote = dict(verdict="uncertain", urgent=False, reason="初筛不可用，交由精读判断", model="")
         else:
-            vote["model"] = _label(model, "DeepSeek 初筛")
+            vote["model"] = _label(model, "DeepSeek 初筛", "tibo.screen")
         # Only the screen can assess urgency. Preserve the second look for
         # verified quotes and material the text-only screen could not inspect.
         if vote["verdict"] == "skip" and (vote["urgent"] or _has_review_material(post)):
@@ -234,12 +251,15 @@ class TiboEditor:
                 "model": vote["model"],
                 "events": [],
             }
-        client = _client(self.gpt)
+        policy = override("tibo.review")
+        client = _client(self.gpt, "tibo.review")
         metrics = self.metrics()
         if metrics.foreground or metrics.bg_slots.locked():
             raise Deferred("前台对话或后台模型繁忙，等待空闲", vote["model"])
+        unavailable = "精读模型暂不可用" if policy else "GPT 暂未启用或未连接"
+        stop = bool(policy and policy.fallback == "stop")
         if not client and not vote["urgent"]:
-            raise Deferred("GPT 暂未启用或未连接", vote["model"])
+            raise Deferred(unavailable, vote["model"], needs_review=stop)
         extras = []
         if client and hasattr(self.source, "enrich"):
             try:
@@ -253,17 +273,17 @@ class TiboEditor:
         if metrics.foreground or metrics.bg_slots.locked():
             raise Deferred("前台对话或后台模型繁忙，等待空闲", vote["model"])
         base = vote["model"]
-        label = " · ".join(filter(None, [base, _label(client, "GPT")]))
-        failure = "GPT 暂未启用或未连接"
+        label = " · ".join(filter(None, [base, _label(client, "GPT", "tibo.review")]))
+        failure = unavailable
         async with metrics.bg_slots:
             if client:
                 try:
-                    with _account(metrics, lambda: allowed() and bool(_client(self.gpt)), preview):
+                    with _account(metrics, lambda: allowed() and bool(_client(self.gpt, "tibo.review")), preview):
                         # Preserve the single correction allowance across restarts and
                         # network failures. Only a returned invalid answer consumes it.
                         problem = vote.get("correction", "")
                         for attempt in range(int(bool(problem)), 2):
-                            if not allowed() or _client(self.gpt) is None:
+                            if not allowed() or _client(self.gpt, "tibo.review") is None:
                                 raise Deferred("GPT 开关或权限已变化", label)
                             try:
                                 async with asyncio.timeout(65 if not attempt else 48):
@@ -271,6 +291,8 @@ class TiboEditor:
                                         _messages(post, sources, history, prior, problem),
                                         reasoning_effort="medium",
                                     )
+                                if policy:
+                                    label = " · ".join(filter(None, [base, _label(client, "GPT", "tibo.review")]))
                                 return validate(post, _object(ans), sources, prior, label)
                             except InvalidFacts as exc:
                                 problem = str(exc)
@@ -283,32 +305,39 @@ class TiboEditor:
                                 vote["correction"] = problem
                 except Deferred:
                     raise
+                except Denied:
+                    raise Deferred("精读授权已变化", label, needs_review=stop) from None
                 except agent_metrics.BudgetExceeded:
                     failure = "后台 GPT 额度已达上限"
                 except TimeoutError:
-                    failure = "GPT 精读超时"
+                    failure = "精读模型超时" if policy else "GPT 精读超时"
                 except Exception as exc:
-                    failure = "GPT 精读服务暂不可用"
+                    failure = unavailable if policy else "GPT 精读服务暂不可用"
                     log.warning("Tibo editor unavailable (%s)", type(exc).__name__)
             else:
                 label = base
-            fallback = _client(self.deepseek)
+            if policy and policy.fallback != "original":
+                raise Deferred(failure, label, needs_review=stop)
+            fallback = _client(self.deepseek, "tibo.fallback")
             if not fallback or not vote["urgent"] or not allowed():
                 raise Deferred(failure, label)
-            fallback_label = _label(fallback, "DeepSeek 兜底")
             try:
                 text_sources = [s for s in sources if s["kind"] != "image"]
-                async with asyncio.timeout(40):
-                    raw = await fallback.complete(
-                        _messages(post, text_sources, history, prior),
-                        max_tokens=3400,
-                        temperature=0.1,
-                        thinking="disabled",
-                    )
+                with _account(metrics, allowed, preview):
+                    async with asyncio.timeout(40):
+                        raw = await fallback.complete(
+                            _messages(post, text_sources, history, prior),
+                            max_tokens=3400,
+                            temperature=0.1,
+                            thinking="disabled",
+                        )
+                fallback_label = _label(fallback, "DeepSeek 兜底", "tibo.fallback")
                 result = validate(post, _object(raw), text_sources, prior, fallback_label)
                 if fallback_allowed(result):
                     result["reason"] = failure + "，已核对紧急公告的文字证据"
                     return result
             except Exception as exc:
                 log.info("Tibo fallback not verified (%s)", type(exc).__name__)
-            raise Deferred(failure + "，尚无可安全先发的明确结论", label)
+            emergency = override("tibo.fallback")
+            raise Deferred(failure + "，尚无可安全先发的明确结论", label,
+                           needs_review=bool(emergency and emergency.fallback == "stop"))

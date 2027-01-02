@@ -12,7 +12,7 @@ import tempfile
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from types import SimpleNamespace
 
 from nonebot.adapters.onebot.v11 import Message
@@ -27,6 +27,7 @@ from .message_images import (
     MAX_DEPTH, MAX_LOOKUPS, MAX_SEGMENTS, _PRIVATE_RESULT, _forward_id, _integer,
     _message_id, _same_scope, _segment, _segments,
 )
+from .model_center.pins import freeze
 from .napcat import NapCatClient
 from .private_hybrid import clean
 from .relay_cache import TTL
@@ -252,10 +253,10 @@ async def _stage_io(fn, *args, **kwargs):
 class _StagedImages(Mapping):
     """Let the cache read one original at a time while preserving QQ order."""
 
-    def __init__(self, stream, policy=Options(False), *, limit=MAX_OUTPUT):
+    def __init__(self, stream, policy=None, *, limit=MAX_OUTPUT):
         self.stream = stream
         self.entries = {}
-        self.policy = policy
+        self.policy = policy if policy is not None else Options(False)
         self.limit = limit
         self.changes = []
         self.source_hashes = []
@@ -497,6 +498,12 @@ class RelayCapture:
         self.compression_policy = compression_policy
         self.encode_slot = asyncio.Semaphore(1)
 
+    def _model_revision(self):
+        if self.db is None:
+            return 0
+        with closing(self.db.connect()) as conn:
+            return freeze(conn, self.settings.bot_qq)
+
     def _revision(self, gid):
         if self.prescreen_policy and self.cache.owner != str(self.settings.owner_qq or ""):
             return None
@@ -532,6 +539,7 @@ class RelayCapture:
             return
         row = dict(message_type="group", group_id=gid, self_id=event.self_id, message_id=event.message_id,
                    time=event.time, user_id=event.user_id, message=segments, _first_seen=self.cache.clock(),
+                   _model_revision=self._model_revision(),
                    reply=bool(getattr(event, "reply", None) or quoted),
                    sender=dict(user_id=event.sender.user_id or event.user_id, card=event.sender.card,
                                nickname=event.sender.nickname))
@@ -551,7 +559,7 @@ class RelayCapture:
         while True:
             gid, revision, row = await self.queue.get()
             try:
-                await self.capture(gid, revision, row)
+                await self.capture(gid, revision, row, _snapshot=row["_model_revision"])
             except Exception as exc:
                 logger.warning("Relay intake error: %s", type(exc).__name__)
             finally:
@@ -651,7 +659,7 @@ class RelayCapture:
             return "skipped"
         return await self.capture(gid, rev, row, historical=historical, _job=job)
 
-    async def capture(self, gid, revision, row, *, historical=False, _job=None, _defer=False):
+    async def capture(self, gid, revision, row, *, historical=False, _job=None, _defer=False, _snapshot=None):
         if (revision is None or not self._same_group(row, gid)
                 or any(row.get(key) for key in ("recalled", "is_recalled", "deleted", "is_deleted"))):
             return "skipped"
@@ -670,6 +678,12 @@ class RelayCapture:
 
         if not allowed():
             return "skipped"
+        # QQ message fields cannot select a configuration revision. Only the
+        # in-process queue and our own persistent lease are trusted.
+        if _job:
+            _snapshot = _job.get("model_revision", 0)
+        elif _snapshot is None:
+            _snapshot = self._model_revision()
         token = _job["token"] if _job else None
         if not await asyncio.to_thread(prescreen_queue.current, self.cache, gid, mid, token):
             return "duplicate"
@@ -695,6 +709,8 @@ class RelayCapture:
                         name="" if _sensitive(name, self.settings) else name,
                         reply="", kind=kind, nodes=material.nodes,
                         historical=historical, incomplete=False)
+            if _snapshot:
+                item["model_revision"] = _snapshot
             if kind == "image" and (row.get("reply") or quoted):
                 item["reply_hint"] = True
             pure = bool(material.refs) and not any(node["text"].strip() for node in material.nodes)
@@ -821,6 +837,7 @@ class RelayCapture:
         revision = self._revision(gid)
         if revision is None:
             return "来源未启用，未读取历史。"
+        snapshot = self._model_revision()
         neronet = self.settings.qq_protocol_backend == "neronet"
         cursor, seen, stats = None, set(), Counter()
         reason = ""
@@ -866,7 +883,7 @@ class RelayCapture:
                 if revision != self._revision(gid):
                     return "来源授权已变更，补拉已中止。"
                 try:
-                    stats[await self.capture(gid, revision, row, historical=True, _defer=True)] += 1
+                    stats[await self.capture(gid, revision, row, historical=True, _defer=True, _snapshot=snapshot)] += 1
                 except Exception:
                     stats["failed"] += 1
             if _timestamp(fresh[-1]["time"]) <= self.cache.clock() - TTL:

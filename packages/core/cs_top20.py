@@ -17,6 +17,8 @@ from zoneinfo import ZoneInfo
 import httpx
 from bs4 import BeautifulSoup
 
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import bind
 from packages.core.cs_hltv import HLTV_ORIGIN, HltvError, _clean
 from packages.core.hltv_news import HLTV_RSS_URL
 from packages.core.llm import LLMUnavailable
@@ -484,7 +486,7 @@ class CsTop20Service:
             }
             try:
                 async with asyncio.timeout(45):
-                    raw = await llm.complete(
+                    raw = await bind(llm, "cs.top20").complete(
                         [
                             {"role": "system", "content": _SUMMARY_PROMPT},
                             {"role": "user", "content": json.dumps(material, ensure_ascii=False)},
@@ -496,7 +498,7 @@ class CsTop20Service:
                 if cleaned:
                     summary_body = cleaned
             except (LLMUnavailable, TimeoutError, RuntimeError, ValueError, TypeError) as exc:
-                _LOG.warning("Top 20 summary generation fallback for #%s %s: %s", entry.rank, entry.player, exc)
+                _LOG.warning("Top 20 summary generation fallback for #%s %s: %s", entry.rank, entry.player, type(exc).__name__)
 
         header = f"🏆 HLTV {entry.year} 年度 TOP 20 · 第 {entry.rank} 名：{entry.player}"
         body = f"{header}\n\n{summary_body}\n\n原文：{entry.url}" if summary_body else f"{header}\n\n原文：{entry.url}"
@@ -547,7 +549,7 @@ class CsTop20Service:
                     if not self._enabled(conn):
                         return "disabled"
                     current_subs = self._subscribed_groups(conn)
-                    targets = []
+                    targets = {}
                     for sub in current_subs:
                         gid = sub["group_id"]
                         if entry.published_at < sub["created_at"] - SUBSCRIBE_GRACE_SECONDS:
@@ -557,11 +559,20 @@ class CsTop20Service:
                             (entry.year, entry.rank, gid),
                         ).fetchone()
                         if not done:
-                            targets.append(gid)
+                            targets[gid] = sub["created_at"]
+                    revision = pins.current()
+                    if revision is None:
+                        revision = pins.freeze(conn, self.settings.bot_qq)
                 if not targets:
                     continue
                 detail = await self._fetch_detail(entry)
-                summary_body, body = await self._format_broadcast(entry, detail)
+                with closing(self.db.connect()) as conn:
+                    if not self._enabled(conn):
+                        return "disabled"
+                    if not any(targets.get(s["group_id"]) == s["created_at"] for s in self._subscribed_groups(conn)):
+                        continue
+                with pins.pinned(revision):
+                    summary_body, body = await self._format_broadcast(entry, detail)
                 with self.db.transaction() as conn:
                     if not self._enabled(conn):
                         return "disabled"
@@ -574,8 +585,8 @@ class CsTop20Service:
                         if gid not in allowed:
                             continue
                         active_sub = conn.execute(
-                            "SELECT 1 FROM cs_top20_subscriptions WHERE group_id=?",
-                            (gid,),
+                            "SELECT 1 FROM cs_top20_subscriptions WHERE group_id=? AND created_at=?",
+                            (gid, targets[gid]),
                         ).fetchone()
                         if not active_sub:
                             continue
@@ -592,7 +603,8 @@ class CsTop20Service:
                                 now + DELIVERY_SECONDS,
                                 conn,
                             )
-                            top20_posters.schedule(conn,entry.year,entry.rank,gid,now)
+                            top20_posters.schedule(conn, entry.year, entry.rank, gid, now,
+                                                   bot=self.settings.bot_qq, revision=revision)
                             delivered += 1
 
             with self.db.transaction() as conn:

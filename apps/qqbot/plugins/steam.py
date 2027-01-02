@@ -1,5 +1,7 @@
 from apps.qqbot.registry import PluginSpec
+from packages.core.model_center.runtime import override
 from packages.core.plugin_queries import PreviewField, PreviewSpec
+import asyncio
 import hashlib
 import json
 import uuid
@@ -34,6 +36,7 @@ async def handle(ctx, command, argument):
     scope = ConversationScope(request.bot_id, request.kind, request.target_id)
     try:
         query = parse_query(scope, request.user_id, argument)
+        deadline = asyncio.get_running_loop().time() + ctx.settings.steam_query_timeout
         result = await read(ctx.steam, query, lookup=cold_lookup)
     except (ValueError, SteamDataError) as exc:
         return str(exc)
@@ -41,6 +44,18 @@ async def handle(ctx, command, argument):
         return None
     if query.mode != "new" or result is None:
         return result
+    if result.games and override("steam.intro"):
+        def allowed():
+            return (ctx.router._permitted(request) and ctx.steam.queries.permitted(query)
+                    and ctx.db.get_state("features", "steam", ctx.settings.steam_enabled))
+
+        try:
+            async with asyncio.timeout_at(deadline):
+                result.games = await ctx.steam.intros.for_query(result.games, allowed=allowed)
+        except TimeoutError:
+            pass
+        if not allowed():
+            return None
     if ctx.kind == "group" and result.games:
         request = ctx.request
         identity = [request.bot_id, request.target_id, request.user_id, request.message_id, request.message_time]

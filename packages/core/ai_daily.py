@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from packages.core.model_center.runtime import Denied, bind
 from packages.core.ai_daily_sources import Edition
 from packages.core.llm import LLMUnavailable
 from packages.core.search_evidence import canonical_url
@@ -128,7 +129,9 @@ def _parse(raw, edition):
                  _text(doc.get("comment"), 320), edition.stories[pick - 1].related, edition.attribution)
 
 
-async def generate(llm, edition: Edition, previous=(), *, attempts=2):
+async def generate(llm, edition: Edition, previous=(), *, attempts=2, original=False, allowed=None):
+    if not original:
+        llm = bind(llm, "daily.write")
     entries = [{"id": i, "section": s.section, "title": s.title, "source": urlsplit(s.url).hostname,
                 "published": s.paper_date or s.published_date, "event_key":s.event_key,
                 "text": s.text} for i, s in enumerate(edition.stories, 1)]
@@ -138,6 +141,8 @@ async def generate(llm, edition: Edition, previous=(), *, attempts=2):
     quota = f"\n本期最多可选 {target} 条，这是上限而非必须达到的条数。"
     guidance = ""
     for _ in range(attempts):
+        if allowed and not allowed():
+            raise Denied("已关闭日报。")
         try:
             async with asyncio.timeout(180):
                 raw = await llm.complete([{"role": "system", "content": PROMPT + quota + guidance},
@@ -145,7 +150,7 @@ async def generate(llm, edition: Edition, previous=(), *, attempts=2):
                                          max_tokens=8192, temperature=.25, thinking="disabled")
             issue = _parse(raw, edition)
             return issue
-        except NoImportantNews:
+        except (NoImportantNews, Denied):
             raise
         except (LLMUnavailable, TimeoutError, ValueError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, InvalidIssue) else "没有收到可解析的完整 JSON"

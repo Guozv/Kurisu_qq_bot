@@ -332,6 +332,8 @@ def lease_comparison(cache, limit):
                 continue
             job = dict(row)
             item = json.loads(job.pop("payload"))
+            if rows and item.get("model_revision", 0) != rows[0]["item"].get("model_revision", 0):
+                continue
             item.pop("purpose_gate", None)
             # Starting fresh must not inherit an obsolete automatic context
             # decision or the old archive flag. User feedback remains binding.

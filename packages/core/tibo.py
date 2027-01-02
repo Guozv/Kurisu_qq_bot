@@ -12,9 +12,11 @@ from contextlib import closing, nullcontext
 from dataclasses import replace
 from datetime import datetime
 
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import identity, override
 from packages.core import tibo_archive as archive
 from packages.core.tibo_archive import MAX_AGE, BATCH_SIZE
-from packages.core.tibo_editor import Deferred, TiboEditor, screen
+from packages.core.tibo_editor import Deferred, TiboEditor, _account, screen
 from packages.core.tibo_facts import prior_events
 from packages.core.tibo_sections import LABELS, NAMESPACE, selected
 from packages.core.tibo_announcements import (
@@ -368,6 +370,9 @@ class TiboService:
             return {"state": "disabled", "reason": "Tibo 监控已关闭"}
         with closing(self.db.connect()) as conn:
             row = archive.by_id(conn, post_id)
+            revision = pins.current()
+            if revision is None:
+                revision = pins.freeze(conn, self.settings.bot_qq)
         if not row:
             return {"state": "not_found", "reason": "找不到该推文"}
         post = archive.load(row)
@@ -377,11 +382,13 @@ class TiboService:
         try:
             if self.editor:
                 vote = {"model": "", "urgent": False, "verdict": "review"}
-                result = await self.editor.review(
-                    post, context, prior_events(prior), vote, self._still_allowed, preview=True
-                )
+                with pins.pinned(revision):
+                    result = await self.editor.review(
+                        post, context, prior_events(prior), vote, self._still_allowed, preview=True
+                    )
             else:
-                result = (await self._standalone_classify([post], context, prior))[post_id]
+                with pins.pinned(revision):
+                    result = (await self._standalone_classify([post], context, prior))[post_id]
             if not self._still_allowed():
                 return {"state": "disabled", "reason": "监控状态已变化"}
             return {
@@ -406,6 +413,21 @@ class TiboService:
             ],
         )
 
+    def _batches(self, conn, rows):
+        """Keep posts chronological. Old retries retain the model used for their screening."""
+        bot = self.settings.bot_qq
+        current = pins.current()
+        if current is None:
+            current = pins.freeze(conn, bot)
+        batches = []
+        for row in rows:
+            version = (pins.recall(conn, bot, "tibo", row["post_id"])
+                       if row["status"] in ("pending", "waiting") else current)
+            if not batches or batches[-1][0] != version or len(batches[-1][1]) == BATCH_SIZE:
+                batches.append((version, []))
+            batches[-1][1].append(row)
+        return batches
+
     async def _analyze(self, rows, *, requested=None, staged=()):
         """Yield one checked decision at a time so a bad item can't roll back good ones."""
         if not rows:
@@ -424,13 +446,29 @@ class TiboService:
                 for post in posts:
                     yield post, decisions[post.id], None, None
             return
-        cached = {r["post_id"]: json.loads(r["screening"]) for r in rows if r["screening"]}
+        route = identity("tibo.screen")
+        cached = {}
+        for row in rows:
+            if row["screening"]:
+                saved = json.loads(row["screening"])
+                if saved.get("route", "") == route:
+                    cached[row["post_id"]] = saved
         fresh = [
             p for p in posts if p.id not in cached and not p.truncated and self._still_allowed(p, requested)
         ]
         if fresh:
             prior = prior_events([d for d in recent if int(d["id"]) < int(fresh[0].id)])
-            cached.update(await screen(self.llm_getter, fresh, history, prior))
+            # A selected GPT triage model uses the same background accounting as review.
+            def allowed():
+                return all(self._still_allowed(p, requested) for p in fresh)
+
+            guard = _account(self._metrics(), allowed, False) if override("tibo.screen") else nullcontext()
+            with guard:
+                fresh_votes = await screen(self.llm_getter, fresh, history, prior)
+            if route:
+                for vote in fresh_votes.values():
+                    vote["route"] = route
+            cached.update(fresh_votes)
         for post in posts:
             vote = cached.get(post.id)
             if not self._still_allowed(post, requested):
@@ -440,14 +478,17 @@ class TiboService:
                 sorted((d for d in recent if int(d["id"]) < int(post.id)), key=lambda d: int(d["id"]))
             )
             try:
-                if post.truncated or not vote:
+                if post.truncated:
                     raise Deferred("原文不完整，等待补全")
+                if not vote:
+                    policy = override("tibo.screen")
+                    raise Deferred("初筛未能完成", needs_review=bool(policy and policy.fallback == "stop"))
                 result = await self.editor.review(
                     post,
                     tuple(p for p in history if int(p.id) < int(post.id)),
                     prior,
                     vote,
-                    lambda: self._still_allowed(post, requested),
+                    lambda post=post: self._still_allowed(post, requested),
                 )
                 if result["notify"]:
                     if len(format_notice(post, result)) > 3400:
@@ -564,23 +605,23 @@ class TiboService:
                 valid,
                 now,
                 lambda post: any(_eligible(post, s) for s in normal),
-                detail_retry=detail_retry,
+                detail_retry=detail_retry, bot=self.settings.bot_qq,
             )
             rows = [row for p in valid if (row := archive.by_id(conn, p.id)) and row["status"] != "archived"]
         decisions = {r["post_id"]: json.loads(r["decision"]) for r in rows if r["decision"]}
-        unknown = [r for r in rows if not r["decision"]]
+        with closing(self.db.connect()) as conn:
+            batches = self._batches(conn, [r for r in rows if not r["decision"]])
         try:
             async with asyncio.timeout(165):
                 staged = []
-                for start in range(0, len(unknown), BATCH_SIZE):
-                    async for post, decision, error, _ in self._analyze(
-                        unknown[start : start + BATCH_SIZE], requested=requested, staged=staged
-                    ):
-                        if error:
-                            return {"state": "model_error"}
-                        decisions[post.id] = decision
-                        if decision["notify"]:
-                            staged.append(dict(decision, id=post.id, published_at=post.published_at))
+                for revision, batch in batches:
+                    with pins.pinned(revision):
+                        async for post, decision, error, _ in self._analyze(batch, requested=requested, staged=staged):
+                            if error:
+                                return {"state": "model_error"}
+                            decisions[post.id] = decision
+                            if decision["notify"]:
+                                staged.append(dict(decision, id=post.id, published_at=post.published_at))
         except TimeoutError:
             return {"state": "model_error"}
         queued = 0
@@ -592,8 +633,12 @@ class TiboService:
                 return {"state": "idle"}
             for row in rows:
                 post = archive.load(row)
-                decision = decisions[post.id]
+                current = archive.by_id(conn, post.id)
+                if not current or archive.load(current) != post:
+                    continue
+                decision = json.loads(current["decision"]) if current["decision"] else decisions[post.id]
                 archive.finish(conn, post, decision, self.clock())
+                pins.forget(conn, self.settings.bot_qq, "tibo", post.id)
                 queued += self._queue(conn, post, decision, subs, self.clock(), requested_at=now)
         self._update_meta(
             last_backfill_at=now, last_backfill_day=day.isoformat(), last_backfill_queued=queued
@@ -692,7 +737,7 @@ class TiboService:
                     incoming,
                     now,
                     lambda p: any(_eligible(p, s) for s in subs),
-                    detail_retry=detail_retry,
+                    detail_retry=detail_retry, bot=self.settings.bot_qq,
                 )
             queued = 0
             for row in archive.pending_groups(conn, now):
@@ -707,30 +752,38 @@ class TiboService:
                         "UPDATE tibo_reviews SET status='baseline',next_attempt=0 WHERE post_id=?",
                         (row["post_id"],),
                     )
-            targets = targets[:BATCH_SIZE]
+            batches = self._batches(conn, targets[:BATCH_SIZE])
         failed = 0
         try:
             async with asyncio.timeout(165):
-                async for post, decision, error, vote in self._analyze(targets):
-                    stamp = self.clock()
-                    with self.db.transaction() as conn:
-                        if not _enabled(self.settings, conn):
-                            return "disabled"
-                        subs = [s for s in self._subscriptions(conn) if _eligible(post, s)]
-                        row = archive.by_id(conn, post.id)
-                        if not row or row["decision"] or not subs or stamp - post.published_at >= MAX_AGE:
-                            continue
-                        if error:
-                            archive.defer(conn, post, error, vote, stamp)
-                            failed += 1
-                        else:
-                            archive.finish(conn, post, decision, stamp)
-                            queued += self._queue(conn, post, decision, subs, stamp)
+                for revision, batch in batches:
+                    with pins.pinned(revision):
+                        async for post, decision, error, vote in self._analyze(batch):
+                            stamp = self.clock()
+                            with self.db.transaction() as conn:
+                                if not _enabled(self.settings, conn):
+                                    return "disabled"
+                                subs = [s for s in self._subscriptions(conn) if _eligible(post, s)]
+                                row = archive.by_id(conn, post.id)
+                                if (not row or row["decision"] or not subs or stamp - post.published_at >= MAX_AGE
+                                        or row["status"] not in ("pending", "waiting") or archive.load(row) != post):
+                                    continue
+                                if error:
+                                    archive.defer(conn, post, error, vote, stamp)
+                                    failed += 1
+                                else:
+                                    archive.finish(conn, post, decision, stamp)
+                                    queued += self._queue(conn, post, decision, subs, stamp)
         except TimeoutError:
             # Completed posts were already committed, the rest remain due.
             failed += 1
         with self.db.transaction() as conn:
             waiting, first = archive.maintenance(conn, self.clock())
+            conn.execute(
+                "DELETE FROM model_pins WHERE bot=? AND kind='tibo' AND NOT EXISTS "
+                "(SELECT 1 FROM tibo_reviews WHERE post_id=model_pins.ident AND status IN ('pending','waiting'))",
+                (self.settings.bot_qq,),
+            )
             latest = conn.execute(
                 "SELECT MAX(published_at) FROM tibo_posts WHERE published_at<=?", (self.clock() + 300,)
             ).fetchone()[0]

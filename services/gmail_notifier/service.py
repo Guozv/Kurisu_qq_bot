@@ -162,7 +162,7 @@ class GmailNotifier:
             # be replayed by history on the next pass and safely deduplicated.
             profile = await self.api.profile()
             if profile.get("emailAddress", "").strip().lower() != address:
-                raise GmailError("Mailbox changed during history recovery")
+                raise GmailError("Mailbox changed during history recovery") from None
             next_history = str(profile["historyId"])
             candidate_ids = sorted(await self.api.matching_ids(
                 self.settings.gmail_query, max(state["baseline_at"], state["synced_at"] - 120),
@@ -186,11 +186,12 @@ class GmailNotifier:
             matching = await self.api.matching_ids(self.settings.gmail_query, oldest - 1)
             messages = [message for message in messages if message["id"] in matching]
         messages.sort(key=lambda message: int(message.get("internalDate", "0")))
-        from packages.core.personal_delivery import route
+        from packages.core.personal_delivery import route, state as current_state
         from packages.core import mail_queue
         from packages.core.gemini_mail import extract
         with self.db.transaction() as conn:
-            routed = bool(route(conn,self.settings))
+            routing = route(conn, self.settings)
+            routed = bool(routing)
         notifications = []
         for message in messages:
             # Hard privacy boundary: regardless of filter, spam/trash never
@@ -211,6 +212,11 @@ class GmailNotifier:
                     notes=["部分内容未能解码，请查看 Gmail 原邮件。"]
                 notifications.append((message["id"],(body or message.get("snippet",""),notes)))
             else:
+                if isinstance(self.api, GmailClient):
+                    self.api.ensure_current()
+                with self.db.transaction() as conn:
+                    if route(conn, self.settings) != routing:
+                        raise GmailError("Owner routing changed")
                 notifications.append((message["id"], await self.render(message)))
         if isinstance(self.api, GmailClient):
             self.api.ensure_current()
@@ -222,6 +228,10 @@ class GmailNotifier:
             current = conn.execute("SELECT history_id FROM gmail_sync WHERE account=?", (account,)).fetchone()
             if current["history_id"] != state["history_id"]:
                 return "checkpoint_changed"
+            if notifications and route(conn, self.settings) != routing:
+                raise GmailError("Owner routing changed")
+            if not current_state(conn, "features", "gmail", self.settings.gmail_enabled):
+                return "disabled"
             for message_id, body in notifications:
                 from packages.core.gemini_mail import config, matches
                 original = next(item for item in messages if item['id'] == message_id)
@@ -256,7 +266,16 @@ class GmailNotifier:
         if len(text) > self.settings.gmail_summary_threshold:
             try:
                 excerpt = text[:20_000]
-                summary = (await self.llm.summarize(excerpt)).strip()
+                from contextlib import closing
+                from packages.core.model_center.runtime import bind, router_for
+                from packages.core.personal_delivery import route
+
+                client = self.llm
+                if models := router_for(client):
+                    with closing(self.db.connect()) as c:
+                        if route(c, self.settings).get("bot") == models.bot:
+                            client = bind(client, "gmail.summary")
+                summary = (await client.summarize(excerpt)).strip()
                 if not summary:
                     raise ValueError("empty summary")
                 text = summary[:2200]

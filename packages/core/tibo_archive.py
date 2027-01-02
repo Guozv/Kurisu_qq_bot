@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import closing
 
+from packages.core.model_center import pins
 from packages.core.tibo_feed import post_meta, restore_post, richer_post, same_post
 
 MAX_AGE = 24 * 3600
@@ -89,7 +90,7 @@ def merge_details(posts, outstanding, batch, responses, now):
     return tuple(sorted(result.values(), key=lambda post: int(post.id)))
 
 
-def observe(conn, posts, now, eligible, *, detail_retry=None):
+def observe(conn, posts, now, eligible, *, detail_retry=None, bot=None):
     """Never reactivate archived v1 notices, completed posts or an initial baseline."""
     if detail_retry is not None:
         conn.execute("INSERT OR REPLACE INTO state VALUES('tibo','detail_retry',?)", (packed(detail_retry),))
@@ -105,6 +106,8 @@ def observe(conn, posts, now, eligible, *, detail_retry=None):
                 "INSERT INTO tibo_reviews(post_id,status,metadata,updated_at) VALUES(?,?,?,?)",
                 (post.id, status, packed(post_meta(post)), now),
             )
+            if bot and status == "pending":
+                pins.remember(conn, bot, "tibo", post.id)
             continue
         if row["status"] in ("expired", "ready", "archived") or (
             row["decision"] and row["status"] != "skipped"
@@ -142,6 +145,10 @@ def observe(conn, posts, now, eligible, *, detail_retry=None):
             (post.id, packed(post_meta(improved)), now),
         )
         if retry:
+            if bot and row["status"] not in {"pending", "waiting"}:
+                # An improved pending item keeps its original route, including legacy revision zero.
+                pins.forget(conn, bot, "tibo", post.id)
+                pins.remember(conn, bot, "tibo", post.id)
             conn.execute("UPDATE tibo_posts SET decision='',classified_at=NULL WHERE post_id=?", (post.id,))
             conn.execute(
                 "UPDATE tibo_reviews SET status='pending',screening='',next_attempt=0,reason='',model='' WHERE post_id=?",

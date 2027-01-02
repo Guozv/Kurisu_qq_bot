@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -10,6 +11,10 @@ from urllib.parse import urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from contextlib import closing
+
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import bind, identity
 from packages.core.llm import LLMClient, LLMUnavailable
 
 NAMESPACE = "steam_game_intro"
@@ -70,8 +75,12 @@ class GameIntros:
         self.llm = llm or LLMClient(settings)
         self.request_gate = None
         self.response_observer = None
+        self._interactive = asyncio.Lock()
 
-    def _load(self, ids, conn=None):
+    def _namespace(self, route):
+        return f"{NAMESPACE}:qq:{self.settings.bot_qq}" if route else NAMESPACE
+
+    def _load(self, ids, conn=None, *, route=""):
         ids = list(dict.fromkeys(ids))
         if not ids:
             return {}
@@ -79,12 +88,12 @@ class GameIntros:
         conn = conn or self.db.connect()
         try:
             placeholders = ",".join("?" for _ in ids)
-            rows = conn.execute(f"SELECT key,value FROM state WHERE namespace=? AND key IN ({placeholders})", [NAMESPACE, *ids])
+            rows = conn.execute(f"SELECT key,value FROM state WHERE namespace=? AND key IN ({placeholders})", [self._namespace(route), *ids])
             result = {}
             for row in rows:
                 try:
                     value = json.loads(row["value"])
-                    if isinstance(value, dict) and isinstance(value.get("intro"), str):
+                    if isinstance(value, dict) and value.get("route", "") == route and isinstance(value.get("intro"), str):
                         result[row["key"]] = value
                 except (ValueError, TypeError):
                     continue
@@ -167,15 +176,38 @@ class GameIntros:
             pass
         return None
 
-    async def ensure(self, rows, *, client=None, now=None):
+    async def for_query(self, rows, *, allowed):
+        """Opt-in QQ new releases only. Never fetch more metadata or send user query text."""
+        async with self._interactive:
+            if not allowed():
+                return rows
+            revision = pins.current()
+            if revision is None:
+                with closing(self.db.connect()) as conn:
+                    revision = pins.freeze(conn, self.settings.bot_qq)
+            with pins.pinned(revision):
+                route = identity("steam.intro")
+                if not route:
+                    return rows
+                route = hashlib.sha256(f"{route}:{PROMPT}".encode()).hexdigest()
+                await self.ensure(rows, route=route, allowed=allowed)
+            if not allowed():
+                return rows
+            cached = self._load((row["game_id"] for row in rows), route=route)
+            return [
+                {**row, "intro": cached.get(row["game_id"], {}).get("intro") or row.get("intro", "")}
+                for row in rows
+            ]
+
+    async def ensure(self, rows, *, client=None, now=None, route="", allowed=None):
         now = self.clock() if now is None else now
         games = {row["game_id"]: row for row in rows}
-        cached = self._load(games)
+        cached = self._load(games, route=route)
         wanted = {identifier: game for identifier, game in games.items()
                   if cached.get(identifier, {}).get("expires_at", 0) <= now}
         if not wanted:
             return
-        if client is None:
+        if not route and client is None:
             async with httpx.AsyncClient(timeout=8, follow_redirects=False) as public:
                 return await self.ensure(rows, client=public, now=now)
         sources = {}
@@ -185,26 +217,39 @@ class GameIntros:
             async with semaphore:
                 sources[identifier] = await self._source(client, game, cached.get(identifier, {}))
 
-        try:
-            async with asyncio.timeout(60):
-                await asyncio.gather(*(fetch(identifier, game) for identifier, game in wanted.items()))
-        except TimeoutError:
-            pass
+        if route:
+            for identifier, game in wanted.items():
+                summary = _clean(game.get("short_description"), 2000)
+                genres = _labels(game.get("genres"), 8)
+                if summary or genres:
+                    sources[identifier] = {
+                        "appid": _appid(game.get("appid")), "source_url": "",
+                        "official_summary": summary, "genres": genres, "features": [],
+                    }
+        else:
+            try:
+                async with asyncio.timeout(60):
+                    await asyncio.gather(*(fetch(identifier, game) for identifier, game in wanted.items()))
+            except TimeoutError:
+                pass
         material = [{"id": identifier, "title": wanted[identifier]["title"],
                      "official_summary": source["official_summary"], "genres": source["genres"], "features": source["features"]}
                     for identifier, source in sources.items() if source]
         generated = {}
-        if self.llm.configured:
+        model = bind(self.llm, "steam.intro") if route else self.llm
+        if model.configured:
             try:
                 async with asyncio.timeout(60):
                     for offset in range(0, len(material), 8):
+                        if route and not allowed():
+                            return
                         batch = material[offset:offset + 8]
                         options = {"model": self.settings.llm_summary_model or None, "max_tokens": 2048, "temperature": 0.2}
                         try:
                             if urlsplit(self.settings.llm_base_url).hostname == "api.deepseek.com":
                                 options["thinking"] = "disabled"
                             async with asyncio.timeout(20):
-                                answer = await self.llm.complete([
+                                answer = await model.complete([
                                     {"role": "system", "content": PROMPT},
                                     {"role": "user", "content": json.dumps({"games": batch}, ensure_ascii=False)},
                                 ], **options)
@@ -213,8 +258,10 @@ class GameIntros:
                             continue
             except TimeoutError:
                 pass
+        if route and not allowed():
+            return
         with self.db.transaction() as conn:
-            current = self._load(wanted, conn)
+            current = self._load(wanted, conn, route=route)
             for identifier in wanted:
                 source = sources.get(identifier)
                 previous = cached.get(identifier, {})
@@ -224,7 +271,7 @@ class GameIntros:
                     intro = source["official_summary"][:80] or "、".join(source["genres"])[:80]
                 if not intro and previous.get("intro"):
                     intro = previous["intro"]
-                if quality == 2 or quality == 1 and not self.llm.configured:
+                if quality == 2 or quality == 1 and not model.configured:
                     lifetime = 7 * 86400
                 elif source:
                     lifetime = 3600
@@ -233,8 +280,10 @@ class GameIntros:
                 value = {"intro": intro, "quality": quality, "expires_at": now + lifetime,
                          "appid": source["appid"] if source else previous.get("appid"),
                          "source_url": source["source_url"] if source else previous.get("source_url", "")}
+                if route:
+                    value["route"] = route
                 existing = current.get(identifier, {})
                 if existing.get("expires_at", 0) > now and existing.get("quality", 0) > quality:
                     continue
                 conn.execute("INSERT INTO state VALUES(?,?,?) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
-                             (NAMESPACE, identifier, json.dumps(value, ensure_ascii=False)))
+                             (self._namespace(route), identifier, json.dumps(value, ensure_ascii=False)))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 
+from .. import relay_models
 from ..relay_ratings import batch_origin, origin
 from ..relay_ai import RelayAIError
 from ..relay_art import accepts_art_item, art_intake_only, model_lane
@@ -74,6 +75,10 @@ class OutboundStage:
         if not jobs:
             self._outbound_state = "idle"
             return False
+        with relay_models.batch("outbound", jobs[0]) as selection:
+            return await self._score_outbound(jobs, cfg, v2, selection)
+
+    async def _score_outbound(self, jobs, cfg, v2, selection):
         gid, rule_id = jobs[0]["gid"], jobs[0]["rule_id"]
         self._outbound_last_gid = gid
         is_manual_job = str(rule_id).startswith("manual:")
@@ -109,6 +114,7 @@ class OutboundStage:
                 return True
 
         out_model = (jobs[0]["model"] if (is_manual_job and jobs[0]["model"] in ("qwen", "gpt")) else effective_outbound_model(rule, v2))
+        out_model = selection.provider(out_model)
         if out_model != "qwen":
             for j in same:
                 if j["qwen_retry"]:
@@ -137,14 +143,16 @@ class OutboundStage:
         ocr = rule.get("image_ocr", True) is not False
         preview_limit = int(v2.get("outbound_preview_limit", 5))
         has_img_consent = bool(src.get("images"))
-        vision = has_img_consent and (out_model == "gpt" or (out_model == "qwen" and self.rt.ai.vision_ready))
+        vision = has_img_consent and (out_model in ("gpt", "qoder_cn") or (out_model == "qwen" and self.rt.ai.vision_ready))
         pref_ver = int(v2.get("preference_version", 0)) if (v2.get("use_preferences", True) and rule.get("preferences_enabled", True)) else 0
         rev = src["rev"]
 
         items_to_eval = []
         cache_keys = {}
         version = int(v2.get("outbound_config_version", v2.get("config_version", 1)))
-        identity = None if out_model == "local" else getattr(self.rt.ai, "evaluation_identity", str)(out_model)
+        identity = None if out_model == "local" else selection.identity(
+            getattr(self.rt.ai, "evaluation_identity", str)(out_model)
+        )
         seen_ids = set()
         for j in same:
             if out_model != j["model"]:
@@ -322,7 +330,6 @@ class OutboundStage:
                     return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
             finally:
                 self._outbound_waiting_qwen = max(0, self._outbound_waiting_qwen - 1)
-        self.quota.reserve(origin=batch_origin(items_to_eval), model=out_model, stage="outbound", gid=gid, v2=v2)
         return await self._exec_outbound_batch(gid, rev, out_model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys)
 
     async def _exec_outbound_batch(self, gid, rev, model, rule, ocr, vision, preview_limit, v2, items_to_eval, cache_keys):
@@ -381,11 +388,11 @@ class OutboundStage:
                         and (not example_ids or self.prefs.examples_allowed(gid, example_ids)))
 
             if not self._batch_ready(items_to_eval, "outbound", model, request_allowed):
-                if model != "qwen":
+                if model == "gpt":
                     self.quota.complete(model=model, stage="outbound", gid=gid, reserved_at=reserved_at)
                 return True
             try:
-                with self._qwen_reservation(model, "outbound", gid, items_to_eval, v2) as reservation:
+                with self._provider_reservation(model, "outbound", gid, items_to_eval, v2) as reservation:
                     if reservation:
                         reserved_at = reservation.reserved_at
                     results, rejected, meta = await self.rt.ai.evaluate_outbound(
@@ -409,7 +416,7 @@ class OutboundStage:
                 context_limit = getattr(exc, "context_limit", False)
                 invalid = err_code in ("invalid_json", "invalid_fields") or "格式无效" in msg
                 self._outbound_last_error = msg[:120]
-                if model != "qwen" or not getattr(exc, "not_sent", False):
+                if model == "gpt" or not getattr(exc, "not_sent", False):
                     self.quota.complete(
                         origin=batch_origin(items_to_eval),
                         model=model, stage="outbound", gid=gid, failed=(not exc.deferred and err_code != "busy"),

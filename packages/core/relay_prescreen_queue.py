@@ -13,6 +13,11 @@ CREATE TABLE IF NOT EXISTS relay_prescreen_queue(
     PRIMARY KEY(gid,mid)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS relay_prescreen_due ON relay_prescreen_queue(owner,due);
+CREATE TABLE IF NOT EXISTS relay_prescreen_models(
+    gid TEXT NOT NULL, mid TEXT NOT NULL, model_revision INTEGER NOT NULL,
+    PRIMARY KEY(gid,mid),
+    FOREIGN KEY(gid,mid) REFERENCES relay_prescreen_queue(gid,mid) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS relay_prescreen_retry(
     gid TEXT NOT NULL, mid TEXT NOT NULL,
     reason TEXT NOT NULL CHECK(reason IN ('waiting','media_failed','model_failed')),
@@ -161,6 +166,8 @@ def reserve(cache, item, rev, at, count, policy_state, *, defer=False):
             (cache.owner, gid, mid, rev, item["uid"], at, int(item["historical"]),
              item["kind"], count, due, token, item.get("first_seen", cache.clock())),
         ).rowcount
+        if inserted and item.get("model_revision"):
+            conn.execute("INSERT INTO relay_prescreen_models VALUES(?,?,?)", (gid, mid, item["model_revision"]))
         if inserted and paused:
             conn.execute("INSERT INTO relay_prescreen_retry VALUES(?,?,'waiting',0)", (gid, mid))
         return token if inserted else None
@@ -187,7 +194,10 @@ def claim(cache, ttl):
             "UPDATE relay_prescreen_queue SET token=?,due=? WHERE owner=? AND gid=? AND mid=?",
             (token, now + _LEASE, cache.owner, row["gid"], row["mid"]),
         )
-        return dict(row, token=token)
+        pin = conn.execute(
+            "SELECT model_revision FROM relay_prescreen_models WHERE gid=? AND mid=?", (row["gid"], row["mid"])
+        ).fetchone()
+        return dict(row, token=token, model_revision=pin[0] if pin else 0)
 
 
 def finish(cache, gid, mid, token, *, retry):

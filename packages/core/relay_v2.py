@@ -455,14 +455,14 @@ def confirmed_art_intake(item: dict, intake: dict | None, rule: dict, v2: dict) 
             or intake.get("stage") != "intake" or intake.get("rule_id") != ""
             or intake.get("item_id") != item["id"] or intake.get("gid") != item["gid"]
             or intake.get("prompt_version") != v2.get("prompt_version", PROMPT_VERSION)
-            or intake.get("model") not in ("qwen", "gpt") or intake.get("category") != ART
+            or intake.get("model") not in ("qwen", "gpt", "qoder_cn") or intake.get("category") != ART
             or not intake.get("views") or not any(n["images"] for n in item["nodes"])
             or not assessment_matches(intake, rule, context_required=bool(intake.get("context_required")))
             or intake.get("reaction_check") in ("disputed", "unavailable", "confirmed")):
         return False
     # Pure Qwen images must have actually passed the before-storage check.
     gate = item.get("purpose_gate")
-    if intake["model"] == "qwen" and not any(n["text"].strip() for n in item["nodes"]):
+    if intake["model"] in ("qwen", "qoder_cn") and not any(n["text"].strip() for n in item["nodes"]):
         return gate == "standalone"
     return gate in (None, "standalone")
 
@@ -562,7 +562,7 @@ def validate_intake_assessment(
     """Strictly validate a single Stage-1 intake model JSON object (Part A 3.2)."""
     if not isinstance(raw, dict):
         raise ValueError("intake item must be an object")
-    if model not in ("qwen", "gpt", "manual"):
+    if model not in ("qwen", "gpt", "qoder_cn", "manual"):
         raise ValueError("invalid model")
     category, review, portrait, reaction = _review_fields(raw)
     description = _short_text(raw.get("description", ""), 150, "description")
@@ -629,7 +629,7 @@ def validate_outbound_assessment(
     """Strictly validate a single Stage-2 outbound model JSON object (Part D 6.5)."""
     if not isinstance(raw, dict):
         raise ValueError("outbound item must be an object")
-    if model not in ("qwen", "gpt", "local", "manual"):
+    if model not in ("qwen", "gpt", "qoder_cn", "local", "manual"):
         raise ValueError("invalid model")
     category, review, portrait, reaction = _review_fields(raw)
     score = _strict_score(raw.get("score"), "score")

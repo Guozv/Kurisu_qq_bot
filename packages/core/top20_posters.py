@@ -6,6 +6,8 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import track
 from . import top20_art as art
 
 SCHEMA = """
@@ -28,9 +30,11 @@ def enabled(c, key):
     return json.loads(row[0]) is True if row else key != "auto"
 
 
-def schedule(c, year, rank, group, now):
+def schedule(c, year, rank, group, now, *, bot=None, revision=None):
     if enabled(c, group) and (year, rank) != (2026, 20):  # first card is a private sample
-        c.execute("INSERT OR IGNORE INTO top20_cards(year,rank) VALUES(?,?)", (year, rank))
+        created = c.execute("INSERT OR IGNORE INTO top20_cards(year,rank) VALUES(?,?)", (year, rank))
+        if bot and created.rowcount:
+            pins.remember(c, bot, "top20_inspect", f"{year}:{rank}", revision=revision)
         c.execute(
             "INSERT OR IGNORE INTO top20_targets SELECT ?,?,group_id,created_at,? FROM cs_top20_subscriptions WHERE group_id=?",
             (year, rank, now + 86400, group),
@@ -103,6 +107,17 @@ def dispatch(service, c, now):
                 queue(service, c, y, r, g, "fan")
 
 
+def _has_target(service, c, pair, now):
+    groups = c.execute(
+        """SELECT t.gid FROM top20_targets t JOIN cs_top20_subscriptions s
+        ON t.gid=s.group_id AND s.created_at=t.subscribed
+        WHERE t.year=? AND t.rank=? AND t.expires>?""",
+        (*pair, now),
+    )
+    allowed = service._allowed_groups(c)
+    return any(g[0] in allowed and enabled(c, g[0]) for g in groups)
+
+
 async def tick(service, gpt):
     now = service.clock()
     keyfile = Path(service.settings.chatgpt_search_dir) / "top20-image.key"
@@ -137,27 +152,43 @@ async def tick(service, gpt):
         if not row:
             return
         pair = (row["year"], row["rank"])
-        if row["state"] == "generate":
-            groups = c.execute(
-                """SELECT t.gid FROM top20_targets t JOIN cs_top20_subscriptions s
-                ON t.gid=s.group_id AND s.created_at=t.subscribed
-                WHERE t.year=? AND t.rank=? AND t.expires>?""",
-                (*pair, now),
-            )
-            if not any(g[0] in service._allowed_groups(c) and enabled(c, g[0]) for g in groups):
-                c.execute("UPDATE top20_cards SET state='archived' WHERE year=? AND rank=?", pair)
-                return
+        ident = f"{row['year']}:{row['rank']}"
+        bot = service.settings.bot_qq
+        revision = pins.recall(c, bot, "top20_inspect", ident)
+        # Initial automatic acquisitions have subscriber targets. Explicit admin
+        # acquisitions either start with no targets or increment the card version.
+        automatic = row["state"] == "generate" or (
+            row["state"] == "fetch" and not row["version"] and c.execute(
+                "SELECT 1 FROM top20_targets WHERE year=? AND rank=? LIMIT 1", pair
+            ).fetchone() is not None
+        )
+        if automatic and not _has_target(service, c, pair, now):
+            c.execute("UPDATE top20_cards SET state='archived' WHERE year=? AND rank=?", pair)
+            pins.forget(c, bot, "top20_inspect", ident)
+            return
         c.execute("UPDATE top20_cards SET due=? WHERE year=? AND rank=?", (now + 420, *pair))
     try:
         if row["state"] == "fetch":
-            async with asyncio.timeout(180):
-                raw, url, info = await art.official(service.source, gpt, row)
+            def allowed():
+                with closing(service.db.connect()) as conn:
+                    return service._enabled(conn) and (
+                        not automatic or _has_target(service, conn, pair, service.clock())
+                    )
+
+            with pins.pinned(revision):
+                async with asyncio.timeout(180):
+                    raw, url, info = await art.official(service.source, gpt, row, allowed=allowed)
             with service.db.transaction() as c:
+                if not service._enabled(c) or (automatic and not _has_target(service, c, pair, service.clock())):
+                    c.execute("UPDATE top20_cards SET state='archived' WHERE year=? AND rank=?", pair)
+                    pins.forget(c, bot, "top20_inspect", ident)
+                    return
                 c.execute(
                     """UPDATE top20_cards SET original=?,source=?,info=?,state='generate',due=0,
                    attempts=0,error='' WHERE year=? AND rank=? AND state='fetch'""",
                     (raw, url, json.dumps(info, ensure_ascii=False), *pair),
                 )
+                pins.forget(c, bot, "top20_inspect", ident)
                 dispatch(service, c, service.clock())
             return
         if not keyfile.is_file():
@@ -180,7 +211,9 @@ async def tick(service, gpt):
         async with asyncio.timeout(260):
             if json.loads(row["info"]).get("layout") != "left65":
                 raise ValueError("unknown layout")
-            background = await art.generate(keyfile.read_text().strip(), row["original"])
+            key = keyfile.read_text().strip()
+            with track("cs.poster", "global", "image", art.MODEL):
+                background = await art.generate(key, row["original"])
             fan = await asyncio.to_thread(art.compose, background, json.loads(row["info"]), row["original"])
         with service.db.transaction() as c:
             c.execute(
@@ -193,6 +226,8 @@ async def tick(service, gpt):
         # Only automatically retry read-only acquisition. A lost image response may have been billed.
         retry = row["state"] == "fetch" and row["attempts"] < 3
         with service.db.transaction() as c:
+            if not retry:
+                pins.forget(c, bot, "top20_inspect", ident)
             c.execute(
                 """UPDATE top20_cards SET state=?,error=?,attempts=attempts+1,due=?
                 WHERE year=? AND rank=? AND version=?""",

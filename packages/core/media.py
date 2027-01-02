@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 
+from packages.core.model_center.runtime import track
 from packages.core.napcat import NapCatClient
 from packages.core.network import destination_allowed
 
@@ -372,7 +373,10 @@ class MediaService:
         if self.speech is None:
             from packages.core.speech import SpeechClient
             self.speech = SpeechClient(self.settings)
-        text = await self.speech.transcribe(data, filename="qq-voice." + extension, mime_type=mime)
+        from services.speech_recognizer.model import MODEL_ID
+
+        with track("local.speech", "global", "speech", MODEL_ID):
+            text = await self.speech.transcribe(data, filename="qq-voice." + extension, mime_type=mime)
         if not isinstance(text, str) or not text.strip():
             raise MediaUnavailable("这条语音没有识别到文字，请重新录制或发送文字。")
         if len(text) > 6000:

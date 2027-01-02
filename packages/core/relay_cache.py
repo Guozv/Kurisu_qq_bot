@@ -1543,12 +1543,17 @@ class RelayCache:
             # FIFO within priority tier (except split batches & manual boost go first).
             fetch_limit = max(1, limit) * 6
             rows = conn.execute(
-                f"SELECT * FROM relay_evaluation_jobs {group_where} "
+                "SELECT *, COALESCE((SELECT json_extract(i.payload, '$.model_revision') FROM items i "
+                "WHERE i.id=relay_evaluation_jobs.item_id),0) AS model_revision "
+                f"FROM relay_evaluation_jobs {group_where} "
                 "ORDER BY split_depth DESC, manual_boost DESC, created_at ASC, priority_score DESC LIMIT ?",
                 (*group_args, fetch_limit),
             ).fetchall()
             if not rows:
                 return []
+            # All stages share the item's immutable revision, including new
+            # follow-up jobs and retries after restart. Old payloads map to 0.
+            rows = [r for r in rows if r["model_revision"] == rows[0]["model_revision"]]
             first_model = rows[0]["model"]
             first_rule = rows[0]["rule_id"]
             first_group = rows[0]["batch_group"] or ""

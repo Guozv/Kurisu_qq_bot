@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from . import relay_models
 from .hybrid import LocalCall, Revoked, UnsafePayload
 from .relay_ai import RelayAIError, _check_extra_fields, _json_reply
 from .relay_v2 import AssessmentFieldError
@@ -141,11 +142,19 @@ async def check_purpose(ai, gid, call, messages, keys, results, ready, auth, tim
         ready()
         check, prompt, fmt, views = _blind_call(call, messages, selected)
         ready()
-        usage = dict(views=views, failed=True)
-        votes, costs = await ai._run_v2_call(
-            model="qwen", gid=gid, call=check, messages=prompt, fmt=fmt,
-            submitted_ids=selected.values(), authorized=auth, timeout=min(45, timeout),
-        )
+        parent = relay_models.current()
+        with relay_models.select("relay.reaction", "source:" + str(gid), parent.revision if parent else 0) as route:
+            model = route.provider("qwen")
+            if model != "qwen" and check.plain_text_mode:
+                # A local-only text grant cannot authorize a second provider.
+                raise UnsafePayload()
+            if model == "qwen" and (not ai._qwen() or (views and not ai.vision_ready)):
+                raise UnsafePayload()
+            usage = dict(views=views, failed=True, model=model)
+            votes, costs = await ai._run_v2_call(
+                model=model, gid=gid, call=check, messages=prompt, fmt=fmt,
+                submitted_ids=selected.values(), authorized=auth, timeout=min(45, timeout),
+            )
         usage.update(costs, failed=any(not votes.get(k) for k in selected.values()))
     except (RelayAIError, UnsafePayload, AssessmentFieldError) as exc:
         if getattr(exc, "error_code", "") == "revoked" or not auth():
@@ -173,7 +182,7 @@ def record_check(quota, meta, *, v2, gid, origin):
     usage = meta.get("reaction_usage")
     if not usage:
         return
-    key = dict(model="qwen", stage="audit_reaction" if origin == "reassessment" else "reaction",
+    key = dict(model=usage.get("model", "qwen"), stage="audit_reaction" if origin == "reassessment" else "reaction",
                gid=gid, origin=origin)
     quota.reserve(**key, v2=v2)
     quota.complete(

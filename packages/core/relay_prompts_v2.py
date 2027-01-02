@@ -255,7 +255,7 @@ def _decode_batch(
                                  reason="没有可核验的图片，无法确认分享目的")
             else:
                 validated.update(recommend=False, review_status="pending", reason="未看到图片，无法复评")
-        if intake and model == "qwen" and validated["is_reaction"] and (
+        if intake and model in ("qwen", "qoder_cn") and validated["is_reaction"] and (
             entry["category"] or entry["review_status"] == "pending" or entry["is_portrait"]
             or entry["context_required"]
         ):

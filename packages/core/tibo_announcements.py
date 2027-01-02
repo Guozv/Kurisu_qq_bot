@@ -9,6 +9,7 @@ import json
 import re
 from datetime import datetime, timezone
 
+from packages.core.model_center.runtime import bind
 from packages.core.tibo_render import BEIJING, KINDS, beijing_stamp, event_time_beijing, format_notice
 
 __all__ = [
@@ -69,6 +70,8 @@ def _json_output(raw):
 
 
 async def classify_posts(llm, posts, *, context=(), recent_announcements=()):
+    if llm is not None:
+        llm = bind(llm, "tibo.announcement")
     if llm is None or not getattr(llm, "configured", True):
         raise TiboClassificationUnavailable("model_unavailable")
 

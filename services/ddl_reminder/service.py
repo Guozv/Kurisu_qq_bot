@@ -614,7 +614,11 @@ class ReminderService:
             messages.append({"role": "system", "content": "原任务数据：" + json.dumps({"title": original["title"], "due_at": datetime.fromtimestamp(original["due_at"], self.tz).isoformat(), "remind_minutes": json.loads(original["remind_minutes"])}, ensure_ascii=False)})
         messages.append({"role": "user", "content": text[:4000]})
         try:
-            response = await self.llm.complete(messages, temperature=0.0, max_tokens=600)
+            from packages.core.model_center.runtime import bind
+
+            response = await bind(self.llm, "ddl.draft").complete(messages, temperature=0.0, max_tokens=600)
+            if owner_id != self.settings.owner_qq or not self.db.get_state("features", "ddl", self.settings.ddl_enabled):
+                return "DDL 功能或权限已变化，本次操作未执行。"
             response = re.sub(r"^```(?:json)?\s*|\s*```$", "", response.strip())
             parsed = json.loads(response)
             if not isinstance(parsed, dict):
@@ -630,6 +634,8 @@ class ReminderService:
             return "模型服务暂时不可用；可以改用 #ddl add 日期 时间 | 任务名。"
         draft_id = uuid.uuid4().hex[:10]
         with self.db.transaction() as conn:
+            self._check_owner(owner_id)
+            self._require_feature_enabled(conn)
             conn.execute("INSERT INTO ddl_drafts(id,owner_id,action,reminder_id,original_revision,payload,expires_at) VALUES(?,?,?,?,?,?,?)", (draft_id, owner_id, "edit" if original else "add", reminder_id, original["revision"] if original else None, json.dumps(data, ensure_ascii=False), now + 1800))
         minutes = ",".join(str(value) for value in data["remind_minutes"])
         return f"待确认{'修改' if original else '新增'}：{data['title']}\n截止：{self._format_time(data['due_at'])}\n提前分钟：{minutes}\n30 分钟内发送 #ddl confirm {draft_id} 保存；取消：#ddl cancel {draft_id}"

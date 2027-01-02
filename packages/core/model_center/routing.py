@@ -12,7 +12,7 @@ from packages.core import relay_v2
 from packages.core.model_center import catalog
 from packages.core.profile_errors import ProfileError
 
-PHASE = 3
+PHASE = 4
 
 
 @dataclass(frozen=True)

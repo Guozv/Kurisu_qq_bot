@@ -103,10 +103,11 @@ class ScoringStage:
             self.cache.update_leased_job(job, lease_owner="", lease_until=0)
         return items[:cap]
 
-    def _qwen_reservation(self, model, stage, gid, items, v2):
-        if model != "qwen":
+    def _provider_reservation(self, model, stage, gid, items, v2):
+        # GPT has already reserved its hourly/daily quota at the semaphore.
+        if model == "gpt":
             return nullcontext()
-        return self.quota.qwen_reservation(stage=stage, gid=gid, origin=batch_origin(items), v2=v2)
+        return self.quota.non_gpt_reservation(model=model, stage=stage, gid=gid, origin=batch_origin(items), v2=v2)
 
     def _record_qwen_success(self, v2: dict, *, stage="intake") -> None:
         if self._qwen_offline_streak:

@@ -14,6 +14,7 @@ from .memory_privacy import _PRIVACY_URL_RE
 from .profile_memory import ProfileError, packed
 from .relay import RelayStore, _comparison
 from .relay_art import accepts_art_item, art_intake_only, model_lane
+from . import relay_models
 from .relay_ai import RelayAI, RelayAIError, _skip
 from .relay_capture import RelayCapture
 from .relay_context import related
@@ -744,7 +745,10 @@ class RelayRuntime(RelayStore):
         if not allowed():
             return
         try:
-            scores, rejected = await self.ai.review(batch, allowed, image_ocr=ocr)
+            revision = batch[0].get("model_revision", 0)
+            batch = [row for row in batch if row.get("model_revision", 0) == revision]
+            with relay_models.source("review", batch[0]):
+                scores, rejected = await self.ai.review(batch, allowed, image_ocr=ocr)
         except RelayAIError as exc:
             if exc.deferred:
                 self.review_after = max(self.clock() + 5, exc.retry_at)

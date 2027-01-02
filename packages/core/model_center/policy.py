@@ -15,6 +15,7 @@ from .tasks import TASKS
 READ_ONLY = {
     "model.probe": "请在提供方页手动检测",
     "sticker.classify": "兼容接口，当前收录使用表情描述一次完成识别",
+    "tibo.announcement": "兼容入口，正式播报使用下方分阶段配置",
     "chat.tools": "工具选择由本轮对话模型完成",
     "chat.vision_query": "仅保留接口，当前没有业务调用",
     "relay.blind": "对照试验分别调用原服务，需保持可比性",

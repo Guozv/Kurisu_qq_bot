@@ -88,7 +88,7 @@ def _decode(raw, keys, tags, counts, *, categories=None, context=(), sanitize=No
     return result
 
 
-def review_request(app, cache, rows, *, image_ocr=True):
+def review_request(app, cache, rows, *, image_ocr=True, model="qwen"):
     """Callers verify authorization before projecting and again before the request and each save."""
     if (
         not 1 <= len(rows) <= 4
@@ -98,7 +98,7 @@ def review_request(app, cache, rows, *, image_ocr=True):
         raise ValueError()
     rejected = {}
     original, messages, index = _prepare(
-        app, cache, int(rows[0]["gid"]), rows, "", True, "fun", rejected=rejected, image_ocr=image_ocr, model="qwen"
+        app, cache, int(rows[0]["gid"]), rows, "", True, "fun", rejected=rejected, image_ocr=image_ocr, model=model
     )
     if not index:
         return None, [], None, {}, rejected

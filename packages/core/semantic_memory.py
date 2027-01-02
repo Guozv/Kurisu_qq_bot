@@ -12,6 +12,7 @@ from contextlib import closing
 from contextvars import copy_context
 from pathlib import Path
 
+from packages.core.model_center.runtime import track
 from packages.core import memory_ranking, memory_events
 from packages.core.group_context import suspect_summary
 from packages.core.term_engine import overlaps
@@ -318,9 +319,10 @@ class SemanticMemory:
                 rows = await asyncio.to_thread(self._missing, gid)
                 for i in range(0, len(rows), BATCH):
                     batch = rows[i : i + BATCH]
-                    vectors = await asyncio.get_running_loop().run_in_executor(
-                        self._worker, self._encoder.encode, [text for *_, text in batch]
-                    )
+                    with track("local.embedding", "global", "bge", MODEL):
+                        vectors = await asyncio.get_running_loop().run_in_executor(
+                            self._worker, self._encoder.encode, [text for *_, text in batch]
+                        )
                     saved += await asyncio.to_thread(self._save, batch, vectors)
             except Exception as exc:
                 logger.warning("Vector refresh incomplete (%s)", type(exc).__name__)
@@ -329,10 +331,11 @@ class SemanticMemory:
     async def _encode(self, texts, timeout):
         if self.ready:
             try:
-                return await asyncio.wait_for(
-                    asyncio.get_running_loop().run_in_executor(self._worker, self._encoder.encode, texts),
-                    timeout,
-                )
+                with track("local.embedding", "global", "bge", MODEL):
+                    return await asyncio.wait_for(
+                        asyncio.get_running_loop().run_in_executor(self._worker, self._encoder.encode, texts),
+                        timeout,
+                    )
             except Exception:
                 # Overloaded worker, unavailable model or inference error: use lexical evidence.
                 pass

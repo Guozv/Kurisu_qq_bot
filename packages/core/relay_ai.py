@@ -12,11 +12,15 @@ import re
 import secrets
 import time
 import unicodedata
+from contextlib import nullcontext
+from dataclasses import replace
 
 import httpx
 from PIL import Image
 
-from packages.core import agent_metrics, chat_runtime, document_text, llama_tasks
+from packages.core import agent_metrics, chat_runtime, document_text, llama_tasks, relay_models
+from packages.core.llm_errors import LLMUnavailable
+from packages.core.model_center.runtime import Denied, track
 from packages.core.hybrid import LocalCall, Privacy, Revoked, UnsafePayload
 from packages.core.private_hybrid import clean
 from packages.core.qwen_text import has_content, plain_text
@@ -745,6 +749,8 @@ class RelayAI:
         return None
 
     def evaluation_identity(self, model):
+        if model == "qoder_cn":
+            return model  # The exact model and revision are added by Selection.identity.
         if model == "qwen":
             # The cache key is hashed. No endpoint is returned to the operator.
             return repr(self._qwen())
@@ -780,7 +786,9 @@ class RelayAI:
         ]:
             messages, answer = challenge()
             call = LocalCall("", {}, 256, lambda s, expected=answer: s.strip() == expected, temperature=0)
-            seen, reason, _, _ = await aux._request("relay_probe", call, messages)
+            with track("relay.probe", "global", "qwen", identity[1]) as meter:
+                seen, reason, _, usage = await aux._request("relay_probe", call, messages)
+                relay_models.sample(meter, reason, usage)
             if identity != self._qwen():
                 return dict(available=False, vision=False, detail=_REVOKED)
             if not reason and seen:
@@ -789,7 +797,9 @@ class RelayAI:
             if wait := self._qwen_wait("relay_probe"):
                 return dict(available=False, vision=False, detail=str(wait), retry_at=wait.retry_at)
         ping = LocalCall("Reply with just OK.", {"ping": "OK"}, 256, lambda s: s == "OK" or None)
-        _, reason, _, _ = await aux._request("relay_probe", ping, ping.messages())
+        with track("relay.probe", "global", "qwen", identity[1]) as meter:
+            _, reason, _, usage = await aux._request("relay_probe", ping, ping.messages())
+            relay_models.sample(meter, reason, usage)
         if identity != self._qwen():
             return dict(available=False, vision=False, detail=_REVOKED)
         if reason:
@@ -801,14 +811,40 @@ class RelayAI:
         aux = self.app.hybrid
         metrics = self.metrics
         trace = {"allowed": authorized, "admit": lambda: not metrics.foreground}
-        result, reason, elapsed, usage = await aux._request(
-            "relay",
-            call,
-            messages,
-            config={"relay_seconds": max(15, min(180, int(timeout or 90)))},
-            trace=trace,
-            relay_format=response_format,
-        )
+        route = relay_models.current()
+        task = route.task if route else "relay.blind"
+        scope = route.scope if route else "source:" + str(gid)
+        if route and route.policy:
+            policy = route.policy
+            if policy.provider != "qwen" or (policy.model and policy.model != aux.local.model):
+                raise RelayAIError("本地部署已变更。", deferred=True, not_sent=True, error_code="unconfigured")
+            if policy.output_limit:
+                call = replace(call, max_tokens=min(call.max_tokens, policy.output_limit))
+        # A bound auxiliary client handles its own budget and metering.
+        # Blind comparisons must always use the original server.
+        original = aux
+        if route:
+            aux = route.client(aux)
+        meter = track(task, scope, "qwen", original.local.model) if aux is original else nullcontext()
+        try:
+            with meter as entry:
+                result, reason, elapsed, usage = await aux._request(
+                    "relay",
+                    call,
+                    messages,
+                    config={"relay_seconds": max(15, min(180, int(timeout or 90)))},
+                    trace=trace,
+                    relay_format=response_format,
+                )
+                if entry is not None:
+                    relay_models.sample(entry, reason, usage)
+        except Denied:
+            raise Revoked() from None
+        except LLMUnavailable:
+            raise RelayAIError("本地模型或输入预算不可用。", deferred=True, error_code="unconfigured") from None
+        except TimeoutError:
+            raise RelayAIError("本地模型超时。", error_code="generation_timeout") from None
+        aux = original
         if not authorized():
             raise Revoked(not_sent=elapsed is None)
         if elapsed is None and reason in ("busy", "foreground"):
@@ -840,8 +876,10 @@ class RelayAI:
 
         metrics = self.metrics
         identity = self._qwen()
+        route = relay_models.current()
+        model = route.provider("qwen") if route else "qwen"
         vision = any(n["images"] for row in rows for n in row["nodes"])
-        allowed = _text_guard(self.app, "qwen", rows, allowed)
+        allowed = _text_guard(self.app, model, rows, allowed)
 
         def authorized():
             return (
@@ -861,18 +899,19 @@ class RelayAI:
 
         ready()
         call, messages, fmt, keys, rejected = await asyncio.to_thread(
-            review_request, self.app, self.cache, rows, image_ocr=image_ocr
+            review_request, self.app, self.cache, rows, image_ocr=image_ocr, model=model
         )
         ready()
         if not keys:
             return {}, rejected
 
-        async with metrics.bg_slots:
-            with metrics.track("maintenance"):
-                try:
-                    result, _ = await self._request_qwen(int(rows[0]["gid"]), call, messages, fmt, authorized)
-                except Revoked:
-                    raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
+        try:
+            result, _ = await self._run_v2_call(
+                model=model, gid=int(rows[0]["gid"]), call=call, messages=messages,
+                fmt=fmt, submitted_ids=keys.values(), authorized=authorized, priority="review",
+            )
+        except Revoked:
+            raise RelayAIError(_REVOKED, deferred=True, error_code="revoked") from None
         return result, rejected
 
     async def _run_v2_call(
@@ -925,11 +964,21 @@ class RelayAI:
                 "model_version": (self._qwen() or ("", "configured-model"))[1],
                 "item_errors": getattr(result, "errors", {}),
             }
-        if model != "gpt" or call.plain_text_mode:
-            raise Revoked()
-        client = self.app.chat.gpt_llm
-        if not client or not client.configured:
-            raise RelayAIError("GPT 未配置。", deferred=True, error_code="unconfigured")
+        # Only sanitized projections can cross the local Qwen boundary.
+        if model not in ("gpt", "qoder_cn") or call.plain_text_mode:
+            raise Revoked(not_sent=True)
+        route = relay_models.current()
+        if model == "qoder_cn":
+            if not route or not route.policy or route.policy.provider != model:
+                raise Revoked(not_sent=True)
+            original = None
+        else:
+            original = self.app.chat.gpt_llm
+            if not original or not original.configured:
+                raise RelayAIError("GPT 未配置。", deferred=True, error_code="unconfigured")
+        client = route.client(original) if route else original
+        if client is None:
+            raise RelayAIError("所选模型尚未配置。", deferred=True, not_sent=True, error_code="unconfigured")
         async with metrics.bg_slots:
             with metrics.track("maintenance"):
                 if not current():
@@ -946,8 +995,18 @@ class RelayAI:
                         )
                 except (agent_metrics.BudgetExceeded, Revoked):
                     raise
+                except Denied:
+                    raise Revoked() from None
                 except Exception as exc:
                     failure = _exception_error(exc)
+                    if model == "qoder_cn":
+                        code = getattr(exc, "code", "")
+                        limited = code in {"qoder_daily_limit", "qoder_hourly_limit", "qoder_busy"}
+                        failure = RelayAIError(
+                            "Qoder 额度受限。" if limited else "Qoder 搬运请求失败。",
+                            deferred=limited or failure.deferred, not_sent=limited,
+                            error_code="rate_limit" if limited else failure.error_code,
+                        )
                     failure.submitted_ids = frozenset(submitted_ids)
                     raise failure from None
                 finally:
@@ -958,20 +1017,21 @@ class RelayAI:
                     result = call.decode(raw)
                 except (TypeError, ValueError, RecursionError) as exc:
                     if isinstance(exc, (AssessmentJSONError, json.JSONDecodeError)):
-                        failure = RelayAIError("GPT 返回的 JSON 格式无效。", error_code="invalid_json")
+                        failure = RelayAIError("模型返回的 JSON 格式无效。", error_code="invalid_json")
                     else:
                         detail = str(exc) if isinstance(exc, AssessmentFieldError) else _INVALID
                         failure = RelayAIError(detail, error_code="invalid_fields")
                     failure.submitted_ids = frozenset(submitted_ids)
                     raise failure from None
                 samples = agent_metrics.TRACE.get()[3]
-                in_vals = [inp for _, st, _, _, inp, _, _ in samples if st == "gpt" and inp is not None]
-                out_vals = [out for _, st, _, _, _, out, _ in samples if st == "gpt" and out is not None]
+                in_vals = [inp for _, st, _, _, inp, _, _ in samples if st == model and inp is not None]
+                out_vals = [out for _, st, _, _, _, out, _ in samples if st == model and out is not None]
                 return result, {
                     "ms": round((time.monotonic() - started) * 1000, 1),
                     "input_tokens": sum(in_vals) if in_vals else None,
                     "output_tokens": sum(out_vals) if out_vals else None,
-                    "model_version": getattr(client, "model", None) or "configured-model",
+                    "model_version": (route.policy.model if route and route.policy else
+                                      getattr(client, "model", None) or "configured-model"),
                     "item_errors": getattr(result, "errors", {}),
                 }
 
@@ -993,7 +1053,7 @@ class RelayAI:
         """Stage-1 intake: returns full independent assessment dict for every item."""
         from .relay_prompts_v2 import build_intake_request
 
-        if model not in ("qwen", "gpt"):
+        if model not in ("qwen", "gpt", "qoder_cn"):
             raise RelayAIError("不支持的入库模型。")
         metrics = self.metrics
         if not metrics:
@@ -1001,7 +1061,9 @@ class RelayAI:
         identity = self._qwen() if model == "qwen" else None
         if model == "qwen" and (not identity or (vision and self._vision != identity)):
             raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured", not_sent=True)
-        model_version = identity[1] if identity else (getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
+        route = relay_models.current()
+        model_version = (route.policy.model if route and route.policy else
+                         identity[1] if identity else getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
 
         allowed = _text_guard(self.app, model, rows, allowed)
 
@@ -1010,6 +1072,8 @@ class RelayAI:
                 return False
             if model == "qwen":
                 return identity == self._qwen() and (not vision or self._vision == identity)
+            if model == "qoder_cn":
+                return bool(route and route.policy and route.policy.provider == model)
             return self.app.db.get_state("features", "gpt", self.app.settings.chatgpt_chat_enabled)
 
         def ready():
@@ -1055,7 +1119,7 @@ class RelayAI:
                 timeout=timeout,
                 priority="intake",
             )
-            if model == "qwen" and result:
+            if model in ("qwen", "qoder_cn") and result:
                 from .relay_reactions import apply_prescreen, check_purpose
 
                 # Reuse the independent purpose vote already taken before
@@ -1104,7 +1168,7 @@ class RelayAI:
         """Stage-2 outbound: independent evaluation without anchoring by default."""
         from .relay_prompts_v2 import build_outbound_request
 
-        if model not in ("qwen", "gpt"):
+        if model not in ("qwen", "gpt", "qoder_cn"):
             raise RelayAIError("不支持的出库模型。")
         metrics = self.metrics
         if not metrics:
@@ -1112,7 +1176,9 @@ class RelayAI:
         identity = self._qwen() if model == "qwen" else None
         if model == "qwen" and (not identity or (vision and self._vision != identity)):
             raise RelayAIError("Qwen 未启用或视觉能力未验证。", deferred=True, error_code="unconfigured", not_sent=True)
-        model_version = identity[1] if identity else (getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
+        route = relay_models.current()
+        model_version = (route.policy.model if route and route.policy else
+                         identity[1] if identity else getattr(self.app.chat.gpt_llm, "model", None) or "configured-model")
 
         allowed = _text_guard(self.app, model, rows, allowed)
 
@@ -1121,6 +1187,8 @@ class RelayAI:
                 return False
             if model == "qwen":
                 return identity == self._qwen() and (not vision or self._vision == identity)
+            if model == "qoder_cn":
+                return bool(route and route.policy and route.policy.provider == model)
             return self.app.db.get_state("features", "gpt", self.app.settings.chatgpt_chat_enabled)
 
         def ready():
@@ -1300,7 +1368,8 @@ class RelayAI:
                         token = agent_metrics.GUARD.set(current)
                         try:
                             async with asyncio.timeout(45):
-                                raw = await client.complete(messages, max_tokens=call.max_tokens, temperature=0.1)
+                                with track("relay.blind", "source:" + str(gid), "gpt", getattr(client, "model", "")):
+                                    raw = await client.complete(messages, max_tokens=call.max_tokens, temperature=0.1)
                         finally:
                             agent_metrics.GUARD.reset(token)
                         if not authorized():

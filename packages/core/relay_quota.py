@@ -135,10 +135,15 @@ class RelayQuota:
                 hourly_limit=hourly_limit,
             )
 
+    def qwen_reservation(self, **kwargs):
+        return self.non_gpt_reservation(model="qwen", **kwargs)
+
     @contextmanager
-    def qwen_reservation(self, *, stage, gid, origin, v2):
-        """Undo this one local reservation only on confirmed pre-dispatch failure."""
-        decision = self.reserve(model="qwen", stage=stage, gid=gid, origin=origin, v2=v2)
+    def non_gpt_reservation(self, *, model, stage, gid, origin, v2):
+        """Undo usage attribution only on confirmed pre-dispatch failure."""
+        if model not in ("qwen", "qoder_cn"):
+            raise ValueError("Expected a relay provider without a GPT reservation")
+        decision = self.reserve(model=model, stage=stage, gid=gid, origin=origin, v2=v2)
         try:
             yield decision
         except Exception as exc:
@@ -147,15 +152,15 @@ class RelayQuota:
                 with self.cache._db(write=True) as conn:
                     changed = conn.execute(
                         """UPDATE relay_model_usage SET requests=requests-1
-                           WHERE owner=? AND day=? AND hour_bucket=? AND stage=? AND model='qwen'
+                           WHERE owner=? AND day=? AND hour_bucket=? AND stage=? AND model=?
                              AND gid=? AND requests>0""",
-                        (self.cache.owner, day, hour, stage, str(gid or "")),
+                        (self.cache.owner, day, hour, stage, model, str(gid or "")),
                     ).rowcount
                     if changed:
                         conn.execute(
                             """UPDATE relay_usage_origins SET requests=requests-1
-                               WHERE owner=? AND day=? AND model='qwen' AND origin=? AND requests>0""",
-                            (self.cache.owner, day, origin),
+                               WHERE owner=? AND day=? AND model=? AND origin=? AND requests>0""",
+                            (self.cache.owner, day, model, origin),
                         )
             raise
 

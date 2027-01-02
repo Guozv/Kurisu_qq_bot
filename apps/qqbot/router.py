@@ -14,6 +14,7 @@ from packages.core.search_evidence import network_forbidden, observe, turn_deadl
 from packages.core.cs_results import CsResults
 from packages.core.hltv_mcp_client import hltv_tools
 from packages.core import memory_trace
+from packages.core.model_center import runtime as model_runtime
 from packages.core.llm import LLMClient, LLMUnavailable
 from packages.core.qq_probe import supervisor_status
 from packages.core.media import MediaRef, MediaUnavailable
@@ -194,6 +195,7 @@ class Router:
         self.stickers.interactions = self.chat.interactions
         from packages.core.relay_engine import RelayRuntime
         self.relay = RelayRuntime(self)
+        self.models = model_runtime.ModelRouter(settings, db, app=self)
 
     @property
     def personal(self):
@@ -388,6 +390,7 @@ class Router:
         return await send_reply(self.chat.deliveries, scope, req, "【竞猜】" + answer, send,
                                 lambda: self._permitted(req))
 
+    @model_runtime.request
     async def handle(self, req: Request, *, send=None):
         received = time.monotonic()
         req.personal = None
@@ -714,7 +717,8 @@ class Router:
         owner = req.user_id == self.settings.owner_qq
         scope = ConversationScope(req.bot_id, req.kind, req.target_id)
         private_owner = owner and req.kind == "private"
-        gpt_turn = (forced_backend or self.chat.backends.resolve(scope)) == "gpt"
+        effective_backend = model_runtime.chat_choice(scope, self.chat.backends.resolve(scope), automatic=auto_reply)
+        gpt_turn = (forced_backend or effective_backend) == "gpt"
         check_perm = (lambda: self._auto_reply_eligible(req)) if auto_reply else (lambda: self._permitted(req))
         if not auto_reply and getattr(req, "_autonomous_revision", None) is None:
             handled, result = await self._chat_shortcut(req, scope, text, gpt_turn, defer_commit)
@@ -794,9 +798,11 @@ class Router:
             session_token = governance.CURRENT.set(session)
             trace_token = memory_trace.bind(req.turn)
             try:
-                answer = await self.chat.reply(scope, req.user_id, req.nickname, text,
-                                               authorize_tools=lambda: check_perm() and self.turns.valid(req) and self._personal_current(req),
-                                               **kwargs)
+                with model_runtime.once(forced_backend):
+                    answer = await self.chat.reply(
+                        scope, req.user_id, req.nickname, text, **kwargs,
+                        authorize_tools=lambda: check_perm() and self.turns.valid(req) and self._personal_current(req),
+                    )
                 outcome = "success" if answer else ("skipped" if auto_reply else "failed")
             except governance.Selected as action:
                 if not session or session is not action.session or not self.turns.valid(req) or not check_perm():

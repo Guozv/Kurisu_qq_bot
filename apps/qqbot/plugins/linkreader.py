@@ -2,6 +2,7 @@ import json
 import re
 
 from apps.qqbot.registry import PluginSpec
+from packages.core.model_center.runtime import bind
 from packages.core.plugin_queries import PreviewField, PreviewSpec
 from packages.core.group_context import normalize_group_reply
 from packages.core.link_intent import LinkIntentError, extract_link_request
@@ -45,7 +46,7 @@ async def _read(app, command, allowed, *, group_user=None):
                 "page_truncated": page.truncated}
     source = f"\n\n原文：{page.url}"
     try:
-        answer = await app.llm.complete([
+        answer = await bind(app.llm, "link.read").complete([
             {"role": "system", "content": persona},
             {"role": "system", "content": READ_POLICY},
             {"role": "user", "content": json.dumps(material, ensure_ascii=False)},

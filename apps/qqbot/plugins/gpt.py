@@ -190,7 +190,8 @@ async def handle(ctx, command, argument):
         if login is None or not hasattr(login, "select"):
             return "当前未接入可切换的 ChatGPT 授权存储。"
         try:
-            login.select(slug)
+            from packages.core.model_center.legacy import selected as set_selected
+            set_selected(ctx.db,ctx.settings.bot_qq,gpt_llm,slug)
         except (LoginError, OSError, ValueError):
             return "未找到该模型，请先发送 #gpt models 查看可用模型。"
         if gpt_llm is not None:

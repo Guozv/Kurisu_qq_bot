@@ -10,6 +10,8 @@ from datetime import datetime
 from difflib import SequenceMatcher
 from zoneinfo import ZoneInfo
 
+from packages.chat.model_tasks import chat_task, model_scope
+from packages.core.model_center.runtime import bind
 from packages.core.competition import (
     aggregate_refutation,
     confirmed_elimination,
@@ -145,6 +147,7 @@ class KnowledgeTurn:
         self._llm = llm
         self._aux_llm = aux_llm
         self.chat_backend = chat_backend
+        self.auto_reply = auto_reply
         self.integrated_group = scope.kind == "group" and self.builtin
         self.private_research = (scope.kind == "private" and self.builtin and
                                  chat.settings.private_chat_thinking == "enabled" and chat.settings.websearch_auto)
@@ -1293,7 +1296,8 @@ class KnowledgeTurn:
             if budget > 0:
                 try:
                     async with asyncio.timeout(budget):
-                        brief = await self.llm.complete([
+                        task = chat_task(messages, text_task="research.compose")
+                        brief = await bind(self.llm, task, **model_scope(self.scope)).complete([
                             {"role": "system", "content": (
                                 '把最后一句真正需要的答案浓缩为一个结论。输出 JSON 对象，例 {"answer":"金星自转周期比公转周期长"}。'
                                 'answer 写主语和最直接的答案，随口一问只选一个最有解释力的原因，约二十字。'
@@ -1333,7 +1337,8 @@ class KnowledgeTurn:
         context = await self.speaking_context(context, question, policy, decoration, reminder)
         if reminder and self.builtin:
             gen = {**gen, "thinking": "disabled", "temperature": min(gen.get("temperature", .7), .65)}
-        return await self.llm.complete(context, max_tokens=self.chat.settings.llm_max_tokens, **gen)
+        client = bind(self.llm, chat_task(context, self.auto_reply), **model_scope(self.scope))
+        return await client.complete(context, max_tokens=self.chat.settings.llm_max_tokens, **gen)
 
     async def conversational_answer(self, messages, gen, reminder, decoration, text):
         if not (self.builtin and reminder and gen.get("thinking") == "enabled" and text):
@@ -1543,7 +1548,8 @@ class KnowledgeTurn:
             if budget > 0:
                 try:
                     async with asyncio.timeout(budget):
-                        draft = await self.llm.complete([
+                        task = chat_task(messages, text_task="research.compose")
+                        draft = await bind(self.llm, task, **model_scope(self.scope)).complete([
                             {"role": "system", "content": policy + "只提炼有把握的答案和不确定处，供接下来聊天参考。"},
                             *messages[1:],
                         ], max_tokens=self.chat.settings.llm_max_tokens, **gen)
@@ -1821,12 +1827,12 @@ class KnowledgeTurn:
             if requires_verification:
                 return self.finish(None)
             try:
-                if self.llm is getattr(self.chat, "llm", None):
-                    text = await self.chat._answer(initial, self.scope, gen, role_reminder=role_reminder)
-                else:
-                    text = await self.chat._answer(
-                        initial, self.scope, gen, role_reminder=role_reminder, llm=self.llm
-                    )
+                options = {}
+                if self.llm is not getattr(self.chat, "llm", None):
+                    options["llm"] = self.llm
+                if self.auto_reply:
+                    options["auto_reply"] = True
+                text = await self.chat._answer(initial, self.scope, gen, role_reminder=role_reminder, **options)
             except (LLMUnavailable, TimeoutError):
                 return self.finish(None)
             conversation = initial if self.duel or self.coverage.fact else messages
@@ -1902,7 +1908,8 @@ class KnowledgeTurn:
                                  else remaining(self.chat.settings.llm_timeout_seconds, 8.0))
                 try:
                     async with asyncio.timeout(model_seconds):
-                        message = await self.llm.complete_message(thread, **kw)
+                        client = bind(self.llm, chat_task(thread, self.auto_reply), **model_scope(self.scope))
+                        message = await client.complete_message(thread, **kw)
                 except TimeoutError:
                     break
                 if not isinstance(message, dict):

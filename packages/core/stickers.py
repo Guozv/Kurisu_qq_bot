@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 import httpx
 from PIL import Image
 
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import Bound, bind
 from packages.core.llm import LLMClient, LLMUnavailable, LLMContentBlocked
 from packages.core.media import MediaRef, MediaService, MediaUnavailable, qq_sticker_info
 from packages.core.message_images import _segment, _segments
@@ -126,6 +128,7 @@ class _Candidate:
     received: float = field(compare=False)
     ref: MediaRef | None = field(default=None, repr=False)
     fallback: MediaRef | None = field(default=None, repr=False)
+    revision: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -163,7 +166,7 @@ def _shape_ok(width, height, explicit):
             and max(width, height) <= min(width, height) * (3 if explicit else 2.2))
 
 
-def _candidate(req, segment, collection, now):
+def _candidate(req, segment, collection, now, revision):
     kind, data = _segment(segment)
     if kind not in {"image", "mface"} or data.get("type") == "flash":
         return None
@@ -184,7 +187,7 @@ def _candidate(req, segment, collection, now):
         if not ref.url:
             ref, fallback = fallback, None
     if _acceptable_ref(ref):
-        return _Candidate(req.user_id, req.target_id, collection, mood, explicit, now, ref=ref, fallback=fallback)
+        return _Candidate(req.user_id, req.target_id, collection, mood, explicit, now, ref=ref, fallback=fallback, revision=revision)
     return None
 
 
@@ -256,12 +259,18 @@ class StickerVision:
 
     @property
     def configured(self):
-        return bool(self.settings.vision_enabled and self.settings.vision_model and self.llm.configured)
+        if not self.settings.vision_enabled:
+            return False
+        client = bind(self.llm, "sticker.describe")
+        # The deployment vision model is required only for the original route.
+        if not self.settings.vision_model and not (isinstance(client, Bound) and client.choice()):
+            return False
+        return bool(client.configured)
 
     async def classify(self, image):
         """A validated (usable, mood); malformed responses are transient failures."""
         preview = await asyncio.to_thread(_vision_preview, image)
-        answer = await self.llm.complete([
+        answer = await bind(self.llm, "sticker.classify").complete([
             {"role": "system", "content": VISION_POLICY},
             {"role": "user", "content": [{"type": "text", "text": "只审核这张图。"},
                                         {"type": "image_url", "image_url": {"url": preview}}]},
@@ -276,12 +285,16 @@ class StickerVision:
             raise ValueError("Invalid sticker classification")
         return data["usable"], data["mood"] if data["usable"] else ""
 
-    async def describe(self,image):
+    async def describe(self, image, *, client=None, allowed=None):
         from packages.core.sticker_notes import DESCRIPTION_POLICY, validate_description
         async with self.description_slots:
             preview=await asyncio.to_thread(_description_preview,image)
             async with asyncio.timeout(30):
-                answer=await self.llm.complete([
+                if allowed is not None and not allowed():
+                    raise LLMUnavailable("表情识别已停用。")
+                if client is None:
+                    client = bind(self.llm, "sticker.describe")
+                answer = await client.complete([
                     {"role":"system","content":DESCRIPTION_POLICY},
                     {"role":"user","content":[{"type":"text","text":"请先客观识别图片类型。只有明确的表情或梗图才填写适用场景。"},
                                                {"type":"image_url","image_url":{"url":preview}}]},
@@ -289,6 +302,18 @@ class StickerVision:
             if not isinstance(answer,str) or len(answer)>16000:
                 raise ValueError("Invalid image description")
             return validate_description(json.loads(answer.strip().removeprefix("```json").removesuffix("```")), require_kind=True)
+
+
+async def describe_asset(vision, image, settings, allowed):
+    """Keep the actual model per request. Parallel descriptions can use different routes."""
+    if isinstance(vision, StickerVision):
+        client = bind(vision.llm, "sticker.describe")
+        result = await vision.describe(image, client=client, allowed=allowed)
+        if isinstance(client, Bound):
+            return result, client.used_provider, client.used_model
+    else:
+        result = await vision.describe(image)
+    return result, "", settings.vision_model
 
 
 class StickerService:
@@ -388,9 +413,13 @@ class StickerService:
         collection = self._collection()
         if not collection or self.blacklist.blocked(req.target_id, req.user_id, respect_feature=False):
             return
+        revision = pins.current()
+        if revision is None:
+            with closing(self.db.connect()) as conn:
+                revision = pins.freeze(conn, self.settings.bot_qq)
         now, added = self.clock(), 0
         for segment in segments:
-            item = _candidate(req, segment, collection, now)
+            item = _candidate(req, segment, collection, now, revision)
             if item is None:
                 continue
             queue = self.queue if item.explicit else self._probes
@@ -436,11 +465,17 @@ class StickerService:
         return self.vision.configured and self.db.get_state("features", "multimodal", self.settings.multimodal_enabled)
 
     def _has_runnable_work(self) -> bool:
-        if not self._vision_enabled() or not self.enabled() or not self._collection():
+        if not self.enabled() or not self._collection():
             return False
         if self._pending and self.clock() >= self._next_vision:
-            return True
-        return bool(self.queue or self._probes) and len(self._pending) < PENDING_LIMIT
+            with pins.pinned(self._pending[0].candidate.revision):
+                if self._vision_enabled():
+                    return True
+        queue = self.queue or self._probes
+        if queue and len(self._pending) < PENDING_LIMIT:
+            with pins.pinned(queue[0].revision):
+                return self._vision_enabled()
+        return False
 
     async def tick(self):
         if self._tick_lock.locked():
@@ -466,13 +501,19 @@ class StickerService:
             return False
         while self._pending and not self._storable(self._pending[0].candidate):
             self._pending.popleft()
-        if self._pending and now >= self._next_vision and self._vision_enabled():
-            await self._classify(self._pending.popleft())
-            return True
+        if self._pending and now >= self._next_vision:
+            with pins.pinned(self._pending[0].candidate.revision):
+                if self._vision_enabled():
+                    await self._classify(self._pending.popleft())
+                    return True
         queue = self.queue or self._probes
         if not queue:
             return False
         item = queue.popleft()
+        with pins.pinned(item.revision):
+            return await self._process(item)
+
+    async def _process(self, item):
         if not self._storable(item):
             return True
         try:
@@ -505,9 +546,22 @@ class StickerService:
             # Expected download, filtration and quota failures are silent.
             return True
 
+    def _vision_scope(self, provider="", model=""):
+        if not isinstance(self.vision, StickerVision):
+            return self.global_scope
+        from packages.core.sticker_notes import DESCRIPTION_POLICY
+        if not provider:
+            client = bind(self.vision.llm, "sticker.describe")
+            policy = client.choice() if isinstance(client, Bound) else None
+            provider, model = (policy.provider, policy.model) if policy else ("deepseek", self.settings.vision_model)
+        key = json.dumps([provider, model, pins.current() or 0, DESCRIPTION_POLICY]).encode()
+        return f"{self.global_scope}:vision:{hashlib.sha256(key).hexdigest()}"
+
     def _cached(self, conn, digest, now):
-        return conn.execute("SELECT mood FROM sticker_vision_cache WHERE scope=? AND digest=? AND expires_at>?",
-                            (self.global_scope, digest, now)).fetchone()
+        # Manual removals remain in force across model changes.
+        return conn.execute("SELECT mood FROM sticker_vision_cache WHERE scope IN (?,?) AND digest=? AND expires_at>? "
+                            "ORDER BY scope=? DESC LIMIT 1",
+                            (self.global_scope, self._vision_scope(), digest, now, self.global_scope)).fetchone()
 
     def _restore_or_seen(self, conn, digest, image, now):
         if conn.execute(
@@ -530,9 +584,10 @@ class StickerService:
             self._save(conn, self.global_scope, cached["mood"], cached["mood"], False, image=image)
         return True
 
-    def _cache(self, conn, digest, expires, mood=None):
+    def _cache(self, conn, digest, expires, mood=None, *, manual=False, provider="", model=""):
+        scope = self.global_scope if manual else self._vision_scope(provider, model)
         conn.execute("INSERT INTO sticker_vision_cache VALUES(?,?,?,?) ON CONFLICT(scope,digest) DO UPDATE "
-                     "SET expires_at=excluded.expires_at,mood=excluded.mood", (self.global_scope, digest, mood, expires))
+                     "SET expires_at=excluded.expires_at,mood=excluded.mood", (scope, digest, mood, expires))
         conn.execute("DELETE FROM sticker_vision_cache WHERE rowid IN (SELECT rowid FROM sticker_vision_cache "
                      "ORDER BY expires_at DESC LIMIT -1 OFFSET ?)", (MAX_REJECTS,))
 
@@ -542,13 +597,17 @@ class StickerService:
             return
         now = self.clock()
         self._next_vision = now + VISION_INTERVAL
-        description=None
+        description = None
+        provider = model = ""
         try:
             describe=getattr(self.vision,"describe",None)
             async with asyncio.timeout(35 if callable(describe) else VISION_TIMEOUT):
                 if callable(describe):
                     from packages.core.sticker_notes import validate_description
-                    description = validate_description(await describe(image), require_kind=True)
+                    result, provider, model = await describe_asset(
+                        self.vision, image, self.settings, lambda: self._storable(item) and self._vision_enabled()
+                    )
+                    description = validate_description(result, require_kind=True)
                     usable, mood = description["usable"], description["mood"]
                 else:
                     usable, mood = await self.vision.classify(image)
@@ -567,10 +626,10 @@ class StickerService:
                     try:
                         self._save(conn, self.global_scope, mood, mood, False, image=image)
                         if description is not None:
-                            self.notes.generated(conn,digest,description,model=self.settings.vision_model)
+                            self.notes.generated(conn, digest, description, provider=provider, model=model)
                     except StickerError:
                         pass  # Keep the verdict even when the asset quota is full.
-                self._cache(conn, digest, self.clock() + ttl, mood if usable else None)
+                self._cache(conn, digest, self.clock() + ttl, mood if usable else None, provider=provider, model=model)
         except StickerError:
             # The pool may already be full of non-evictable manual assets.
             return
@@ -673,7 +732,7 @@ class StickerService:
                                "AND (face_id IS NOT NULL OR manual=1 OR seen_at>?) RETURNING scope,digest,face_id",
                                (mood, scope, self.global_scope, identifier, self.clock() - AUTO_TTL)).fetchone()
             if row and row["scope"] == self.global_scope and row["face_id"] is None:
-                self._cache(conn, row["digest"], self.clock() + VISION_REJECT_TTL, mood)
+                self._cache(conn, row["digest"], self.clock() + VISION_REJECT_TTL, mood, manual=True)
             return row is not None
 
     def delete(self, req, identifier):
@@ -683,7 +742,7 @@ class StickerService:
             row = conn.execute("DELETE FROM sticker_assets WHERE scope IN (?,?) AND id=? RETURNING scope,digest",
                                (scope, self.global_scope, identifier)).fetchone()
             if row and row["scope"] == self.global_scope:
-                self._cache(conn, row["digest"], self.clock() + VISION_REJECT_TTL)
+                self._cache(conn, row["digest"], self.clock() + VISION_REJECT_TTL, manual=True)
             return row is not None
 
     @staticmethod

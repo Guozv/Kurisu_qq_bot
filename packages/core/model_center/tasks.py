@@ -47,9 +47,9 @@ def _group(key, name, description, *, capabilities=_JSON, effort="disabled", fal
                     scope="group", effort=effort, fallback=fallback)
 
 
-def _private(key, name, description, capabilities=("text",), *, effort="medium", fallback=""):
+def _private(key, name, description, capabilities=("text",), *, effort="medium", fallback="", phase=3):
     return TaskSpec("private." + key, _PRIVATE, name, description, "gpt", _GPT, capabilities,
-                    scope="private", effort=effort, fallback=fallback, phase=3)
+                    scope="private", effort=effort, fallback=fallback, phase=phase)
 
 
 def _hint(key, name, description):
@@ -121,11 +121,11 @@ _SPECS = (
              "hybrid.url", _HYBRID, _JSON, scope="group", effort="disabled", fallback="辅助分流失败时使用摘要模型"),
 
     TaskSpec("private.chat", _PRIVATE, "普通私聊", "使用私聊后端处理普通对话，自主模式另有授权约束。",
-             "private", _CHAT, _TOOLS, scope="private", effort="direct", phase=3),
+             "private", _CHAT, _TOOLS, scope="private", effort="direct", phase=2),
     TaskSpec("private.vision", _PRIVATE, "普通私聊看图", "在普通私聊路径中读取本轮图片。",
-             "chat_vision", _CHAT, (*_VISION, "tools"), scope="private", phase=3),
+             "chat_vision", _CHAT, (*_VISION, "tools"), scope="private", phase=2),
     _private("agent", "自主对话与工具", "处理主人请求、查看获准的图片、规划并调用私人工具。",
-             (*_VISION, "tools"), effort="direct"),
+             (*_VISION, "tools"), effort="direct", phase=2),
     _private("review", "自主任务验收", "沿用本轮自主对话模型，独立复核执行结果与任务要求。", effort="direct"),
     _private("web", "联网查询", "根据获准公开的检索词查找来源。", _SEARCH),
     _private("context", "公开背景补查", "在普通私聊中补查公开背景资料。", _SEARCH),
@@ -176,6 +176,8 @@ _SPECS = (
     _relay("reaction", "反应图复核", "独立核对候选素材用途，保留原始评分与不同意见。"),
     _relay("reassessment", "历史重评", "隔离执行历史素材的入库或出库重评。"),
     _relay("probe", "搬运视觉探测", "使用合成样例检查视觉与结构化输出能力。", scope="global"),
+    TaskSpec("model.probe", "服务检测", "手动能力检测", "仅由管理员明确选择型号并确认后发送合成样例。",
+             "manual", _HYBRID, phase=2),
     TaskSpec("hybrid.probe", "辅助模型", "辅助服务探测", "用固定测试输入检查连通性、输出格式和恢复状态。",
              "qwen", _QWEN, phase=4),
     TaskSpec("tibo.announcement", "Tibo", "公告筛选与改写", "筛选公开动态并整理公告内容。",

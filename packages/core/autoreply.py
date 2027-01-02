@@ -9,6 +9,8 @@ from contextlib import nullcontext
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from packages.chat.model_tasks import model_scope
+from packages.core.model_center.runtime import bind
 from packages.core import group_refs
 from packages.core.group_context import normalize_group_reply
 from packages.core.group_view import GroupView, quoted
@@ -362,7 +364,16 @@ async def should_auto_reply(
     """Decide whether Kurisu should chime in on an unaddressed group message."""
     if group_context is not None and getattr(group_context, "scope_key", scope.key) != scope.key:
         return False
-    active_backend = chat.backends.resolve(scope)
+    from .chat_backend import ChatBackendStore
+    from .model_center.runtime import override
+    def judge_backend():
+        if isinstance(chat.backends, ChatBackendStore):
+            route=override("chat.judge_vision" if images else "chat.judge",scope=f"group:{scope.target_id}")
+            if route and route.provider!="qwen":
+                return route.provider
+            return chat.backends.resolve(scope,route=False)
+        return chat.backends.resolve(scope)
+    active_backend = judge_backend()
     resolved_level = normalize_level(level) if level is not None else ""
     if not resolved_level and scope.kind == "group" and getattr(chat, "db", None) is not None:
         raw_cfg = chat.db.get_state(_NAMESPACE, f"group:{int(scope.target_id)}")
@@ -385,10 +396,12 @@ async def should_auto_reply(
                 return False
             if chat.gpt_llm is None or not chat.gpt_llm.configured:
                 return False
-            raw = await asyncio.wait_for(chat.gpt_llm.complete(messages), timeout=30.0)
-        elif images and getattr(chat.settings, "vision_model", ""):
+            task = "chat.judge_vision" if images else "chat.judge"
+            client = bind(chat.gpt_llm, task, **model_scope(scope))
+            raw = await asyncio.wait_for(client.complete(messages), timeout=30.0)
+        elif images and (getattr(chat.settings, "vision_model", "") or active_backend=="qoder_cn"):
             raw = await asyncio.wait_for(
-                chat.llm.complete(
+                bind(chat.llm, "chat.judge_vision", **model_scope(scope)).complete(
                     messages,
                     model=chat.settings.vision_model,
                     max_tokens=16,
@@ -399,7 +412,9 @@ async def should_auto_reply(
         else:
             text_messages = [messages[0], {"role": "user", "content": context_text}]
             raw = await asyncio.wait_for(
-                chat.llm.complete(text_messages, max_tokens=16, temperature=0.1, thinking="disabled"),
+                bind(chat.llm, "chat.judge", **model_scope(scope)).complete(
+                    text_messages, max_tokens=16, temperature=0.1, thinking="disabled"
+                ),
                 timeout=15.0,
             )
         return parse_judge_decision(raw)
@@ -409,7 +424,7 @@ async def should_auto_reply(
             decision = await original()
         else:
             def permitted():
-                return (allowed() and chat.backends.resolve(scope) == active_backend and (
+                return (allowed() and judge_backend() == active_backend and (
                     active_backend != "gpt" or (
                         chat.db.get_state("features", "gpt", chat.settings.chatgpt_chat_enabled)
                         and chat.gpt_llm is not None and chat.gpt_llm.configured

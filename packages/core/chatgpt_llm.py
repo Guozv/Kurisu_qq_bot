@@ -286,6 +286,14 @@ class ChatGPTLLMClient(ResponsesPool):
 
     def _select_model(self, default_model, requested):
         candidate = (requested or self.model or "").strip()
+        from packages.core.model_center.runtime import requires_exact_model
+        if candidate and requires_exact_model():
+            try:
+                if candidate in (self.login.status().get("models") or {}):
+                    return candidate
+            except (AttributeError,LoginError,OSError,ValueError):
+                pass
+            raise LLMUnavailable("指定的 ChatGPT 型号不在当前授权目录中。")
         if not candidate or not hasattr(self.login, "status"):
             return default_model
         try:
@@ -499,6 +507,8 @@ class ChatGPTLLMClient(ResponsesPool):
                         first = round((timing["first"]-t0)*1000) if "first" in timing else None
                         tokens = _usage(result)
                         observe_attempt(sent, ms, first, tokens, outcome)
+                        from packages.core.model_center.runtime import wire_attempt
+                        wire_attempt("gpt",body["model"],ms,first,tokens,outcome)
                         measure("gpt", ms, first_ms=first, input_tokens=tokens[0], output_tokens=tokens[1], outcome=outcome)
                         network.update(
                             reused=handshake.written and "connect_tcp" not in handshake.durations and reused,

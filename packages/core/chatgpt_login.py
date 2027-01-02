@@ -384,7 +384,7 @@ class ChatGPTLogin:
             }
             if not models:
                 raise LoginError("models")
-            if data.get("model") not in models:
+            if not data.get("model"):
                 data.update(model=next(iter(models)), revision=secrets.token_hex(16))
             self._save(dict(data, models=models))
             return models
@@ -411,7 +411,7 @@ class ChatGPTLogin:
             raise LoginError("disconnected")
         with self._guard():
             data = self._renew(self._read())
-            if not data.get("model"):
+            if not data.get("model") or data["model"] not in data.get("models", {}):
                 raise LoginError("model")
             return Access(data["access_token"], data["model"], data["revision"])
 

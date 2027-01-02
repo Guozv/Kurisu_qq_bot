@@ -120,7 +120,9 @@ async def query_from_images(llm, settings, text, images):
             kwargs["thinking"] = "disabled"
     except (ValueError, TypeError):
         pass
-    answer = await llm.complete([
+    from packages.core.model_center.runtime import bind
+
+    answer = await bind(llm, "chat.vision_query").complete([
         {"role": "system", "content": PROMPT},
         {"role": "user", "content": [{"type": "text", "text": text.strip()}, *parts]},
     ], **kwargs)

@@ -19,7 +19,7 @@ export function ModelCenter({ part }: { part: string }) {
       </>
     )
   if (!query.data) return <Loading />
-  if (part === 'providers') return <Providers providers={query.data.providers} />
+  if (part === 'providers') return <Providers data={query.data} />
   if (part === 'usage') return <Usage data={query.data} />
   return <TaskRoutes key={query.data.scope} data={query.data} />
 }

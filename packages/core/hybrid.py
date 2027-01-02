@@ -173,11 +173,14 @@ class AuxiliaryClient:
                 timeout=httpx.Timeout(30, connect=self.settings.local_llm_connect_timeout),
                 limits=httpx.Limits(max_connections=self.settings.local_llm_max_concurrency),
             )
+        policy = (trace or {}).get("model_policy")
+        if policy and policy.output_limit:
+            max_tokens=min(max_tokens,policy.output_limit)
         body = (
             None
             if messages is None
             else {
-                "model": self.model,
+                "model": policy.model if policy else self.model,
                 "messages": messages,
                 "stream": False,
                 "max_tokens": max_tokens,
@@ -537,7 +540,7 @@ class AuxiliaryModelRouter:
                         if prior:
                             break
                         return None, bypass or "queue_timeout", None, None
-                attempt = {k: trace[k] for k in ("allowed", "admit") if k in trace}
+                attempt = {k: trace[k] for k in ("allowed", "admit", "model_policy") if k in trace}
                 attempt["start"] = time.monotonic()
                 result, reason, elapsed, usage = await self._attempt(
                     task, call, messages, config=config, trace=attempt,
@@ -688,7 +691,13 @@ class AuxiliaryModelRouter:
 
     async def run(self, gid, task, original, prepare, allowed, *, backend="deepseek"):
         started = time.monotonic()
+        from .model_center import runtime
+        task_id, policy = runtime.hybrid_policy(gid,task)
+        if policy and policy.provider != "qwen":
+            return await original()
         ticket = self.store.ticket(gid, task)
+        if policy and ticket is None:
+            raise Revoked(not_sent=True)
         if ticket is None:
             return await original()
 
@@ -728,7 +737,12 @@ class AuxiliaryModelRouter:
                 raise Revoked()
             before_fallback = getattr(call, "before_fallback", None)
             try:
-                result, reason, elapsed, usage = await self._request(task, call, messages, config=config, trace=trace)
+                client=runtime.bind(self,task_id,gid=gid) if task_id else self
+                result, reason, elapsed, usage = await client._request(task, call, messages, config=config, trace=trace)
+            except runtime.Denied:
+                raise Revoked() from None
+            except TimeoutError:
+                reason="timeout"
             except asyncio.CancelledError:
                 if current() and trace.get("waits"):
                     chat_runtime.events(self.db, self.settings.bot_qq, gid, [
@@ -758,7 +772,9 @@ class AuxiliaryModelRouter:
         self.store.record(
             gid, task, elapsed=elapsed, reason=reason, usage=usage, fallback=backend if reason and not skip else ""
         )
-        if skip:
+        if reason and policy and policy.fallback == "stop":
+            raise runtime.Denied("分流任务已停止。")
+        if skip and not (policy and policy.fallback=="backup"):
             records.insert(0, ("qwen_skip_sticker", "timeout", {}))
             chat_runtime.events(self.db, self.settings.bot_qq, gid, records)
             return None
@@ -771,7 +787,8 @@ class AuxiliaryModelRouter:
         try:
             if before_fallback and elapsed is not None:
                 before_fallback()
-            result = await original()
+            with runtime.auxiliary_failure():
+                result = await original()
             if not current():
                 raise Revoked()
             outcome = "empty" if result is None else "success"

@@ -9,6 +9,8 @@ import re
 import unicodedata
 from dataclasses import replace
 
+from packages.chat.model_tasks import model_scope
+from packages.core.model_center.runtime import bind
 from packages.core.link_reader import LinkReadUnavailable
 from packages.core.llm import LLMUnavailable
 from packages.core.public_lookup import PRIVATE_CONTEXT
@@ -57,7 +59,10 @@ async def _choose(turn, candidates, limit):
               {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
     try:
         async with asyncio.timeout(turn.tool_remaining(7)):
-            raw = await getattr(turn, "aux_llm", turn.chat.llm).complete(prompt, thinking="disabled", temperature=.1, max_tokens=200)
+            scope = getattr(turn, "scope", None)
+            model = getattr(turn, "aux_llm", turn.chat.llm)
+            client = bind(model, "research.choose", **(model_scope(scope) if scope is not None else {}))
+            raw = await client.complete(prompt, thinking="disabled", temperature=.1, max_tokens=200)
         parsed = json.loads(raw.strip().removeprefix("```json").removesuffix("```"))
     except (LLMUnavailable, TimeoutError, ValueError, AttributeError):
         return [], 0

@@ -10,6 +10,7 @@ import re
 import time
 from zoneinfo import ZoneInfo
 
+from packages.core.model_center.runtime import bind
 from packages.agent import acceptance, graph, work
 from . import agent_metrics, gpt_recovery, private_reliability, reasoning_turn
 from .agent_dialogue import private_history
@@ -206,7 +207,7 @@ async def run_loop(turn, tier, messages, budget):
             )
         try:
             response = await tier.call(
-                turn.app.router.chat.gpt_llm,
+                bind(turn.app.router.chat.gpt_llm, "private.agent", scope="private"),
                 turn.pictures.payload(messages) if turn.pictures else list(messages),
                 tools=specs,
                 tool_choice="auto" if specs else None,
@@ -279,7 +280,7 @@ async def run_loop(turn, tier, messages, budget):
                 reviews += 1
                 turn.refs["reviews"] = reviews
                 review = await tier.call(
-                    turn.app.router.chat.gpt_llm,
+                    bind(turn.app.router.chat.gpt_llm, "private.review", scope="private"),
                     check,
                     tools=[],
                     tool_choice=None,

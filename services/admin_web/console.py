@@ -21,7 +21,7 @@ from packages.platform.read_view import ProjectionPending, read_view
 DIST = Path(__file__).with_name("console_dist")
 MODULES = frozenset({"groups", "relay", "stickers", "agent", "accounts", "system"})
 SESSION = frozenset({"/api/login", "/api/logout", "/api/session", "/api/session/restore"})
-READ_POSTS = frozenset({"/api/workspace/find-tasks", "/api/workspace/agent/memory/search"})
+READ_POSTS = frozenset({"/api/workspace/models/preview","/api/workspace/find-tasks", "/api/workspace/agent/memory/search"})
 READ_PATH = re.compile(
     r"/api/(?:console/(?:capabilities|workbench)|session|status|profiles/groups(?:/[0-9]+/members(?:/[0-9]+(?:/history)?)?)?"
     r"|management/(?:catalog|jobs(?:/[^/]+)?|stickers(?:/.*)?)"

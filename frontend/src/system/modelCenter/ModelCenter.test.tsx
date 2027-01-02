@@ -44,6 +44,8 @@ const second: Task = {
   reason: '已达上限',
 }
 const snapshot: Snapshot = {
+  phase: 1,
+  revision: 'first',
   scope: 'global',
   scopes: [
     { id: 'global', name: '全部任务', kind: 'global' },

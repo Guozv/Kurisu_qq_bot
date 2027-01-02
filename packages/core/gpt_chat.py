@@ -6,6 +6,8 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from packages.chat.model_tasks import chat_task, model_scope
+from packages.core.model_center.runtime import bind
 from packages.core.autoreply import AUTO_REPLY_HINT
 from packages.core import reasoning_turn
 from packages.core.agent_metrics import span
@@ -204,11 +206,12 @@ async def _generate(chat, scope, request_messages, *, auto_reply, tier, authoriz
             if final_only:
                 turn_tools = []
             offered_names = {t["function"]["name"] for t in turn_tools}
+            client = bind(chat.gpt_llm, chat_task(loop_messages, auto_reply), **model_scope(scope))
             reply_msg = await tier.call(
-                chat.gpt_llm, loop_messages,
+                client, loop_messages,
                 tools=turn_tools,
                 tool_choice="auto" if turn_tools else None,
-                web_search=turn_web,
+                web_search=turn_web and getattr(client,'hosted_search',True),
                 timeout_seconds=remaining(request_seconds),
             )
             if authorize_tools is not None and not authorize_tools():
@@ -370,8 +373,9 @@ async def _generate(chat, scope, request_messages, *, auto_reply, tier, authoriz
                 raise LLMUnavailable("分享权限已失效。")
             if image_tool and (image_tool.current or image_tool.images):
                 image_tool.check()
+            client = bind(chat.gpt_llm, chat_task(loop_messages, auto_reply), **model_scope(scope))
             final_msg = await tier.call(
-                chat.gpt_llm, loop_messages, web_search=False,
+                client, loop_messages, web_search=False,
                 timeout_seconds=remaining(request_seconds),
             )
             answer = (final_msg.get("content") or "").strip()
@@ -445,6 +449,7 @@ async def run_gpt_chat(
     post_tool=None,
     image_tool=None,
     original_attachment=None,
+    model_backend="gpt",
     prepared_turn_cls=None,
     reminder_context=None,
 ):
@@ -508,7 +513,7 @@ async def run_gpt_chat(
                               auto_reply=auto_reply, read_only=tier.read_only_retry)
 
     allow_web_search = bool(
-        authorized and not private_only
+        model_backend=="gpt" and authorized and not private_only
         and not forbidden
         and not image_only
         and not ddl_clarification_turn
@@ -763,7 +768,7 @@ async def run_gpt_chat(
         assistant_message["deep_at"] = time.time()
     tier.completed = True
     metrics = {
-        "chat_backend": "gpt",
+        "chat_backend": model_backend,
         "model_calls": tier.requests,
         "reasoning_effort": tier.effort,
         "requested_effort": tier.requested,

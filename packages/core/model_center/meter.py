@@ -110,7 +110,19 @@ def finish_qoder(db, token, *, sent=True, now=None):
 
 
 _SCOPE = re.compile(r"global|private|(?:group|source):[0-9]{1,19}|rule:[A-Za-z0-9_-]{1,64}")
-_OUTCOMES = {"ok", "error", "timeout", "cancelled", "blocked", "busy", "rate_limit", "failed"}
+# Only transport / admission codes. Never persist exception text or response bodies.
+_OUTCOMES = frozenset(
+    """
+    ok error failed timeout cancelled blocked busy rate_limit fallback
+    connection_error connect_timeout connect_failed first_timeout generation_timeout
+    network auth auth_error provider server upstream_error bad_request http not_found
+    empty_response incomplete_stream invalid_response invalid_json invalid invalid_model
+    invalid_message invalid_request invalid_image invalid_tool invalid_tool_call tool_call_missing
+    request_too_large response_too_large context_limit input_limit image_limit thinking_limit
+    queue_timeout truncated empty bad_shape privacy revoked paused unconfigured not_configured
+    qoder_daily_limit qoder_hourly_limit qoder_busy qoder_disabled qoder_unavailable
+""".split()
+)
 
 
 def _number(value):
@@ -119,6 +131,15 @@ def _number(value):
 
 def _milliseconds(value):
     return round(value) if type(value) in (int, float) and 0 <= value < 2**53 else None
+
+
+def _has_attempt_flags(conn):
+    return (
+        conn.execute(
+            "SELECT count(*) FROM pragma_table_info('model_calls') WHERE name IN ('retry','switched')"
+        ).fetchone()[0]
+        == 2
+    )
 
 
 def record(
@@ -135,6 +156,8 @@ def record(
     input_tokens=None,
     output_tokens=None,
     fallback=False,
+    retry=None,
+    switched=None,
     revision=0,
     now=None,
 ):
@@ -154,26 +177,30 @@ def record(
         elif not isinstance(outcome, str) or outcome not in _OUTCOMES:
             outcome = "error"
         with db.transaction() as conn:
-            conn.execute(
-                """INSERT INTO model_calls(
-                       bot,at,task,scope,provider,model,outcome,fallback,elapsed_ms,first_ms,input,output,revision
-                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    bot,
-                    now,
-                    task,
-                    scope,
-                    provider,
-                    model,
-                    outcome,
-                    int(fallback is True),
-                    elapsed,
-                    _milliseconds(first_ms),
-                    _number(input_tokens),
-                    _number(output_tokens),
-                    _number(revision) or 0,
-                ),
+            values = (
+                bot,
+                now,
+                task,
+                scope,
+                provider,
+                model,
+                outcome,
+                int(fallback is True),
+                elapsed,
+                _milliseconds(first_ms),
+                _number(input_tokens),
+                _number(output_tokens),
+                _number(revision) or 0,
             )
+            columns = (
+                "bot,at,task,scope,provider,model,outcome,fallback,elapsed_ms,first_ms,input,output,revision"
+            )
+            # Old workers may not report these flags. Missing observations stay NULL.
+            if (retry is not None or switched is not None) and _has_attempt_flags(conn):
+                columns += ",retry,switched"
+                values += tuple(int(v) if type(v) is bool else None for v in (retry, switched))
+            placeholders = ",".join("?" * len(values))
+            conn.execute(f"INSERT INTO model_calls({columns}) VALUES({placeholders})", values)
             conn.execute("DELETE FROM model_calls WHERE bot=? AND at<?", (bot, _day(now) - 29 * _DAY))
     except Exception:
         # Diagnostics must not trigger retries or log sensitive exception details.

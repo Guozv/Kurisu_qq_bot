@@ -5,6 +5,8 @@ import re
 import time
 from dataclasses import dataclass
 
+from packages.chat.model_tasks import chat_task, model_scope
+from packages.core.model_center.runtime import bind
 from packages.core.agent_dialogue import bounded_history, bounded_message
 from packages.core.llm import LLMUnavailable
 from packages.core import memory_trace
@@ -249,9 +251,10 @@ class ChatService:
                 rendered[index]["content"] = [{"type": "text", "text": rendered[index]["content"]}, *images]
         return rendered, tuple(restored), missing
 
-    async def _answer(self, request_messages, scope, generation, *, role_reminder="", llm=None):
+    async def _answer(self, request_messages, scope, generation, *, role_reminder="", llm=None, auto_reply=False):
         """The ordinary single-generation path, also used by tool-free private chat."""
-        return await (llm or self.llm).complete(
+        client = bind(llm or self.llm, chat_task(request_messages, auto_reply), **model_scope(scope))
+        return await client.complete(
             request_messages, max_tokens=self.settings.llm_max_tokens, **generation
         )
 
@@ -298,7 +301,10 @@ class ChatService:
                 return "\n".join(prepared.notes) if prepared and prepared.notes else "请发送文字、图片或语音。"
             if len(effective) > 6000:
                 return "文字和语音转写较长，请分段后再发送。"
-            active_backend = backend if backend in ("deepseek", "gpt") else self.backends.resolve(scope)
+            from packages.core.model_center.runtime import chat_choice
+            active_backend = backend if backend in ("deepseek", "gpt") else chat_choice(
+                scope,self.backends.resolve(scope),automatic=auto_reply,vision=bool(images)
+            )
             if active_backend == "gpt":
                 if not self.db.get_state("features", "gpt", self.settings.chatgpt_chat_enabled):
                     raise LLMUnavailable("GPT 聊天功能已关闭。")
@@ -473,9 +479,9 @@ class ChatService:
                 image_tool=image_tool, original_attachment=original_attachment,
                 reminder_context=reminders, post_tool=post_tool,
             )
-            if active_backend == "gpt":
+            if active_backend in ("gpt", "qoder_cn"):
                 from packages.core.gpt_chat import run_gpt_chat
-                draft = await run_gpt_chat(self, prepared_turn_cls=PreparedTurn, **vars(ctx))
+                draft = await run_gpt_chat(self, prepared_turn_cls=PreparedTurn, model_backend=active_backend, **vars(ctx))
                 if draft is None and auto_reply:
                     return None
             else:

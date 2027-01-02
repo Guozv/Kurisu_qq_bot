@@ -175,7 +175,17 @@ class ChatGPTSearch(ResponsesPool):
         super().__init__(transport)
         self.login = ChatGPTLogin(root, transport=transport)
 
-    async def _call(self, *, instructions, content, web_search, allowed, timeout=65):
+    async def _call(self, *, instructions, content, web_search, allowed, timeout=65, task="research.discover"):
+        from .model_center import runtime
+
+        selection = runtime.override(task)
+        if selection:
+            try:
+                runtime.router_for().check(task, "global", selection)
+                runtime._budget(selection, [instructions,content])
+                timeout=min(timeout, selection.seconds or timeout)
+            except runtime.LLMUnavailable:
+                return None, "", "unavailable"
         if not allowed():
             return None, "", "revoked"
         try:
@@ -184,12 +194,17 @@ class ChatGPTSearch(ResponsesPool):
             if not allowed() or not self.login.current(access.revision):
                 return None, "", "revoked"
             body = {
-                "model": access.model,
+                "model": selection.model if selection else access.model,
                 "store": False,
                 "stream": True,
                 "instructions": instructions,
                 "input": [{"role": "user", "content": content}],
             }
+            if selection:
+                if selection.model not in self.login.status().get("models",{}):
+                    return None,"","unavailable"
+                if selection.effort and selection.effort!="provider_default":
+                    body["reasoning"]={"effort":selection.effort}
             if web_search:
                 body["tools"] = [{"type": "web_search", "external_web_access": True}]
                 body["include"] = ["web_search_call.action.sources"]
@@ -210,6 +225,8 @@ class ChatGPTSearch(ResponsesPool):
                 )
                 limits = httpx.Timeout(timeout, connect=min(8, handshake.attempt_budget(attempt)))
                 client, _, ephemeral = await self._acquire_client(limits, None, route)
+                t0=time.monotonic()
+                result=None
                 try:
                     timer = handshake.timer = asyncio.timeout(handshake.attempt_budget(attempt))
                     async with asyncio.timeout(deadline - time.monotonic()), timer:
@@ -244,6 +261,14 @@ class ChatGPTSearch(ResponsesPool):
                     delay = handshake.retry_delay(exc, attempt)
                 finally:
                     await self._release(client)
+                    if rt:=runtime.router_for():
+                        metrics=(result or {}).get("usage") or {}
+                        if not isinstance(metrics,dict):
+                            metrics={}
+                        runtime.meter.record(rt.db,rt.bot,task=task,scope="global",provider="gpt",model=body["model"],
+                            elapsed_ms=(time.monotonic()-t0)*1000, outcome="ok" if result else "error",
+                            input_tokens=metrics.get("input_tokens"),output_tokens=metrics.get("output_tokens"),
+                            revision=runtime.pins.current() or 0,retry=attempt>0,switched=False)
                 await asyncio.sleep(min(delay, _CONNECT_BACKOFF[attempt]))
             if not allowed() or not self.login.current(access.revision):
                 return None, "", "revoked"
@@ -339,7 +364,7 @@ class ChatGPTSearch(ResponsesPool):
         if conflict:
             payload["conflict"] = True
         result, revision, error = await self._call(
-            instructions=AUDIT,
+            instructions=AUDIT,task="research.audit",
             content=json.dumps(payload, ensure_ascii=False),
             web_search=web_search,
             allowed=allowed,

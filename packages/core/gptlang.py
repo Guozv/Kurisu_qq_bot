@@ -5,6 +5,7 @@ import asyncio
 import re
 from dataclasses import dataclass
 
+from packages.core.model_center.runtime import bind
 from packages.core.llm import LLMUnavailable
 
 STATE_NAMESPACE = "gptlang"
@@ -16,6 +17,7 @@ REQUEST_TIMEOUT_SECONDS = 65
 MAX_OUTPUT_CHARS = 3800
 
 BACKEND_LABELS = {
+    "qoder_cn":"Qoder CN",
     "deepseek": "DeepSeek (ds)",
     "gpt": "GPT (gpt)",
 }
@@ -170,7 +172,9 @@ async def generate(router, *, mode: str, text: str, backend: str | None = None) 
         raise ValueError("Empty input")
     if len(content) > MAX_INPUT_CHARS:
         raise LLMUnavailable(f"输入过长，请控制在 {MAX_INPUT_CHARS} 字以内。")
-    effective = backend or default_backend(router.db)
+    from .model_center.runtime import override
+    route=override("chat.gptlang") if not backend else None
+    effective = backend or (route.provider if route else default_backend(router.db))
     messages, max_tokens = build_messages(mode, content)
     avail = backend_availability(router)
     try:
@@ -178,11 +182,13 @@ async def generate(router, *, mode: str, text: str, backend: str | None = None) 
             if effective == "gpt":
                 if not avail["gpt"]:
                     raise LLMUnavailable("GPT 后端当前未启用或未完成授权，可改用 #龙语 ds 内容。")
-                raw = await router.chat.gpt_llm.complete(messages, reasoning_effort="low")
+                client = router.chat.gpt_llm if backend else bind(router.chat.gpt_llm, "chat.gptlang")
+                raw = await client.complete(messages, reasoning_effort="low")
             else:
-                if not avail["deepseek"]:
+                if effective=="deepseek" and not avail["deepseek"]:
                     raise LLMUnavailable("DeepSeek 后端未配置，可改用 #龙语 gpt 内容。")
-                raw = await router.llm.complete(messages, max_tokens=max_tokens, temperature=0.7)
+                client = router.llm if backend else bind(router.llm, "chat.gptlang")
+                raw = await client.complete(messages, max_tokens=max_tokens, temperature=0.7)
     except TimeoutError:
         raise LLMUnavailable("龙语生成超时，请稍后再试。") from None
     result = sanitize_output(raw)

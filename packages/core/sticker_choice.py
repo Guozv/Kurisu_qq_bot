@@ -8,6 +8,8 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 
+from packages.chat.model_tasks import model_scope
+from packages.core.model_center.runtime import bind
 from packages.core.llama_tasks import BadCandidate
 from packages.core.hybrid import LocalCall, auxiliary, json_object
 from packages.core.outbound_media import MediaReply
@@ -137,7 +139,8 @@ class AutoSticker:
             return stop("not_conversation")
         if NO_IMAGE.search(req.text) or FORMAL.search(req.text) or FORMAL.search(answer):
             return stop("explicit_or_formal")
-        if not getattr(self.llm,"configured",False):
+        client = bind(self.llm, "sticker.choose", **model_scope(req))
+        if not getattr(client, "configured", False):
             return stop("selector_unavailable")
         with self.db.transaction() as conn:
             lease=conn.execute("SELECT until_at FROM sticker_auto_leases WHERE scope=?",(scope,)).fetchone()
@@ -185,9 +188,14 @@ class AutoSticker:
                              "meaning":info.get("meaning",""),"use_cases":info.get("use_cases",[]),
                              "avoid_cases":info.get("avoid_cases",[]),"style":info.get("style",""),
                              "uncertainty":info.get("uncertainty","")})
+        def allowed():
+            return current() and self.service._allowed(req) and self.notes.policy(scope) == policy
+
         async def original():
+            if not allowed():
+                return None
             async with asyncio.timeout(5):
-                return await self.llm.complete([{"role":"system","content":CHOICE_POLICY},{"role":"user","content":packed({
+                return await client.complete([{"role":"system","content":CHOICE_POLICY},{"role":"user","content":packed({
                     "level":policy["level"],"message":req.text[:1800],"sent_reply":answer,
                     "has_images":bool(context.get("has_images")),"recent_context":context.get("recent",[])[:3],
                     "candidates":material})}],max_tokens=160,temperature=.1,thinking="disabled")
@@ -243,8 +251,7 @@ class AutoSticker:
             async with asyncio.timeout(25):
                 raw = await auxiliary(
                     getattr(self, "hybrid", None), req.target_id if req.kind == "group" else None,
-                    "sticker", original, prepare,
-                    lambda: current() and self.service._allowed(req) and self.notes.policy(scope) == policy,
+                    "sticker", original, prepare, allowed,
                 )
             if raw is None:
                 return stop("selector_timeout")
@@ -261,7 +268,7 @@ class AutoSticker:
             return stop("selector_timeout")
         except Exception:
             return stop("selector_error")
-        if not current() or not self.service._allowed(req) or not self.notes.policy(scope)["enabled"]:
+        if not allowed():
             return stop("disabled")
         with closing(self.db.connect()) as conn:
             row=conn.execute("SELECT * FROM sticker_assets WHERE id=? AND scope IN (?,?)",(chosen["id"],scope,self.service.global_scope)).fetchone()

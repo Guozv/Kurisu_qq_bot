@@ -6,7 +6,9 @@ import json
 import time
 import uuid
 from contextlib import closing, nullcontext
+from itertools import islice
 
+from packages.core.model_center import pins
 from packages.core.personal_delivery import put
 from packages.core.profile_memory import ProfileError, number, packed, state, text
 from packages.core.llm import LLMContentBlocked
@@ -15,6 +17,7 @@ from packages.core.sticker_review import IMAGE_KINDS, review_reason
 FIELDS={"title":60,"visual":360,"visible_text":360,"meaning":240,"style":120,"uncertainty":200}
 LISTS={"use_cases":(6,100),"avoid_cases":(6,100),"keywords":(12,40)}
 LEVELS={"restrained","normal","active"}
+DESCRIPTION_TASK = "sticker.describe"
 
 
 def blocked_description():
@@ -48,7 +51,7 @@ CREATE TABLE IF NOT EXISTS sticker_descriptions (
  digest TEXT PRIMARY KEY,value TEXT NOT NULL DEFAULT '{}',status TEXT NOT NULL DEFAULT 'queued',
  attempts INTEGER NOT NULL DEFAULT 0,next_attempt REAL NOT NULL DEFAULT 0,
  lease_until REAL NOT NULL DEFAULT 0,token TEXT NOT NULL DEFAULT '',updated_at REAL NOT NULL DEFAULT 0,
- error TEXT NOT NULL DEFAULT '',model TEXT NOT NULL DEFAULT ''
+ error TEXT NOT NULL DEFAULT '',model TEXT NOT NULL DEFAULT '',provider TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sticker_notes (
  asset_id INTEGER PRIMARY KEY,revision INTEGER NOT NULL DEFAULT 0,manual TEXT NOT NULL DEFAULT '{}',
@@ -113,6 +116,9 @@ class StickerNotes:
         self.settings,self.db,self.clock=settings,db,clock
         self._on_enqueue=on_enqueue
         db.execute_script(SCHEMA)
+        with db.transaction() as conn:
+            if "provider" not in {r["name"] for r in conn.execute("PRAGMA table_info(sticker_descriptions)")}:
+                conn.execute("ALTER TABLE sticker_descriptions ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
 
     def scopes(self,conn):
         bot=self.settings.bot_qq
@@ -130,7 +136,8 @@ class StickerNotes:
 
     def ensure(self,conn,asset_id,digest):
         conn.execute("INSERT OR IGNORE INTO sticker_notes(asset_id) VALUES(?)",(asset_id,))
-        conn.execute("INSERT OR IGNORE INTO sticker_descriptions(digest) VALUES(?)",(digest,))
+        if conn.execute("INSERT OR IGNORE INTO sticker_descriptions(digest) VALUES(?)",(digest,)).rowcount:
+            pins.remember(conn, self.settings.bot_qq, DESCRIPTION_TASK, digest)
 
     def _detail(self,conn,row):
         description=conn.execute("SELECT * FROM sticker_descriptions WHERE digest=?",(row["digest"],)).fetchone()
@@ -250,6 +257,9 @@ class StickerNotes:
                 elif previous[0]=="failed" or retry and previous[0] in {"ready","needs_review"}:
                     conn.execute("UPDATE sticker_descriptions SET status='queued',attempts=0,next_attempt=0,lease_until=0,token='',error='' WHERE digest=?",
                                  (row["digest"],))
+                    # A manual re-evaluation starts a new job. Automatic retries retain the old choice.
+                    pins.forget(conn, self.settings.bot_qq, DESCRIPTION_TASK, row["digest"])
+                    pins.remember(conn, self.settings.bot_qq, DESCRIPTION_TASK, row["digest"])
                     count+=1
             if count > 0 and callable(self._on_enqueue):
                 self._on_enqueue()
@@ -260,18 +270,19 @@ class StickerNotes:
             raise ProfileError("暂停状态无效。")
         self.db.set_state("sticker_descriptions",str(self.settings.bot_qq),{"paused":paused})
 
-    def generated(self,conn,digest,value,*,model="",token=None):
+    def generated(self,conn,digest,value,*,model="",provider="",token=None):
         value=validate_description(value)
         current=conn.execute("SELECT token FROM sticker_descriptions WHERE digest=?",(digest,)).fetchone()
         if token is not None and (not current or current[0]!=token):
             return False
+        pins.forget(conn, self.settings.bot_qq, DESCRIPTION_TASK, digest)
         if not conn.execute("SELECT 1 FROM sticker_assets WHERE digest=? AND image IS NOT NULL",(digest,)).fetchone():
             conn.execute("DELETE FROM sticker_descriptions WHERE digest=?",(digest,))
             return False
-        conn.execute("INSERT INTO sticker_descriptions(digest,value,status,updated_at,model) VALUES(?,?,?,?,?) "
+        conn.execute("INSERT INTO sticker_descriptions(digest,value,status,updated_at,model,provider) VALUES(?,?,?,?,?,?) "
                      "ON CONFLICT(digest) DO UPDATE SET value=excluded.value,status=excluded.status,updated_at=excluded.updated_at,"
-                     "model=excluded.model,error='',lease_until=0,token=''",
-                     (digest,packed(value),"ready" if value["usable"] else "needs_review",self.clock(),model))
+                     "model=excluded.model,provider=excluded.provider,error='',lease_until=0,token=''",
+                     (digest,packed(value),"ready" if value["usable"] else "needs_review",self.clock(),model,provider))
         for row in conn.execute("SELECT id FROM sticker_assets WHERE digest=?",(digest,)).fetchall():
             conn.execute("INSERT OR IGNORE INTO sticker_notes(asset_id) VALUES(?)",(row[0],))
             conn.execute("UPDATE sticker_notes SET revision=revision+1 WHERE asset_id=?",(row[0],))
@@ -338,85 +349,118 @@ class DescriptionWorker:
         except RuntimeError:
             pass
 
+    def _enabled(self, conn):
+        n = self.notes
+        return (state(conn, "features", "sticker", n.settings.sticker_enabled)
+                and state(conn, "features", "multimodal", n.settings.multimodal_enabled)
+                and not state(conn, "sticker_descriptions", str(n.settings.bot_qq), {}).get("paused"))
+
+    def _due(self, conn, now):
+        n = self.notes
+        scopes = n.scopes(conn)
+        rows = conn.execute(
+            "SELECT d.digest FROM sticker_descriptions d WHERE d.status IN ('queued','running') "
+            "AND d.next_attempt<=? AND d.lease_until<=? "
+            "AND EXISTS (SELECT 1 FROM sticker_assets a WHERE a.digest=d.digest AND a.image IS NOT NULL AND a.scope IN ("
+            + ",".join("?" for _ in scopes) + ")) ORDER BY d.updated_at,d.digest", (now, now, *scopes),
+        )
+        # Check availability against each job's snapshot, including pre-migration jobs (revision 0).
+        # An unavailable old route must neither consume retries nor block newer jobs.
+        configured = {}
+        for (digest,) in rows:
+            revision = pins.recall(conn, n.settings.bot_qq, DESCRIPTION_TASK, digest)
+            if revision not in configured:
+                with pins.pinned(revision):
+                    configured[revision] = getattr(self.vision, "configured", False)
+            if configured[revision]:
+                yield digest, revision
+
     async def tick(self):
         if self.lock.locked():
             return
-        n=self.notes
-        now_clock = n.clock()
-        if self._last_cleanup is None or now_clock - self._last_cleanup >= 300:
+        n = self.notes
+        now = n.clock()
+        if self._last_cleanup is None or now - self._last_cleanup >= 300:
             with n.db.transaction() as conn:
                 conn.execute("DELETE FROM sticker_notes WHERE asset_id NOT IN (SELECT id FROM sticker_assets)")
-                conn.execute("DELETE FROM sticker_descriptions WHERE digest NOT IN (SELECT digest FROM sticker_assets)")
-                conn.execute("DELETE FROM sticker_note_operations WHERE at<?",(now_clock-30*86400,))
-            self._last_cleanup = now_clock
-        if not getattr(self.vision,"configured",False) or not callable(getattr(self.vision,"describe",None)):
-            return
-        if not n.db.get_state("features","sticker",n.settings.sticker_enabled) or not n.db.get_state("features","multimodal",n.settings.multimodal_enabled):
-            return
-        if n.db.get_state("sticker_descriptions",str(n.settings.bot_qq),{}).get("paused"):
+                for (digest,) in conn.execute(
+                    "DELETE FROM sticker_descriptions WHERE digest NOT IN (SELECT digest FROM sticker_assets) RETURNING digest"
+                ):
+                    pins.forget(conn, n.settings.bot_qq, DESCRIPTION_TASK, digest)
+                conn.execute("DELETE FROM sticker_note_operations WHERE at<?", (now - 30 * 86400,))
+            self._last_cleanup = now
+        if not callable(getattr(self.vision, "describe", None)):
             return
         async with self.lock:
-            now = n.clock()
             with closing(n.db.connect()) as conn:
-                scopes = n.scopes(conn)
-                has_due = conn.execute(
-                    "SELECT 1 FROM sticker_descriptions d WHERE d.status IN ('queued','running') AND d.next_attempt<=? AND d.lease_until<=? "
-                    "AND EXISTS (SELECT 1 FROM sticker_assets a WHERE a.digest=d.digest AND a.image IS NOT NULL AND a.scope IN ("+
-                    ",".join("?" for _ in scopes)+")) LIMIT 1",
-                    (now, now, *scopes),
-                ).fetchone()
-            if has_due is None:
-                return
-            jobs=[]
-            with n.db.transaction() as conn:
-                now=n.clock()
-                scopes=n.scopes(conn)
-                rows=conn.execute("SELECT d.digest FROM sticker_descriptions d WHERE d.status IN ('queued','running') AND d.next_attempt<=? AND d.lease_until<=? "
-                                  "AND EXISTS (SELECT 1 FROM sticker_assets a WHERE a.digest=d.digest AND a.image IS NOT NULL AND a.scope IN ("+
-                                  ",".join("?" for _ in scopes)+")) ORDER BY d.updated_at,d.digest LIMIT 2",(now,now,*scopes)).fetchall()
-                for row in rows:
-                    token=uuid.uuid4().hex
-                    conn.execute("UPDATE sticker_descriptions SET status='running',attempts=attempts+1,token=?,lease_until=? WHERE digest=?",(token,now+90,row[0]))
-                    jobs.append((row[0],token))
-            await asyncio.gather(*(self._one(digest,token) for digest,token in jobs))
-            if jobs:
-                now_after = n.clock()
-                with closing(n.db.connect()) as conn:
-                    scopes = n.scopes(conn)
-                    more = conn.execute(
-                        "SELECT 1 FROM sticker_descriptions d WHERE d.status IN ('queued','running') AND d.next_attempt<=? AND d.lease_until<=? "
-                        "AND EXISTS (SELECT 1 FROM sticker_assets a WHERE a.digest=d.digest AND a.image IS NOT NULL AND a.scope IN ("+
-                        ",".join("?" for _ in scopes)+")) LIMIT 1",
-                        (now_after, now_after, *scopes),
-                    ).fetchone()
-                if more is not None:
-                    self.signal()
-
-    async def _one(self,digest,token):
-        n=self.notes
-        with closing(n.db.connect()) as conn:
-            scopes=n.scopes(conn)
-            row=conn.execute("SELECT image FROM sticker_assets WHERE digest=? AND scope IN ("+",".join("?" for _ in scopes)+") LIMIT 1",(digest,*scopes)).fetchone()
-        if not row:
-            return
-        try:
-            async with asyncio.timeout(35):
-                result=await self.vision.describe(row[0])
-            with n.db.transaction() as conn:
-                scopes=n.scopes(conn)
-                available=conn.execute("SELECT 1 FROM sticker_assets WHERE digest=? AND scope IN ("+",".join("?" for _ in scopes)+")",(digest,*scopes)).fetchone()
-                if (not available or n.db.get_state("sticker_descriptions",str(n.settings.bot_qq),{}).get("paused")
-                        or not n.db.get_state("features","sticker",n.settings.sticker_enabled)
-                        or not n.db.get_state("features","multimodal",n.settings.multimodal_enabled)):
-                    conn.execute("UPDATE sticker_descriptions SET status='queued',lease_until=0 WHERE digest=? AND token=?",(digest,token))
+                if not self._enabled(conn) or next(self._due(conn, now), None) is None:
                     return
-                n.generated(conn,digest,result,model=n.settings.vision_model,token=token)
-        except LLMContentBlocked:
+            jobs = []
             with n.db.transaction() as conn:
-                n.generated(conn,digest,blocked_description(),model=n.settings.vision_model,token=token)
+                if not self._enabled(conn):
+                    return
+                now = n.clock()
+                due = list(islice(self._due(conn, now), 2))
+                for digest, revision in due:
+                    token = uuid.uuid4().hex
+                    conn.execute("UPDATE sticker_descriptions SET status='running',attempts=attempts+1,token=?,lease_until=? "
+                                 "WHERE digest=?", (token, now + 90, digest))
+                    jobs.append((digest, token, revision))
+            await asyncio.gather(*(self._one(*job) for job in jobs))
+            if jobs:
+                with closing(n.db.connect()) as conn:
+                    if self._enabled(conn) and next(self._due(conn, n.clock()), None):
+                        self.signal()
+
+    def _asset(self, conn, digest, token, *, image=False):
+        if not self._enabled(conn):
+            return None
+        scopes = self.notes.scopes(conn)
+        return conn.execute(
+            "SELECT " + ("a.image" if image else "1") + " FROM sticker_assets a "
+            "JOIN sticker_descriptions d ON d.digest=a.digest WHERE d.digest=? AND d.token=? AND a.image IS NOT NULL "
+            "AND a.scope IN (" + ",".join("?" for _ in scopes) + ") LIMIT 1", (digest, token, *scopes)
+        ).fetchone()
+
+    async def _one(self, digest, token, revision):
+        from packages.core.stickers import describe_asset
+        n = self.notes
+
+        def allowed():
+            with closing(n.db.connect()) as conn:
+                return self._asset(conn, digest, token) is not None
+
+        def release(conn):
+            conn.execute("UPDATE sticker_descriptions SET status='queued',lease_until=0,token='',attempts=attempts-1 "
+                         "WHERE digest=? AND token=?", (digest, token))
+
+        try:
+            with closing(n.db.connect()) as conn:
+                row = self._asset(conn, digest, token, image=True)
+            if not row:
+                with n.db.transaction() as conn:
+                    release(conn)
+                return
+            with pins.pinned(revision):
+                try:
+                    async with asyncio.timeout(35):
+                        result, provider, model = await describe_asset(self.vision, row[0], n.settings, allowed)
+                except LLMContentBlocked:
+                    result, provider, model = blocked_description(), "", ""
+            with n.db.transaction() as conn:
+                if not self._asset(conn, digest, token):
+                    release(conn)
+                    return
+                n.generated(conn, digest, result, provider=provider, model=model, token=token)
         except Exception as exc:
             with n.db.transaction() as conn:
-                current=conn.execute("SELECT attempts FROM sticker_descriptions WHERE digest=? AND token=?",(digest,token)).fetchone()
-                if current:
-                    conn.execute("UPDATE sticker_descriptions SET status=?,next_attempt=?,lease_until=0,error=? WHERE digest=? AND token=?",
-                                 ("failed" if current[0]>=3 else "queued",n.clock()+min(300,30*2**current[0]),type(exc).__name__,digest,token))
+                if not self._asset(conn, digest, token):
+                    release(conn)
+                    return
+                (attempts,) = conn.execute("SELECT attempts FROM sticker_descriptions WHERE digest=? AND token=?",
+                                           (digest, token)).fetchone()
+                if attempts >= 3:
+                    pins.forget(conn, n.settings.bot_qq, DESCRIPTION_TASK, digest)
+                conn.execute("UPDATE sticker_descriptions SET status=?,next_attempt=?,lease_until=0,token='',error=? "
+                             "WHERE digest=? AND token=?", ("failed" if attempts >= 3 else "queued",
+                             n.clock() + min(300, 30 * 2**attempts), type(exc).__name__, digest, token))

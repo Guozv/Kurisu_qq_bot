@@ -12,6 +12,7 @@ from datetime import datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
+from packages.core.model_center.runtime import bind
 from packages.core.group_context import suspect_summary
 from packages.core.hybrid import LocalCall, Revoked, auxiliary
 from packages.core.link_intent import (
@@ -596,7 +597,8 @@ def _clean_plain(value: str, *, known_ids=(), limit: int) -> str:
 
 async def summarize_url_with_deepseek(llm, settings, page: Page, *, known_ids=(), hybrid=None,
                                       gid=None, allowed=None) -> UrlSummary | None:
-    if not getattr(llm, "configured", False):
+    client = bind(llm, "link.summary", gid=gid)
+    if not getattr(client, "configured", False):
         return None
     payload = {
         "page_title": _clean_plain(page.title or "", known_ids=known_ids, limit=200),
@@ -620,7 +622,7 @@ async def summarize_url_with_deepseek(llm, settings, page: Page, *, known_ids=()
         for prompt in prompts:
             if allowed is not None and not allowed():
                 raise Revoked()
-            raw = await llm.complete(
+            raw = await client.complete(
                 [
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},

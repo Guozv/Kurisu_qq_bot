@@ -8,6 +8,7 @@ import time
 from contextlib import closing
 from dataclasses import asdict
 from functools import partial
+from types import SimpleNamespace
 
 from packages.core import admin_group_batch, tibo_admin, tibo_sections
 from packages.core.autoreply import (
@@ -18,6 +19,7 @@ from packages.core.autoreply import (
     MAX_CHECK_INTERVAL,
 )
 from packages.core.chat_backend import ChatBackendStore
+from packages.core.model_center.changes import ACTIONS as MODEL_ACTIONS
 from packages.core.group_profiles import GroupProfileStore
 from packages.core.hybrid_state import HybridStore, validate_changes
 from packages.core.profile_memory import ProfileError, number, packed, state
@@ -39,6 +41,7 @@ CREATE TABLE IF NOT EXISTS admin_artifacts (
 # Internal identifiers are populated from selected objects, never typed as command syntax.
 DIRECTORIES = ("groups", "members", "models", "events")
 OPERATIONS = {
+    **MODEL_ACTIONS,
     "ui.refresh": ({"kind"}, {"group", "force"}, False),
     "ui.group.access": ({"group", "enabled"}, set(), True),
     "ui.group.batch": ({"groups", "revision", "changes"}, set(), True),
@@ -89,6 +92,12 @@ def validate_operation(action, params, confirmed=False):
     required, optional, danger = OPERATIONS[action]
     if not required <= params.keys() or params.keys() - (required | optional):
         raise ProfileError("操作参数不完整或含未知字段。")
+    if action in MODEL_ACTIONS:
+        from packages.core.model_center.changes import validate_form
+        validate_form(action,params)
+        if danger and confirmed is not True:
+            raise ProfileError("请先核对模型变更或调用费用。",409)
+        return
     if action == "ui.refresh" and params["kind"] not in DIRECTORIES:
         raise ProfileError("目录类型无效。")
     if action == "ui.group.access" and params.get("enabled") is True:
@@ -509,7 +518,7 @@ class WorkspaceStore:
             "backend": {
                 "default": self.backends.default(),
                 "private": self.backends.private_override() or "default",
-                "private_effective": self.backends.private_override() or self.backends.default(),
+                "private_effective": self.backends.resolve(SimpleNamespace(kind="private",target_id=self.settings.owner_qq)),
             },
             "hybrid": self.hybrid.view(),
             "models": self.cache("models"),
@@ -659,6 +668,9 @@ def task_scope(app, store, gid):
 
 async def execute(app, action, params, operation_id):
     """Trusted owner jobs call services directly and return resource state, not command prose."""
+    if action in MODEL_ACTIONS:
+        from packages.core.model_center.probes import execute as manage_models
+        return await manage_models(app,action,params,operation_id)
     if action == "ui.query":
         return await query(app, params, operation_id)
 
@@ -957,8 +969,8 @@ async def execute(app, action, params, operation_id):
         status = login.status()
         if selected not in (status.get("models") or {}):
             raise ProfileError("模型列表已变化，请刷新后重新选择。", 409)
-        login.select(selected)
-        client.model = ""
+        from .model_center.legacy import selected as set_selected
+        set_selected(app.db,app.settings.bot_qq,client,selected)
         await refresh_directory(app, "models")
         return {"message": "全局 GPT 模型已切换。", "data": {"model": selected}}
     elif action == "ui.daily.resend":

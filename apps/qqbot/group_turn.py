@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 
+from packages.core.model_center.runtime import bind
 from packages.core import chat_runtime, memory_trace
 from packages.core.group_history import GroupContext
 from packages.core.group_image_recall import withdrawn
@@ -108,7 +109,8 @@ class GroupTurns:
         scope = getattr(answer, "scope", None)
         if not scope or not isinstance(draft, str):
             return "cancel"
-        provider = self.chat.backends.resolve(scope)
+        from packages.core.model_center.runtime import chat_choice
+        provider = chat_choice(scope,self.chat.backends.resolve(scope),automatic=True)
         backend = getattr(answer, "metrics", {}).get("chat_backend", provider)
         if provider != backend:
             return "cancel"
@@ -118,9 +120,11 @@ class GroupTurns:
                 if backend == "gpt":
                     if not self.chat.db.get_state("features", "gpt", self.chat.settings.chatgpt_chat_enabled):
                         return "cancel"
-                    raw = await self.chat.gpt_llm.complete(messages)
+                    raw = await bind(self.chat.gpt_llm, "chat.review", gid=req.target_id).complete(messages)
                 else:
-                    raw = await self.chat.llm.complete(messages, max_tokens=16, temperature=0, thinking="disabled")
+                    raw = await bind(self.chat.llm, "chat.review", gid=req.target_id).complete(
+                        messages, max_tokens=16, temperature=0, thinking="disabled"
+                    )
         except Exception as exc:
             logger.info("Group progress review unavailable (%s)", type(exc).__name__)
             return "cancel"

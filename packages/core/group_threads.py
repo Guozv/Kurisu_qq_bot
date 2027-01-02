@@ -11,6 +11,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import pairwise
 
+from packages.chat.model_tasks import model_scope
+from packages.core.model_center.runtime import bind
 from packages.core.group_context import GroupLine, normalize_group_reply
 from packages.core.group_focus import has_image
 from packages.core.group_view import DIALOGUE, DIALOGUE_SECONDS, GroupView, LABEL, REFERENCE, quoted, speaker_label
@@ -276,7 +278,7 @@ def _subject(rows, selected, name):
     return ""
 
 
-async def _pick(llm, prompt, options):
+async def _pick(llm, prompt, options, scope):
     # A reasoning pass can exhaust its output budget before writing the IDs.
     # A second constrained pass is cheaper than starting research on a guess.
     for thinking in ("enabled", "disabled"):
@@ -285,7 +287,7 @@ async def _pick(llm, prompt, options):
             break
         try:
             async with asyncio.timeout(seconds):
-                response = await llm.complete_message(
+                response = await bind(llm, "group.threads", **model_scope(scope)).complete_message(
                     prompt, **{**options, "thinking": thinking, "reasoning_effort": "low", "temperature": .1})
             raw = response.get("content")
             if isinstance(raw, str) and not response.get("tool_calls"):
@@ -324,7 +326,7 @@ async def _resolve_public(turn, data, selection, options):
     )
     try:
         async with asyncio.timeout(seconds):
-            raw = await getattr(turn, "aux_llm", turn.chat.llm).complete(
+            raw = await bind(getattr(turn, "aux_llm", turn.chat.llm), "group.resolve", **model_scope(turn.scope)).complete(
                 [{"role":"system","content":task}, {"role":"user","content":json.dumps(data,ensure_ascii=False)}],
                 max_tokens=160, thinking="disabled", temperature=.1)
         result = json.loads(raw)
@@ -406,7 +408,7 @@ async def select_context(turn, messages, options):
     prompt = [{"role": "system", "content": SELECT + DECIDE + (EARLIER if turn.earlier else "")
                + (TOPIC_CHOICE if turn.topics else "")},
               {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
-    selection = await _pick(getattr(turn, "aux_llm", turn.chat.llm), prompt, options)
+    selection = await _pick(getattr(turn, "aux_llm", turn.chat.llm), prompt, options, turn.scope)
     first = selection
     if active:
         selection = await _resolve_public(turn, data, selection, options)

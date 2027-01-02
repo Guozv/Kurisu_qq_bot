@@ -215,6 +215,32 @@ def providers(snapshot):
                 rows[slug] = describe(dict(id=slug))
         if provider == "qwen" and selected in rows:
             rows[selected]["context_length"] = _positive(local.get("context_tokens", facts["context"]))
+        probes = snapshot.get("model_probes", snapshot.bot + ":" + provider, {})
+        for mid, validations in probes.items():
+            if not model_id(mid) or not isinstance(validations, dict):
+                continue
+            if (
+                mid not in rows
+                and provider in ("deepseek", "qwen")
+                and validations.get("manual")
+                and validations.get("text")
+            ):
+                rows[mid] = describe({"id": mid})
+            if mid not in rows:
+                continue
+            for field in ("text", "tools", "json", "vision"):
+                if validations.get(field) is True:
+                    rows[mid]["verified"].append(field)
+                elif validations.get(field) is False:
+                    rows[mid].setdefault("failed", []).append(field)
+        if (
+            provider == "gpt"
+            and selected
+            and source
+            and not any(isinstance(m, dict) and m.get("id") == selected for m in source)
+        ):
+            rows.pop(selected, None)
+            status, detail = "limited", "已选型号在最新目录中不存在，请手动选择可用型号"
         output[provider] = dict(
             id=provider,
             name=name,

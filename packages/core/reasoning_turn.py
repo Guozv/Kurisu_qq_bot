@@ -168,6 +168,19 @@ class ReasoningTurn:
         elif match:
             self.intent = "operation" if scope_action(self.scope, text) else "question"
             self.confirmed.set()
+        from .model_center import runtime
+        if autonomous:
+            model_task="private.agent"
+        elif self.scope.kind=="private":
+            model_task="private.vision" if images else "private.chat"
+        else:
+            model_task="chat.vision" if images else ("chat.automatic" if self.automatic else "chat.direct")
+        target="private" if self.scope.kind=="private" else f"group:{self.scope.target_id}"
+        choice=runtime.override(model_task,scope=target)
+        if choice and (choice.effort or choice.provider!="gpt"):
+            self.requested=choice.effort if choice.provider=="gpt" else "provider_default"
+            self.route="fixed"
+            return
         mode = self.config["mode"]
         if mode == "original":
             self.requested = policy(settings, db)["automatic" if self.automatic else "direct"]

@@ -18,7 +18,31 @@ export type Provider = {
     verified: string[]
   }[]
 }
+export type Fallback = 'original' | 'stop' | 'wait' | 'backup'
+export type Policy = {
+  provider: string
+  model: string
+  effort: string
+  fallback: Fallback
+  backup_provider: string
+  backup_model: string
+  seconds: number | null
+  input_limit: number | null
+  output_limit: number | null
+}
+export type ProviderOption = {
+  provider: string
+  enabled: boolean
+  reason: string
+  models: { id: string; name: string; usable: boolean; reason: string }[]
+}
 export type Task = {
+  editable?: boolean
+  writable_module?: 'groups' | 'agent' | 'relay' | 'stickers' | 'system'
+  policy?: Policy
+  fallback_modes?: Fallback[]
+  explicit?: boolean
+  options?: ProviderOption[]
   id: string
   name: string
   module: string
@@ -46,6 +70,9 @@ export type Task = {
   } | null
 }
 export type Snapshot = {
+  phase: number
+  revision: string
+  history?: { revision: number; at: number; summary: string; revertible: boolean }[]
   scope: string
   scopes: { id: string; name: string; kind: ScopeKind }[]
   providers: Provider[]
@@ -83,3 +110,15 @@ const capabilities: Record<string, string> = {
   generation: '生成',
 }
 export const capability = (key: string) => capabilities[key] || key
+
+export function scopeLabel(scope: Snapshot['scopes'][number]) {
+  const { name, kind, id } = scope
+  if (kind === 'global' || kind === 'private') return name
+  const suffix = id.slice(kind.length + 1)
+  return scopeKinds[kind] + ' · ' + name + (name.includes(suffix) ? '' : ' · ' + suffix)
+}
+export const canManage = (data: Snapshot) => data.phase >= 2 && !!data.revision
+export const qoderCaps = (data: Snapshot) => ({
+  daily: data.limits.find((l) => l.id === 'qoder_daily')?.value,
+  hourly: data.limits.find((l) => l.id === 'qoder_hourly')?.value,
+})

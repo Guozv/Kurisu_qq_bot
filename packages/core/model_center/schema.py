@@ -21,3 +21,19 @@ def install(c):
         id TEXT PRIMARY KEY, provider TEXT NOT NULL, started REAL NOT NULL,
         active_until REAL NOT NULL) WITHOUT ROWID""")
     c.execute("CREATE INDEX IF NOT EXISTS model_reserved ON model_reservations(provider,started)")
+
+
+def pins(c):
+    fields = {r[1] for r in c.execute("PRAGMA table_info(model_calls)")}
+    for name in ("retry", "switched"):
+        if name not in fields:
+            c.execute(f"ALTER TABLE model_calls ADD COLUMN {name} INTEGER")
+    c.execute("""CREATE TABLE IF NOT EXISTS model_pins(
+        bot INTEGER NOT NULL, kind TEXT NOT NULL, ident TEXT NOT NULL,
+        revision INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(bot,kind,ident)) WITHOUT ROWID""")
+    if c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_summary_pending'"
+    ).fetchone():
+        c.execute("""CREATE TRIGGER IF NOT EXISTS model_forget_summary AFTER DELETE ON group_summary_pending
+            BEGIN DELETE FROM model_pins WHERE bot=OLD.bot AND kind='member_summary'
+            AND ident=CAST(OLD.id AS TEXT); END""")

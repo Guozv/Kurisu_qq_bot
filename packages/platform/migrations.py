@@ -76,6 +76,12 @@ def _model_center(c):
     install(c)
 
 
+def _model_pins(c):
+    from packages.core.model_center.schema import pins
+
+    pins(c)
+
+
 MIGRATIONS = (
     (1, "owner_operations", _owner_operations),
     (2, "usage_daily", _usage),
@@ -84,6 +90,7 @@ MIGRATIONS = (
     (5, "agent_timing_minutes", _timing_minutes),
     (6, "memory_candidates", _memory_candidates),
     (7, "model_center", _model_center),
+    (8, "model_pins", _model_pins),
 )
 
 

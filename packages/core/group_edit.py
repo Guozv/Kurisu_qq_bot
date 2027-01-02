@@ -5,6 +5,8 @@ import json
 import re
 from itertools import groupby
 
+from packages.chat.model_tasks import model_scope
+from packages.core.model_center.runtime import bind
 from packages.core.competition import map_number
 from packages.core.group_topics import confirmed_text
 from packages.core.llm import LLMUnavailable
@@ -203,7 +205,7 @@ async def complete_deliverable(turn, messages, answer, generation):
         )
     try:
         async with asyncio.timeout(seconds):
-            raw = await getattr(turn, "llm", turn.chat.llm).complete(
+            raw = await bind(getattr(turn, "llm", turn.chat.llm), "group.rewrite", **model_scope(turn.scope)).complete(
                 [
                     {"role": "system", "content": task},
                     {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
@@ -282,7 +284,7 @@ async def polish_tone(turn, body, voice):
     packet = {"message": turn.question, "tone": turn.decision.tone, "body": body}
     try:
         async with asyncio.timeout(seconds):
-            raw = await getattr(turn, "llm", turn.chat.llm).complete(
+            raw = await bind(getattr(turn, "llm", turn.chat.llm), "group.tone", **model_scope(turn.scope)).complete(
                 [
                     {"role": "system", "content": STYLE},
                     {"role": "user", "content": json.dumps(packet, ensure_ascii=False)},

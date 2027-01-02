@@ -3,6 +3,7 @@
 import asyncio
 
 from packages.core.link_reader import LinkReadUnavailable
+from packages.core.model_center.runtime import bind
 from packages.core.url_auto_summary import (
     BlockedDomainError,
     canonical_dedupe_key,
@@ -44,7 +45,7 @@ def permitted(app, req, *, url=None, urls=(), from_share_card=False) -> bool:
 def eligible(app, req) -> bool:
     if not app._url_auto_permitted(req):
         return False
-    if not getattr(app.llm, "configured", False):
+    if not getattr(bind(app.llm, "link.summary", gid=req.target_id), "configured", False):
         return False
     cfg = app.url_auto_summary.config(req.target_id)
     return extract_auto_url_source(req, include_share_cards=cfg["include_share_cards"]) is not None

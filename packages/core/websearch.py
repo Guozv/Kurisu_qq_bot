@@ -445,41 +445,51 @@ class SearchClient:
                 async with httpx.AsyncClient(timeout=timeout, transport=self.transport, follow_redirects=False,
                                              trust_env=False) as client:
                     for attempt in range(2 if retry else 1):
-                        async with client.stream("POST", provider.url, headers={"Authorization": "Bearer " + provider.key},
-                                                 json=payload) as response:
-                            status = response.status_code
-                            if status == 200:
-                                raw = bytearray()
-                                async for chunk in response.aiter_bytes():
-                                    raw.extend(chunk)
-                                    if len(raw) > MAX_RESPONSE_BYTES:
-                                        raise SearchUnavailable("invalid_response")
-                                try:
-                                    data = json.loads(raw)
-                                except (ValueError, TypeError, RecursionError):
-                                    raise SearchUnavailable("invalid_response") from None
-                                if provider.model:
-                                    data = _bailian_results(data, discover=discover)
-                                    if thorough and not discover and not data["results"] and data["pages"]:
-                                        raise SearchUnavailable("no_results", pages=data["pages"])
-                                if discover and data["pages"]:
-                                    bundle = SearchBundle(query, (), state="unverified", pages=data["pages"])
-                                else:
-                                    bundle = self._bundle(query, data, maximum)
-                                if thorough and not discover:
-                                    bundle = replace(bundle, pages=data["pages"])
-                                if generation == self._generation and _safe_query(query):
-                                    lifetime = 300 if sensitive_to_time else 1800
-                                    size = sum(len((r.url + r.text + r.title + r.summary).encode())
-                                               for r in (*bundle.results, *bundle.pages)) + len(query.encode()) + 512
-                                    if key in self._cache:
-                                        self._bytes -= self._cache.pop(key)[1]
-                                    self._cache[key] = (time.monotonic() + lifetime, size, bundle)
-                                    self._bytes += size
-                                    while len(self._cache) > 128 or self._bytes > 4 * 1024 * 1024:
-                                        self._bytes -= self._cache.popitem(last=False)[1][1]
-                                observe("search_ok", time.monotonic() - now)
-                                return bundle
+                        from .model_center import runtime
+                        where = f"group:{scope.target_id}" if scope.kind=="group" else "private"
+                        from contextlib import nullcontext
+                        observe_call = runtime.track("research.search",where,"deepseek",provider.model) if provider.model else nullcontext({})
+                        with observe_call as sample:
+                            sample["retry"]=attempt>0
+                            async with client.stream("POST", provider.url, headers={"Authorization": "Bearer " + provider.key},
+                                                     json=payload) as response:
+                                status = response.status_code
+                                sample["outcome"]="ok" if status==200 else "rate_limit" if status==429 else "error"
+                                if status == 200:
+                                    raw = bytearray()
+                                    async for chunk in response.aiter_bytes():
+                                        raw.extend(chunk)
+                                        if len(raw) > MAX_RESPONSE_BYTES:
+                                            raise SearchUnavailable("invalid_response")
+                                    try:
+                                        data = json.loads(raw)
+                                    except (ValueError, TypeError, RecursionError):
+                                        raise SearchUnavailable("invalid_response") from None
+                                    if provider.model:
+                                        tokens = data.get("usage") if isinstance(data,dict) else None
+                                        if isinstance(tokens,dict):
+                                            sample.update(input_tokens=tokens.get("prompt_tokens"),output_tokens=tokens.get("completion_tokens"))
+                                        data = _bailian_results(data, discover=discover)
+                                        if thorough and not discover and not data["results"] and data["pages"]:
+                                            raise SearchUnavailable("no_results", pages=data["pages"])
+                                    if discover and data["pages"]:
+                                        bundle = SearchBundle(query, (), state="unverified", pages=data["pages"])
+                                    else:
+                                        bundle = self._bundle(query, data, maximum)
+                                    if thorough and not discover:
+                                        bundle = replace(bundle, pages=data["pages"])
+                                    if generation == self._generation and _safe_query(query):
+                                        lifetime = 300 if sensitive_to_time else 1800
+                                        size = sum(len((r.url + r.text + r.title + r.summary).encode())
+                                                   for r in (*bundle.results, *bundle.pages)) + len(query.encode()) + 512
+                                        if key in self._cache:
+                                            self._bytes -= self._cache.pop(key)[1]
+                                        self._cache[key] = (time.monotonic() + lifetime, size, bundle)
+                                        self._bytes += size
+                                        while len(self._cache) > 128 or self._bytes > 4 * 1024 * 1024:
+                                            self._bytes -= self._cache.popitem(last=False)[1][1]
+                                    observe("search_ok", time.monotonic() - now)
+                                    return bundle
                         if status in {408, 429} or status >= 500:
                             if retry and attempt == 0:
                                 await asyncio.sleep(0.3)

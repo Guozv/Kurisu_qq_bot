@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 import hashlib
 import json
 import time
@@ -12,7 +12,7 @@ from packages.core import relay_v2
 from packages.core.model_center import catalog
 from packages.core.profile_memory import ProfileError
 
-PHASE = 1
+PHASE = 2
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,7 @@ class ResolvedRoute:
     revision: int
     status: str
     reason: str
+    managed: bool = False
 
 
 def packed(payload):
@@ -69,7 +70,7 @@ class Snapshot:
                 """SELECT namespace,key,value FROM state
             WHERE namespace IN ('access','chat_backend','gpt_reasoning','gpt_tiering','gptlang',
             'hybrid','private_agent_policy','agent_autonomous','personal_execution','chat_controls',
-            'agent_limits','model_catalog','model_limits','features','relay')
+            'agent_limits','model_probes','model_catalog','model_limits','features','relay')
             OR (namespace='admin_workspace' AND key IN (?,?))""",
                 (self.bot + ":models", self.bot + ":groups"),
             )
@@ -141,6 +142,8 @@ class Snapshot:
             [(k, row.get("rev"), row.get("text_rev")) for k, row in sorted(self.sources.items())],
             [(k, row.get("rev")) for k, row in sorted(self.rules.items())],
             self.v2.get("config_version"),
+            self.v2["gpt_daily_limit"],
+            self.v2["gpt_hourly_limit"],
         )
         config["models"] = {
             k: (d["selected"], sorted(m["id"] for m in d["models"])) for k, d in self.providers.items()
@@ -258,8 +261,13 @@ class Snapshot:
             note = "个人助手未启用"
         if spec.id == "private.agent" and not self.autonomous:
             note = "未启用自主助手"
-        if spec.id in ("private.chat", "private.vision") and self.autonomous and chat == "gpt":
+        if spec.id in ("private.chat", "private.vision") and self.autonomous:
             note = "当前私聊由自主助手处理"
+        if spec.id == "sticker.classify":
+            note = "兼容入口，日常收录由表情描述完成"
+        if spec.id == "model.probe":
+            note = "请在提供方页手动检测"
+            key = ""
         if spec.id == "chat.vision_query":
             note = "当前未接入业务，仅保留接口"
         if spec.role == "pixiv":
@@ -276,10 +284,39 @@ class Snapshot:
 
     def resolve(self, spec, scope):
         policy, origin, override, note = self.legacy(spec, scope)
+        from .policy import concrete, invalid
+
+        if spec.scope == "private":
+            scope = "private"
+        if spec.id == "chat.tools":
+            from .tasks import TASKS
+
+            return replace(self.resolve(TASKS["chat.direct"], scope), task=spec.id, origin="跟随本轮对话模型")
+        raw = self.routes.get((scope, spec.id))
+        if raw is not None:
+            origin = "模型中心默认" if scope == "global" else "模型中心独立设置"
+            override = True
+        elif not override or scope == "global":
+            raw = self.routes.get(("global", spec.id))
+            if raw is not None:
+                origin = "模型中心默认"
+        if raw is not None:
+            policy = concrete(self, spec, scope, ModelPolicy(**raw))
+            note = note or invalid(self, spec, scope, policy.provider, policy.model)
+            if policy.backup_provider and not note:
+                note = invalid(self, spec, scope, policy.backup_provider, policy.backup_model)
+                if note:
+                    note = "备用不可用 · " + note
         status = self.providers.get(policy.provider, {}).get("status", "unknown")
         if note:
-            status = "disabled"
-        return ResolvedRoute(spec.id, scope, policy, origin, override, self.revision, status, note)
+            status = (
+                ("limited" if note.startswith("备用不可用") else "unavailable")
+                if raw is not None
+                else "disabled"
+            )
+        return ResolvedRoute(
+            spec.id, scope, policy, origin, override, self.revision, status, note, raw is not None
+        )
 
 
 def scope_kind(scope):
@@ -356,6 +393,7 @@ def limits(snapshot):
 
 def dashboard(settings, db, scope="global", days=7):
     from contextlib import closing
+    from . import changes, policy
     from .tasks import TASKS
 
     if days not in (1, 7, 30):
@@ -363,6 +401,7 @@ def dashboard(settings, db, scope="global", days=7):
     with closing(db.connect()) as c:
         c.execute("BEGIN")
         snapshot = Snapshot(c, settings)
+        history = changes.history(c, snapshot)
     scopes = snapshot.scopes()
     if scope not in scopes:
         raise ProfileError("当前范围不存在或已撤销授权。", 403)
@@ -376,6 +415,16 @@ def dashboard(settings, db, scope="global", days=7):
             overrides = sum(snapshot.resolve(spec, k).override for k in scopes if scope_kind(k) == spec.scope)
         else:
             overrides = 0
+        explicit = (scope, spec.id) in snapshot.routes
+        draft = asdict(route.policy)
+        if not explicit:
+            draft.update(effort="", model=route.policy.model if route.policy.provider == "qoder_cn" else "")
+        else:
+            draft = snapshot.routes[(scope, spec.id)]
+        readonly = policy.edit_reason(spec)
+        item["fallback"] = {"stop": "停止本次任务", "wait": "等待重试", "backup": "指定备用模型"}.get(
+            route.policy.fallback, spec.fallback
+        )
         rows.append(
             dict(
                 item,
@@ -385,12 +434,19 @@ def dashboard(settings, db, scope="global", days=7):
                 origin=route.origin,
                 reason=route.reason,
                 status=route.status,
-                editable=False,
+                editable=not readonly,
+                read_only_reason=readonly,
+                writable_module=policy.module_for(spec.id),
+                explicit=explicit,
+                options=list(policy.choices(snapshot, spec, scope)) if not readonly else [],
+                fallback_modes=policy.modes(spec),
+                policy=draft,
                 usage=None,
             )
         )
     return dict(
         phase=PHASE,
+        history=history,
         revision=snapshot.revision_token(),
         scope=scope,
         scopes=list(scopes.values()),

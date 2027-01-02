@@ -212,6 +212,11 @@ def install(app, settings, db, authenticated):
 
         return call(dashboard, settings, db, scope, days)
 
+    @app.post("/api/workspace/models/preview", dependencies=[Depends(authenticated)])
+    def models_preview(body: dict):
+        from packages.core.model_center.changes import preview
+        return call(preview, settings, db, body)
+
     @app.get("/api/workspace/global", dependencies=[Depends(authenticated)])
     async def global_view():
         data = store.global_view()

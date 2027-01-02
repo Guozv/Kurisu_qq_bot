@@ -3,6 +3,8 @@ import asyncio
 import json
 from dataclasses import dataclass, replace
 
+from packages.chat.model_tasks import chat_task, model_scope
+from packages.core.model_center.runtime import bind
 from packages.core.group_threads import forget_background, select_context
 from packages.core.group_decision import DECIDE
 from packages.core.group_edit import (
@@ -221,7 +223,7 @@ async def refresh_before_send(turn, draft, gen):
     if seconds >= 1:
         try:
             async with asyncio.timeout(seconds):
-                raw = await turn.llm.complete(
+                raw = await bind(turn.llm, "group.refresh", **model_scope(turn.scope)).complete(
                     [{"role":"system","content":task}, {"role":"user","content":json.dumps(packet,ensure_ascii=False)}],
                     max_tokens=settings.llm_max_tokens, **{**gen,"thinking":"disabled","temperature":.1})
             answer = _validated_answer(raw, set())
@@ -451,7 +453,7 @@ async def _requested_sources(turn, rows):
         return []
     try:
         async with asyncio.timeout(turn.tool_remaining(8)):
-            raw = await getattr(turn, "aux_llm", turn.llm).complete(
+            raw = await bind(getattr(turn, "aux_llm", turn.llm), "group.sources", **model_scope(turn.scope)).complete(
                 [{"role": "system", "content": SOURCE_SCOPE},
                  {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
                 thinking="disabled", temperature=.1, max_tokens=320)
@@ -531,7 +533,10 @@ async def _check(turn, messages, gen):
             options["thinking"] = "disabled"
         try:
             async with asyncio.timeout(remaining(settings.group_verification_seconds, 9)):
-                raw = await turn.llm.complete(query, max_tokens=settings.llm_max_tokens, **options)
+                task = chat_task(query, text_task="group.check")
+                raw = await bind(turn.llm, task, **model_scope(turn.scope)).complete(
+                    query, max_tokens=settings.llm_max_tokens, **options
+                )
             result = _object(raw)
         except (LLMUnavailable, TimeoutError):
             result = {}
@@ -675,7 +680,7 @@ async def _apply_gpt_correction(turn, prompt, draft, audit_result, voice):
     }
     try:
         async with asyncio.timeout(seconds):
-            raw = await turn.llm.complete(
+            raw = await bind(turn.llm, "group.correction", **model_scope(turn.scope)).complete(
                 [
                     {"role": "system", "content": task},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -827,19 +832,22 @@ async def _review(turn, prompt, draft, voice, offered, fact, used, *, original, 
     try:
         async with asyncio.timeout(seconds):
             if offered:
-                result = await turn.llm.complete_message(review, tools=offered, **options)
+                client = bind(turn.llm, "group.review", **model_scope(turn.scope))
+                result = await client.complete_message(review, tools=offered, **options)
                 if result.get("tool_calls"):
                     return None, result["tool_calls"]
                 raw = result.get("content")
             else:
-                raw = await turn.llm.complete(review, **options)
+                raw = await bind(turn.llm, "group.review", **model_scope(turn.scope)).complete(review, **options)
     except (LLMUnavailable, TimeoutError):
         pass
     if (grounded and (not isinstance(raw, str) or not raw.strip() or _urls(raw))
             and remaining(6, 3) > .5 and (not turn.count or turn.evidence_allowed())):
         try:
             async with asyncio.timeout(remaining(6, 3)):
-                raw = await turn.llm.complete(review, **{**voice, "temperature": .1, "thinking": "disabled"})
+                raw = await bind(turn.llm, "group.review", **model_scope(turn.scope)).complete(
+                    review, **{**voice, "temperature": .1, "thinking": "disabled"}
+                )
         except (LLMUnavailable, TimeoutError):
             pass
     edited, reasons, polish = read_edit(raw, draft, set() if grounded else _urls(draft))
@@ -950,8 +958,9 @@ async def _check_unverified(turn, packet, draft, gen):
     if seconds >= .5:
         try:
             async with asyncio.timeout(seconds):
-                raw = await turn.llm.complete(prompt, max_tokens=settings.llm_max_tokens,
-                                                   **{**gen, "temperature": .1})
+                raw = await bind(turn.llm, "group.unverified", **model_scope(turn.scope)).complete(
+                    prompt, max_tokens=settings.llm_max_tokens, **{**gen, "temperature": .1}
+                )
             answer, reasons, _ = read_edit(raw, draft, set(), strict=True)
             if answer:
                 if draft != answer and not damaged(turn.decision, draft, answer):
@@ -1028,7 +1037,8 @@ async def unverified_reply(turn, result, messages, gen, reminder):
         try:
             reserve = 5 if turn.count and turn.feature("refine", turn.chat.settings.refine_enabled) else .3
             async with asyncio.timeout(remaining(turn.chat.settings.llm_timeout_seconds, reserve)):
-                raw = await turn.llm.complete(prompt, max_tokens=turn.chat.settings.llm_max_tokens, **options)
+                client = bind(turn.llm, chat_task(prompt, text_task="group.unverified"), **model_scope(turn.scope))
+                raw = await client.complete(prompt, max_tokens=turn.chat.settings.llm_max_tokens, **options)
         except (LLMUnavailable, TimeoutError):
             continue
         if not raw.lstrip().startswith(("{", "[", "```")):
@@ -1134,7 +1144,8 @@ async def _prepare(turn, messages, options, tools, seen):
     offered = [t for t in turn.offer(tools) if t["function"]["name"] != "manage_ddl"]
     try:
         async with asyncio.timeout(turn.tool_remaining(15)):
-            item = await turn.llm.complete_message(
+            task_id = chat_task(plan, text_task="group.plan")
+            item = await bind(turn.llm, task_id, **model_scope(turn.scope)).complete_message(
                 plan, tools=offered, reasoning_effort="low", **{**options, "temperature": .2})
         if item.get("tool_calls"):
             await _obtain(turn, item["tool_calls"], offered, seen, "plan")
@@ -1431,13 +1442,14 @@ async def reply(turn, messages, gen, reminder, decoration):
         active_offered = stage_offered
         try:
             async with asyncio.timeout(remaining(turn.chat.settings.llm_timeout_seconds, 4)):
+                client = bind(llm, chat_task(writing, turn.auto_reply), **model_scope(turn.scope))
                 if stage_offered or extra_tools:
                     sent = [*stage_offered, *extra_tools]
-                    response = await llm.complete_message(writing, tools=sent, **generation)
+                    response = await client.complete_message(writing, tools=sent, **generation)
                     text, calls = response.get("content"), response.get("tool_calls")
                     governance.select(turn.scope, calls, sent, seen)
                 else:
-                    text, calls = await llm.complete(writing, **voice), None
+                    text, calls = await client.complete(writing, **voice), None
             if turn.count and not turn.evidence_allowed():
                 return turn.finish(None)
             if not calls and (not turn.count or fact):

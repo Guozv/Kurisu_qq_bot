@@ -68,6 +68,7 @@ def main():
 
     @driver.on_startup
     async def startup():
+        router.models.install()
         personal.start(router,tasks)
         router.hybrid.flush()
         router.chat.deliveries.recover()

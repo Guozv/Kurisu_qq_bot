@@ -3,6 +3,8 @@ import asyncio
 import json
 import re
 
+from packages.core.model_center.runtime import bind
+from packages.chat.model_tasks import chat_task, model_scope
 from packages.core.personas import KURISU_EDIT_REMINDER, code_review_hint, self_contained_example
 
 
@@ -111,7 +113,7 @@ def _validated_answer(raw, allowed_urls):
 
 
 async def refine_reply(llm, messages, draft, *, question, group, bundle, timeout, max_tokens, generation,
-                       role_reminder="", image_review=None):
+                       role_reminder="", image_review=None, scope=None):
     """Reuse the draft request and silently retain it if review is unavailable."""
     if bundle and bundle.state=="grounded":
         from packages.core.search_evidence import confirmed_release_date
@@ -138,7 +140,9 @@ async def refine_reply(llm, messages, draft, *, question, group, bundle, timeout
             for result in bundle.results:
                 allowed_urls.update(_urls(result.url))
         async with asyncio.timeout(min(8, timeout)):
-            candidate = await llm.complete(review_messages, max_tokens=max_tokens, **generation)
+            task = chat_task(review_messages, text_task="chat.refine")
+            client = bind(llm, task, **(model_scope(scope) if scope is not None else {}))
+            candidate = await client.complete(review_messages, max_tokens=max_tokens, **generation)
         intent = None
         if group_image:
             # Model-chosen intent is observational only, never a tool or permission.

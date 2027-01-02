@@ -3,12 +3,14 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { ArrowUpRight } from 'lucide-react'
 import { Badge, Empty } from '../../ui'
 import { stamp } from '../common'
-import { capability, StatusBadge, type Provider, type Snapshot } from './snapshot'
+import { capability, StatusBadge, type Snapshot } from './snapshot'
+import { ProviderActions, QoderLimits } from './ProviderActions'
 import css from './models.module.css'
 
 const amount = (value: number | null) => value?.toLocaleString('zh-CN') ?? '—'
 
-export function Providers({ providers }: { providers: Provider[] }) {
+export function Providers({ data }: { data: Snapshot }) {
+  const { providers } = data
   const [search, setSearch] = useState('')
   const query = search.trim().toLowerCase()
   const matches = (v: string) => v.toLowerCase().includes(query)
@@ -40,6 +42,7 @@ export function Providers({ providers }: { providers: Provider[] }) {
               <h2>{p.name}</h2>
               <StatusBadge value={p.status} />
             </header>
+            <ProviderActions data={data} provider={p} />
             {p.detail && <p className="small muted">{p.detail}</p>}
             {p.selected && !p.models.some((m) => m.id === p.selected) && (
               <p className="small">
@@ -141,7 +144,10 @@ export function Usage({ data }: { data: Snapshot }) {
         )}
       </section>
       <section className="panel">
-        <h2>当前限额</h2>
+        <div className="between">
+          <h2>当前限额</h2>
+          <QoderLimits data={data} />
+        </div>
         {data.limits.length === 0 && <Empty title="暂无限额信息" />}
         {data.limits.map((l) => (
           <div className="field-row" key={l.id}>

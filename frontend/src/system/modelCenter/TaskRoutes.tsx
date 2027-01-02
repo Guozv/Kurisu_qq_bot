@@ -1,8 +1,17 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { ChevronRight, Search } from 'lucide-react'
 import { Badge, Empty, Modal, Split } from '../../ui'
-import { scopeKinds, capability, StatusBadge, type Provider, type Snapshot, type Task } from './snapshot'
+import {
+  scopeKinds,
+  scopeLabel,
+  capability,
+  StatusBadge,
+  type Provider,
+  type Snapshot,
+  type Task,
+} from './snapshot'
+import { useRouteEditor, HistoryButton } from './Changes'
 import css from './models.module.css'
 
 const efforts: Record<string, string> = {
@@ -22,15 +31,17 @@ const abnormal = (task: Task) => ['unavailable', 'limited', 'unconfigured'].incl
 const initial = { search: '', module: '', provider: '', overrides: false, abnormal: false }
 const screenSize = '(max-width:1119px)'
 
-function scopeLabel(scope: Snapshot['scopes'][number]) {
-  const { name, kind, id } = scope
-  if (kind === 'global' || kind === 'private') return name
-  const suffix = id.slice(kind.length + 1)
-  return scopeKinds[kind] + ' · ' + name + (name.includes(suffix) ? '' : ' · ' + suffix)
-}
-
-function RoutingDetail({ task, catalog }: { task: Task; catalog: Map<string, Provider> }) {
+function RoutingDetail({
+  task,
+  catalog,
+  edit,
+}: {
+  task: Task
+  catalog: Map<string, Provider>
+  edit: ReactNode
+}) {
   const provider = catalog.get(task.provider)
+  const policy = task.policy
   const reason = task.reason || (task.status !== 'ready' && provider?.detail)
   return (
     <div className="stack">
@@ -42,6 +53,7 @@ function RoutingDetail({ task, catalog }: { task: Task; catalog: Map<string, Pro
         <StatusBadge value={task.status} />
       </div>
       <p className="muted">{task.description}</p>
+      {edit}
       {reason && <p className={'notice ' + (abnormal(task) ? css.warning : '')}>{reason}</p>}
       <dl className={css.properties}>
         <dt>提供方</dt>
@@ -52,6 +64,33 @@ function RoutingDetail({ task, catalog }: { task: Task; catalog: Map<string, Pro
         <dd>{effort(task)}</dd>
         <dt>回退策略</dt>
         <dd>{task.fallback || '—'}</dd>
+        {policy?.fallback === 'backup' && (
+          <>
+            <dt>备用模型</dt>
+            <dd>
+              {catalog.get(policy.backup_provider)?.name || policy.backup_provider} ·{' '}
+              {policy.backup_model || '提供方默认'}
+            </dd>
+          </>
+        )}
+        {policy?.seconds != null && (
+          <>
+            <dt>超时</dt>
+            <dd>{policy.seconds} 秒</dd>
+          </>
+        )}
+        {policy?.input_limit != null && (
+          <>
+            <dt>输入上限</dt>
+            <dd>{policy.input_limit.toLocaleString('zh-CN')} Token</dd>
+          </>
+        )}
+        {policy?.output_limit != null && (
+          <>
+            <dt>输出上限</dt>
+            <dd>{policy.output_limit.toLocaleString('zh-CN')} Token</dd>
+          </>
+        )}
         <dt>配置来源</dt>
         <dd>{task.origin || '—'}</dd>
         {task.overrides > 0 && (
@@ -120,7 +159,8 @@ export function TaskRoutes({ data }: { data: Snapshot }) {
     else next.delete('task')
     navigate(next, { replace: true })
   }
-  const detail = selected && <RoutingDetail task={selected} catalog={catalog} />
+  const editor = useRouteEditor(selected, data)
+  const detail = selected && <RoutingDetail task={selected} edit={editor.button} catalog={catalog} />
   return (
     <div className={css.layout}>
       <div className={css.filters}>
@@ -215,7 +255,7 @@ export function TaskRoutes({ data }: { data: Snapshot }) {
             <aside className="detail" aria-label="任务详情">
               <header>
                 <h2>{selected.name}</h2>
-                <Badge>只读</Badge>
+                {selected.explicit && <Badge tone="info">独立配置</Badge>}
               </header>
               <div className="detail-body" key={selected.id}>
                 {detail}
@@ -233,6 +273,7 @@ export function TaskRoutes({ data }: { data: Snapshot }) {
                 : tasks.length + ' / ' + data.tasks.length}{' '}
               项
             </span>
+            <HistoryButton data={data} />
             {Object.values(filters).some(Boolean) && (
               <button className="quiet" onClick={() => set(initial)}>
                 清空筛选
@@ -293,6 +334,7 @@ export function TaskRoutes({ data }: { data: Snapshot }) {
           )}
         </section>
       </Split>
+      {editor.dialog}
     </div>
   )
 }

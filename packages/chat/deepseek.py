@@ -382,6 +382,7 @@ async def _generate(
             generation=generation,
             role_reminder=reminder,
             image_review=image_review if ctx.group_images else None,
+            scope=scope,
         )
         if ctx.group_images:
             turn.review_mode = "vision"

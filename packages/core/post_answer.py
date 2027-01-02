@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 
+from packages.chat.model_tasks import model_scope
+from packages.core.model_center.runtime import bind
 from . import reasoning_turn
 from .llm import LLMUnavailable
 from .memory_privacy import redact_privacy
@@ -58,14 +60,15 @@ async def answer(chat, scope, backend, question, data, *, allowed):
         tier.choose(s, chat.db, question, images=False, previous=False, replying_to_bot=False, reminder=False)
         tier.intent = "question"
         tier.confirmed.set()
-        result = await tier.call(chat.gpt_llm, messages, timeout_seconds=tier.config["seconds"])
+        client = bind(chat.gpt_llm, "chat.post", **model_scope(scope))
+        result = await tier.call(client, messages, timeout_seconds=tier.config["seconds"])
         tier.completed = True
         content = result.get("content")
     else:
         options = {"max_tokens": 4096}
         if s.group_chat_thinking != "provider_default":
             options["thinking"] = s.group_chat_thinking
-        content = await chat.llm.complete(messages, **options)
+        content = await bind(chat.llm, "chat.post", **model_scope(scope)).complete(messages, **options)
     if not allowed() or not isinstance(content, str) or not content.strip():
         raise LLMUnavailable("未能生成回答。")
     lines = [clean(line, 2600) for line in strip_reply_controls(content).splitlines()]

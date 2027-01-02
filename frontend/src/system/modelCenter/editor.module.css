@@ -1,0 +1,64 @@
+.fields {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.pair,
+.bounds {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
+}
+.bounds {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.scopes,
+.diff {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--input);
+}
+.scopes input[type='search'] {
+  flex: 1 1 180px;
+}
+.targets {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(245px, 100%), 1fr));
+  gap: 6px 12px;
+  max-height: 170px;
+  overflow: auto;
+  margin-top: 10px;
+}
+.targets label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 5px 0;
+  cursor: pointer;
+}
+.diff dl {
+  margin-top: 9px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 7px 15px;
+  font-size: 13px;
+}
+.diff dt,
+.diff dd:first-of-type {
+  color: var(--muted);
+}
+.diff dd:last-child {
+  color: var(--accent);
+}
+.entry {
+  flex: 1 1 200px;
+}
+@media (max-width: 600px) {
+  .pair,
+  .bounds {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 9px;
+  }
+}

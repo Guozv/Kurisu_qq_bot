@@ -20,6 +20,8 @@ def capture_usage():
         yield samples
     finally:
         _usage.reset(token)
+        if (parent := _usage.get()) is not None:
+            parent.extend(samples)
 
 
 class LLMContentBlocked(LLMUnavailable):

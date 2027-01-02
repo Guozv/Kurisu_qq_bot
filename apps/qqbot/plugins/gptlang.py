@@ -9,7 +9,6 @@ from packages.core.gptlang import (
     default_backend,
     generate,
     parse_args,
-    set_default_backend,
 )
 
 USAGE = (
@@ -49,7 +48,9 @@ async def handle(ctx, command, argument):
         return USAGE
 
     if parsed.action == "status":
-        current = default_backend(ctx.db)
+        from packages.core.model_center.runtime import override
+        route=override("chat.gptlang")
+        current = route.provider if route else default_backend(ctx.db)
         avail = backend_availability(ctx.router)
         return "\n".join(
             [
@@ -66,7 +67,8 @@ async def handle(ctx, command, argument):
             return "切换默认后端仅供主人使用；单次调用可直接写 #龙语 gpt 内容 或 #龙语 ds 内容。"
         if parsed.error:
             return parsed.error
-        set_default_backend(ctx.db, parsed.backend)
+        from packages.core.model_center.legacy import language
+        language(ctx.db,ctx.settings.bot_qq,parsed.backend)
         return f"龙语生成器默认后端已切换为：{BACKEND_LABELS[parsed.backend]}。"
 
     return await generate(ctx.router, mode=parsed.mode, text=parsed.text, backend=parsed.backend)

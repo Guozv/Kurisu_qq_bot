@@ -22,6 +22,7 @@ _SCORES = ("relay.intake", "relay.outbound", "relay.reassessment", "relay.preche
 
 # Each key describes a concrete call site and the tasks that can reach it.
 SITES = {
+    "model_center.probes:_run": ("model.probe",),
     "chat:ChatService._answer": _TURNS,
     "gpt_chat:_generate": _TURNS,
     "knowledge:KnowledgeTurn._run": _TURNS,
@@ -132,12 +133,14 @@ SITES = {
 
 # Shared transport internals, separate from the functions choosing a task.
 ADAPTERS = {
+    "model_center.runtime:Bound.summarize", "model_center.runtime:auxiliary_call",
     "llm:LLMClient._message", "chatgpt_llm:ChatGPTLLMClient._request_with_budget",
     "chatgpt_search:ChatGPTSearch._call", "hybrid:AuxiliaryClient.request",
     "model_center.qoder:QoderClient.complete_message",
     "top20_art:generate", "speech:SpeechClient.transcribe",
 }
 MULTIPLE = {
+    "model_center.probes:_run": 2,
     "agent_runtime:run_loop": 2, "gpt_chat:_generate": 2, "post_answer:answer": 2,
     "apps.qqbot.group_turn:GroupTurns.review": 2, "autoreply:should_auto_reply.original": 3,
     "apps.qqbot.document_chat:_answer": 2, "gptlang:generate": 2, "group_agent:_review": 3,
@@ -156,6 +159,8 @@ def _inference(module, node):
         return False
     # The model center forwards already scoped requests. Audit its HTTP/SDK
     # endpoints and new prompts, without counting generic forwarding twice.
+    if module == "model_center.probes" and fn.attr in ("request","complete_message"):
+        return True
     if module.startswith("model_center.") and fn.attr in {"complete", "complete_message", "_call"}:
         if node.args and isinstance(node.args[0], (ast.Name, ast.Starred)):
             return False

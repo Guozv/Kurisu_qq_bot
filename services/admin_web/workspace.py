@@ -212,6 +212,18 @@ def install(app, settings, db, authenticated):
 
         return call(dashboard, settings, db, scope, days)
 
+    @app.get("/api/workspace/models/usage", dependencies=[Depends(authenticated)])
+    def model_usage(scope: str="global", days: int=7, task: str="", provider: str="", model: str=""):
+        from packages.core.model_center import stats
+
+        return call(stats.usage, settings, db, scope, days, task=task, provider=provider, model=model)
+
+    @app.get("/api/workspace/models/limits", dependencies=[Depends(authenticated)])
+    def model_limits():
+        from packages.core.model_center import stats
+
+        return call(stats.limits, settings, db)
+
     @app.post("/api/workspace/models/preview", dependencies=[Depends(authenticated)])
     def models_preview(body: dict):
         from packages.core.model_center.changes import preview

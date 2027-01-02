@@ -1,3 +1,4 @@
+import { EffectiveModels } from './modelCenter/EffectiveModels'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Download } from 'lucide-react'
@@ -101,6 +102,10 @@ function Editor({ audience, data }: { audience: string; data: Data }) {
           <h2>GPT 推理策略</h2>
           <Badge>{global ? '全局默认' : data.overridden ? '独立设置' : '跟随全局'}</Badge>
         </header>
+        <EffectiveModels
+          scope={global ? 'global' : owner ? 'private' : 'group:' + audience}
+          tasks={owner ? ['private.chat', 'private.agent'] : ['chat.direct', 'chat.automatic']}
+        />
         <ListField
           title="推理模式"
           disabled={a.disabled}

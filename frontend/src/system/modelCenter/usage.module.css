@@ -1,0 +1,121 @@
+.cards,
+.filters,
+.totals {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.filters {
+  grid-template-columns: 1fr 1.4fr 1fr 1.3fr;
+}
+.stats {
+  display: grid;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.stats dd {
+  color: var(--text);
+}
+.totals {
+  grid-template-columns: 1fr 1fr 1.65fr 1fr 1fr;
+}
+.totals div {
+  padding: 12px;
+  background: var(--raised);
+  border-radius: 7px;
+}
+.totals dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.totals dd {
+  font-size: 17px;
+  margin-top: 4px;
+  font-weight: 600;
+}
+.report td,
+.report th {
+  text-align: right;
+  padding: 9px;
+}
+.report td:first-child,
+.report th:first-child {
+  width: 25%;
+  text-align: left;
+}
+.report th {
+  top: var(--bar);
+}
+.health {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(180px, 1fr) 2.5fr minmax(0, 1fr);
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+  font-size: 13px;
+}
+@media (max-width: 1120px) {
+  .report td,
+  .report th {
+    padding: 7px 5px;
+  }
+  .totals {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 740px), (min-width: 901px) and (max-width: 980px) {
+  .health,
+  .cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .totals {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .totals div:nth-child(3) {
+    grid-column: span 2;
+  }
+  .report,
+  .report tbody {
+    display: block;
+  }
+  .report thead {
+    position: absolute;
+    height: 1px;
+    width: 1px;
+    clip-path: inset(50%);
+  }
+  .report tr {
+    display: grid;
+    gap: 7px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-top: 1px solid var(--line);
+    padding: 10px 0;
+  }
+  .report td,
+  .report td:first-child {
+    height: auto;
+    border: 0;
+    padding: 0;
+    width: auto;
+  }
+  .report td:first-child,
+  .report td:nth-child(n + 5) {
+    grid-column: 1/-1;
+  }
+  .report td:nth-child(n + 2) {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .report td:nth-child(n + 2)::before {
+    content: attr(data-label);
+    color: var(--muted);
+    font-size: 12px;
+    text-align: left;
+  }
+}

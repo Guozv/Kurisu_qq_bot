@@ -4,6 +4,7 @@ import { ErrorState, Loading } from '../../ui'
 import { workspace } from '../common'
 import { TaskRoutes } from './TaskRoutes'
 import { Providers, Usage } from './Inventory'
+import { UsageDashboard } from './Usage'
 import { type Snapshot } from './snapshot'
 
 export function ModelCenter({ part }: { part: string }) {
@@ -20,6 +21,7 @@ export function ModelCenter({ part }: { part: string }) {
     )
   if (!query.data) return <Loading />
   if (part === 'providers') return <Providers data={query.data} />
-  if (part === 'usage') return <Usage data={query.data} />
+  if (part === 'usage')
+    return query.data.phase >= 5 ? <UsageDashboard data={query.data} /> : <Usage data={query.data} />
   return <TaskRoutes key={query.data.scope} data={query.data} />
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sqlite3
 import time
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
@@ -11,6 +12,14 @@ from dataclasses import dataclass, field
 PRIORITY = {"judge": 0, "sticker": 1, "url": 2}
 WAIT_LIMIT = {"judge": 6.0, "sticker": 11.0, "url": 3.0}
 RESERVE = {"judge": 4.0, "sticker": 9.0, "url": 12.0}
+
+
+def effective_limit(controls, maximum):
+    """The worker deployment is always the hard ceiling, including after a restart."""
+    if not isinstance(controls, dict):
+        return 1
+    value = controls.get("concurrency", maximum)
+    return min(maximum, value) if type(value) is int and value > 0 else 1
 
 
 @dataclass(eq=False)
@@ -35,7 +44,15 @@ class QwenSlots:
 
     @property
     def full(self):
-        return self.owner.active >= self.owner.settings.local_llm_max_concurrency
+        maximum = self.owner.settings.local_llm_max_concurrency
+        if not self.owner.active or self.owner.active >= maximum:
+            return self.owner.active >= maximum
+        # Read again at admission. A lower cap drains active work without cancelling it.
+        try:
+            controls = self.owner.db.get_state("chat_controls", str(self.owner.settings.bot_qq), {})
+        except (ValueError, sqlite3.Error):
+            return True
+        return self.owner.active >= effective_limit(controls, maximum)
 
     def reserve(self, task):
         values = self.durations.get(task)

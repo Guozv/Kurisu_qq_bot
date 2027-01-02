@@ -69,6 +69,7 @@ export function useAction(
             '/api/profiles/',
             '/api/management/stickers',
             '/api/workspace/global',
+            '/api/workspace/models',
           ].some((prefix) => path.startsWith(prefix))
         },
       })

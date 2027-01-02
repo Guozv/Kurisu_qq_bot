@@ -102,11 +102,13 @@ function Probe({ provider: p, close }: { provider: Provider; close: () => void }
             <label className="field">
               检测能力
               <select aria-label="检测能力" value={kind} onChange={(e) => set(e.target.value)}>
-                {['text', 'vision', 'tools', 'json'].map((k) => (
-                  <option key={k} value={k}>
-                    {capability(k)}
-                  </option>
-                ))}
+                {['text', 'vision', 'tools', 'json']
+                  .filter((k) => k !== 'tools' || p.id !== 'qwen')
+                  .map((k) => (
+                    <option key={k} value={k}>
+                      {capability(k)}
+                    </option>
+                  ))}
               </select>
             </label>
             <button className="primary" disabled={!valid}>
@@ -157,10 +159,11 @@ export function ProviderActions({ data, provider: p }: { data: Snapshot; provide
   )
 }
 
-function QoderForm({ data, close }: { data: Snapshot; close: () => void }) {
+type QoderValues = { revision: string; daily: number | null; hourly: number | null }
+function QoderForm({ data, close }: { data: QoderValues; close: () => void }) {
   const action = useAction()
   const [initial] = useState(data)
-  const caps = qoderCaps(initial)
+  const caps = initial
   const [daily, setDaily] = useState(String(caps.daily ?? ''))
   const [hourly, setHourly] = useState(String(caps.hourly ?? ''))
   const stale = initial.revision !== data.revision
@@ -234,15 +237,20 @@ function QoderForm({ data, close }: { data: Snapshot; close: () => void }) {
   )
 }
 
-export function QoderLimits({ data }: { data: Snapshot }) {
+export function QoderLimits({ data, current }: { data: Snapshot; current?: QoderValues }) {
   const [open, show] = useState(false)
   const writable = useWritable('system')
-  const { daily, hourly } = qoderCaps(data)
+  const { daily, hourly } = current || qoderCaps(data)
   if (!writable || !canManage(data) || daily === undefined || hourly === undefined) return null
   return (
     <>
       <button onClick={() => show(true)}>设置 Qoder CN 限额</button>
-      {open && <QoderForm data={data} close={() => show(false)} />}
+      {open && (
+        <QoderForm
+          data={{ daily, hourly, revision: current?.revision || data.revision }}
+          close={() => show(false)}
+        />
+      )}
     </>
   )
 }

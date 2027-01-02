@@ -1,3 +1,4 @@
+import { EffectiveModels } from '../system/modelCenter/EffectiveModels'
 import { useState } from 'react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { CheckCircle2, ChevronDown, UsersRound, Search, SlidersHorizontal, X } from 'lucide-react'
@@ -368,6 +369,14 @@ function GroupView({ gid, section, part }: { gid: string; section: string; part?
           </div>
           <span className="small muted">仅显示当前群的资料</span>
         </div>
+        <EffectiveModels
+          scope={'group:' + gid}
+          tasks={
+            section === 'members'
+              ? ['memory.profile', 'memory.learning']
+              : ['memory.member_summary', 'memory.compaction']
+          }
+        />
         {section === 'members' ? <Members g={g} uid={part} /> : <Memories g={g} uid={part} />}
       </>
     )
@@ -376,5 +385,10 @@ function GroupView({ gid, section, part }: { gid: string; section: string; part?
   if (section === 'tasks') return <Tasks g={g} />
   if (section === 'quiz') return <Quiz g={g} />
   if (section === 'advanced') return <Advanced data={data} part={part} />
-  return <Chat data={data} />
+  return (
+    <>
+      <EffectiveModels scope={'group:' + gid} tasks={['chat.direct', 'chat.automatic', 'chat.vision']} />
+      <Chat data={data} />
+    </>
+  )
 }

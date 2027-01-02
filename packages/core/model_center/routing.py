@@ -12,7 +12,7 @@ from packages.core import relay_v2
 from packages.core.model_center import catalog
 from packages.core.profile_errors import ProfileError
 
-PHASE = 4
+PHASE = 5
 
 
 @dataclass(frozen=True)
@@ -330,7 +330,11 @@ def compatible(spec, scope):
 def limits(snapshot):
     cfg = snapshot.get("agent_limits", snapshot.owner, {})
     v2 = snapshot.v2
-    runtime = {**snapshot.get("chat_controls", snapshot.bot, {}), **snapshot.facts}
+    from packages.core.qwen_slots import effective_limit
+
+    concurrency = effective_limit(
+        snapshot.get("chat_controls", snapshot.bot, {}), snapshot.facts["concurrency"]
+    )
 
     def field(key, name, value, unit, detail, href):
         return dict(id=key, name=name, value=value, unit=unit, detail=detail, href=href)
@@ -369,9 +373,7 @@ def limits(snapshot):
             "运行上限受模型服务器限制",
             "/system/models/hybrid",
         ),
-        field(
-            "local_slots", "Qwen 服务并发", runtime["concurrency"], "路", "部署上限", "/system/models/hybrid"
-        ),
+        field("local_slots", "Qwen 服务并发", concurrency, "路", "不超过部署上限", "/system/models/hybrid"),
         field(
             "qoder_daily",
             "Qoder CN 每日上限",
@@ -402,9 +404,12 @@ def dashboard(settings, db, scope="global", days=7):
         c.execute("BEGIN")
         snapshot = Snapshot(c, settings)
         history = changes.history(c, snapshot)
-    scopes = snapshot.scopes()
-    if scope not in scopes:
-        raise ProfileError("当前范围不存在或已撤销授权。", 403)
+        from . import meter
+
+        scopes = snapshot.scopes()
+        if scope not in scopes:
+            raise ProfileError("当前范围不存在或已撤销授权。", 403)
+        totals = meter.usage(c, settings.bot_qq, scope, days, allowed_scopes=scopes)
     rows = []
     for spec in TASKS.values():
         if not compatible(spec, scope):
@@ -441,7 +446,7 @@ def dashboard(settings, db, scope="global", days=7):
                 options=list(policy.choices(snapshot, spec, scope)) if not readonly else [],
                 fallback_modes=policy.modes(spec),
                 policy=draft,
-                usage=None,
+                usage=totals.get(spec.id),
             )
         )
     return dict(

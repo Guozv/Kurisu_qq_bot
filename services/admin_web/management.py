@@ -36,6 +36,9 @@ def install(app,settings,db,authenticated):
         if set(body)-{"id","action","params","confirmed"} or not {"id","action","params"}<=set(body):
             raise HTTPException(422,"操作参数不完整。")
         require_job(request, body["action"], body["params"])
+        if body["action"] == "ui.model.limits" and isinstance(body["params"],dict) and body["params"].get("kind")=="relay":
+            from .console import require_module
+            require_module(request,"relay")
         if body["action"] == "ui.model.apply" and isinstance(body["params"], dict):
             from .console import require_module
             from packages.core.model_center.changes import write_module

@@ -392,3 +392,36 @@ async def test_real_group_transport_uses_expected_provider_and_model(tmp_path, p
     await e.router.handle(Request(800, 201, "group", 101, "#gpt 单独写一句", addressed=True, message_id="2"))
     assert e.gpt_requests[-1]["model"] == status["model"]
     assert len(actual) == int(provider == "qoder_cn")
+
+
+def test_limit_changes_and_usage_share_console_authentication(system):
+    from packages.core.admin_management import process
+    import asyncio
+
+    e = system
+    path = "/console/api/workspace/models/"
+    with TestClient(console_app(e, write={"system"}), base_url=ORIGIN) as client:
+        for item in ("usage", "limits"):
+            assert client.get(path + item).status_code == 401
+        headers = login(client)
+        limits = client.get(path + "limits").json()
+        assert limits["qoder"]["active"] == 0
+        params = dict(revision=limits["revision"], kind="agent", limit=16, per_run=4, warn=12)
+        body = dict(id="quota-endpoint", action="ui.model.limits", params=params, confirmed=True)
+        jobs = "/console/api/management/jobs"
+        assert client.post(jobs, json=body, headers=headers).status_code == 200
+        asyncio.run(process(e.router))
+        assert e.store.job("quota-endpoint")["state"] == "done"
+        now = client.get(path + "limits").json()
+        assert now["agent"]["limit"] == 16
+        assert now["revision"] != limits["revision"]
+        data = client.get(path + "usage?scope=group:101&days=30").json()
+        assert data["total"]["calls"] == 0
+        assert client.get(path + "usage?scope=group:103").status_code == 403
+        guarded = dict(revision=now["revision"], kind="relay", gpt_daily_limit=6, gpt_hourly_limit=3)
+        assert (
+            client.post(
+                jobs, json={**body, "id": "unrelated-quota", "params": guarded}, headers=headers
+            ).status_code
+            == 403
+        )

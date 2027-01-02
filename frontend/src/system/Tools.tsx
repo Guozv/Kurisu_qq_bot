@@ -1,3 +1,4 @@
+import { EffectiveModels } from './modelCenter/EffectiveModels'
 import { lazy, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ChevronRight, Search, Send, SquareArrowOutUpRight } from 'lucide-react'
@@ -329,6 +330,7 @@ function Daily({ data: d }: { data: Data }) {
               立即检查
             </button>
           </header>
+          <EffectiveModels tasks={['tibo.screen', 'tibo.review']} />
           <TiboMonitor poll={d.tibo} />
           <Tibo />
         </section>
@@ -337,6 +339,7 @@ function Daily({ data: d }: { data: Data }) {
             <h2>AI 日报</h2>
             <span className="small muted">{d.daily.day}</span>
           </header>
+          <EffectiveModels tasks={['daily.research', 'daily.write']} />
           {d.daily.brief ? (
             <pre className={css.result}>{d.daily.brief}</pre>
           ) : (

@@ -1,3 +1,4 @@
+import { EffectiveModels } from '../system/modelCenter/EffectiveModels'
 import { useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation } from 'react-router-dom'
@@ -53,7 +54,11 @@ export default function Relay() {
     (page === 'deliveries' && snapshot?.deliveries.some((d) => ['pending', 'sending'].includes(d.status))) ||
     (['overview', 'rules', 'sources', 'blind', 'picks'].includes(page) &&
       snapshot?.jobs.some((j) => ['running', 'queued'].includes(j.status)))
-  const refresh = () => client.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).startsWith(root) })
+  const refresh = () =>
+    client.invalidateQueries({
+      predicate: (q) =>
+        String(q.queryKey[0]).startsWith(root) || String(q.queryKey[0]).startsWith('/api/workspace/models'),
+    })
   const overview = useQueryPath<RelayData>(root, { refetchInterval: poll && !pending ? 5000 : false })
   const data = overview.data
   async function act<T extends WriteResult = WriteResult>(
@@ -139,7 +144,13 @@ export default function Relay() {
           {page === 'rules' && <Rules />}
           {page === 'sources' && <Sources search={source} change={setSource} />}
           {page === 'decisions' && <Decisions />}
-          {page === 'models' && <Models />}
+          {page === 'models' && (
+            <>
+              <EffectiveModels tasks={['relay.intake', 'relay.outbound']} />
+              <Models />
+            </>
+          )}
+          {page === 'blind' && <EffectiveModels tasks={['relay.blind']} />}
           {page === 'preferences' && <Preferences />}
           {page === 'compare' && <Compare />}
           {page === 'blind' && <Blind />}

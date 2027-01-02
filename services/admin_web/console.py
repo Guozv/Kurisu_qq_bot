@@ -26,7 +26,7 @@ READ_PATH = re.compile(
     r"/api/(?:console/(?:capabilities|workbench)|session|status|profiles/groups(?:/[0-9]+/members(?:/[0-9]+(?:/history)?)?)?"
     r"|management/(?:catalog|jobs(?:/[^/]+)?|stickers(?:/.*)?)"
     r"|sports/users(?:/.*)?|gemini-mail(?:/.*)?"
-    r"|workspace/(?:home|queries|global|models|tasks|reminders|events|cs-directory|vision|connections|devices"
+    r"|workspace/(?:home|queries|global|models(?:/(?:limits|usage))?|tasks|reminders|events|cs-directory|vision|connections|devices"
     r"|tibo(?:/[0-9]+)?"
     r"|(?:artifacts|relay|groups|reasoning|agent|top20-posters|runtime)(?:/.*)?))"
 )

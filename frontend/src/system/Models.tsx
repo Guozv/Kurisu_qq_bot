@@ -1,3 +1,4 @@
+import { EffectiveModels } from './modelCenter/EffectiveModels'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { CheckCircle, Cpu, DatabaseZap, RefreshCw, TestTube2 } from 'lucide-react'
@@ -60,6 +61,8 @@ function General({ data: d }: { data: Data }) {
           <Cpu size={16} />
           默认对话模型
         </h2>
+        <EffectiveModels tasks={['chat.direct', 'chat.automatic']} />
+        <EffectiveModels scope="private" tasks={['private.chat', 'private.agent']} />
         {['default', 'private'].map((scope) => {
           const title = scope === 'private' ? '主人私聊' : '全局默认'
           const options: Record<string, string> =
@@ -229,6 +232,7 @@ function Hybrid({ data: h }: { data: Data }) {
             {state}
           </Badge>
         </div>
+        <EffectiveModels tasks={['chat.judge', 'link.summary', 'sticker.choose']} />
         <Line title="允许群聊分流" detail="只作用于已选择混合模式的群。关闭后保留各群配置。">
           <Switch
             checked={h.enabled}

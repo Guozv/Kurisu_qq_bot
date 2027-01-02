@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { ChevronRight, Search } from 'lucide-react'
 import { Badge, Empty, Modal, Split } from '../../ui'
 import {
@@ -35,14 +35,16 @@ function RoutingDetail({
   task,
   catalog,
   edit,
+  usage,
 }: {
   task: Task
   catalog: Map<string, Provider>
   edit: ReactNode
+  usage?: string
 }) {
   const provider = catalog.get(task.provider)
   const policy = task.policy
-  const reason = task.reason || (task.status !== 'ready' && provider?.detail)
+  const reason = task.reason || task.read_only_reason || (task.status !== 'ready' && provider?.detail)
   return (
     <div className="stack">
       <div className="between">
@@ -54,6 +56,11 @@ function RoutingDetail({
       </div>
       <p className="muted">{task.description}</p>
       {edit}
+      {usage && (
+        <Link className="small" to={usage}>
+          查看此任务用量 ↗
+        </Link>
+      )}
       {reason && <p className={'notice ' + (abnormal(task) ? css.warning : '')}>{reason}</p>}
       <dl className={css.properties}>
         <dt>提供方</dt>
@@ -82,7 +89,7 @@ function RoutingDetail({
         {policy?.input_limit != null && (
           <>
             <dt>输入上限</dt>
-            <dd>{policy.input_limit.toLocaleString('zh-CN')} Token</dd>
+            <dd>{policy.input_limit.toLocaleString('zh-CN')} Token（估算）</dd>
           </>
         )}
         {policy?.output_limit != null && (
@@ -160,7 +167,18 @@ export function TaskRoutes({ data }: { data: Snapshot }) {
     navigate(next, { replace: true })
   }
   const editor = useRouteEditor(selected, data)
-  const detail = selected && <RoutingDetail task={selected} edit={editor.button} catalog={catalog} />
+  const detail = selected && (
+    <RoutingDetail
+      task={selected}
+      edit={editor.button}
+      catalog={catalog}
+      usage={
+        data.phase >= 5
+          ? '/system/models/usage?' + new URLSearchParams({ scope: data.scope, task: selected.id })
+          : undefined
+      }
+    />
+  )
   return (
     <div className={css.layout}>
       <div className={css.filters}>

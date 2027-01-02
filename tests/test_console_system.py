@@ -156,7 +156,7 @@ def test_system_read_only_navigation_and_layout(system, width):
             ("features", "总开关影响全部群"),
             ("models", "任务路由"),
             ("models/providers", "Qoder CN"),
-            ("models/usage", "任务用量"),
+            ("models/usage", "模型调用"),
             ("models/chat", "离线目录模型"),
             ("models/hybrid", "本地分流样例"),
             ("models/reasoning", "GPT 推理策略"),
@@ -179,6 +179,10 @@ def test_system_read_only_navigation_and_layout(system, width):
                 expect(main.get_by_label("搜索任务或型号")).to_be_visible()
                 main.get_by_label("搜索任务或型号").fill("Tibo")
                 expect(main.get_by_text("动态初筛", exact=True).first).to_be_visible()
+            elif target == "models/usage":
+                expect(main.get_by_role("heading", name="当前限额")).to_be_visible()
+                expect(main.get_by_text("健康诊断").first).to_be_visible()
+                expect(main.get_by_role("button", name="保存限额")).to_have_count(0)
             elif target == "models/chat":
                 expect(main.get_by_role("button", name="刷新模型")).to_be_disabled()
                 expect(main.get_by_role("combobox", name="全局默认")).to_be_disabled()

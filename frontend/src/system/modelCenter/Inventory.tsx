@@ -65,6 +65,9 @@ export function Providers({ data }: { data: Snapshot }) {
                       )}
                       {m.credit_multiplier != null && <span>积分倍率 {m.credit_multiplier}×</span>}
                     </div>
+                    {!!m.failed?.length && (
+                      <div className="small warn-text">未通过 · {m.failed.map(capability).join('、')}</div>
+                    )}
                     {m.verified.length > 0 && (
                       <div className="small success-text">
                         已验证 · {m.verified.map(capability).join('、')}

@@ -1,3 +1,4 @@
+import { EffectiveModels } from './modelCenter/EffectiveModels'
 import { useState } from 'react'
 import { useSearchParams, Link } from 'react-router-dom'
 import { Copy, Download, ExternalLink, RefreshCw } from 'lucide-react'
@@ -228,6 +229,7 @@ function Posters({ group, groups }: { group: Group; groups: Group[] }) {
           刷新状态
         </button>
       </div>
+      <EffectiveModels tasks={['cs.poster', 'cs.inspect']} />
       <Line title={'本群接收海报 · ' + group.name} detail="需同时开启本群的年度 Top 20 订阅。">
         <Switch
           disabled={a.disabled}

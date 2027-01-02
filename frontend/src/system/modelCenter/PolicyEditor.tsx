@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import {
+  capability,
   scopeKinds,
   scopeLabel,
   type Policy,
@@ -58,6 +59,8 @@ function ModelChoice({
   const current = task.options.find((o) => o.provider === provider)
   const explicit = provider === 'qoder_cn'
   const selected = current?.models.find((m) => m.id === model)
+  const info = data.providers.find((p) => p.id === provider)
+  const detail = info?.models.find((m) => m.id === (model || info.selected))
   const reason = current?.reason || selected?.reason
   return (
     <>
@@ -109,6 +112,16 @@ function ModelChoice({
           </select>
         </label>
       </div>
+      {detail && (
+        <div className="row small muted">
+          {detail.context_length != null && (
+            <span>上下文 {detail.context_length.toLocaleString()} Token</span>
+          )}
+          {detail.vision != null && <span>{detail.vision ? '支持视觉输入' : '不支持视觉输入'}</span>}
+          {detail.credit_multiplier != null && <span>标称积分倍率 {detail.credit_multiplier}×</span>}
+          {!!detail.verified?.length && <span>已验证 {detail.verified.map(capability).join('、')}</span>}
+        </div>
+      )}
       {reason && <p className="small warn-text">{reason}</p>}
     </>
   )
@@ -322,7 +335,7 @@ export function PolicyEditor({
             {(
               [
                 ['seconds', '超时（秒）', 1, maxSeconds],
-                ['input_limit', '输入上限（Token）', 256, 1048576],
+                ['input_limit', '输入上限（估算 Token）', 256, 1048576],
                 ['output_limit', '输出上限（Token）', 8, 16384],
               ] as const
             ).map(
@@ -344,6 +357,7 @@ export function PolicyEditor({
                 ),
             )}
           </div>
+          <p className="small muted">输入超出预算时不发送本次请求，不会截断工具参数或系统指令。</p>
         </>
       )}
       <div className="between">

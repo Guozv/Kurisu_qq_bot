@@ -16,6 +16,7 @@ export type Provider = {
     context_length: number | null
     credit_multiplier: number | null
     verified: string[]
+    failed?: string[]
   }[]
 }
 export type Fallback = 'original' | 'stop' | 'wait' | 'backup'
@@ -38,6 +39,7 @@ export type ProviderOption = {
 }
 export type Task = {
   editable?: boolean
+  read_only_reason?: string
   writable_module?: 'groups' | 'agent' | 'relay' | 'stickers' | 'system'
   policy?: Policy
   fallback_modes?: Fallback[]

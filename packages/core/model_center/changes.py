@@ -17,7 +17,13 @@ APPLY = "ui.model.apply"
 LIMITS = "ui.model.qoder_limits"
 REFRESH = "ui.model.refresh"
 PROBE = "ui.model.probe"
+OTHER_LIMITS = "ui.model.limits"
 ACTIONS = {
+    OTHER_LIMITS: (
+        {"revision", "kind"},
+        {"warn", "limit", "per_run", "gpt_daily_limit", "gpt_hourly_limit", "context", "concurrency"},
+        True,
+    ),
     APPLY: ({"revision"}, {"task", "scopes", "policy", "restore"}, True),
     LIMITS: ({"revision", "daily", "hourly"}, set(), True),
     REFRESH: ({"provider"}, set(), False),
@@ -31,6 +37,10 @@ def validate_form(action, params):
     required, optional, _ = ACTIONS[action]
     if not required <= params.keys() or params.keys() - (required | optional):
         raise ProfileError("请检查操作参数。")
+    if action == OTHER_LIMITS:
+        from . import stats
+
+        return stats.validate_form(params)
     if action in (REFRESH, PROBE):
         if params["provider"] not in catalog.CLOUD:
             raise ProfileError("该服务不提供此操作。")
@@ -243,6 +253,10 @@ def update(settings, db, action, params, op):
                 limits=values,
             )
             put(c, "model_limits", snap.bot, values)
+        elif action == OTHER_LIMITS:
+            from . import stats
+
+            entry = stats.apply(c, snap, params)
         elif action == APPLY:
             _, entry = plan(c, snap, params)
         else:

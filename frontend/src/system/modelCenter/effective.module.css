@@ -1,0 +1,23 @@
+.routes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 12px;
+  color: var(--subtle);
+  font-size: 12px;
+  min-width: 0;
+}
+.routes a {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  min-height: 28px;
+  overflow-wrap: anywhere;
+}
+.routes a:hover,
+.routes a svg {
+  color: var(--accent);
+}

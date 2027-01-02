@@ -1,3 +1,4 @@
+import { EffectiveModels } from '../system/modelCenter/EffectiveModels'
 import { useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { LayoutGrid, List, UploadCloud } from 'lucide-react'
@@ -85,6 +86,10 @@ function StickerWorkspace({ tab }: { tab: string }) {
         </label>
         {selected && <span className="muted small">含共享图片</span>}
       </div>
+      <EffectiveModels
+        scope={group ? 'group:' + group : 'global'}
+        tasks={tab === 'library' && !group ? ['sticker.classify', 'sticker.describe'] : ['sticker.choose']}
+      />
       {tab === 'policy' ? (
         <Policy key={group} selected={selected} />
       ) : tab === 'diagnostics' ? (

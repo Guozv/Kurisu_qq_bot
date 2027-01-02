@@ -1,3 +1,4 @@
+import { EffectiveModels } from '../system/modelCenter/EffectiveModels'
 import { ReasoningEditor } from '../system/Reasoning'
 import { QwenPanel } from '../system/analytics/QwenPanel'
 import { qwenTextNotice, qwenTextMode } from '../qwenText'
@@ -47,8 +48,11 @@ export default function Advanced({ data, part = 'settings' }: { data: Data; part
             </Link>
           ))}
         </div>
-        <Link to="/system/models">全局模型与分流 ↗</Link>
+        <Link to="/system/models">全局模型中心 ↗</Link>
       </div>
+      {part === 'settings' && (
+        <EffectiveModels scope={'group:' + g.id} tasks={['chat.judge', 'link.summary', 'sticker.choose']} />
+      )}
       {part === 'reasoning' ? (
         <Reasoning g={g} />
       ) : part === 'interaction' ? (

@@ -1,3 +1,4 @@
+import { EffectiveModels } from '../system/modelCenter/EffectiveModels'
 import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
@@ -61,6 +62,7 @@ function SourceModal({
     <Modal title={history ? '补拉历史消息' : '采集授权'} onClose={() => !pending && close()}>
       <div className="stack">
         <strong>{group(gid, true)}</strong>
+        {source && <EffectiveModels scope={'source:' + gid} tasks={['relay.intake']} />}
         {history ? (
           <>
             <p>历史仅用于审阅、盲测与试运行，已授权的素材可能自动评分。不会自动转发。</p>
@@ -413,6 +415,7 @@ function RuleEditor({ rule: r, close }: { rule?: Rule; close: () => void }) {
             close()
         }}
       >
+        {r && <EffectiveModels scope={'rule:' + r.id} tasks={['relay.outbound']} />}
         <fieldset className={'stack ' + css.settings} disabled={!writable}>
           <div className={css.grid}>
             <label className="field">

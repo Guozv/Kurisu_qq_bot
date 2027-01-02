@@ -11,7 +11,7 @@ import re
 import secrets
 import sqlite3
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from .catalog import NAMES
@@ -125,6 +125,12 @@ _OUTCOMES = frozenset(
 )
 
 
+def safe_model(model):
+    if not valid_model_id(model) or model.lower().startswith(("sk-", "ghp_", "github_pat_", "xoxb-")):
+        return ""
+    return model
+
+
 def _number(value):
     return value if type(value) is int and 0 <= value < 2**53 else None
 
@@ -170,8 +176,7 @@ def record(
             return
         if provider not in NAMES:
             provider = "unknown"
-        if not valid_model_id(model) or model.lower().startswith(("sk-", "ghp_", "github_pat_", "xoxb-")):
-            model = ""
+        model = safe_model(model)
         if outcome == "success":
             outcome = "ok"
         elif not isinstance(outcome, str) or outcome not in _OUTCOMES:
@@ -224,21 +229,31 @@ class _Stats:
     inputs: int | None = None
     outputs: int | None = None
 
-    def add(self, outcome, fallback, elapsed, first, inputs, outputs):
+    retries: int | None = None
+    switches: int | None = None
+    errors: Counter = field(default_factory=Counter)
+
+    def add(self, outcome, fallback, elapsed, first, inputs, outputs, retry, switched):
         self.elapsed.append(elapsed)
         if first is not None:
             self.first.append(first)
-        self.failures += outcome != "ok"
+        if outcome != "ok":
+            self.failures += 1
+            self.errors[outcome if outcome in _OUTCOMES else "error"] += 1
+        if retry in (0, 1):
+            self.retries = (self.retries or 0) + retry
+        if switched in (0, 1):
+            self.switches = (self.switches or 0) + switched
         self.fallbacks += fallback
         if inputs is not None:
             self.inputs = (self.inputs or 0) + inputs
         if outputs is not None:
             self.outputs = (self.outputs or 0) + outputs
 
-    def summary(self):
+    def summary(self, *, diagnostics=False):
         p50, p95 = _percentiles(self.elapsed)
         first_p50, first_p95 = _percentiles(self.first)
-        return dict(
+        result = dict(
             calls=len(self.elapsed),
             failures=self.failures,
             fallbacks=self.fallbacks,
@@ -249,31 +264,65 @@ class _Stats:
             first_p50_ms=first_p50,
             first_ms=first_p95,
         )
+        if diagnostics:
+            result.update(errors=dict(self.errors), retries=self.retries, switches=self.switches)
+        return result
 
 
-def usage(conn, bot, scope, days, *, now=None) -> dict:
-    """Group real attempts by task and model for Beijing calendar days including today."""
+def usage(conn, bot, scope, days, *, now=None, allowed_scopes=None) -> dict:
+    """Keep the original task projection stable while using the same accounting as the report."""
+    return report(conn, bot, scope, days, now=now, allowed_scopes=allowed_scopes, diagnostics=False)["tasks"]
+
+
+def report(
+    conn, bot, scope, days, *, now=None, allowed_scopes=None, task="", provider="", model="", diagnostics=True
+):
+    """Summarize observed attempts, not nominal routes, for Beijing calendar days including today."""
     if type(days) is not int or days not in (1, 7, 30):
         raise ValueError("invalid_days")
     now = time.time() if now is None else now
     start = _day(now) - (days - 1) * _DAY
     tasks = defaultdict(_Stats)
     providers = defaultdict(lambda: defaultdict(_Stats))
+    breakdown = defaultdict(_Stats)
+    total = _Stats()
+    models = set()
+    flags = "retry,switched" if diagnostics and _has_attempt_flags(conn) else "NULL,NULL"
     rows = conn.execute(
-        """SELECT task,provider,model,outcome,fallback,elapsed_ms,first_ms,input,output
-           FROM model_calls WHERE bot=? AND at BETWEEN ? AND ? AND (?='global' OR scope=?)""",
-        (bot, start, now, scope, scope),
+        f"""SELECT scope,task,provider,model,outcome,fallback,elapsed_ms,first_ms,input,output,{flags}
+            FROM model_calls WHERE bot=? AND at BETWEEN ? AND ? AND (?='global' OR scope=?)
+            AND (?='' OR task=?) AND (?='' OR provider=?)""",
+        (bot, start, now, scope, scope, task, task, provider, provider),
     )
-    for task, provider, model, *metrics in rows:
-        tasks[task].add(*metrics)
-        providers[task][provider, model].add(*metrics)
-    return {
-        task: dict(
-            stats.summary(),
-            providers=[
-                dict(provider=provider, model=model, **values.summary())
-                for (provider, model), values in sorted(providers[task].items())
-            ],
-        )
-        for task, stats in tasks.items()
+    for audience, key, source, slug, *metrics in rows:
+        if key not in TASKS or (allowed_scopes is not None and audience not in allowed_scopes):
+            continue
+        if source not in NAMES:
+            source = "unknown"
+        slug = safe_model(slug)
+        if slug:
+            models.add(slug)
+        if model and slug != model:
+            continue
+        tasks[key].add(*metrics)
+        providers[key][source, slug].add(*metrics)
+        if diagnostics:
+            total.add(*metrics)
+            breakdown[source, slug].add(*metrics)
+
+    def by_model(groups):
+        return [
+            dict(provider=k, model=m, **values.summary(diagnostics=diagnostics))
+            for (k, m), values in sorted(groups.items())
+        ]
+
+    result = {
+        key: dict(values.summary(diagnostics=diagnostics), providers=by_model(providers[key]))
+        for key, values in tasks.items()
     }
+    return dict(
+        tasks=result,
+        models=sorted(models),
+        total=total.summary(diagnostics=diagnostics),
+        breakdown=by_model(breakdown),
+    )

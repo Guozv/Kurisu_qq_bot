@@ -117,7 +117,12 @@ export function useControl(prefix: string) {
       return false
     } finally {
       // Refresh state after a lost acknowledgement. Never replay these operations.
-      await client.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).startsWith(prefix) })
+      await client.invalidateQueries({
+        predicate: (q) => {
+          const key = String(q.queryKey[0])
+          return key.startsWith(prefix) || key.startsWith(root + 'models')
+        },
+      })
       locked.current = false
       setBusy(false)
     }

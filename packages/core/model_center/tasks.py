@@ -143,6 +143,8 @@ _SPECS = (
              _TOOLS, fallback="返回管理帮助"),
     TaskSpec("private.aux.file", "私人辅助", "兼容模式文档回答", "普通私聊使用原文片段作答，此路径关闭辅助分流。",
              "aux.file", ("deepseek", "qoder_cn"), scope="private", effort="disabled", fallback="返回相关原文节选", phase=3),
+    TaskSpec("private.memory_item", "私人辅助", "单条记忆提取", "不使用批量分流授权，仅由原服务整理单条记忆。",
+             "deepseek", ("deepseek",), _JSON, scope="private", effort="disabled", phase=3),
     TaskSpec("private.aux.memory", "私人辅助", "私人记忆候选", "提取私人记忆候选或批量定位原文。",
              "aux.memory", ("deepseek", "qwen", "qoder_cn"), _JSON, scope="private", effort="disabled",
              fallback="仅在授权有效时沿用原模型逐条提取", phase=3),

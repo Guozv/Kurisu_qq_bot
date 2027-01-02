@@ -10,7 +10,7 @@ import time
 from contextlib import closing
 
 from packages.core.personal_delivery import put, state
-from packages.core.profile_memory import ProfileError
+from packages.core.profile_errors import ProfileError
 from . import catalog, changes, meter, policy, runtime
 from .routing import ModelPolicy, Snapshot
 

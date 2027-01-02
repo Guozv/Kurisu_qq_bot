@@ -12,6 +12,7 @@ import signal
 import sys
 import time
 
+from packages.core.model_center.runtime import bind
 from packages.core import agent_mode, pdf_delivery
 from packages.core.agent_metrics import DOCUMENT_ATTEMPTS, GUARD, run_limit, span
 from packages.core.document_outline import build_outline, match_sections, pdf_bookmarks
@@ -542,7 +543,7 @@ async def _synthesis(reader, matches, query, client, current, limit):
                 )
             )
             with span("planner"):
-                result = await client.complete_message(
+                result = await bind(client, "private.synthesis", scope="private").complete_message(
                     [dict(role="system", content=_BATCH_PROMPT), dict(role="user", content=payload)],
                     reasoning_effort="medium",
                     web_search=False,
@@ -709,7 +710,7 @@ async def _decide(router, req, reader, query, matches, export, valid):
             if not current():
                 return ""
             with span("planner"):
-                response = await client.complete_message(
+                response = await bind(client, "private.document", scope="private").complete_message(
                     messages,
                     tools=tools,
                     reasoning_effort="max",

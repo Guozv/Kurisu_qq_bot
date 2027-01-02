@@ -191,7 +191,15 @@ def get_plan(app, job):
         data = load(c, app.settings, job["id"])
         if not data or not enabled(app.settings, app.db):
             raise Stale
-        return data[0], data[1]
+        plan, cache, _ = data
+        # This cache also carries in-flight markers and read receipts. Never replay them
+        # under another model version or discard them to force a fresh generation.
+        version = [job["run"], job.get("_model_revision", 0)]
+        if cache and cache.get("_model_run", [job["run"], 0]) != version:
+            raise Stale
+        if version[1]:
+            cache["_model_run"] = version
+        return plan, cache
 
 
 def outcome(c, s, db, job, key, result):

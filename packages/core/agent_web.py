@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import closing
 import re
 
+from packages.core.model_center.runtime import bind
 from . import agent_public, owner_tools
 from .agent_registry import Tool, error
 from .agent_store import definition
@@ -82,7 +83,7 @@ async def search(turn, args):
     turn.guard(enabled)
     if not _query(turn, query):
         return error("请提供本条消息中的公开主题 topic，独立搜索会自行改写检索词。")
-    reply = await turn.app.router.chat.gpt_llm.complete_message(
+    reply = await bind(turn.app.router.chat.gpt_llm, "private.web", scope="private").complete_message(
         [
             {
                 "role": "system",

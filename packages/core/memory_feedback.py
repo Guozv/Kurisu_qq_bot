@@ -7,6 +7,7 @@ import json
 from contextlib import closing
 from dataclasses import dataclass
 
+from packages.core.model_center.runtime import bind
 from . import chat_runtime, memory_candidates, memory_events, memory_trace
 from .interaction import RULES, Receipt
 from .memory_privacy import redact_privacy
@@ -352,7 +353,9 @@ async def receive(chat, req, *, expected=None, authorize=None):
     timeout = chat_runtime.controls(chat.db, req.bot_id, req.target_id)["judge_seconds"]
     try:
         async with asyncio.timeout(timeout) as deadline:
-            raw = await model.complete(messages, max_tokens=192, temperature=0, thinking="disabled")
+            raw = await bind(model, "memory.feedback", gid=req.target_id).complete(
+                messages, max_tokens=192, temperature=0, thinking="disabled"
+            )
         if (
             deadline.expired()
             or asyncio.current_task().cancelling()

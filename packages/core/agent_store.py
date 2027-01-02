@@ -6,6 +6,7 @@ import secrets
 import re
 import time
 from contextlib import closing, nullcontext
+from packages.core.model_center import pins
 from packages.core.agent_schedule import describe_time, next_time
 from packages.core.private_hybrid import clean
 from packages.core.link_intent import normalize_link_url
@@ -287,6 +288,8 @@ class JobStore:
                     due,
                 ),
             )
+            if state == "queued":
+                pins.remember(c, self.scope[0], "job", identifier)
             if plan is not None:
                 if not plan.valid(c, self.s):
                     raise ValueError("任务所需工具已关闭或来源不可用，请检查工具与权限。")
@@ -406,6 +409,11 @@ class JobStore:
                             c.execute(
                                 "UPDATE workflow_inputs SET cache=? WHERE job=?", (packed(cache), identifier)
                             )
+            # Pause/resume keeps the original run and its evidence. A replacement is a new queue entry.
+            if action in ("edit", "cancel"):
+                pins.forget(c, self.scope[0], "job", identifier)
+            elif action in ("approve", "retry"):
+                pins.remember(c, self.scope[0], "job", identifier)
             if reset or dest == "cancelled":
                 c.execute("DELETE FROM agent_steps WHERE job=?", (identifier,))
             else:
@@ -470,7 +478,17 @@ class JobStore:
                 "UPDATE agent_jobs SET lease=?,until_at=?,updated=?,started=?,state='running',elapsed=? WHERE id=?",
                 (token, now + 90, now, now, job["elapsed"], job["id"]),
             )
-            return self._job(c, job["id"])
+            claimed = self._job(c, job["id"])
+            claimed["_model_revision"] = pins.recall(c, self.scope[0], "job", job["id"])
+            if claimed["kind"] == "workflow" and claimed["_model_revision"]:
+                # Persist the partition before the first in-flight marker. A crash can
+                # leave only that marker, which must still require operator confirmation.
+                c.execute(
+                    "UPDATE workflow_inputs SET cache=json_set(cache,'$._model_run',json_array(?,?)) "
+                    "WHERE job=? AND cache='{}'",
+                    (claimed["run"], claimed["_model_revision"], claimed["id"]),
+                )
+            return claimed
 
     def current(self, job, conn=None):
         if conn is None:
@@ -517,12 +535,18 @@ class JobStore:
                     c.execute("UPDATE agent_jobs SET notified=1 WHERE id=?", (job["id"],))
                     job["notified"] = 1
 
+    @staticmethod
+    def _step_key(job, key):
+        # Keep legacy rows addressable. New checkpoints also belong to exactly one frozen route.
+        revision = job.get("_model_revision", 0)
+        return f"model:{revision}:{key}" if revision else key
+
     def step(self, job, key):
         with closing(self.db.connect()) as c:
             self.require(job, c)
             row = c.execute(
                 "SELECT result FROM agent_steps WHERE job=? AND version=? AND run=? AND step=?",
-                (job["id"], job["version"], job["run"], key),
+                (job["id"], job["version"], job["run"], self._step_key(job, key)),
             ).fetchone()
             return json.loads(row[0]) if row else None
 
@@ -549,7 +573,7 @@ class JobStore:
             self.require(job, c)
             c.execute(
                 "INSERT OR IGNORE INTO agent_steps VALUES(?,?,?,?,?,?)",
-                (job["id"], job["version"], job["run"], key, self.clock(), packed(result)),
+                (job["id"], job["version"], job["run"], self._step_key(job, key), self.clock(), packed(result)),
             )
 
     def finish(self, job, report=None, *, baseline=None, reason="", budget=False):
@@ -656,6 +680,9 @@ class JobStore:
                     c,
                 )
             dest = "queued" if repeated else ("failed" if reason else "done")
+            pins.forget(c, self.scope[0], "job", job["id"])
+            if repeated:
+                pins.remember(c, self.scope[0], "job", job["id"], revision=pins.freeze(c, self.scope[0]))
             c.execute(
                 """UPDATE agent_jobs SET state=?,lease='',until_at=0,run=run+1,next_at=?,updated=?,
                 tools=0,attempts=0,replans=0,notified=0,elapsed=0,reason=?,baseline=? WHERE id=?""",

@@ -6,6 +6,7 @@ import asyncio
 from contextlib import closing
 import json
 
+from packages.core.model_center.runtime import bind
 from . import goal_tools, gpt_recovery
 from .agent_metrics import BudgetExceeded, GUARD, RUN
 from .agent_research import decode_object
@@ -158,7 +159,8 @@ async def ask(app, g, instruction, content, *, web=False, source_index=None):
                 guard()
                 unknown = True
                 async with asyncio.timeout(min(remaining, timeout + 5)):
-                    answer = await client.complete_message(
+                    task = "private.goal_source" if index is not None else "private.goal"
+                    answer = await bind(client, task, scope="private").complete_message(
                         [{"role": "system", "content": instruction}, {"role": "user", "content": content}],
                         web_search=web,
                         include_web_sources=web,

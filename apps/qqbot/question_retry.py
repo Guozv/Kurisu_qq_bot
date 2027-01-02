@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 
 from apps.qqbot.transport import send_reply
+from packages.core.model_center import pins
 from packages.core import agent_mode, gpt_recovery, private_reliability, reasoning_turn
 from packages.core.agent_metrics import GUARD
 from packages.core.agent_store import Stale
@@ -47,6 +48,7 @@ class Pending:
     revision: tuple
     due: float
     login_revision: str | None
+    model_revision: int = 0
     send: object = None
     notice: str = ""
     delay: int = 10
@@ -149,7 +151,14 @@ class QuestionRetry:
         login_revision = getattr(gpt_recovery.active(), "login_revision", None) or None
         if getattr(self.app.router.chat.gpt_llm, "login", None) and not login_revision:
             return False
-        self.pending = Pending(req, turn.scope, self.latest[1], revision, self.clock() + 10, login_revision)
+        model_revision = pins.current()
+        if model_revision is None:
+            with closing(self.app.db.connect()) as c:
+                model_revision = pins.freeze(c, self.app.settings.bot_qq)
+        self.pending = Pending(
+            req, turn.scope, self.latest[1], revision, self.clock() + 10, login_revision,
+            model_revision=model_revision,
+        )
         req.retry_notice = True
         return True
 
@@ -215,6 +224,7 @@ class QuestionRetry:
         guard = GUARD.set(lambda: self._valid(item))
         try:
             with (
+                pins.pinned(item.model_revision),
                 a.metrics.track("agent"),
                 a.recovery_scope("qq:" + str(req.message_id)),
                 turn_deadline(limit),

@@ -7,6 +7,7 @@ import json
 import math
 import secrets
 
+from packages.core.model_center import pins
 from . import agent_mode, goal_events, goal_followups, goal_graph, goal_tools, patrol, site_reader
 from .agent_metrics import SQL as METRICS, run_limit
 from .agent_store import packed
@@ -178,6 +179,8 @@ def current(c, s, goal, now, preview=False):
 
 def stop(c, g, dest, reason, now):
     goal_followups.stop(c, g, dest, now)
+    if dest in TERMINAL:
+        pins.forget(c, g["bot"], "goal", g["id"])
     # Charge work up to the last heartbeat even if the lease supplied by the
     # worker predates it. Time spent paused does not consume the round budget.
     c.execute(
@@ -390,6 +393,7 @@ class Goals:
                 ).fetchone():
                     raise ValueError("模型请求处理中，请稍后再修改。")
                 goal_followups.stop(c, g, "stale", now)
+                pins.forget(c, g["bot"], "goal", goal_id)
                 c.execute("DELETE FROM agent_goal_sources WHERE goal=?", (goal_id,))
                 c.execute("DELETE FROM agent_goal_stage WHERE goal=?", (goal_id,))
                 c.execute(
@@ -462,6 +466,8 @@ class Goals:
                     raise ValueError("上次模型请求状态不明，请核对后再恢复。")
                 if action == "approve" and now - g["updated"] > 86400:
                     raise ValueError("审批已超过 24 小时，请编辑后重新确认。")
+                if action == "approve":
+                    pins.remember(c, g["bot"], "goal", gid)
                 at = max(g["starts"], now)
                 if action != "check" and g["last_check"]:
                     at = max(at, g["last_check"] + g["spec"]["fast_minutes"] * 60)
@@ -695,11 +701,19 @@ class Goals:
                 "UPDATE agent_goals SET state='running',lease=?,until_at=?,updated=? WHERE id=?",
                 (secrets.token_hex(16), now + 90, now, gid),
             )
-            return self.get(c, gid)
+            claimed = self.get(c, gid)
+            claimed["_model_revision"] = pins.recall(c, g["bot"], "goal", gid)
+            return claimed
+
+    @staticmethod
+    def next_revision(c, g):
+        pins.forget(c, g["bot"], "goal", g["id"])
+        pins.remember(c, g["bot"], "goal", g["id"], revision=pins.freeze(c, g["bot"]))
 
     def finish(self, c, g, now, deadlines, progress, failures=0, next_override=0, partial=False):
         if not current(c, self.s, g, now):
             return
+        self.next_revision(c, g)
         at, reason, interval = schedule(g["spec"], now, deadlines, failures=failures)
         if now < next_override < at:
             at, interval = next_override, (next_override - now) / 60

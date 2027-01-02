@@ -5,6 +5,7 @@ import json
 import time
 from contextlib import closing
 
+from packages.core.model_center import pins
 from packages.core import chat_runtime
 from packages.core.group_context import (
     GroupLine,
@@ -106,11 +107,12 @@ class GroupSummaryRunner:
                 answer = privacy.clean(normalize_group_reply(reply.get("content", ""), scope.bot_id, sender))[
                     :1000
                 ]
-            c.execute(
+            inserted = c.execute(
                 """INSERT INTO group_summary_pending
                          (scope,bot,gid,sender,source_at,queued_at,question,answer) VALUES(?,?,?,?,?,?,?,?)""",
                 (scope.key, scope.bot_id, scope.target_id, sender, at, now, question, answer),
             )
+            pins.remember(c, scope.bot_id, "member_summary", str(inserted.lastrowid))
             queued = True
         return queued
 
@@ -185,6 +187,13 @@ class GroupSummaryRunner:
             # Lease the head of the FIFO. A crash releases it automatically.
             c.execute("UPDATE group_summary_pending SET retry_at=? WHERE id=?", (now + 60, rows[0]["id"]))
             batch = self._batch(c, gid, sender)
+            # Lease after the ordinary FIFO readiness check. A change splits a full
+            # batch into smaller runs without delaying the head or mixing model routes.
+            revision = pins.recall(c, bot, "member_summary", str(batch[0]["id"]))
+            for index, item in enumerate(batch[1:], 1):
+                if pins.recall(c, bot, "member_summary", str(item["id"])) != revision:
+                    batch = batch[:index]
+                    break
             llm = self._provider(c)
             if llm is None:
                 c.execute(
@@ -212,10 +221,12 @@ class GroupSummaryRunner:
         outcome = "discarded"
         if rendered:
             try:
-                async with asyncio.timeout(45):
-                    text = await summarize_member(
-                        llm, self.settings.llm_summary_model or None, member["summary"], rendered, privacy
-                    )
+                with pins.pinned(revision):
+                    async with asyncio.timeout(45):
+                        text = await summarize_member(
+                            llm, self.settings.llm_summary_model or None, member["summary"], rendered,
+                            privacy, gid=gid,
+                        )
                 outcome = "success"
             except Exception:
                 # Retain all turns during an outage, up to the hard lifetime. No prompt or response in logs.

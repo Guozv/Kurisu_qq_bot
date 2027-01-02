@@ -7,6 +7,8 @@ import logging
 import time
 from contextlib import closing, nullcontext
 from apps.qqbot.question_retry import QuestionRetry
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import bind
 from packages.agent import entry, work
 from packages.core.agent_metrics import GUARD, RUN, Metrics, BudgetExceeded, RunLimitExceeded, span
 from packages.core.agent_research import Research, decode_object
@@ -321,7 +323,10 @@ class PersonalAgent:
                     job["until_at"] = self.store.clock() + 90
 
         async def work():
-            with self.metrics.track("monitor" if job["kind"] in ("watch", "github") else "agent"):
+            with (
+                pins.pinned(job.get("_model_revision", 0)),
+                self.metrics.track("monitor" if job["kind"] in ("watch", "github") else "agent"),
+            ):
                 async with asyncio.timeout(max(0.001, 1800 - job["elapsed"])):
                     if job["kind"] == "patrol":
                         token = RUN.set(job)
@@ -468,7 +473,7 @@ class PersonalAgent:
                     raise Stale
                 token = GUARD.set(allowed)
                 try:
-                    return await client.complete_message(
+                    return await bind(client, "private.mail", scope="private").complete_message(
                         [
                             {"role": "system", "content": instruction},
                             {"role": "user", "content": payload},

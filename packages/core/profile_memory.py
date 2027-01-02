@@ -7,7 +7,9 @@ import time
 import uuid
 from contextlib import closing, nullcontext
 
+from packages.core.model_center import pins
 from packages.core import memory_events, memory_trace, profile_policy as policy
+from packages.core.profile_errors import ProfileError as ProfileError
 from packages.core.group_context import suspect_summary
 from packages.core.memory_privacy import redact_privacy
 
@@ -39,6 +41,15 @@ CREATE TABLE IF NOT EXISTS profile_inbox (
  name TEXT NOT NULL,text TEXT NOT NULL,at REAL NOT NULL,group_epoch INTEGER NOT NULL,
  member_epoch INTEGER NOT NULL,PRIMARY KEY(bot,gid,message_id)
 );
+CREATE TRIGGER IF NOT EXISTS release_learning_pin AFTER DELETE ON profile_inbox
+BEGIN
+ DELETE FROM model_pins WHERE bot=OLD.bot AND kind='learning' AND ident=OLD.gid || ':' || OLD.message_id;
+END;
+CREATE TRIGGER IF NOT EXISTS release_history_pins AFTER DELETE ON profile_documents
+BEGIN
+ DELETE FROM model_pins WHERE bot=OLD.bot AND kind='profile_history'
+ AND ident LIKE OLD.gid || ':' || OLD.uid || ':%';
+END;
 CREATE TABLE IF NOT EXISTS profile_jobs (
  bot INTEGER NOT NULL,gid INTEGER NOT NULL,last_attempt REAL NOT NULL DEFAULT 0,
  lease_until REAL NOT NULL DEFAULT 0,lease TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',
@@ -46,11 +57,6 @@ CREATE TABLE IF NOT EXISTS profile_jobs (
 );
 """
 
-
-class ProfileError(ValueError):
-    def __init__(self, message, status=400):
-        super().__init__(message)
-        self.status = status
 
 
 def number(value, *, zero=False):
@@ -233,7 +239,21 @@ class ProfileMemory:
         return changed
 
     def _put(self,conn,gid,uid,doc):
-        conn.execute("INSERT OR REPLACE INTO profile_documents VALUES(?,?,?,?)",(self.bot,gid,uid,packed(doc)))
+        if uid:
+            # Each pending history item is a separate work item. A later addition must
+            # not silently change the provider for items waiting on a retry.
+            old = {v["id"]: v for v in self._doc(conn, gid, uid)["history"]["pending"]}
+            new = {v["id"]: v for v in _normalize_history(doc.get("history"))["pending"]}
+            for key in old.keys() | new.keys():
+                if old.get(key) == new.get(key):
+                    continue
+                ident = f"{gid}:{uid}:{key}"
+                if key in old:
+                    pins.forget(conn, self.bot, "profile_history", ident)
+                if key in new:
+                    pins.remember(conn, self.bot, "profile_history", ident)
+        conn.execute("INSERT INTO profile_documents VALUES(?,?,?,?) ON CONFLICT(bot,gid,uid) "
+                     "DO UPDATE SET value=excluded.value", (self.bot,gid,uid,packed(doc)))
 
     def _allowed(self,conn,gid):
         return gid in state(conn,"access","groups",self.settings.group_ids)

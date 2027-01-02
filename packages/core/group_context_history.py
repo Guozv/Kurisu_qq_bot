@@ -12,6 +12,8 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import bind, identity
 from packages.core import chat_runtime, compaction_protocol, compaction_queue, compaction_repair, compaction_schedule, memory_candidates
 from packages.core import memory_events, memory_evidence, memory_topics, memory_trace
 from packages.core.compaction_source import Source
@@ -36,6 +38,10 @@ CREATE TABLE IF NOT EXISTS group_context_buffer (
  epoch INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(bot, gid, message_id)
 );
+CREATE TRIGGER IF NOT EXISTS release_compaction_pin AFTER DELETE ON group_context_buffer
+BEGIN
+ DELETE FROM model_pins WHERE bot=OLD.bot AND kind='compaction' AND ident=OLD.gid || ':' || OLD.message_id;
+END;
 CREATE INDEX IF NOT EXISTS idx_gcb_order ON group_context_buffer(bot, gid, at, message_id);
 CREATE TABLE IF NOT EXISTS group_quiet_extracted (
  bot INTEGER NOT NULL, gid INTEGER NOT NULL, message_id TEXT NOT NULL,
@@ -135,6 +141,7 @@ class GroupContextArchive:
         retry_reason: str = "",
         before_fallback=None,
         issues_out=None,
+        model_revision=0,
     ) -> tuple[str, str, list, bool]:
         stage = "quiet" if payload.get("quiet_memory") else ("segment" if require_segment_summary else "merge")
         if "repair_topic" in payload or "repair_topics" in payload:
@@ -166,7 +173,7 @@ class GroupContextArchive:
             outcome = "failed"
             with capture_usage() as usage:
                 try:
-                    raw = await self.llm.complete(
+                    raw = await bind(self.llm, "memory.compaction", gid=gid).complete(
                         [
                             {"role": "system", "content": prompt},
                             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -256,8 +263,9 @@ class GroupContextArchive:
             if before_fallback:
                 before_fallback()
 
-        async with asyncio.timeout(30):
-            return await auxiliary(getattr(self, "hybrid", None), gid, "memory", original, prepare, allowed)
+        with pins.pinned(model_revision):
+            async with asyncio.timeout(30):
+                return await auxiliary(getattr(self, "hybrid", None), gid, "memory", original, prepare, allowed)
 
     def _archive_enabled(self, conn=None) -> bool:
         if not (
@@ -417,6 +425,8 @@ class GroupContextArchive:
                     int(archive["epoch"]),
                 ),
             )
+            if inserted.rowcount:
+                pins.remember(conn, self.bot, "compaction", f"{gid}:{req.message_id}")
             parent = getattr(req,"reply_message_id",None)
             if inserted.rowcount and parent and chat_runtime.controls(self.db,self.bot,gid)["topics"]:
                 conn.execute("INSERT OR IGNORE INTO group_topic_edges VALUES(?,?,?,?)",
@@ -440,11 +450,13 @@ class GroupContextArchive:
             if memory_candidates.seen(conn, self.bot, gid, message_id, now):
                 return
             archive = self._archive_row(conn, gid)
-            conn.execute(
+            inserted = conn.execute(
                 "INSERT OR IGNORE INTO group_context_buffer"
                 "(bot,gid,message_id,speaker_id,speaker_name,role,text,at,epoch) VALUES(?,?,?,?,?,?,?,?,?)",
                 (self.bot, gid, str(message_id), self.bot, "机器人", "assistant", clean, stamp, int(archive["epoch"])),
             )
+            if inserted.rowcount:
+                pins.remember(conn, self.bot, "compaction", f"{gid}:{message_id}")
             self._trim_buffer(conn, gid, now)
 
     def _trim_buffer(self, conn, gid: int, now: float) -> None:
@@ -673,6 +685,11 @@ class GroupContextArchive:
             # A later overflow still needs the short summary for previously extracted messages.
             # Keep those separate so that no evidence is learned twice, even after a restart.
             batch = [r for r in batch if r["extracted"] == batch[0]["extracted"]]
+            revision = pins.recall(conn, self.bot, "compaction", f"{gid}:{batch[0]['message_id']}")
+            for index, row in enumerate(batch[1:], 1):
+                if pins.recall(conn, self.bot, "compaction", f"{gid}:{row['message_id']}") != revision:
+                    batch = batch[:index]
+                    break
             # Approximate when the oldest selected row left the live window, not its original age.
             eligible_at = rows[rows.index(batch[0])+window]["at"] if not quiet else None
             group_epoch = int(archive["epoch"])
@@ -721,7 +738,9 @@ class GroupContextArchive:
             reset_at = float(group_reset["at"]) if group_reset.get("at") else 0.0
             valid_old = [] if quiet else self._filter_segments(old_segments, now=now, reset_at=reset_at, gid=gid)
             valid_old = memory_events.filter_segments(valid_old,memory_events.rules(conn, self.bot, gid, now=self.clock()))
-            signature = compaction_queue.signature(usable, archive_version, ltm_epoch, extract_ltm)
+            with pins.pinned(revision):
+                route = identity("memory.compaction", scope=f"group:{gid}")
+            signature = compaction_queue.signature(usable, archive_version, ltm_epoch, extract_ltm, route=route)
             saved = conn.execute(
                 "SELECT segment FROM group_compaction_stages WHERE bot=? AND gid=? AND chunk=? AND signature=?",
                 (self.bot, gid, batch[0]["chunk"], signature),
@@ -753,7 +772,7 @@ class GroupContextArchive:
 
         issues = []
         routing = {
-            "issues_out": issues,
+            "issues_out": issues, "model_revision": revision,
             "gid": gid, "allowed": current_batch, "retry_reason": batch[0]["reason"] or "",
             **source.routing,
         }

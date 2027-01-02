@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, replace
 
-from packages.core.profile_memory import ProfileError
+from packages.core.profile_errors import ProfileError
 from packages.core.reasoning_policy import LEVELS
 
 from . import catalog

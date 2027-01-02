@@ -10,6 +10,7 @@ import re
 import time
 from zoneinfo import ZoneInfo
 
+from packages.core.model_center.runtime import bind
 from . import ai_egress, bot_management as ledger, owner_tools, stability
 from .admin_catalog import INDEX
 from .admin_management import FEATURES, ManagementStore
@@ -541,7 +542,7 @@ async def _choice(app, text, candidates):
         }
     ]
     try:
-        answer = await llm.complete_message(
+        answer = await bind(llm, "private.management", scope="private").complete_message(
             [
                 {
                     "role": "system",

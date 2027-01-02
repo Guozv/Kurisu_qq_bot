@@ -5,6 +5,7 @@ import json
 import re
 from contextlib import closing
 
+from packages.core.model_center.runtime import bind
 from packages.core.group_context import suspect_summary
 from packages.core.memory_privacy import redact_privacy
 from packages.core.profile_memory import ProfileError, packed
@@ -103,7 +104,9 @@ async def handle_profile_request(router,req,*,authorize=None):
             projected["mentioned"] = next(tag for tag, uid in lookup.items() if uid == bound)
             projected["members"] = {projected["mentioned"]: projected["members"][projected["mentioned"]]}
         async with asyncio.timeout(8):
-            raw=await llm.complete([{"role":"system","content":PROMPT},{"role":"user","content":packed({**projected,"owner":owner})}],
+            # Mentioning a group privately does not grant its provider the owner's private text.
+            model = bind(llm, "memory.profile", gid=gid) if req.kind == "group" else llm
+            raw=await model.complete([{"role":"system","content":PROMPT},{"role":"user","content":packed({**projected,"owner":owner})}],
                 max_tokens=900,temperature=.1,thinking="disabled")
         if (authorize and not authorize()) or mentioned != tuple(dict.fromkeys(getattr(req, "mentioned_user_ids", ()))):
             return None

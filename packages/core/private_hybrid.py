@@ -14,6 +14,7 @@ from packages.core.hybrid import LocalCall, Revoked, UnsafePayload, _CREDENTIAL,
 from packages.core.hybrid_state import NS
 from packages.core.llm import LLMUnavailable
 from packages.core.memory_privacy import contains_private_link, redact_privacy
+from packages.core.model_center.runtime import bind
 from packages.core.profile_memory import ProfileError, packed, state
 
 TASKS = {
@@ -317,11 +318,17 @@ class PrivateAuxiliary:
                     messages = call.messages()
                     if not authorized():
                         return []
+                    # Only the redacted, ticketed projection may be routed as an auxiliary batch.
+                    if task != "file":
+                        router = bind(router, "private.aux." + task, scope="private")
                     sent = True
-                    output, reason, elapsed, usage = await router._request(key, call, messages)
+                    output, reason, elapsed, usage = await router._request(
+                        key, call, messages, trace={"allowed": authorized}
+                    )
                     if not authorized():
                         self._count(attempts=1, cancelled=1)
                         return []
+                    elapsed = elapsed or 0
                     event = ("qwen_" + key, reason or "success", elapsed, usage)
                     measure(
                         "qwen",
@@ -377,6 +384,7 @@ class PrivateAuxiliary:
                     raise Revoked()
             if not allowed() or ticket != self._ticket(task):
                 raise Revoked()
+            return True
 
         check()
         safe = clean(text, self.settings, limit=4300)
@@ -405,7 +413,13 @@ class PrivateAuxiliary:
             if not reason:
                 check()
                 call = LocalCall(system, {"text": safe}, max_tokens, validate)
-                response, reason, elapsed, usage = await router._request(key, call, call.messages())
+                messages = call.messages()
+                if task != "file":
+                    router = bind(router, "private.aux." + task, scope="private")
+                response, reason, elapsed, usage = await router._request(
+                    key, call, messages, trace={"allowed": check}
+                )
+                elapsed = elapsed or 0
             check()
             chat_runtime.event(
                 self.db,
@@ -429,6 +443,11 @@ class PrivateAuxiliary:
         check()
         if not original and not getattr(self.llm, "configured", False):
             raise LLMUnavailable("私人辅助模型暂不可用。")
+        # Single-item memory extraction is independent of consent for optional batch hints.
+        client = self.llm
+        if not original and task in ("file", "memory"):
+            route = "private.memory_item" if task == "memory" else "private.aux.file"
+            client = bind(client, route, scope="private")
         start = time.monotonic()
         outcome = "failed"
         try:
@@ -436,7 +455,7 @@ class PrivateAuxiliary:
                 raw = (
                     await original(safe)
                     if original
-                    else await self.llm.complete(
+                    else await client.complete(
                         [{"role": "system", "content": system}, {"role": "user", "content": safe}],
                         max_tokens=max_tokens,
                         temperature=0.1,

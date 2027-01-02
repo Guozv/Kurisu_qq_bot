@@ -9,6 +9,8 @@ import re
 from contextlib import closing
 from datetime import datetime, timedelta
 
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import bind
 from packages.agent.evidence import consult
 
 from . import patrol, patrol_public, patrol_schedule as timing, transfer_watch
@@ -47,7 +49,7 @@ def model(app, allowed):
         count += 1
         token = GUARD.set(check)
         try:
-            result = await app.router.chat.gpt_llm.complete_message(
+            result = await bind(app.router.chat.gpt_llm, "private.patrol", scope="private").complete_message(
                 [{"role": "system", "content": instruction}, {"role": "user", "content": content}, *history],
                 **({"tools": tools, "tool_choice": "auto"} if tools else {}),
                 web_search=web,
@@ -856,6 +858,9 @@ def finish(app, job, spec, result, *, pause="", reason=""):
             "INSERT INTO patrol_history VALUES(?,?,?,?,?,?,?)",
             (job["id"], job["version"], job["run"], now, status, detail, token),
         )
+        pins.forget(c, store.scope[0], "job", job["id"])
+        if state in ("queued", "paused"):
+            pins.remember(c, store.scope[0], "job", job["id"], revision=pins.freeze(c, store.scope[0]))
         c.execute(
             """UPDATE agent_jobs SET state=?,lease='',until_at=0,run=run+1,updated=?,next_at=?,reason=?,baseline=?,
              elapsed=0,tools=0,replans=0,attempts=0,notified=0 WHERE id=?""",
@@ -908,6 +913,7 @@ async def run(app, job):
         if app.store.current(job) and expired():
             with app.db.transaction() as c:
                 app.store.require(job, c)
+                pins.forget(c, app.settings.bot_qq, "job", job["id"])
                 c.execute(
                     "UPDATE agent_jobs SET state='done',lease='',until_at=0,updated=? WHERE id=?",
                     (app.store.clock(), job["id"]),

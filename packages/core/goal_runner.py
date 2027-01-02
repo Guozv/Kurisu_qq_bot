@@ -7,6 +7,7 @@ from contextlib import closing
 from functools import partial
 import json
 
+from packages.core.model_center import pins
 from . import goal_delivery, goal_events, goal_followups, goal_graph, goal_tools, goal_planner
 from .agent_metrics import BudgetExceeded
 from .agent_store import Stale, packed
@@ -205,6 +206,7 @@ def _commit(app, g, *, timed_out=False):
             from .goal_schedule import morning
 
             goal_followups.sync(c, g, now, blocked=blocked_events(c, app.settings, g))
+            app.goals.next_revision(c, g)
             c.execute(
                 """UPDATE agent_goal_runs SET elapsed=elapsed+max(0,?-charged_at),
                    charged_at=0,finished=?,reason='早间进度核对' WHERE goal=? AND run=?""",
@@ -344,7 +346,8 @@ async def tick(app):
         if remaining <= 0:
             _commit(app, g, timed_out=True)
             return
-        work = asyncio.create_task(_collect(app, g))
+        with pins.pinned(g["_model_revision"]):
+            work = asyncio.create_task(_collect(app, g))
         watch = asyncio.create_task(_heartbeat(app, g))
         try:
             async with asyncio.timeout(remaining):

@@ -8,6 +8,7 @@ import json
 import re
 from urllib.parse import quote
 from datetime import datetime
+from packages.core.model_center.runtime import bind
 from packages.core.agent_metrics import GUARD, ZONE, run_limit, span
 from packages.core.agent_store import Stale, packed
 from packages.core.link_intent import normalize_link_url
@@ -196,7 +197,7 @@ class Research:
             guard = GUARD.set(allowed_request)
             try:
                 async with asyncio.timeout(245 if reading else 180):
-                    answer = await client.complete_message(
+                    answer = await bind(client, "private.research", scope="private").complete_message(
                         [
                             {"role": "system", "content": instruction},
                             {"role": "user", "content": content() if callable(content) else content},

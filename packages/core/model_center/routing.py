@@ -10,9 +10,9 @@ import time
 from packages.core import reasoning_policy as tiers
 from packages.core import relay_v2
 from packages.core.model_center import catalog
-from packages.core.profile_memory import ProfileError
+from packages.core.profile_errors import ProfileError
 
-PHASE = 2
+PHASE = 3
 
 
 @dataclass(frozen=True)

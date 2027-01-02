@@ -6,6 +6,8 @@ import time
 import uuid
 from contextlib import closing
 
+from packages.core.model_center import pins
+from packages.core.model_center.runtime import bind
 from packages.core import memory_evidence, memory_lifecycle, profile_policy as policy
 from packages.core.group_context import suspect_summary
 from packages.core.hybrid import LocalCall, Revoked, auxiliary, json_object
@@ -72,8 +74,10 @@ class ProfileLearner:
             group,member=m._doc(conn,req.target_id,0),m._doc(conn,req.target_id,req.user_id)
             if at <= max(group["since"],member["since"]):
                 return
-            conn.execute("INSERT OR IGNORE INTO profile_inbox VALUES(?,?,?,?,?,?,?,?,?)",
+            inserted = conn.execute("INSERT OR IGNORE INTO profile_inbox VALUES(?,?,?,?,?,?,?,?,?)",
                          (m.bot,req.target_id,str(req.message_id),req.user_id,req.nickname[:80],body,at,group["epoch"],member["epoch"]))
+            if inserted.rowcount:
+                pins.remember(conn, m.bot, "learning", f"{req.target_id}:{req.message_id}")
             conn.execute("DELETE FROM profile_inbox WHERE bot=? AND (at<? OR (gid=? AND message_id NOT IN "
                          "(SELECT message_id FROM profile_inbox WHERE bot=? AND gid=? ORDER BY at DESC LIMIT 1000)))",
                          (m.bot,now-86400,req.target_id,m.bot,req.target_id))
@@ -112,6 +116,11 @@ class ProfileLearner:
                   and r["group_epoch"]==m._doc(conn,gid,0)["epoch"] and r["member_epoch"]==m._doc(conn,gid,r["uid"])["epoch"]]
             if not rows:
                 return
+            revision = pins.recall(conn, m.bot, "learning", f"{gid}:{rows[0]['message_id']}")
+            for index, row in enumerate(rows[1:], 1):
+                if pins.recall(conn, m.bot, "learning", f"{gid}:{row['message_id']}") != revision:
+                    rows = rows[:index]
+                    break
             documents={str(r["uid"]):m._doc(conn,gid,r["uid"]) for r in rows}
             bases={uid:m._base(conn,gid,int(uid)) for uid in documents}
             current={uid:[{key:f[key] for key in ("id","topic","kind","text","source","pinned","status")}
@@ -261,6 +270,8 @@ class ProfileLearner:
             return proposals, data.get("habits")
 
         async def original_call():
+            if not current_batch():
+                raise Revoked()
             batch, sources = messages, None
             if edges:
                 # Interaction labels and their evidence use only per-request references.
@@ -269,7 +280,7 @@ class ProfileLearner:
                     mid = f"msg_{i}"
                     batch.append({**msg, "message_id": mid})
                     sources[mid] = {"original_id": msg["message_id"], "text": msg["text"]}
-            result = await self.llm.complete([{"role":"system","content":prompt},
+            result = await bind(self.llm, "memory.learning", gid=gid).complete([{"role":"system","content":prompt},
                 {"role":"user","content":packed({"messages":batch,"base":sanitized_bases,"current":sanitized_current})}],
                 max_tokens=3500,temperature=.1,thinking="disabled")
             return parse(json_object(result), sources)
@@ -301,9 +312,10 @@ class ProfileLearner:
                                 for uid,doc in documents.items()))
 
         try:
-            async with asyncio.timeout(45):
-                proposals, habits = await auxiliary(getattr(self, "hybrid", None), gid, "learning",
-                                            original_call, prepare, current_batch)
+            with pins.pinned(revision):
+                async with asyncio.timeout(45):
+                    proposals, habits = await auxiliary(getattr(self, "hybrid", None), gid, "learning",
+                                                original_call, prepare, current_batch)
         except Exception as exc:
             with self.db.transaction() as conn:
                 conn.execute("UPDATE profile_jobs SET lease_until=0,error=? WHERE bot=? AND gid=? AND lease=?",
@@ -416,7 +428,9 @@ class ProfileLearner:
             return summary
 
         async def original_call():
-            return parse(await self.llm.complete(
+            if not current():
+                raise Revoked()
+            return parse(await bind(self.llm, "memory.history", gid=gid).complete(
                 [{"role":"system","content":HISTORY_COMPACT_PROMPT},
                  {"role":"user","content":packed(payload)}],
                 max_tokens=800,temperature=0.1,thinking="disabled",
@@ -479,6 +493,7 @@ class ProfileLearner:
         for _,gid,uid,orig_rev,orig_epoch,group_epoch in candidates[:5]:
             # Re-check permissions, revision, and epoch immediately before EACH LLM request.
             with closing(self.db.connect()) as conn:
+                conn.execute("BEGIN")
                 if not m._allowed(conn,gid) or not m.learning(conn,gid,uid):
                     continue
                 original=m._doc(conn,gid,uid)
@@ -488,8 +503,13 @@ class ProfileLearner:
                 hist=_normalize_history(original.get("history"))
                 if not hist["needs_compact"] or not hist["pending"]:
                     continue
+                pending=list(hist["pending"])
+                revision = pins.recall(conn, m.bot, "profile_history", f"{gid}:{uid}:{pending[0]['id']}")
+                for index, item in enumerate(pending[1:], 1):
+                    if pins.recall(conn, m.bot, "profile_history", f"{gid}:{uid}:{item['id']}") != revision:
+                        pending = pending[:index]
+                        break
             known_ids=tuple({uid,gid,m.bot,owner_qq}-{0})
-            pending=list(hist["pending"])
             pending_ids={p["id"] for p in pending}
             active_topics=[redact_privacy(f.get("topic",""),known_ids=known_ids,limit=80)
                            for f in original.get("facts",[]) if f.get("status")=="active"]
@@ -503,7 +523,8 @@ class ProfileLearner:
             }
             attempt_at=self.clock()
             try:
-                summary = await self._summarize_history(gid, uid, original, group_epoch, payload, known_ids)
+                with pins.pinned(revision):
+                    summary = await self._summarize_history(gid, uid, original, group_epoch, payload, known_ids)
             except Revoked:
                 continue
             except Exception as exc:

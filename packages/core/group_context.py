@@ -5,6 +5,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from packages.core.model_center.runtime import bind
 from packages.core.group_summary_repair import LABEL, SOURCE
 
 logger = logging.getLogger(__name__)
@@ -267,8 +268,10 @@ def _member_quote_fallback(old, messages):
     return LABEL + "\n" + "\n".join("「" + q + "」" for q in quotes[-2:])
 
 
-async def summarize_member(llm, model, old, rendered, privacy):
+async def summarize_member(llm, model, old, rendered, privacy, *, gid=None):
     """Summarize one anonymized member. The caller decides how to handle an outage."""
+    if gid is not None:
+        llm = bind(llm, "memory.member_summary", gid=gid)
     text = await llm.complete([
         {"role": "system", "content": (
             "只概括本人自述的事实、偏好、未解决问题及交流背景，最多180字。旧的联网结论不代表现在的状态或成员事实。"
@@ -286,7 +289,7 @@ async def summarize_member(llm, model, old, rendered, privacy):
     return text
 
 
-async def compact_group_summary(llm, summary, older, bot_id, model=None, *, names=(), ids=()):
+async def compact_group_summary(llm, summary, older, bot_id, model=None, *, names=(), ids=(), gid=None):
     """Summarize each speaker separately; code, rather than the model, assigns IDs."""
     members, unknown = _read_summary(summary)
     privacy = SummaryText(members, older, bot_id, names=names, ids=ids)
@@ -320,7 +323,7 @@ async def compact_group_summary(llm, summary, older, bot_id, model=None, *, name
             continue  # Preserve quarantined legacy data for the scoped migration or human review.
         rendered = render_group_history(messages, bot_id, privacy)
         try:
-            text = await summarize_member(llm, model, old, rendered, privacy)
+            text = await summarize_member(llm, model, old, rendered, privacy, gid=gid)
         except Exception as exc:
             logger.warning("group summary fallback: %s", type(exc).__name__)
             text = _member_quote_fallback(old, messages)

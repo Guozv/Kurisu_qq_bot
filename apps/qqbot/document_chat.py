@@ -10,6 +10,7 @@ from urllib.parse import unquote
 
 import httpx
 
+from packages.core.model_center.runtime import bind
 from packages.core import agent_mode, document_agent, file_context
 from packages.core.agent_metrics import GUARD
 from packages.core.chat import ConversationScope
@@ -208,7 +209,7 @@ async def _answer(router, req, library, hits):
     ):
         guard = GUARD.set(current)
         try:
-            response = await client.complete_message(
+            response = await bind(client, "private.answer", scope="private").complete_message(
                 [{"role": "system", "content": _INSTRUCTION}, {"role": "user", "content": body}],
                 reasoning_effort="max",
                 web_search=False,

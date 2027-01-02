@@ -6,6 +6,7 @@ import json
 import uuid
 from contextlib import closing
 
+from packages.core.model_center import pins
 from . import chat_runtime, compaction_protocol, compaction_queue, memory_candidates, memory_topics
 from .compaction_source import Source
 
@@ -115,7 +116,7 @@ async def repair(archive, gid):
             "WHERE b.bot=? AND b.gid=? AND p.batch=? AND b.epoch=? AND b.at>? ORDER BY b.at,b.message_id",
             (*scope, batch, row["epoch"], now - min(86400, archive.short_ttl_seconds)),
         ).fetchall()
-        if any(len(rows) != job["size"] or job["attempts"] >= memory_candidates.MAX_ATTEMPTS for job in jobs):
+        if not rows or any(len(rows) != job["size"] or job["attempts"] >= memory_candidates.MAX_ATTEMPTS for job in jobs):
             conn.executemany(
                 "DELETE FROM group_memory_candidates WHERE bot=? AND gid=? AND batch=? AND slot=?",
                 [_key(job) for job in jobs],
@@ -123,6 +124,7 @@ async def repair(archive, gid):
             memory_candidates.release(conn, *scope, batch)
             memory_candidates.count(conn, *scope, now, "exhausted", len(jobs))
             return False
+        revision = pins.recall(conn, bot, "compaction", f"{gid}:{rows[0]['message_id']}")
         epoch = archive.memory_store.get_epoch(gid, conn=conn)
         _reserve(conn, jobs, now)
         conn.execute(
@@ -175,6 +177,7 @@ async def repair(archive, gid):
             allowed=allowed,
             known_ids=source.known_ids,
             retry_reason=first["reason"],
+            model_revision=revision,
             before_fallback=reserve_fallback,
             **source.routing,
         )

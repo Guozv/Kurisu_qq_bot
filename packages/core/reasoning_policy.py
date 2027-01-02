@@ -1,6 +1,6 @@
 """Independent GPT budgets for direct conversation and proactive replies."""
 
-from packages.core.profile_memory import ProfileError
+from packages.core.profile_errors import ProfileError
 
 LEVELS = {"provider_default", "low", "medium", "high", "xhigh", "max"}
 

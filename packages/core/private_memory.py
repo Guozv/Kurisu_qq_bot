@@ -14,6 +14,7 @@ import sqlite3
 import time
 from contextlib import closing
 
+from packages.core.model_center import pins
 from packages.core import chat_runtime, private_entities
 from packages.core.private_documents import Library
 from packages.core.group_context import suspect_summary
@@ -189,7 +190,7 @@ class PrivateMemory:
 
     def _invalidate(self, c, cfg, **changes):
         # Old inbox work cannot recreate forgotten records or leak their text after revocation.
-        c.execute("DELETE FROM private_work WHERE scope=?", (self.scope,))
+        self._purge_work(c)
         c.execute(
             "DELETE FROM state WHERE namespace IN ('agent_working_turns','private_action_previews','agent_work_index','agent_work_methods') AND key=?",
             (self.scope,),
@@ -865,8 +866,18 @@ class PrivateMemory:
                 "INSERT INTO private_work(scope,source,project,text,epoch,at) VALUES(?,?,?,?,?,?)",
                 (self.scope, source, -1 if context.get("ambiguous") else pid, safe, context["epoch"], now),
             )
+            pins.remember(c, self.settings.bot_qq, "private_work", _stamp(self.scope, source))
 
             self._added(c)
+
+    def _purge_work(self, c, *, expired=None, invalid_before=None):
+        sql = "DELETE FROM private_work WHERE scope=?"
+        args = (self.scope,)
+        if expired is not None:
+            sql += " AND (at<=? OR epoch<?)"
+            args += (expired, invalid_before)
+        for source, in c.execute(sql + " RETURNING source", args).fetchall():
+            pins.forget(c, self.settings.bot_qq, "private_work", _stamp(self.scope, source))
 
     def _claim(self):
         import secrets
@@ -874,10 +885,7 @@ class PrivateMemory:
         now = self.clock()
         with self.db.transaction() as c:
             cfg = self._options(c)
-            c.execute(
-                "DELETE FROM private_work WHERE scope=? AND (at<=? OR epoch<?)",
-                (self.scope, now - DAY, cfg["invalid_before"]),
-            )
+            self._purge_work(c, expired=now - DAY, invalid_before=cfg["invalid_before"])
             c.execute("DELETE FROM private_memories WHERE scope=? AND expires<=?", (self.scope, now))
             c.execute(
                 "DELETE FROM private_memories WHERE scope=? AND status='candidate' AND updated<?",
@@ -899,12 +907,18 @@ class PrivateMemory:
                 if rows[0]["project"] >= 0
                 else rows[:1]
             )
+
+            def revision(row):
+                return pins.recall(c, self.settings.bot_qq, "private_work", _stamp(self.scope, row["source"]))
+
+            version = revision(group[0])
+            group = [r for r in group if revision(r) == version]
             token = secrets.token_hex(16)
             c.executemany(
                 "UPDATE private_work SET retry_at=?,lease=? WHERE scope=? AND source=?",
                 [(now + 120, token, self.scope, row["source"]) for row in group],
             )
-            return [{**row, "lease": token} for row in group]
+            return [{**row, "lease": token, "_model_revision": version} for row in group]
 
     def _leased(self, c, row):
         cfg = self._options(c)
@@ -1027,6 +1041,7 @@ class PrivateMemory:
                     ambiguous=row["project"] < 0,
                 )
             c.execute("DELETE FROM private_work WHERE scope=? AND source=?", (self.scope, row["source"]))
+            pins.forget(c, self.settings.bot_qq, "private_work", _stamp(self.scope, row["source"]))
 
     async def refresh(self):
         if not configured(self.settings) or not getattr(self.semantic, "ready", False):
@@ -1070,7 +1085,8 @@ class PrivateMemory:
             return
         candidate = await asyncio.to_thread(self._claim)
         if candidate:
-            await self._learn_batch(candidate)
+            with pins.pinned(candidate[0]["_model_revision"]):
+                await self._learn_batch(candidate)
         await self.refresh()
 
     def view(self, *, project=None, offset=0, query="", status=""):

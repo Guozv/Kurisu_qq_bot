@@ -7,7 +7,7 @@ from copy import copy
 import json
 import time
 
-from packages.core.profile_memory import ProfileError
+from packages.core.profile_errors import ProfileError
 from packages.core.personal_delivery import put
 from . import catalog, policy
 from .routing import Snapshot, compatible, packed, scope_kind

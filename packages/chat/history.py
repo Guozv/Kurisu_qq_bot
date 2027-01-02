@@ -6,6 +6,7 @@ import logging
 import re
 import time
 
+from packages.core.model_center.runtime import bind
 from packages.core.agent_dialogue import HISTORY_MESSAGES, bounded_history, bounded_message
 from packages.core.group_context import compact_group_summary
 from packages.core.group_image_recall import filter_cached
@@ -115,6 +116,8 @@ async def _private_summary(self, scope, user_id, older, history, summary_llm, su
     if self._owner_agent(scope, user_id):
         older_text = bounded_history([bounded_message(m, self.settings) for m in older_text])
     try:
+        if user_id == self.settings.owner_qq and scope.target_id == user_id:
+            summary_llm = bind(summary_llm, "memory.private_summary", scope="private")
         summary = await summary_llm.complete(
             [
                 {
@@ -222,6 +225,7 @@ async def commit(self, draft):
                 self.settings.llm_summary_model or None,
                 names=names,
                 ids=(user_id, scope.target_id),
+                gid=scope.target_id,
             )
         else:
             summary = await _private_summary(self, scope, user_id, older, history, summary_llm, summary)

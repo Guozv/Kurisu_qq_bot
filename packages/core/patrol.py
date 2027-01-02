@@ -9,6 +9,7 @@ import time
 from contextlib import closing
 from datetime import date
 
+from packages.core.model_center import pins
 from . import agent_mode, mail_reader, owner_tools, patrol_schedule as timing
 from .agent_metrics import MAX_REQUESTS
 from .agent_store import packed, offline
@@ -303,6 +304,10 @@ def save(store, params, mid, *, identifier=None, version=None, project=0, epoch=
             baseline='',elapsed=0,tools=0,attempts=0,replans=0,reason='',run=run+1 WHERE id=?""",
                 (spec["title"], packed(spec), version, now, now, identifier),
             )
+        if dest == "queued":
+            pins.remember(c, store.scope[0], "job", identifier)
+        else:
+            pins.forget(c, store.scope[0], "job", identifier)
         text = f"任务 #{identifier} · {spec['title']}\n{describe(spec)}\n"
         text += f"回复「确认任务 {identifier} {version}」后启动。" if dest == "awaiting" else "已预约执行。"
         c.execute(

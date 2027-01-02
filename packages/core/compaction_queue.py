@@ -61,10 +61,13 @@ def pick(rows, now, *, maximum, span, lifetime, last_failed=False, prefer_retry=
             and first["at"] <= r["at"] <= first["at"] + span][:maximum]
 
 
-def signature(rows, version, ltm_epoch, extract):
+def signature(rows, version, ltm_epoch, extract, *, route=""):
     # Cache only a validated, source-isolated summary, never the raw transcript or provider response.
     source = [(r["message_id"], r["speaker_id"], r["text"], r["at"], r["epoch"]) for r in rows]
-    return hashlib.sha256(json.dumps([source, version, ltm_epoch, extract]).encode()).hexdigest()
+    fields = [source, version, ltm_epoch, extract]
+    if route:
+        fields.append(route)
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
 def discard(conn, bot, gid, rows, now, cause):

@@ -12,6 +12,7 @@ from contextlib import closing
 from contextvars import ContextVar
 from datetime import datetime
 
+from packages.core.model_center import pins
 from packages.core.personal_delivery import excerpt, package, preference, route, state, put
 from packages.core.personal_briefing import ZONE
 from packages.core.mail_evidence import changed, context_match, evidence
@@ -114,7 +115,7 @@ def capture(
     if account != account_for(c, settings):
         return False
     key = _hash(cfg["bot"], cfg["owner"], account, mid)
-    c.execute(
+    inserted = c.execute(
         "INSERT OR IGNORE INTO personal_mail(id,bot,owner,account,mid,gemini,rule_since,sender,subject,stamp,body,images,notes,status) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued')",
         (
@@ -133,6 +134,8 @@ def capture(
             json.dumps(list(notes), ensure_ascii=False),
         ),
     )
+    if inserted.rowcount:
+        pins.remember(c, cfg["bot"], "mail", key)
     if isinstance(thread, str) and thread:
         c.execute("INSERT OR IGNORE INTO personal_mail_threads VALUES(?,?)", (key, _hash(account, thread)))
     return key
@@ -312,6 +315,7 @@ class MailQueue:
                 return "idle"
             key = row["id"]
             if not available(c, self.settings, key):
+                pins.forget(c, self.bot, "mail", key)
                 c.execute("UPDATE personal_mail SET status='cancelled' WHERE id=?", (key,))
                 return "cancelled"
             c.execute(
@@ -319,14 +323,16 @@ class MailQueue:
                 (lease, now + 180, key),
             )
             analyze = preference(c, self.bot, self.owner, "mail_analysis")
+            revision = pins.recall(c, self.bot, "mail", key)
         # Excerpts are for the summary only. The delivery source is the independent full original.
         text = f"邮件时间（北京时间）{datetime.fromtimestamp(row['stamp'], ZONE):%Y-%m-%d %H:%M}\n主题 {row['subject']}\n{row['body']}"
         result = {}
         if analyze:
             binding = _ACTIVE_MAIL.set((self.db, self.settings, key, lease))
             try:
-                async with asyncio.timeout(100):
-                    answer = await process(text, bool(row["gemini"])) if can_process() else {}
+                with pins.pinned(revision):
+                    async with asyncio.timeout(100):
+                        answer = await process(text, bool(row["gemini"])) if can_process() else {}
                 if isinstance(answer, dict):
                     result = answer
             except Exception:
@@ -340,6 +346,7 @@ class MailQueue:
                 (key, lease, time.time()),
             ).fetchone():
                 return "stale"
+            pins.forget(c, self.bot, "mail", key)
             if not available(c, self.settings, key):
                 c.execute("UPDATE personal_mail SET status='cancelled',lease='' WHERE id=?", (key,))
                 return "cancelled"

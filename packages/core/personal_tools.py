@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 from contextlib import closing
+from packages.core.model_center.runtime import bind
 from packages.agent.context import CURRENT
 from packages.platform import usage
 from packages.core import hub_tool
@@ -253,7 +254,7 @@ class PersonalTools:
             return ""
         try:
             async with asyncio.timeout(42):
-                r = await llm.complete_message(
+                r = await bind(llm, "private.context", scope="private").complete_message(
                     [
                         {
                             "role": "system",
